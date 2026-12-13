@@ -12,7 +12,14 @@
 
 Run DXNN v9 models on DEEPX DX-M1 without `libdxrt.so` using the C++20 runtime, with a Linux driver patch for Thunderbolt and USB4 M.2 enclosures.
 
-[openpilot DXNN weights](https://huggingface.co/Xylolabs/openpilot-v0.11.2-DX-M1) · [dxm1-openpilot](https://github.com/XylolabsInc/dxm1-openpilot) · [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
+[openpilot DXNN weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [dxm1-openpilot](https://github.com/XylolabsInc/dxm1-openpilot) · [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
+
+The [model manifest](https://huggingface.co/Xylolabs/openpilot-DX-M1/blob/main/MANIFEST.json) lists each upstream revision and binary checksum.
+
+| Task | Model Codename |
+| --- | --- |
+| Driving | Springbock, Crumbly Cheddar, Smoked Cheddar, Fairy Tale, Light-speed 2, Flip Flop, MD v3, Mountain Dew, Cinque v3 |
+| Driver monitoring | Super Leicht 2, Super Leicht, Le Mans GT3 |
 
 ## DX-M1 results
 
@@ -20,8 +27,8 @@ Single-stream inference on DX-M1 silicon with 10 warmups and 100 timed iteration
 
 | Model | Parameters | FP32 `max_abs_diff` | Open runtime (ms) | Open runtime (FPS) | DX-RT (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `dmonitoring_model` | 3.62M | `0.000000` across 16,590 values | 10.783 | 92.74 | 12.013 |
-| `driving_supercombo` | 34.30M | `0.000000` across 77,400 values | 11.120 | 89.93 | 11.674 |
+| Super Leicht 2 (`dmonitoring_model`) | 3.62M | `0.000000` across 16,590 values | 10.783 | 92.74 | 12.013 |
+| Springbock (`driving_supercombo`) | 34.30M | `0.000000` across 77,400 values | 11.120 | 89.93 | 11.674 |
 
 Both models matched their DX-RT reference outputs byte for byte across 93,990 FP32 values.
 
