@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Runtime nodes have no PCI parent. Match their driver classes directly.
+SUBSYSTEM=="dxrt", KERNEL=="dxrt[0-9]*", GROUP:="dxnpu", MODE:="0660"
+SUBSYSTEM=="dx_dma", KERNEL=="dx_dma[0-9]*", GROUP:="dxnpu", MODE:="0660"
+
+ACTION!="add|bind|change", GOTO="dxm1_end"
+SUBSYSTEM!="pci", GOTO="dxm1_end"
+ATTR{vendor}!="0x1ff4", GOTO="dxm1_end"
+ATTR{device}!="0x0100", GOTO="dxm1_end"
+TEST=="power/control", ATTR{power/control}="on"
+TEST=="d3cold_allowed", ATTR{d3cold_allowed}="0"
+# udev expands %p, $$ and %% before the shell strips each path component.
+RUN+="/bin/sh -c 'd=/sys%p; while :; do d=$${d%%/*}; [ -r $$d/class ] || break; read -r class < $$d/class || break; case $$class in 0x0604*) [ ! -w $$d/power/control ] || echo on > $$d/power/control ;; esac; done'"
+LABEL="dxm1_end"
