@@ -1,7 +1,8 @@
 dxm1-open-runtime
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
-The userspace runtime, scripts, and udev rule are licensed under MIT. See LICENSE.
+The userspace runtime, examples, userspace tools and udev rule are licensed
+under MIT. See LICENSE. Files under driver/ use GPL-2.0-only.
 
 thunderbolt-linux/patches/0001-dxm1-thunderbolt-usb4-resilience.patch is
 licensed under GNU GPL version 2 only (SPDX-License-Identifier: GPL-2.0-only).

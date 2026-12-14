@@ -19,24 +19,24 @@ Run DXNN v9 models on DEEPX DX-M1 through /dev/dxrt0. The C++20 runtime supports
 
 ## DX-M1 results
 
-Measurements used DX-M1 M.2 modules with Linux driver 2.7.0 and firmware 2.7.6. DX-RT 3.5.0 used the same DXNN files and inputs on each respective device.
+The [Linux driver patches](driver/README.md) add shared DMA buffers and batched execution. The runtime selects the v2 path automatically on the stock driver. Measurements used the same DXNN graphs on one PCIe Gen3 ×4 M.2 card running firmware 2.7.6 and Linux 7.0.0-48-generic. DX-RT 3.5.0 and v2 ran on driver 2.7.0. V3 ran on the patched pair.
 
-| LLM | Resident NPU graphs | Open runtime (ms/token) | Open runtime (tokens/s) | DX-RT (ms/token) | DX-RT (tokens/s) | FP32 cosine | FP32 top-1 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| SmolLM2-135M-Instruct | 126 | 18.433 | 54.25 | 22.198 | 45.05 | 0.995979 | 46/49 |
-| Qwen3-0.6B | 131 | 31.820 | 31.43 | 37.151 | 26.92 | 0.988235 | 40/41 |
-
-Greedy decode timing excludes model loading, prompt prefill, and the first prediction. Both runtimes generated the same tokens on all nine prompts. Teacher-forced logit vectors matched DX-RT byte for byte. Qwen3 generated “대한민국의 수도는 서울입니다.” Both models decoded after a 1,030-token prompt with a 2,048-token cache.
-
-| Model | NPU / CPU partitions | Maximum difference from DX-RT | Open runtime (ms) | Open runtime (FPS) | DX-RT (ms) |
+| Model | Graphs | DX-RT ms/token | V2 ms/token | V3 ms/token | V3 tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ResNet-50 | 1 / 0 | 0.000000 | 2.258 | 442.85 | 2.287 |
-| MobileNetV2 | 1 / 0 | 0.000000 | 0.970 | 1031.04 | 0.939 |
-| YOLO11n | 1 / 0 | 0.000000 | 12.144 | 82.34 | 13.231 |
-| Super Leicht 2 driver monitoring | 1 / 0 | 0.000000 | 10.827 | 92.36 | 13.495 |
-| Springbock driving | 1 / 0 | 0.000000 | 12.146 | 82.33 | 13.077 |
+| SmolLM2-135M-Instruct | 126 | 27.826 | 18.181 | 15.701 | 63.69 |
+| Qwen3-0.6B | 131 | 42.535 | 31.235 | 27.503 | 36.36 |
 
-Vision timing uses one stream, ten warmups, and 100 iterations of the same input. It includes tensor packing, transfers, firmware execution, and unpacking. The open runtime and DX-RT returned byte-identical outputs on 145 images or recorded frames.
+Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps and 36 Qwen3 steps. The three runtimes generated identical token IDs on nine prompts. All 25,623,040 teacher-forced logits matched byte for byte. Qwen3 answered “대한민국의 수도는 서울입니다.” Both decoders reached position 1,032 with a 2,048-token cache.
+
+| Model | DX-RT ms | V2 ms | V3 ms | V3 FPS | Replay frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ResNet-50 | 2.405 | 2.248 | 2.155 | 464.04 | 40 |
+| MobileNetV2 | 1.013 | 0.950 | 0.810 | 1234.32 | 40 |
+| YOLO11n | 13.561 | 11.646 | 10.413 | 96.03 | 5 |
+| Springbock driving | 12.582 | 12.000 | 10.456 | 95.64 | 30 |
+| Super Leicht 2 driver monitoring | 12.571 | 10.311 | 10.157 | 98.46 | 30 |
+
+Vision timings include packing, transfers, execution and unpacking for one stream. Each run repeated frame zero 100 times after ten warmups. The DX-RT measurements include the Python binding. The open runtimes used C++. All 145 replay frames produced byte-identical FP32 outputs. The vendor runtime also reproduced the same outputs and LLM continuations with the patched modules.
 
 ## Weight packing
 
@@ -48,4 +48,4 @@ The [driver patch and setup guide](thunderbolt-linux/README.md) cover Thunderbol
 
 ## License
 
-The runtime, examples, and setup scripts use [MIT](LICENSE). The Linux driver patch uses GPL-2.0-only. See [NOTICE](NOTICE).
+The runtime and examples use [MIT](LICENSE). The Linux driver patches and files under `driver/` use GPL-2.0-only. See [NOTICE](NOTICE).

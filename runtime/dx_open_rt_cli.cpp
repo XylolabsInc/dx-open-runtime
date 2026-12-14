@@ -79,9 +79,12 @@ void run_frames(dx::Runtime& rt, const fs::path& inputs, const fs::path& outputs
 void model_command(int argc, char** argv) {
     fs::path model = argv[2], inputs, outputs;
     int loops = 0, frames = 1;
-    auto submission = dx::Submission::combined;
+    auto submission = dx::Submission::automatic;
+    uint32_t spin_us = dx::default_spin_us;
     for (int i = 3; i < argc; ++i) {
         const std::string_view option = argv[i];
+        if (option == "--fast") { submission = dx::Submission::fast; continue; }
+        if (option == "--v2") { submission = dx::Submission::combined; continue; }
         if (option == "--split") {
             submission = dx::Submission::split;
             continue;
@@ -90,15 +93,17 @@ void model_command(int argc, char** argv) {
         if (option == "--inputs") inputs = argv[i];
         else if (option == "--outputs") outputs = argv[i];
         else if (option == "--frames") frames = count(argv[i]);
+        else if (option == "--spin-us") spin_us = std::string_view(argv[i]) == "0" ? 0 : count(argv[i]);
         else if (option == "--bench") loops = count(argv[i]);
         else throw std::invalid_argument("unknown argument: " + std::string(option));
     }
     if (inputs.empty() || (loops == 0 && outputs.empty()))
         throw std::invalid_argument("--model requires --inputs and either --outputs or --bench");
-    dx::Runtime rt(model, submission);
+    dx::Runtime rt(model, submission, spin_us);
     const auto r = rt.residency();
     std::cout << "device_bytes=" << r.device_bytes << " pinned_buffers="
-              << r.pinned_buffers << '/' << r.dma_buffers << '\n';
+              << r.pinned_buffers << '/' << r.dma_buffers << " mapped_bytes=" << r.mapped_bytes
+              << " spin_us=" << r.spin_us << '\n';
     if (loops) {
         load(rt, inputs, 0);
         bench(rt, loops);
@@ -106,8 +111,8 @@ void model_command(int argc, char** argv) {
     if (!outputs.empty()) run_frames(rt, inputs, outputs, frames);
 }
 
-constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split]\\n"
-                       "           --inspect MODEL | --info | --dma-test\\n"
+constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\\n"
+                       "           --inspect MODEL | --info | --caps | --dma-test\\n"
                        "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\\n";
 } // namespace
 
@@ -120,6 +125,11 @@ int main(int argc, char** argv) try {
         describe(dx::inspect(argv[2]));
     } else if (mode == "--model" && argc >= 3) {
         model_command(argc, argv);
+    } else if (mode == "--caps" && argc == 2) {
+        const auto c = dx::driver_capabilities();
+        std::cout << "exec_abi=" << c.version << " ops=" << c.max_ops << " plans=" << c.max_plans
+                  << " max_mapping=" << c.max_mapping << " max_spin_us=" << c.max_spin_us
+                  << " channels=" << c.channels << '\n';
     } else if (mode == "--info" && argc == 2) {
         auto d = dx::device_info();
         std::cout << "DX-M1 type=" << d.type << " variant=" << d.variant

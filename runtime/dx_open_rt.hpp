@@ -16,11 +16,15 @@ struct DmaResult {
 };
 DmaResult dma_test();
 
-enum class Submission { combined, split };
+enum class Submission { combined, split, automatic, fast };
+inline constexpr uint32_t default_spin_us = 250;
+abi::Capabilities driver_capabilities();
 struct Residency {
     size_t graphs;
     uint64_t device_bytes;
     size_t dma_buffers, pinned_buffers;
+    size_t mapped_bytes;
+    uint32_t spin_us, batch_capacity;
 };
 
 using Input = std::span<const std::byte>;
@@ -32,7 +36,8 @@ class Session {
     std::unique_ptr<Impl> impl;
 public:
     explicit Session(std::span<const std::filesystem::path> graphs,
-                     Submission submission = Submission::combined);
+                     Submission submission = Submission::automatic,
+                     uint32_t spin_us = default_spin_us);
     ~Session();
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
@@ -43,6 +48,10 @@ public:
                       std::span<const Output> outputs);
     abi::Response run_f32(size_t graph, std::span<const float> input,
                           std::span<float> output);
+    // Run consecutive independent FP32 graphs. Results are concatenated
+    // in graph order. The return value sums firmware microseconds.
+    uint64_t run_shared_f32(size_t first, size_t count, std::span<const float> input,
+                            std::span<float> output);
 };
 
 // Single-model convenience API. Write inputs and read outputs in graph order.
@@ -51,7 +60,8 @@ class Runtime {
     std::unique_ptr<Impl> impl;
 public:
     explicit Runtime(const std::filesystem::path& model,
-                     Submission submission = Submission::combined);
+                     Submission submission = Submission::automatic,
+                     uint32_t spin_us = default_spin_us);
     ~Runtime();
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;

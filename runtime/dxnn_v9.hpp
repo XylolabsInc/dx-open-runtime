@@ -17,6 +17,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__)
+#include <xmmintrin.h>
+#endif
 
 namespace dx {
 static_assert(sizeof(float) == 4);
@@ -205,8 +208,44 @@ private:
         if (raw.size() != logical_bytes() || dma.size() < uint64_t(offset) + bytes)
             throw std::invalid_argument("tensor size mismatch: " + name);
         const auto width = channels * element_bytes();
+        if ((!transpose || rows == 1) && stride == width) {
+            if constexpr (Pack) std::memcpy(dma.data() + offset, raw.data(), bytes);
+            else std::memcpy(raw.data(), dma.data() + offset, bytes);
+            return;
+        }
         for (size_t n = 0; n < batch; ++n) {
             auto* plane = raw.data() + n * rows * width;
+#if defined(__SSE2__)
+            // Four adjacent rows and channels form a reversible 4x4 transpose.
+            // Group channels into tiles to keep the output working set small.
+            if (transpose && rows % 4 == 0 && channels % 4 == 0) {
+                auto* encoded = dma.data() + offset + n * rows * stride;
+                for (size_t start = 0; start < channels; start += 16) {
+                    for (size_t r = 0; r < rows; r += 4) {
+                        for (size_t c = start; c < std::min(start + 16, channels); c += 4) {
+                            auto* a = plane + (c * rows + r) * sizeof(float);
+                            auto* b = encoded + r * stride + c * sizeof(float);
+                            __m128 v[4];
+                            for (size_t k = 0; k < 4; ++k) {
+                                if constexpr (Pack) std::memcpy(&v[k], a + k * rows * sizeof(float), 16);
+                                else std::memcpy(&v[k], b + k * stride, 16);
+                            }
+                            _MM_TRANSPOSE4_PS(v[0], v[1], v[2], v[3]);
+                            for (size_t k = 0; k < 4; ++k) {
+                                if constexpr (Pack) std::memcpy(b + k * stride, &v[k], 16);
+                                else std::memcpy(a + k * rows * sizeof(float), &v[k], 16);
+                            }
+                        }
+                        if constexpr (Pack) {
+                            if (start + 16 >= channels && width < stride)
+                                for (size_t k = 0; k < 4; ++k)
+                                    std::memset(encoded + (r + k) * stride + width, 0, stride - width);
+                        }
+                    }
+                }
+                continue;
+            }
+#endif
             for (size_t r = 0; r < rows; ++r) {
                 auto* row = dma.data() + offset + (n * rows + r) * stride;
                 if (transpose && rows > 1) {

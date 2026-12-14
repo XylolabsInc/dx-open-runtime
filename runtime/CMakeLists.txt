@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 cmake_minimum_required(VERSION 3.20)
-project(dxm1_open_runtime VERSION 2.0.0 LANGUAGES CXX)
+project(dxm1_open_runtime VERSION 3.0.0 LANGUAGES CXX)
 
 add_library(dx_open_rt_lib STATIC dx_open_rt.cpp)
 add_library(dx::open_rt ALIAS dx_open_rt_lib)
