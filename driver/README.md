@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-# DX-M1 Linux driver (`dxm1-open 3.2.0`)
+# DX-M1 Linux driver (`dxm1-open 3.2.1`)
 
 DKMS patchset for `dx_dma` and `dxrt_driver` built on [DEEPX-AI/dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0). The patchset includes the following changes.
 
@@ -19,7 +19,7 @@ Requires kernel headers, `dkms`, `git`, `make`, and a clean upstream driver sour
 sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
 ```
 
-`install.sh` stages `/usr/src/dxm1-open-3.2.0`, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS entries, builds and installs `dxm1-open 3.2.0` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes default to mode `0660`; grant access via a udev rule (e.g. `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
+`install.sh` stages `/usr/src/dxm1-open-3.2.1`, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS entries, builds and installs `dxm1-open 3.2.1` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes default to mode `0660`; grant access via a udev rule (e.g. `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
 
 Check the installed version and capabilities.
 
@@ -33,8 +33,8 @@ To uninstall the driver, close all clients and run the following commands.
 
 ```sh
 sudo rmmod dxrt_driver dx_dma
-sudo dkms remove -m dxm1-open -v 3.2.0 --all
-sudo rm -rf /usr/src/dxm1-open-3.2.0 && sudo depmod -a
+sudo dkms remove -m dxm1-open -v 3.2.1 --all
+sudo rm -rf /usr/src/dxm1-open-3.2.1 && sudo depmod -a
 ```
 
 ## Build without installing
@@ -58,8 +58,11 @@ Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and 
 ## Execution ABI 4 extensions
 
 Both existing C++ and Rust clients check for exactly `FAST_CAPS.version == 3`.
-That reply keeps version 3 and its 24-byte layout. The maximum mapping
-increases to 4 MiB. A separate query returns version 4 and feature bits.
+That reply keeps version 3, its 24-byte layout, and its 1 MiB `max_mapping` so
+older ABI 3 callers that map `caps.max_mapping` directly do not fail on hosts
+without free order-10 pages. A separate query (`FAST_CAPS_V2`) returns version 4,
+feature bits, and the 4 MiB mapping limit for callers that size windows to fit
+and fall back to smaller mappings on `ENOMEM`.
 On drivers returning `EINVAL`, `ENOTTY` or `EOPNOTSUPP` for the new query,
 use ABI 3 alone.
 
@@ -96,10 +99,12 @@ registered before `mmap`, with a results-only mapping if all graphs are pinned.
 Only pinned buffers count against the registration limits, including the
 process's `RLIMIT_MEMLOCK`. Check `ulimit -l` for large graphs.
 
-The SG path handles up to 32 MiB per direction and 1024 contiguous DMA
-blocks. It uses channel 0 under the dmaengine run and ownership locks.
-Contiguous addresses are joined within segment limits. Busy channels and
-oversized lists fall back to dmaengine before the first doorbell. A partial
+The SG path handles up to 32 MiB per direction and up to `fast_sg_max_blocks`
+coalesced DMA blocks (default 32, tunable up to 1024 via
+`/sys/module/dx_dma/parameters/fast_sg_max_blocks`). It uses channel 0 under
+the dmaengine run and ownership locks. Contiguous addresses are joined within
+segment limits. Busy channels and fragmented lists exceeding
+`fast_sg_max_blocks` fall back to dmaengine before the first doorbell. A partial
 transfer fails without replay. Trace words 37 and 38 give the H2D and D2H
 polled block counts. Zero means the direction was skipped or used dmaengine.
 

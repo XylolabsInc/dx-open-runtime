@@ -315,12 +315,13 @@ struct Session::Impl {
         const bool batches = graphs.size() > 1 && graphs.size() < caps.max_plans && caps.channels == 3;
         if (fast) {
             const auto ext = device.extensions();
+            const uint64_t max_map = ext.max_mapping ? std::max<uint64_t>(caps.max_mapping, ext.max_mapping) : caps.max_mapping;
             // A successful mmap makes registration unavailable. For each
             // smaller attempt register only the graphs that no longer fit.
             uint64_t single = device_page, batch = device_page;
             for (size_t i = 0; i < graphs.size(); ++i) {
                 const auto& m = graphs[i].model;
-                if (mapping_size(m) <= caps.max_mapping)
+                if (mapping_size(m) <= max_map)
                     single = std::max(single, mapping_size(m));
                 if (!batches) continue;
                 uint64_t needed = device_page + m.input_bytes;
@@ -328,7 +329,7 @@ struct Session::Impl {
                     const auto& next = graphs[j].model;
                     if (!shared_layout(m, next)) break;
                     needed += next.output_arena;
-                    if (needed > caps.max_mapping || needed - device_page > available) break;
+                    if (needed > max_map || needed - device_page > available) break;
                     if (j != i) batch = std::max(batch, align_page(needed));
                 }
             }
@@ -336,6 +337,7 @@ struct Session::Impl {
             while (prepare_buffers(bytes)) {
                 if (device.map(bytes)) break;
                 if (bytes > single) bytes = single;
+                else if (bytes > (2u << 20)) bytes = 2u << 20;
                 else if (bytes > (1u << 20)) bytes = 1u << 20;
                 else if (bytes > device_page) bytes = device_page;
                 else break;
