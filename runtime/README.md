@@ -67,19 +67,36 @@ python3 examples/openpilot.py decode driving outputs/outputs_0.bin
 
 ## LLM decoding
 
-Use the balanced SmolLM2-135M-Instruct or Qwen3-0.6B DXNN graph pack. The C++ program accepts input token IDs and writes generated IDs, timings, and optional teacher-forced logits. The tokenizer example uses the model's tokenizer.json to accept text and print the completion.
+Use the balanced SmolLM2-135M-Instruct, Qwen3-0.6B, or LiquidAI/LFM3-1.7B DXNN graph pack. The C++ program accepts input token IDs and writes generated IDs, timings, and optional teacher-forced logits. The tokenizer example uses the model's tokenizer.json to accept text and print the completion.
 
 ```sh
 "$build/dx_open_llm" --pack model/runtime --graphs model/build/baseline \
   --ids prompt.ids --max-new 16 --ctx 2048 --output results
 
+"$build/dx_open_llm" --lfm3 --pack lfm3/pack --graphs lfm3/graphs \
+  --ids prompt.ids --max-new 16 --ctx 1280 --output results
+
 python3 examples/generate.py "$build/dx_open_llm" model/runtime model/build/baseline \
   --prompt 'The capital of France is' --output results
 ```
 
-Pass --prompt-file with the model's chat template already rendered for chat. For token input, put space-separated token IDs on the first line. Pass --ids more than once to keep the graphs resident across prompts. --trace uses the FP32 reference continuation on the second line as teacher forcing and writes <prompt>.logits.f32 with one vocabulary row per input position. --temperature 0 selects greedy decoding. Set --temperature and --seed for sampled generation.
+Pass --prompt-file with the model's chat template already rendered for chat. For token input, put space-separated token IDs on the first line. Pass --ids more than once to keep the graphs resident across prompts. --trace uses the FP32 reference continuation on the second line as teacher forcing and writes <prompt>.logits.f32 with one vocabulary row per input position (add --continuation-only to skip prefill logits). --temperature 0 selects greedy decoding. Set --temperature and --seed for sampled generation.
 
-The decoder reads these files from the runtime directory.
+### LFM3-1.7B hybrid decoder
+
+Pass `--lfm3` for `LiquidAI/LFM3-1.7B` (24 hybrid layers: 13 gated width-7 short convolutions, 6 full-attention layers with 0.5 partial RoPE, and 5 sliding-window attention layers with window 256, sandwich RMSNorm, and a tied 128,000-token LM head). Use `--fp32 layers.f32` instead of `--graphs` for host FP32 parity runs, or `--plan` to print graph count and device residency bytes without opening `/dev/dxrt0`.
+
+| File | Contents |
+| --- | --- |
+| layout.txt | `lfm3 1 <head_shards> <mlp_shards>` (for example `lfm3 1 18 1`) |
+| embed.bf16 | Tied little-endian BF16 token embeddings in `[128000, 2048]` order |
+| host.f32 | Per-layer sandwich norms, QK norms, depthwise conv kernels, final norm, and full/sliding RoPE inverse frequencies |
+| scales.f32 | Per-graph SmoothQuant input and output channel scales in graph order |
+| tokenizer.json | Tokenizer and `chat_template.jinja` copied from the upstream checkpoint |
+
+When all vocabulary head shards share one input scaling vector, `--lfm3` executes the 18-shard LM head in one v3 `EXEC_BATCH` call across all three DX-M1 cores (falling back cleanly to serial execution with `--no-batch` or on the stock driver).
+
+### SmolLM2 and Qwen3 runtime pack
 
 | File | Contents |
 | --- | --- |

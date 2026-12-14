@@ -33,3 +33,19 @@ done
 ```
 
 Compare b/conv with swap-full and swap-matrix. For this template the byte offset of a weight at output channel o and input channel i is 4608 + floor(o / 64) × 576 × 64 + i × 64 + (o mod 64) within the weight blob. The first 2,304 prefix bytes were identical and 22 of the remaining prefix bytes differed. A general packer would also need to account for graph-specific quantization and any additional metadata.
+
+## LFM3-1.7B preparation and compilation
+
+The scripts under `tools/lfm3/` prepare host weights, capture real multi-domain calibration activations, export and compile all 114 DXNN v9 graphs (`NPU 1 / CPU 0`) with DX-COM 2.5.1, and compare teacher-forced logits against PyTorch FP32.
+
+```sh
+python3 tools/lfm3/reference.py /path/to/LFM3-1.7B /tmp/lfm3-work
+"$build/dx_open_llm" --lfm3 --fp32 /tmp/lfm3-work/layers.f32 --pack /tmp/lfm3-work/artifacts/pack \
+  --ctx 128 --max-new 16 --ids /tmp/lfm3-work/fixtures/en_capital.ids ... --trace --output /tmp/lfm3-work/fp32-trace
+python3 tools/lfm3/evaluate.py /tmp/lfm3-work/fixtures /tmp/lfm3-work/fp32-trace \
+  --generation /tmp/lfm3-work/fp32-greedy --fp32-gate --output /tmp/lfm3-work/artifacts/fp32-parity.json
+python3 tools/lfm3/compile.py compile --work /tmp/lfm3-work --head-shards 18 --mlp-shards 1 --workers 4
+python3 tools/lfm3/compile.py package --work /tmp/lfm3-work --head-shards 18 --mlp-shards 1
+```
+
+All 18 LM head shards share one SmoothQuant input scale derived from the full tied embedding matrix so the v3 runtime can execute them together in one `EXEC_BATCH` call.

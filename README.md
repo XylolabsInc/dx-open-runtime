@@ -19,14 +19,15 @@ Run DXNN v9 models on DEEPX DX-M1 through /dev/dxrt0. The C++20 runtime supports
 
 ## DX-M1 results
 
-The [Linux driver patches](driver/README.md) add shared DMA buffers and batched execution. The runtime selects the v2 path automatically on the stock driver. Measurements used the same DXNN graphs on one PCIe Gen3 ×4 M.2 card running firmware 2.7.6 and Linux 7.0.0-48-generic. DX-RT 3.5.0 and v2 ran on driver 2.7.0. V3 ran on the patched pair.
+The [Linux driver patches](driver/README.md) add shared DMA buffers and batched execution. The runtime selects the v2 path automatically on the stock driver. Measurements used the same DXNN graphs on PCIe Gen3 ×4 M.2 cards running firmware 2.7.6 and Linux 7.0.0-48-generic. DX-RT (3.5.0 for SmolLM2 and Qwen3, 3.5.1 for LFM3) and v2 ran on driver 2.7.0. V3 ran on the patched pair.
 
 | Model | Graphs | DX-RT ms/token | V2 ms/token | V3 ms/token | V3 tokens/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | SmolLM2-135M-Instruct | 126 | 27.826 | 18.181 | 15.701 | 63.69 |
 | Qwen3-0.6B | 131 | 42.535 | 31.235 | 27.503 | 36.36 |
+| LiquidAI/LFM3-1.7B | 114 | 80.341 | 67.852 | 56.324 | 17.75 |
 
-Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps and 36 Qwen3 steps. The three runtimes generated identical token IDs on nine prompts. All 25,623,040 teacher-forced logits matched byte for byte. Qwen3 answered “대한민국의 수도는 서울입니다.” Both decoders reached position 1,032 with a 2,048-token cache.
+Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps, 36 Qwen3 steps, and 106 LFM3 steps across eight English, Korean, math, and code prompts. The three runtimes produced identical token IDs on all prompts. All 25,623,040 SmolLM2/Qwen3 logits and all 38,656,000 LFM3 teacher-forced logits matched byte for byte across stacks. On LFM3-1.7B the resident pack uses 1,739,259,904 bytes of device LPDDR5, reaches 0.996870 mean cosine similarity against PyTorch FP32 (278 of 302 top-1 matches), and reaches 0.997446 mean cosine at context length 1,075 with sliding-window attention and short-convolution state active. Qwen3 answered “대한민국의 수도는 서울입니다.” and LFM3 answered “대한민국의 수도는 **서울**입니다.” Both SmolLM2 and Qwen3 reached position 1,032 with a 2,048-token cache.
 
 | Model | DX-RT ms | V2 ms | V3 ms | V3 FPS | Replay frames |
 | --- | ---: | ---: | ---: | ---: | ---: |
