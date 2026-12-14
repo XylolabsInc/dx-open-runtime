@@ -19,25 +19,25 @@ Run DXNN v9 models on DEEPX DX-M1 through /dev/dxrt0. The C++20 runtime supports
 
 ## DX-M1 results
 
-The [Linux driver patches](driver/README.md) add shared DMA buffers and batched execution. The runtime selects the v2 path automatically on the stock driver. Measurements used the same DXNN graphs on PCIe Gen3 ×4 M.2 cards running firmware 2.7.6 and Linux 7.0.0-48-generic. DX-RT (3.5.0 for SmolLM2 and Qwen3, 3.5.1 for LFM3) and v2 ran on driver 2.7.0. V3 ran on the patched pair.
+The [Linux driver](driver/README.md) (`dxm1-open 3.0.0`) adds shared DMA mappings, synchronous execution (`EXEC_SYNC`), and 3-core batched execution (`EXEC_BATCH`). Measurements used the same DXNN graphs on PCIe Gen3 ×4 M.2 cards running firmware 2.7.6 and Linux 7.0.0-48-generic. Vendor DX-RT (3.5.1 for LFM3; 3.5.0 for earlier SmolLM2, Qwen3, and vision baselines) ran on stock driver 2.7.0; `dxm1-open-runtime` ran on `dxm1-open 3.0.0`.
 
-| Model | Graphs | DX-RT ms/token | V2 ms/token | V3 ms/token | V3 tokens/s |
+| Model | Graphs | Vendor DX-RT ms/token | Open runtime ms/token | Open runtime tokens/s | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| SmolLM2-135M-Instruct | 126 | 27.826 | 18.181 | 15.701 | 63.69 |
-| Qwen3-0.6B | 131 | 42.535 | 31.235 | 27.503 | 36.36 |
-| [LiquidAI/LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | 114 | 80.341 | 67.852 | 56.324 | 17.75 |
+| SmolLM2-135M-Instruct | 126 | 27.826 | 15.701 | 63.69 | 1.77× |
+| Qwen3-0.6B | 131 | 42.535 | 27.503 | 36.36 | 1.55× |
+| [LiquidAI/LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | 114 | 80.341 | 56.324 | 17.75 | 1.43× |
 
-Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps, 36 Qwen3 steps, and 106 LFM3 steps across eight English, Korean, math, and code prompts. The three runtimes produced identical token IDs on all prompts. All 25,623,040 SmolLM2/Qwen3 logits and all 38,656,000 LFM3 teacher-forced logits matched byte for byte across stacks. On LFM3-1.7B the resident pack uses 1,739,259,904 bytes of device LPDDR5, reaches 0.996870 mean cosine similarity against PyTorch FP32 (278 of 302 top-1 matches), and reaches 0.997446 mean cosine at context length 1,075 with sliding-window attention and short-convolution state active. Qwen3 answered “대한민국의 수도는 서울입니다.” and LFM3 answered “대한민국의 수도는 **서울**입니다.” Both SmolLM2 and Qwen3 reached position 1,032 with a 2,048-token cache.
+Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps, 36 Qwen3 steps, and 106 LFM3 steps across eight English, Korean, math, and code prompts. Both stacks produced identical token IDs on all prompts. All 25,623,040 SmolLM2/Qwen3 logits and all 38,656,000 LFM3 teacher-forced logits matched byte for byte across stacks. On LFM3-1.7B the resident pack uses 1,739,259,904 bytes of device LPDDR5, reaches 0.996870 mean cosine similarity against PyTorch FP32 (278 of 302 top-1 matches), and reaches 0.997446 mean cosine at context length 1,075 with sliding-window attention and short-convolution state active. Qwen3 answered “대한민국의 수도는 서울입니다.” and LFM3 answered “대한민국의 수도는 **서울**입니다.” Both SmolLM2 and Qwen3 reached position 1,032 with a 2,048-token cache.
 
-| Model | DX-RT ms | V2 ms | V3 ms | V3 FPS | Replay frames |
+| Model | Vendor DX-RT ms | Open runtime ms | Open runtime FPS | Speedup | Replay frames |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ResNet-50 | 2.405 | 2.248 | 2.155 | 464.04 | 40 |
-| MobileNetV2 | 1.013 | 0.950 | 0.810 | 1234.32 | 40 |
-| YOLO11n | 13.561 | 11.646 | 10.413 | 96.03 | 5 |
-| Springbock driving | 12.582 | 12.000 | 10.456 | 95.64 | 30 |
-| Super Leicht 2 driver monitoring | 12.571 | 10.311 | 10.157 | 98.46 | 30 |
+| ResNet-50 | 2.405 | 2.155 | 464.04 | 1.12× | 40 |
+| MobileNetV2 | 1.013 | 0.810 | 1234.32 | 1.25× | 40 |
+| YOLO11n | 13.561 | 10.413 | 96.03 | 1.30× | 5 |
+| Springbock driving | 12.582 | 10.456 | 95.64 | 1.20× | 30 |
+| Super Leicht 2 driver monitoring | 12.571 | 10.157 | 98.46 | 1.24× | 30 |
 
-Vision timings include packing, transfers, execution and unpacking for one stream. Each run repeated frame zero 100 times after ten warmups. The DX-RT measurements include the Python binding. The open runtimes used C++. All 145 replay frames produced byte-identical FP32 outputs. The vendor runtime also reproduced the same outputs and LLM continuations with the patched modules.
+Vision timings include packing, transfers, execution and unpacking for one stream. Each run repeated frame zero 100 times after ten warmups. The vendor DX-RT measurements include the Python binding. The open runtime used C++. All 145 replay frames produced byte-identical FP32 outputs. The vendor runtime also reproduced the same outputs and LLM continuations with the `dxm1-open` modules.
 
 ## LFM3-1.7B quickstart
 

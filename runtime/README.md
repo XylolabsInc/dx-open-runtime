@@ -3,7 +3,7 @@
 
 # Build and run
 
-Use 64-bit little-endian Linux, a C++20 compiler, and the [DEEPX Linux driver](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0) with the DX-M1 firmware. Reserve /dev/dxrt0 for one process and use trusted DXNN files. The advisory lock coordinates processes that honor it. The driver exposes the device memory map to other processes.
+Use 64-bit little-endian Linux, a C++20 compiler, and the [`dxm1-open` 3.0.0 Linux driver](../driver/README.md) with DX-M1 firmware 2.7.6. Reserve /dev/dxrt0 for one process and use trusted DXNN files. The advisory lock coordinates processes that honor it. The driver exposes the device memory map to other processes.
 
 ```sh
 build=/tmp/dxm1-build
@@ -17,9 +17,9 @@ ldd "$build/dx_open_llm"
 
 The native build enables CPU-specific instructions and vector reductions for host LLM math. Omit `DX_OPEN_NATIVE` for a portable CPU build. The runtime Makefile also builds both executables and `libdx_open_rt.a`.
 
-## Selecting the driver path
+## Execution path and tuning
 
-The default probes for [execution ABI 3](../driver/README.md#execution-abi-3) after IDENTIFY. Stock drivers return `exec_abi=0` and use the v2 path. Use `--fast` to require the mapping and execution ioctls, `--v2` for the original two ioctls per graph, or `--split` for separate input and request submission. The runtime never replays a failed execution on another path.
+The runtime probes [execution ABI 3](../driver/README.md#execution-abi-3) after IDENTIFY and uses mapped coherent DMA (`EXEC_SYNC` and 3-core `EXEC_BATCH`) by default on `dxm1-open 3.0.0`. Use `--fast` to require ABI 3 strictly. On unpatched stock drivers (`exec_abi=0`) it falls back automatically to `DXRT_IOCTL_MESSAGE`. The runtime never replays a failed execution on another path.
 
 The default spin budget is 250 µs per wait. Use `--spin-us 0` for interrupt sleep or choose up to 2,000 µs. Larger budgets can use more host CPU. `--no-batch` runs the LLM head serially. Both applications report the mapped byte count and pinned buffer count at startup. Large transfers use a result page and persistent host registrations when available. Ensure the process has enough locked memory for both buffers.
 
@@ -114,7 +114,7 @@ The graph directory contains lNN_qkv.dxnn, lNN_o.dxnn, lNN_mlp_in.dxnn, and lNN_
 
 Link `libdx_open_rt.a` or use `dx::open_rt` in CMake. Use `dx::Session` for multiple resident graphs. Call run with graph-order tensors or use `run_f32` for one FP32 input and output. The single-model `dx::Runtime` offers named tensor spans. Each run replaces the previous outputs.
 
-The session reserves the activation arena once, checks all declared ranges against LPDDR capacity, and transfers each command/weight pair with `WRITE_MEM`. In v3 a mapped coherent window serves small activations. Use `run_shared_f32(first, count, input, output)` for consecutive independent graphs with identical physical input layouts. The call concatenates logical outputs in graph order. It falls back to serial execution for a single graph or when the group exceeds the available capacity. Use distinct input and output spans and one caller per session.
+The session reserves the activation arena once, checks all declared ranges against LPDDR capacity, and transfers each command/weight pair with `WRITE_MEM`. On `dxm1-open 3.0.0` a mapped coherent window serves small activations. Use `run_shared_f32(first, count, input, output)` for consecutive independent graphs with identical physical input layouts. The call concatenates logical outputs in graph order. It falls back to serial execution for a single graph or when the group exceeds the available capacity. Use distinct input and output spans and one caller per session.
 
 Qwen3 has 19 head graphs and SmolLM2 has six. Each layer already combines Q/K/V and gate/up. The timing CSV reports summed firmware time in `npu_ms`, elapsed graph execution in `runtime_ms`, elapsed head time in `head_ms`, and summed head firmware time in `head_npu_sum_ms`. Overlapping firmware times can exceed head wall time. To isolate serial overhead subtract the head from both totals before taking the difference.
 
@@ -125,7 +125,7 @@ c++ -O3 -std=c++20 -Iruntime examples/bench_shared.cpp "$build/libdx_open_rt.a" 
 "$build/bench_shared" head_input.f32 model/build/baseline/head*.dxnn
 ```
 
-On the legacy path the driver registers one host buffer per direction and exact transfer length. `WRITE_INPUT_DMA_CH0` writes input and submits, and `READ_OUTPUT_DMA_CH0` waits for the result and transfers it. --split selects `WRITE_MEM` plus `NPU_RUN_REQ` for submission. If DMA pinning reports an unsupported operation or hits resource limits, the driver maps those transfers individually.
+On stock unpatched drivers (`exec_abi=0`), the fallback registers one host buffer per direction and submits through `WRITE_INPUT_DMA_CH0` and `READ_OUTPUT_DMA_CH0` (or `WRITE_MEM` plus `NPU_RUN_REQ` with `--split`).
 
 The parser accepts DXNN v9 M1A 4K containers with one NPU partition, aligned FP32 tensors, or packed RGB inputs. It validates the header CRC, section bounds, and tensor extents. Command and weight binaries pass through unchanged. The Linux driver UAPI mirrors `dxrt_drv.h` from the open DEEPX driver.
 

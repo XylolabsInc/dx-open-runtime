@@ -3,81 +3,53 @@
 
 # DX-M1 Linux driver
 
-These patches add synchronous execution and batches of independent graphs to `dx_dma` and `dxrt_driver`. They keep the legacy message ioctl. The [runtime](../runtime/README.md) also runs with the unmodified driver.
+These patches build the `dxm1-open` (`3.0.0`) DKMS kernel modules (`dx_dma` and `dxrt_driver`), adding Thunderbolt/USB4 PCIe lifetime handling, shared DMA mappings, synchronous execution (`EXEC_SYNC`), and 3-core batched execution (`EXEC_BATCH`). They preserve compatibility with `DXRT_IOCTL_MESSAGE` for `IDENTIFY`, memory setup, and existing `libdxrt.so` clients.
 
-Start with trusted DXNN files and an idle DX-M1 on a dedicated Linux host. The driver exposes accelerator memory, so grant access only to trusted users. The tests used a direct PCIe M.2 card, firmware 2.7.6, x86-64 Linux 7.0.0-48-generic and the GPL module sources from dxrt-driver-dkms 2.7.0-2. Enclosure hotplug still needs a physical test.
+Start with trusted DXNN files and an idle DX-M1 on a dedicated Linux host. The driver exposes accelerator memory, so grant access only to trusted users. The runs used PCIe Gen3 x4 M.2 cards, firmware 2.7.6, x86-64 Linux 7.0.0-48-generic, and GPL module sources from `DEEPX-AI/dx_rt_npu_linux_driver` v2.7.0. Physical enclosure hotplug testing is pending.
 
-## Build without installing
+## DKMS installation
 
-Install the running kernel's headers, Git, GNU Make and a matching C compiler. The source directory must contain `modules/` and `release.ver`. Set `DX_SOURCE` for a different location. Check any alternative tree against [DEEPX v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0) and review the patch context before building.
+Install the running kernel's headers, `dkms`, Git, GNU Make, and a matching C compiler. Set `DX_SOURCE` to a clean source tree containing `modules/` and `release.ver` (defaults to `/usr/src/dxrt-driver-dkms-2.7.0-2` if present before replacement).
+
+Close all DX-M1 clients first, then run:
 
 ```sh
-export DX_SOURCE=/usr/src/dxrt-driver-dkms-2.7.0-2
-out=$(mktemp -d /tmp/dxm1-build.XXXXXXXX)
-bash driver/build.sh "$out"
-modinfo "$out/dx_dma.ko"
-modinfo "$out/dxrt_driver.ko"
+sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
 ```
 
-The build copies sources into an empty directory. It applies [the PCIe lifetime and recovery patch](patches/0001-dxm1-thunderbolt-usb4-resilience.patch) and [the execution patch](patches/0002-dxm1-exec.patch) in order. Keep the repository layout intact. The first patch links to the copy under `thunderbolt-linux/`. The build checks the whitespace of the added source lines. It leaves the installed module files alone.
+`driver/install.sh` verifies `/dev/dxrt*` is idle, stages and patches `/usr/src/dxm1-open-3.0.0` with [0001-dxm1-thunderbolt-usb4-resilience.patch](patches/0001-dxm1-thunderbolt-usb4-resilience.patch) and [0002-dxm1-exec.patch](patches/0002-dxm1-exec.patch), unloads the running pair, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS registrations, builds and installs `dxm1-open 3.0.0` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`.
 
-## Temporary switch and rollback
-
-Use an authorized maintenance window. Close all clients and the vendor service first. Check all DX-M1 cards, since the two modules cover the whole system. Save the current module paths, copies and kernel log. Verify that the modules on disk are the ones you want to restore. Stop if any client, active job or unexpected reference remains. Follow the host's module signing policy.
+The patched nodes default to mode `0660`. Grant a trusted group access with a udev rule such as `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"` (see [the enclosure guide](../thunderbolt-linux/README.md)), then verify:
 
 ```sh
-modinfo -n dx_dma
-modinfo -n dxrt_driver
-cp "$(modinfo -n dx_dma)" "$(modinfo -n dxrt_driver)" "$out/"
-sudo dmesg > "$out/before.log"
-lsmod | grep -E '^dx_dma|^dxrt_driver'
-sudo fuser -v /dev/dxrt* /dev/dx_dma*
+dkms status -m dxm1-open
+modinfo -n dx_dma dxrt_driver
+dx_open_rt --info
+dx_open_rt --caps
 ```
 
-After checking the device is idle, load both modules from the build directory. Do not force a removal.
+To uninstall:
 
 ```sh
-sudo rmmod dxrt_driver dx_dma &&
-sudo insmod "$out/dx_dma.ko" &&
-sudo insmod "$out/dxrt_driver.ko"
-sudo dmesg | tail -n 40
-ls -l /dev/dxrt*
-cat /sys/class/dxrt/dxrt0/recovery/link_state
-```
-
-The patched nodes default to mode 0660. An administrator can assign the device to a trusted group with `sudo chgrp dxnpu /dev/dxrt0` if that group exists. The change lasts until the node is recreated. See the [enclosure guide](../thunderbolt-linux/README.md) for its optional udev and power settings.
-
-Check `dx_open_rt --caps` for ABI 3. Compare the same inputs and bytewise outputs with the vendor runtime before and after the change. Run the clients separately. Check the new kernel messages, recovery counters and temperatures. On failure, close clients, check the device is idle again, remove only the modules that actually loaded, and load the installed pair.
-
-```sh
-if test -d /sys/module/dxrt_driver; then sudo rmmod dxrt_driver || exit 1; fi
-if test -d /sys/module/dx_dma; then sudo rmmod dx_dma || exit 1; fi
-sudo modprobe dxrt_driver
-sudo dmesg | tail -n 40
-ls -l /dev/dxrt*
-```
-
-## Optional DKMS installation
-
-`driver/install.sh` targets a clean kernel after temporary validation. It refuses to replace a loaded or installed pair. Supply a trusted, root-owned source tree and checkout. With the stock DKMS package installed, keep using the temporary procedure.
-
-```sh
-sudo env DX_SOURCE=/path/to/source bash driver/install.sh
-sudo modprobe dxrt_driver
-```
-
-The script prepares `/usr/src/dxm1-open-3.0.0`, then adds, builds and installs that version for the running kernel only. It leaves services and boot settings alone. Confirm the module paths with `modinfo -n`. To undo this installation, close all clients, verify the device is idle, unload the pair, and run the following commands. The prepared source directory remains for inspection.
-
-```sh
+sudo rmmod dxrt_driver dx_dma
 sudo dkms remove -m dxm1-open -v 3.0.0 --all
+sudo rm -rf /usr/src/dxm1-open-3.0.0
 sudo depmod -a
 ```
 
-Reinstall the original distribution package before using `sudo modprobe dxrt_driver` if the kernel has no stock modules. Check the device and kernel log again.
+## Build without installing
+
+To compile `dx_dma.ko` and `dxrt_driver.ko` into a temporary directory without touching DKMS:
+
+```sh
+out=$(mktemp -d /tmp/dxm1-build.XXXXXXXX)
+DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/build.sh "$out"
+modinfo "$out/dx_dma.ko" "$out/dxrt_driver.ko"
+```
 
 ## Execution ABI 3
 
-The patched `modules/include/dx_fast.h` and [C++ definitions](../runtime/dx_uapi.hpp) use fixed-width, little-endian fields. The runtime uses a 64-bit process and 4 KiB pages. The legacy `DXRT_IOCTL_MESSAGE` remains `0x40184400`.
+The patched `modules/include/dx_fast.h` and [C++ definitions](../runtime/dx_uapi.hpp) use fixed-width, little-endian fields. The runtime uses a 64-bit process and 4 KiB pages. `DXRT_IOCTL_MESSAGE` remains `0x40184400`.
 
 | ioctl | Number | Argument |
 | --- | --- | --- |
@@ -86,7 +58,7 @@ The patched `modules/include/dx_fast.h` and [C++ definitions](../runtime/dx_uapi
 | EXEC_SYNC | 0x4442 | Integer slot for one graph |
 | EXEC_BATCH | 0x4443 | Integer slot for 2 to 32 independent graphs |
 
-1. Open the accelerator and issue IDENTIFY. Query FAST_CAPS. On an older driver use the legacy path. Upload commands and weights and establish the normal schedule before creating the mapping.
+1. Open the accelerator and issue `IDENTIFY`, then query `FAST_CAPS`. Upload commands and weights and establish the normal schedule before creating the mapping.
 2. Map offset zero with `MAP_SHARED` and read/write protection. One session holds exclusive access until both the descriptor and its mapping close. The first page contains 40-byte responses in graph order. The kernel never reads commands or addresses from that page. The maximum mapping is 1 MiB.
 3. Install a plan in slot 0 through 1023. Its first six 32-bit words are slot, count, flags, spin budget, input offset and input bytes. Two 64-bit addresses follow. Each of 32 graph records has six 32-bit words for command offset, count of 960-byte commands, weight offset, weight bytes, output bytes and output arena bytes. Device offsets are relative to the DRAM base. Include scratch space in each arena. The driver checks the extents and rejects command or weight ranges overlapping the working area.
 4. With both addresses zero, input begins at mapping byte 4096. Output follows that input. For larger transfers, register both host buffers before mapping, map just the response page and supply the two addresses as registration keys. The owner, address space, direction and lengths must match. Keep the original allocations live until close.
