@@ -52,8 +52,9 @@ uint64_t now_ns() {
     throw std::runtime_error(what + ": " + std::strerror(errno));
 }
 
-// --huge: back registered buffers of 2 MiB or more with transparent huge
-// pages, so a polled SG list stays within fast_sg_max_blocks without an IOMMU.
+// --huge: back registered buffers with transparent huge pages (each rounded
+// up to 2 MiB), so a polled SG list stays within fast_sg_max_blocks without
+// an IOMMU that merges the mapping.
 bool huge_pins = false;
 constexpr uint64_t huge = 2u << 20;
 
@@ -103,7 +104,7 @@ struct Device {
     }
     std::byte* pin(uint32_t bytes, abi::Direction dir) {
         void* ptr = nullptr;
-        const bool thp = huge_pins && bytes >= huge;
+        const bool thp = huge_pins;
         const uint64_t span = thp ? (uint64_t(bytes) + huge - 1) / huge * huge : bytes;
         if (posix_memalign(&ptr, thp ? huge : page, span)) throw std::bad_alloc();
         buffers.emplace_back(static_cast<std::byte*>(ptr), std::free);
@@ -396,7 +397,10 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("async output mismatch " + g.path);
             if ((opt.window4 || opt.sg) && (trace[0] != abi::fast_trace_magic ||
                 !trace[abi::trace_h2d_blocks] || !trace[abi::trace_d2h_blocks]))
-                throw std::runtime_error("polled DMA unconfirmed, check fast_trace=1 and fast_opt bit 2");
+                throw std::runtime_error("polled DMA unconfirmed for " + g.path + " (h2d_blocks=" +
+                                         std::to_string(trace[abi::trace_h2d_blocks]) + " d2h_blocks=" +
+                                         std::to_string(trace[abi::trace_d2h_blocks]) +
+                                         "), check fast_trace=1, fast_opt bit 2 (window) or 9 (SG)");
             hash = fnv(g.output, g.output_bytes, hash);
             if (it < 0) continue;
             const double wall = (t1 - t0) / 1e3;
