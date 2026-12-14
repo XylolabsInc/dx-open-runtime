@@ -18,7 +18,7 @@ static_assert(sizeof(void*) == 8 && std::endian::native == std::endian::little);
 enum Command : int32_t {
     identify = 0, write_mem = 7, read_mem = 8,
     write_input_dma_ch0 = 11, read_output_dma_ch0 = 14,
-    schedule = 20, npu_run_req = 22, npu_run_resp = 23,
+    schedule = 20, npu_run_req = 22, npu_run_resp = 23, recovery = 25,
     npu_run_resp_v2 = 30, register_buffer = 32, unregister_buffer = 33
 };
 enum Schedule : int32_t { add = 1, remove = 2 };
