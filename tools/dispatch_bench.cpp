@@ -7,7 +7,8 @@
 // --async runs the same input synchronously, then compares every output
 // byte after SUBMIT, independent host work and WAIT. --teardown uses two
 // private child sessions before opening the timed session.
-// --window-4m and --sg require fast_trace=1 to prove both DMA paths.
+// --window-4m and --sg require fast_trace=1 to prove both DMA paths;
+// --sg also needs fast_opt bit 9.
 //
 //   g++ -std=c++20 -O2 -o dispatch_bench tools/dispatch_bench.cpp
 //   ./dispatch_bench --iters 300 --spin-us 2000 [--gap-us 100] graph.dxnn...
@@ -197,8 +198,9 @@ void load(Device& dev, std::vector<Graph>& graphs, const std::vector<std::string
         g.output_bytes = outputs;
         const auto size = align_page(page + m.input_bytes + outputs);
         if (opt.window4 && size > four_mib) throw std::runtime_error("graph exceeds 4 MiB window");
-        if (opt.sg && (!(dev.ext.features & abi::feature_sg) ||
-            std::max(m.input_bytes, g.output_bytes) <= four_mib ||
+        if (opt.sg && !(dev.ext.features & abi::feature_sg))
+            throw std::runtime_error("--sg needs polled SG (dxrt_driver fast_opt bit 9, 0x200)");
+        if (opt.sg && (std::max(m.input_bytes, g.output_bytes) <= four_mib ||
             std::max(m.input_bytes, g.output_bytes) > dev.ext.max_sg_bytes))
             throw std::runtime_error("--sg needs a transfer over 4 MiB and at most 32 MiB");
         if (size > max_map || opt.sg) {
