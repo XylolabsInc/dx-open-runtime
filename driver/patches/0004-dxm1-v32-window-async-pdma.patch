@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-14
-Subject: [PATCH 4/4] Extend the fast window, poll registered SG and split execution
+Subject: [PATCH 4/9] Extend the fast window, poll registered SG and split execution
 
 diff --git a/modules/include/dx_fast.h b/modules/include/dx_fast.h
 index c275a83..a411687 100644

@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-15
-Subject: [PATCH 5/5] Keep ABI 3 max_mapping at 1 MiB and bound polled SG block count
+Subject: [PATCH 5/9] Keep ABI 3 max_mapping at 1 MiB and bound polled SG block count
 
 Legacy ABI 3 clients pass FAST_CAPS.max_mapping directly to mmap(),
 which fails with ENOMEM on hosts without free order-10 (4 MiB) buddy

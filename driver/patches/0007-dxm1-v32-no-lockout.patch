@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-15
-Subject: [PATCH 7/8] Remove fast-path device lockouts
+Subject: [PATCH 7/9] Remove fast-path device lockouts
 
 Several failures fenced the device (FW_HANG) although nothing was left
 running, and only DXRT_CMD_RECOVERY or a module reload cleared it:
