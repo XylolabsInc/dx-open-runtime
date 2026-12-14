@@ -19,6 +19,7 @@ DmaResult dma_test();
 enum class Submission { combined, split, automatic, fast };
 inline constexpr uint32_t default_spin_us = 250;
 abi::Capabilities driver_capabilities();
+abi::CapabilitiesV2 driver_extensions();
 struct Residency {
     size_t graphs;
     uint64_t device_bytes;
@@ -30,7 +31,7 @@ struct Residency {
 using Input = std::span<const std::byte>;
 using Output = std::span<std::byte>;
 
-// One session owns the device and its activation arena. Calls are synchronous.
+// One session owns the device and its activation arena. Serialize access.
 class Session {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -46,12 +47,19 @@ public:
     Residency residency() const;
     abi::Response run(size_t graph, std::span<const Input> inputs,
                       std::span<const Output> outputs);
+    // One outstanding plan. Inputs are copied by submit. Output storage is
+    // supplied at wait, so neither call retains the caller's spans.
+    bool async_supported() const;
+    void submit_async(size_t graph, std::span<const Input> inputs);
+    abi::Response wait_async(size_t graph, std::span<const Output> outputs);
     abi::Response run_f32(size_t graph, std::span<const float> input,
                           std::span<float> output);
     // Run consecutive independent FP32 graphs. Results are concatenated
     // in graph order. The return value sums firmware microseconds.
     uint64_t run_shared_f32(size_t first, size_t count, std::span<const float> input,
                             std::span<float> output);
+    void submit_shared_f32_async(size_t first, size_t count, std::span<const float> input);
+    uint64_t wait_shared_f32_async(std::span<float> output);
 };
 
 // Single-model convenience API. Write inputs and read outputs in graph order.
@@ -73,5 +81,8 @@ public:
     std::span<float> input(const std::string& name);
     std::span<const float> output(const std::string& name) const;
     abi::Response run();
+    bool async_supported() const;
+    void submit_async();
+    abi::Response wait_async();
 };
 } // namespace dx

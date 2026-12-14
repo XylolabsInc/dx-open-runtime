@@ -41,3 +41,22 @@ for m in a/conv b/conv swap-full swap-matrix; do
     --inputs /tmp/dxm1-probe/inputs --outputs "/tmp/dxm1-probe/out/$m" --frames 4
 done
 ```
+
+## DX-M1 dispatch benchmark
+
+Build with `g++ -std=c++20 -O2 tools/dispatch_bench.cpp -o /tmp/dispatch_bench`.
+Run on an idle device with exclusive access. The default mode uses synchronous
+execution and prints the output hash and latency percentiles.
+
+```sh
+/tmp/dispatch_bench --iters 100 --spin-us 2000 graph.dxnn
+/tmp/dispatch_bench --async --host-us 100 --batch 5 graph.dxnn
+/tmp/dispatch_bench --async --teardown --iters 5 long-graph.dxnn
+/tmp/dispatch_bench --window-4m --async medium.dxnn
+/tmp/dispatch_bench --sg --async large.dxnn
+```
+
+- `--async` runs a synchronous reference for every input outside the timed region, overwrites the output buffer, executes independent CPU work between submit and wait, and checks all output bytes. Wall time includes that CPU work. The default work interval is 50 µs.
+- `--batch N` repeats a graph in one shared-input plan with separate output arenas. Counts above three exercise refill during wait.
+- `--teardown` starts separate child sessions, closes one with a live mapping and kills the other with `SIGKILL` directly after submission. A new session must complete a synchronous request after each exit. Use a long graph to exercise an in-flight request.
+- `--window-4m` maps exactly 4 MiB. Pick a graph whose input, output and results page fit. `--sg` requires a transfer over 4 MiB and at most 32 MiB, with sufficient memlock for both registered buffers. Both flags require `dxrt_driver fast_trace=1` and `fast_opt` bit 2. They fail if either polled block count is zero.
