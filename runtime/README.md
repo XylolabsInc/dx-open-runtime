@@ -3,7 +3,7 @@
 
 # Runtime
 
-C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.2.0`](../driver/README.md) (3.0.0 and 3.1.0 support synchronous execution) and DX-M1 firmware 2.7.6.
+C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.2.2`](../driver/README.md) (3.0.0 and 3.1.0 support synchronous execution) and DX-M1 firmware 2.7.6.
 
 ## Build
 
@@ -21,6 +21,8 @@ Check device and driver ABI:
 /tmp/dx-build/dx_open_rt --caps
 /tmp/dx-build/dx_open_rt --dma-test
 ```
+
+If every call fails with `EIO` after a firmware timeout, the driver has fenced the device. Close all clients, then run `dx_open_rt --recover`. It sends `DXRT_CMD_RECOVERY`, which resets the DMA channels and reboots the device firmware, and prints the firmware version once the device answers again. Reloading `dxrt_driver` also clears the fence.
 
 ## Vision and openpilot
 
