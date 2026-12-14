@@ -21,7 +21,7 @@ Exports and compiles all 114 `NPU 1 / CPU 0` DXNN v9 graphs (including 18 Smooth
 
 ```sh
 python3 tools/lfm3/reference.py /path/to/LFM3-1.7B /tmp/lfm3-work
-/tmp/dxm1-build/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
+/tmp/dx-build/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
   --pack /tmp/lfm3-work/artifacts/pack --ctx 128 --max-new 16 \
   --ids /tmp/lfm3-work/fixtures/en_capital.ids --trace --output /tmp/lfm3-work/fp32-trace
 python3 tools/lfm3/evaluate.py /tmp/lfm3-work/fixtures /tmp/lfm3-work/fp32-trace \
@@ -37,7 +37,7 @@ Reproduces DX-COM's INT8 pointwise weight packing layout (`4608 + floor(o / 64) 
 ```sh
 python3 tools/probe_weights.py /tmp/dxm1-probe --fixtures
 for m in a/conv b/conv swap-full swap-matrix; do
-  /tmp/dxm1-build/dx_open_rt --model "/tmp/dxm1-probe/$m.dxnn" \
+  /tmp/dx-build/dx_open_rt --model "/tmp/dxm1-probe/$m.dxnn" \
     --inputs /tmp/dxm1-probe/inputs --outputs "/tmp/dxm1-probe/out/$m" --frames 4
 done
 ```

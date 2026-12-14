@@ -9,11 +9,11 @@
   <img alt="Xylolabs" src="assets/xylolabs-lockup.svg" width="256" height="40">
 </picture>
 
-<h1>dxm1-open-runtime</h1>
+<h1>dx-open-runtime</h1>
 
 </div>
 
-Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.0.0`) for running DXNN v9 models on DEEPX DX-M1 over `/dev/dxrt0`, with no `libdxrt.so` dependency.
+Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.0.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
 
 [Runtime](runtime/README.md) · [Driver](driver/README.md) · [Tools](tools/README.md) · [Thunderbolt](thunderbolt-linux/README.md) · [LFM3-1.7B weights](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [Benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
 
@@ -49,10 +49,10 @@ Build the runtime and run [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-
 
 ```sh
 huggingface-cli download Xylolabs/LFM3-1.7B-DX-M1 --local-dir lfm3-dxm1
-cmake -S runtime -B /tmp/dxm1-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
-cmake --build /tmp/dxm1-build --parallel
-/tmp/dxm1-build/dx_open_rt --caps
-/tmp/dxm1-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
+cmake -S runtime -B /tmp/dx-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
+cmake --build /tmp/dx-build --parallel
+/tmp/dx-build/dx_open_rt --caps
+/tmp/dx-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 

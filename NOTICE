@@ -1,10 +1,10 @@
-dxm1-open-runtime
+dx-open-runtime
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 The userspace runtime, examples, userspace tools and udev rule are licensed
 under MIT. See LICENSE. Files under driver/ use GPL-2.0-only.
 
-thunderbolt-linux/patches/0001-dxm1-thunderbolt-usb4-resilience.patch is
+driver/patches/0001-dxm1-thunderbolt-usb4-resilience.patch is
 licensed under GNU GPL version 2 only (SPDX-License-Identifier: GPL-2.0-only).
 It modifies GPL-2.0 files in DEEPX-AI/dx_rt_npu_linux_driver v2.7.0
 (commit 8455be625439e005d7b3a375cc79087f4b570404).
