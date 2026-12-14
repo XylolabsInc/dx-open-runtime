@@ -8,8 +8,8 @@ C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/d
 ## Build
 
 ```sh
-cmake -S runtime -B /tmp/dxm1-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
-cmake --build /tmp/dxm1-build --parallel
+cmake -S runtime -B /tmp/dx-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
+cmake --build /tmp/dx-build --parallel
 # Or without CMake:
 make -C runtime -j$(nproc)
 ```
@@ -17,9 +17,9 @@ make -C runtime -j$(nproc)
 Check device and driver ABI:
 
 ```sh
-/tmp/dxm1-build/dx_open_rt --info
-/tmp/dxm1-build/dx_open_rt --caps
-/tmp/dxm1-build/dx_open_rt --dma-test
+/tmp/dx-build/dx_open_rt --info
+/tmp/dx-build/dx_open_rt --caps
+/tmp/dx-build/dx_open_rt --dma-test
 ```
 
 ## Vision and openpilot
@@ -27,8 +27,8 @@ Check device and driver ABI:
 Inputs are contiguous raw tensor files named `<tensor>_<frame>.bin` starting at frame `0`.
 
 ```sh
-/tmp/dxm1-build/dx_open_rt --inspect model.dxnn
-/tmp/dxm1-build/dx_open_rt --model model.dxnn --inputs inputs --outputs outputs --frames 5 --bench 100
+/tmp/dx-build/dx_open_rt --inspect model.dxnn
+/tmp/dx-build/dx_open_rt --model model.dxnn --inputs inputs --outputs outputs --frames 5 --bench 100
 ```
 
 Examples:
@@ -36,12 +36,12 @@ Examples:
 ```sh
 # ResNet-50 / MobileNetV2 / YOLO11n
 python3 examples/vision.py prepare yolo sample.jpg inputs/images_0.bin
-/tmp/dxm1-build/dx_open_rt --model yolo11n.dxnn --inputs inputs --outputs outputs
+/tmp/dx-build/dx_open_rt --model yolo11n.dxnn --inputs inputs --outputs outputs
 python3 examples/vision.py detect sample.jpg outputs/head8_0.bin outputs/head16_0.bin outputs/head32_0.bin
 
 # openpilot (models from https://huggingface.co/Xylolabs/openpilot-DX-M1)
 python3 examples/openpilot.py prepare driving driving.npz inputs --frames 5
-/tmp/dxm1-build/dx_open_rt --model driving_supercombo.dxnn --inputs inputs --outputs outputs --frames 5
+/tmp/dx-build/dx_open_rt --model driving_supercombo.dxnn --inputs inputs --outputs outputs --frames 5
 python3 examples/openpilot.py decode driving outputs/outputs_0.bin
 ```
 
@@ -51,15 +51,15 @@ All dense projections and LM-head shards stay resident in DX-M1 LPDDR5 (`NPU 1 /
 
 ```sh
 # LiquidAI/LFM3-1.7B (weights: https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1)
-/tmp/dxm1-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
+/tmp/dx-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 
 # SmolLM2-135M / Qwen3-0.6B
-/tmp/dxm1-build/dx_open_llm --pack model/runtime --graphs model/build/baseline \
+/tmp/dx-build/dx_open_llm --pack model/runtime --graphs model/build/baseline \
   --ids prompt.ids --max-new 32 --ctx 2048 --output results
 
 # Text prompt wrapper
-python3 examples/generate.py /tmp/dxm1-build/dx_open_llm model/runtime model/build/baseline \
+python3 examples/generate.py /tmp/dx-build/dx_open_llm model/runtime model/build/baseline \
   --prompt 'The capital of France is' --output results
 ```
 
