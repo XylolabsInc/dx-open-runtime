@@ -1,19 +1,28 @@
 <!-- SPDX-License-Identifier: MIT
      Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-<div align="center">
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
+    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/xylolabs-lockup.svg">
-  <img alt="Xylolabs" src="assets/xylolabs-lockup.svg" width="256" height="40">
-</picture>
+<h1 align="center">dx-open-runtime</h1>
 
-<h1>dx-open-runtime</h1>
+<p align="center"><b>Run DXNN models on DEEPX NPUs without the vendor runtime</b></p>
 
-[License](NOTICE) · [C++20](runtime/README.md) · [dxm1-open 3.1.0](driver/README.md) · [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) · [Hugging Face](https://huggingface.co/Xylolabs)
-
-</div>
+<p align="center">
+  <img alt="DX-M1: supported" src="https://img.shields.io/badge/DX--M1-supported-41B9B9">
+  <img alt="libdxrt: not required" src="https://img.shields.io/badge/libdxrt-not%20required-41B9B9">
+  <img alt="Rust runtime: in progress" src="https://img.shields.io/badge/Rust%20runtime-in%20progress-lightgrey">
+  <br>
+  <img alt="DEEPX DX-M1" src="https://img.shields.io/badge/DEEPX-DX--M1-0B4F9C">
+  <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&amp;logoColor=white">
+  <img alt="Linux driver dxm1-open 3.1.0" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.1.0-FCC624?logo=linux&amp;logoColor=black">
+  <img alt="Thunderbolt / USB4" src="https://img.shields.io/badge/Thunderbolt-USB4-555555">
+  <img alt="License: MIT + GPL-2.0 driver" src="https://img.shields.io/badge/license-MIT%20%2B%20GPL--2.0%20driver-555555">
+</p>
 
 Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.1.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
 
