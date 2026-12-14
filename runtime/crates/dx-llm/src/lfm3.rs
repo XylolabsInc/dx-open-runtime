@@ -509,6 +509,8 @@ struct Prefill {
     group: Vec<[Option<usize>; 4]>,
     /// Group requests `(first graph, tiles)` for the session.
     specs: Vec<(usize, usize)>,
+    /// Scales of the prefill graphs when they differ from the decode pack's (LFM3_PREFILL_SCALES).
+    scales: Option<Vec<f32>>,
     scale: Vec<[usize; 4]>,
     h: Vec<f32>,
     n: Vec<f32>,
@@ -676,6 +678,12 @@ impl Lfm3 {
                 let count = graphs_list.iter().map(|g| g.input + g.output).sum();
                 let file = pack.join("scales.f32");
                 scales = positive(&file, count).map_err(|_| bad_file(&file))?;
+                // Prefill graphs built for another pack (the deployed INT8 one) next to decode graphs
+                // with their own scales: LFM3_PREFILL_SCALES names that pack's scales.f32.
+                if let Some(path) = std::env::var_os("LFM3_PREFILL_SCALES") {
+                    let file = std::path::PathBuf::from(path);
+                    prefill.scales = Some(positive(&file, count).map_err(|_| bad_file(&file))?);
+                }
                 head_scale = graphs_list[..head_first].iter().map(|g| g.input + g.output).sum();
                 if graph_dir.join("l00_ffn.dxnn").exists() && !env_set("LFM3_NO_FUSED") {
                     if plan.mlp_shards != 1 {
@@ -1298,7 +1306,17 @@ impl Lfm3 {
             rms3(fast, &p.h[row.clone()], &host[norm..norm + WIDTH], &mut p.n[row]);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.a, ys: 3 * WIDTH, n: rows };
-        prefill_project(session, pool, graph[0], group[0], &self.scales[scale[0]..], &mut p.gain, io, count, time)?;
+        prefill_project(
+            session,
+            pool,
+            graph[0],
+            group[0],
+            &p.scales.as_deref().unwrap_or(&self.scales)[scale[0]..],
+            &mut p.gain,
+            io,
+            count,
+            time,
+        )?;
         for r in 0..count {
             let position = first + r;
             self.operator_in[..rows].copy_from_slice(&self.prefill.a[r * 3 * WIDTH..r * 3 * WIDTH + rows]);
@@ -1315,7 +1333,17 @@ impl Lfm3 {
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
         let io = Rows { x: &p.b, xs: WIDTH, k: WIDTH, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(session, pool, graph[1], group[1], &self.scales[scale[1]..], &mut p.gain, io, count, time)?;
+        prefill_project(
+            session,
+            pool,
+            graph[1],
+            group[1],
+            &p.scales.as_deref().unwrap_or(&self.scales)[scale[1]..],
+            &mut p.gain,
+            io,
+            count,
+            time,
+        )?;
         for r in 0..count {
             let row = r * WIDTH..(r + 1) * WIDTH;
             let projected = &mut p.p[row.clone()];
@@ -1326,14 +1354,34 @@ impl Lfm3 {
             rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
-        prefill_project(session, pool, graph[2], group[2], &self.scales[scale[2]..], &mut p.gain, io, count, time)?;
+        prefill_project(
+            session,
+            pool,
+            graph[2],
+            group[2],
+            &p.scales.as_deref().unwrap_or(&self.scales)[scale[2]..],
+            &mut p.gain,
+            io,
+            count,
+            time,
+        )?;
         let (scalar, gate_up) = (self.scalar_silu, &p.gu);
         each_row(pool, &mut p.pr, FFN, count, |r, product| {
             Self::swiglu(scalar, &gate_up[r * 2 * FFN..(r + 1) * 2 * FFN], product);
             Ok(())
         })?;
         let io = Rows { x: &p.pr, xs: FFN, k: FFN, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(session, pool, graph[3], group[3], &self.scales[scale[3]..], &mut p.gain, io, count, time)?;
+        prefill_project(
+            session,
+            pool,
+            graph[3],
+            group[3],
+            &p.scales.as_deref().unwrap_or(&self.scales)[scale[3]..],
+            &mut p.gain,
+            io,
+            count,
+            time,
+        )?;
         for r in 0..count {
             let row = r * WIDTH..(r + 1) * WIDTH;
             let projected = &mut p.p[row.clone()];
