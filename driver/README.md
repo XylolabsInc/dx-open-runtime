@@ -5,7 +5,7 @@
 
 DKMS patchset for `dx_dma` and `dxrt_driver` built on [DEEPX-AI/dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0). The patchset includes the following changes.
 
-- A [4 MiB window, polled scatter-gather DMA and asynchronous execution](patches/0004-dxm1-v32-window-async-pdma.patch), with [an ABI 3 mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch), [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch), [no device lockout on stale replies or timeouts](patches/0007-dxm1-v32-no-lockout.patch) and [freeing of abandoned DMA memory after a channel reset](patches/0008-dxm1-v32-free-held-dma.patch).
+- A [4 MiB window, polled scatter-gather DMA and asynchronous execution](patches/0004-dxm1-v32-window-async-pdma.patch), with [an ABI 3 mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch), [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch), [no device fence after late or mismatched replies](patches/0007-dxm1-v32-no-lockout.patch), and [freeing of abandoned DMA memory after a channel reset](patches/0008-dxm1-v32-free-held-dma.patch) with [hardened reclaim](patches/0009-dxm1-v32-reclaim-hardening.patch).
 - Shared DMA mappings, synchronous execution (`EXEC_SYNC`), and 3-core batched execution (`EXEC_BATCH`).
 - Thunderbolt/USB4 PCIe lifetime and link-recovery handling ([0001-dxm1-thunderbolt-usb4-resilience.patch](patches/0001-dxm1-thunderbolt-usb4-resilience.patch)).
 - Lower fast-path dispatch latency: polled DMA, fewer message-RAM reads, replies read from the response slot ([0003-dxm1-dispatch-latency.patch](patches/0003-dxm1-dispatch-latency.patch), see [Dispatch latency](#dispatch-latency)).
@@ -70,13 +70,14 @@ use ABI 3 alone.
 
 | ioctl | Number | Argument and effect |
 | --- | --- | --- |
-| `FAST_CAPS_V2` | `0x80184444` | Pointer to six u32 values for version, features, mapping bytes, SG bytes, SG blocks and chain length |
+| `FAST_CAPS_V2` | `0x80184444` | Pointer to six u32 values for version, features, mapping bytes, SG bytes, SG blocks (the current `fast_sg_max_blocks`, at most 1024) and chain length |
 | `EXEC_SUBMIT` | `0x4445` | Integer slot. Finish H2D and post up to three requests, then return |
 | `EXEC_WAIT` | `0x4446` | Same integer slot. Reap replies, refill larger batches, finish D2H and publish results in plan order |
 | `EXEC_CHAIN` | `0x40244447` | Pointer to a count and eight u32 slots. Run 2 to 8 single-graph plans synchronously |
 
 Feature bits 0, 1 and 2 advertise asynchronous execution, polled SG and
-chaining respectively. Bit 1 is set only while `fast_opt` bit 9 is enabled.
+chaining respectively. Bit 1 is set only while `fast_opt` bit 9 is enabled
+and `fast_sg_max_blocks` is not 0.
 One file can own one outstanding plan. A second
 submission, plan change, chain, synchronous run or scheduler deletion returns
 `EBUSY` while a request is pending. A missing or wrong wait slot returns
@@ -84,11 +85,16 @@ submission, plan change, chain, synchronous run or scheduler deletion returns
 before reading output or reusing the arena. Closing drains accepted requests
 without starting further graphs or copying outputs. If firmware fails to
 retire a request within 3 s of the previous reply, or a queue lock or enqueue
-ACK times out, the device may still be using device memory: the driver fails
-further calls with `EIO` until recovery. Close all clients and run
-`dx_open_rt --recover` (`DXRT_CMD_RECOVERY`), or reload `dxrt_driver`.
-A reply on an unexpected channel fails only its call, and a late interrupt
-copy of a reply already read from the response slot is dropped.
+ACK times out, the device may still be using device memory: the driver fences
+it and fails further calls from every client with `EIO`. Close all clients
+and run `dx_open_rt --recover` (`DXRT_CMD_RECOVERY`), which resets the DMA
+channels and reboots the firmware before admitting new work. Do not reload
+`dxrt_driver` to clear a fence: that skips both steps, and abandoned DMA
+memory held by `dx_dma` stays allocated. A reply with an error status or on
+an unexpected channel retires its request without fencing the device but
+ends the session: later calls on that file return `EIO`, so reopen the
+device. A late interrupt copy of a reply already read from the response slot
+is dropped.
 
 For a chain, set `SKIP_OUT` on every producer, `SKIP_IN` on every consumer
 and both on interior plans. Each consumer input must start at the preceding
@@ -108,7 +114,11 @@ Only pinned buffers count against the registration limits, including the
 process's `RLIMIT_MEMLOCK`. Check `ulimit -l` for large graphs.
 
 Polled SG for registered buffers is off by default (`fast_opt` bit 9). With
-the bit clear, registered buffers use dmaengine as in 3.1.0. The SG path
+the bit clear, registered buffers use dmaengine as in 3.1.0. With it set, a
+registered buffer whose polled block cannot be stopped stays pinned, and
+counts against `dx_reg_max_pinned_mb` and its owner's `RLIMIT_MEMLOCK`, until
+the next channel reset; repeated failures can fill the registry for every
+client until `dx_open_rt --recover`. The SG path
 handles up to 32 MiB per direction and up to `fast_sg_max_blocks` DMA blocks
 of at most 1 MiB each (default 32, tunable up to 1024 via
 `/sys/module/dx_dma/parameters/fast_sg_max_blocks`). It uses channel 0 under
@@ -121,8 +131,9 @@ polled block counts. Zero means the direction was skipped or used dmaengine.
 
 A polled block that cannot be stopped leaves its window or registered buffer
 allocated. The driver frees it after a DMA channel reset that starts after the
-failure and finds every channel idle or resets the endpoint
-(`dx_open_rt --recover` runs one), or when the device is removed. A transfer
+failure and reads every channel as idle or resets the endpoint
+(`dx_open_rt --recover` runs one), or when the device is removed. A channel
+status that cannot be read (all ones) never counts as idle. A transfer
 cut short by a reset is freed by the following reset.
 
 ## Dispatch latency
