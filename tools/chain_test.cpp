@@ -6,6 +6,9 @@
 // host, and compares the final output bytes. Each graph's input size must
 // equal the previous graph's output size. Also checks that a chain with a
 // wrong flag or a size mismatch is refused before any transfer.
+// --expect-fault: run with dxrt_driver fast_fault=1 armed. The first call
+// must fail with EPROTO and the next call on the same file with EIO (the
+// session ends, the device is not fenced); the test then stops.
 //
 //   g++ -std=c++20 -O2 -Iruntime tools/chain_test.cpp -o /tmp/chain_test
 //   /tmp/chain_test --rounds 20 G0.dxnn G1.dxnn [G2.dxnn ...]
@@ -99,10 +102,12 @@ struct Graph {
 
 int main(int argc, char** argv) try {
     int rounds = 10;
+    bool expect_fault = false;
     std::vector<std::string> paths;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--rounds" && i + 1 < argc) rounds = std::stoi(argv[++i]);
+        else if (a == "--expect-fault") expect_fault = true;
         else paths.push_back(a);
     }
     const uint32_t n = paths.size();
@@ -163,6 +168,13 @@ int main(int argc, char** argv) try {
         abi::Chain one{1, {0}};
         if (ioctl(dev.fd, abi::DXRT_IOCTL_EXEC_CHAIN, &one) == 0 || errno != EINVAL)
             throw std::runtime_error("chain of one was not refused");
+    }
+    if (expect_fault) {
+        const int first = ioctl(dev.fd, abi::DXRT_IOCTL_EXEC_SYNC, 100ul) < 0 ? errno : 0;
+        const int second = ioctl(dev.fd, abi::DXRT_IOCTL_EXEC_SYNC, 100ul) < 0 ? errno : 0;
+        std::printf("fault first=%s second=%s\n", first ? std::strerror(first) : "ok",
+                    second ? std::strerror(second) : "ok");
+        return first == EPROTO && second == EIO ? 0 : 1;
     }
     const uint32_t in0 = g[0].model.input_bytes;
     const uint32_t last_in = g[n - 1].model.input_bytes, last_out = g[n - 1].model.output_bytes;
