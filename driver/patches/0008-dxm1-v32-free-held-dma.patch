@@ -1,0 +1,360 @@
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Date: 2026-12-15
+Subject: [PATCH 8/8] Free held DMA memory after a channel reset
+
+A polled transfer that could not be stopped quarantined its registered
+buffer and leaked its coherent window until PCI remove (or forever).
+Number channel-reset attempts per device. A failed stop records the
+current number; a reset attempt numbered above it that finds every
+channel idle (or resets the endpoint) while the device is not LIVE frees
+the quarantined registrations and held windows. Windows are kept on a
+held list instead of being leaked. PCI remove frees everything left.
+
+diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
+index acdede5..0fef628 100644
+--- a/modules/include/dx_pcie_api.h
++++ b/modules/include/dx_pcie_api.h
+@@ -64,6 +64,10 @@ struct vm_area_struct;
+ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
+                                          struct vm_area_struct *vma, void **cpu);
+ void dx_fast_window_free(struct dx_fast_window *w);
++long dx_fast_quiesce_seq(struct dw_edma *dw);
++void dx_fast_window_retire(struct dw_edma *dw, struct dx_fast_window *w,
++			   bool unsafe, long seq);
++void dx_fast_quiesced(struct dw_edma *dw, long seq);
+ void dx_fast_responses(struct dw_edma *dw, u8 mode);
+ int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+                      u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);
+diff --git a/modules/pci_deepx/dw-edma-pcie.c b/modules/pci_deepx/dw-edma-pcie.c
+index 0faf563..08f74cd 100644
+--- a/modules/pci_deepx/dw-edma-pcie.c
++++ b/modules/pci_deepx/dw-edma-pcie.c
+@@ -864,6 +864,7 @@ static void dx_dma_pcie_remove(struct pci_dev *pdev)
+ 
+ 	dx_dma_remove(chip, mmio_safe);
+ 	dx_buf_registry_del_device(dw->idx);
++	dx_fast_quiesced(dw, LONG_MAX);
+ 	dx_dma_sysfs_device_release(pdev);
+ 	pci_set_drvdata(pdev, NULL);
+ 	dx_dev_list_remove(dw);
+diff --git a/modules/pci_deepx/dx_buf_registry.c b/modules/pci_deepx/dx_buf_registry.c
+index c5125e6..b82385c 100644
+--- a/modules/pci_deepx/dx_buf_registry.c
++++ b/modules/pci_deepx/dx_buf_registry.c
+@@ -58,6 +58,8 @@ struct dx_reg_buf {
+ 	 * the first page no longer resolves to this one. */
+ 	struct page		*first_page;
+ 	atomic_t		inflight;
++	/* Reset attempt count when a stuck transfer was abandoned. */
++	long			quarantine_seq;
+ };
+ 
+ /*
+@@ -479,18 +481,50 @@ err:
+ 	return rv;
+ }
+ 
+-/* A failed stop leaves the DMA mapping and memlock charge alive until
+- * device teardown has quiesced the engine. Hide the registration from
+- * lookups and owner purge, even if a later file reuses the owner address.
++/* A failed stop leaves the DMA mapping and memlock charge alive until a
++ * later channel reset or device teardown has quiesced the engine. Hide the
++ * registration from lookups and owner purge, even if a later file reuses
++ * the owner address. @seq is the reset attempt count read after the stop
++ * failed; only a reset numbered above it may free the entry.
+  */
+-void dx_buf_quarantine(struct dx_reg_buf *reg)
++void dx_buf_quarantine(struct dx_reg_buf *reg, long seq)
+ {
+ 	spin_lock(&dx_reg_lock);
+ 	reg->owner = NULL;
++	reg->quarantine_seq = seq;
+ 	atomic_dec(&reg->inflight);
+ 	spin_unlock(&dx_reg_lock);
+ }
+ 
++/* Reset attempt @seq found every channel of @dev_id idle or reset the
++ * endpoint. Free what was quarantined before that attempt started.
++ */
++void dx_buf_registry_reap_quarantined(int dev_id, long seq)
++{
++	struct dx_reg_buf *reg, *tmp;
++	unsigned int freed = 0;
++	LIST_HEAD(doomed);
++
++	spin_lock(&dx_reg_lock);
++	list_for_each_entry_safe(reg, tmp, &dx_reg_list, node) {
++		if (reg->owner || reg->dev_id != dev_id ||
++		    reg->quarantine_seq >= seq || atomic_read(&reg->inflight))
++			continue;
++		dx_reg_unlink(reg);
++		list_add_tail(&reg->node, &doomed);
++	}
++	spin_unlock(&dx_reg_lock);
++
++	list_for_each_entry_safe(reg, tmp, &doomed, node) {
++		list_del(&reg->node);
++		dx_reg_free(reg);
++		freed++;
++	}
++	if (freed)
++		pr_info("dx_buf: dev %d freed %u quarantined registrations after reset\n",
++			dev_id, freed);
++}
++
+ /* Lock-free: the caller owns an in-flight count, so the entry cannot go away. */
+ void dx_buf_registry_release(struct dx_reg_buf *reg)
+ {
+diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
+index d7d0ffa..274d3a4 100644
+--- a/modules/pci_deepx/dx_fast_dma.inc
++++ b/modules/pci_deepx/dx_fast_dma.inc
+@@ -35,6 +35,10 @@ struct dx_fast_window {
+ 	void *cpu;
+ 	dma_addr_t dma;
+ 	size_t bytes;
++	/* Retired with a transfer that could not be stopped. */
++	struct list_head held;
++	long held_seq;
++	int idx;
+ 	struct scatterlist sg;
+ 	/* Scratch space under fast_gate, never mapped to userspace. */
+ 	struct dx_fast_block blocks[DX_FAST_SG_BLOCKS];
+@@ -51,6 +55,77 @@ void dx_fast_window_free(struct dx_fast_window *w)
+ }
+ EXPORT_SYMBOL_GPL(dx_fast_window_free);
+ 
++static LIST_HEAD(dx_fast_held);
++static DEFINE_SPINLOCK(dx_fast_held_lock);
++
++/* Reset attempt count. Read it after a stop failed and pass it back with
++ * the memory that the failed transfer may still target. */
++long dx_fast_quiesce_seq(struct dw_edma *dw)
++{
++	smp_mb();	/* read after the failed stop, never before */
++	return atomic_long_read(&dw->fast_qs_started);
++}
++EXPORT_SYMBOL_GPL(dx_fast_quiesce_seq);
++
++/* Drop a session window. One whose transfer could not be stopped (@unsafe,
++ * with @seq from dx_fast_quiesce_seq() after that failure) is freed only
++ * once a reset numbered above @seq has quiesced the engine; until then it
++ * stays on a held list instead of leaking until module unload.
++ */
++void dx_fast_window_retire(struct dw_edma *dw, struct dx_fast_window *w,
++			   bool unsafe, long seq)
++{
++	if (!w)
++		return;
++	if (unsafe && atomic_long_read(&dw->fast_qs_done) <= seq) {
++		w->held_seq = seq;
++		spin_lock(&dx_fast_held_lock);
++		/* Recheck under the lock: dx_fast_quiesced() publishes first. */
++		if (atomic_long_read(&dw->fast_qs_done) <= seq) {
++			list_add_tail(&w->held, &dx_fast_held);
++			spin_unlock(&dx_fast_held_lock);
++			pr_warn("dx_fast: dev %d holding a %zu-byte DMA window until the next channel reset\n",
++				w->idx, w->bytes);
++			return;
++		}
++		spin_unlock(&dx_fast_held_lock);
++	}
++	dx_fast_window_free(w);
++}
++EXPORT_SYMBOL_GPL(dx_fast_window_retire);
++
++/* Reset attempt @seq saw every channel idle or reset the endpoint, with
++ * dev_state not LIVE (or no channel allocated), so no polled transfer
++ * started since. Free what was abandoned before the attempt began.
++ * Callers hold dw->wr_lock, or pass @seq == LONG_MAX from PCI remove
++ * after the engine was quiesced and bus mastering stopped.
++ */
++void dx_fast_quiesced(struct dw_edma *dw, long seq)
++{
++	struct dx_fast_window *w, *tmp;
++	unsigned int freed = 0;
++	LIST_HEAD(doomed);
++
++	spin_lock(&dx_fast_held_lock);
++	if (atomic_long_read(&dw->fast_qs_done) < seq)
++		atomic_long_set(&dw->fast_qs_done, seq);
++	list_for_each_entry_safe(w, tmp, &dx_fast_held, held) {
++		if (w->idx == dw->idx && w->held_seq < seq)
++			list_move_tail(&w->held, &doomed);
++	}
++	spin_unlock(&dx_fast_held_lock);
++	list_for_each_entry_safe(w, tmp, &doomed, held) {
++		list_del(&w->held);
++		dx_fast_window_free(w);
++		freed++;
++	}
++	if (freed)
++		pr_info("dx_fast: dev %d freed %u held DMA windows after reset\n",
++			dw->idx, freed);
++	if (seq != LONG_MAX)
++		dx_buf_registry_reap_quarantined(dw->idx, seq);
++}
++
+ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
+ 					  struct vm_area_struct *vma, void **cpu)
+ {
+@@ -69,6 +144,8 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
+ 		return ERR_PTR(-ENOMEM);
+ 	w->dev = get_device(dev);
+ 	w->bytes = size;
++	w->idx = dw->idx;
++	INIT_LIST_HEAD(&w->held);
+ 	/* Above the ABI 3 size, fail fast instead of compacting for an
+ 	 * order-10 block; userspace retries with a smaller window. */
+ 	w->cpu = dma_alloc_coherent(dev, size, &w->dma, GFP_KERNEL | __GFP_NOWARN |
+@@ -425,7 +502,7 @@ failed:
+ 	dma_rmb();
+ 	if (x->reg) {
+ 		if (x->unsafe) {
+-			dx_buf_quarantine(x->reg);
++			dx_buf_quarantine(x->reg, dx_fast_quiesce_seq(dw));
+ 			x->unsafe = false; /* the coherent window was never targeted */
+ 		} else {
+ 			dma_sync_sg_for_cpu(chan->chip->dev, x->sgl, x->orig_nents,
+diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
+index 34030f2..5abc734 100644
+--- a/modules/pci_deepx/dx_sgdma.c
++++ b/modules/pci_deepx/dx_sgdma.c
+@@ -553,6 +553,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ {
+ 	struct dw_edma *dw = dx_dev_list_get(dev_id);
+ 	int i, ret, err = 0;
++	bool quiet = true;
++	long seq;
+ 
+ 	if (!dw) {
+ 		pr_err("[ERR] not found deepx pcie struct for dev_id %d\n", dev_id);
+@@ -587,6 +589,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 			__func__, dev_id);
+ 		return -EAGAIN;
+ 	}
++	/* Anything abandoned before this point is covered by this attempt. */
++	seq = atomic_long_inc_return(&dw->fast_qs_started);
+ 	if (dw->ref_count == 0) {
+ 		bool stuck = false;
+ 
+@@ -601,6 +605,9 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 		if (!stuck) {
+ 			pr_info("[%s] dev %d no active DMA users and no stuck channels, skip\n",
+ 				__func__, dev_id);
++			/* No channel allocated and none running: nothing can
++			 * still write to abandoned buffers. */
++			dx_fast_quiesced(dw, seq);
+ 			mutex_unlock(&dw->wr_lock);
+ 			return 0;
+ 		}
+@@ -734,6 +741,7 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 			if (sbr_ret) {
+ 				pr_err("[%s] dev %d: endpoint reset failed (%d)\n",
+ 					__func__, dev_id, sbr_ret);
++				quiet = false;
+ 				if (!err)
+ 					err = sbr_ret;
+ 			} else {
+@@ -774,6 +782,10 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 		spin_unlock_irqrestore(&dw->wr_dma_chan_locks[i].ch_lock, flags);
+ 	}
+ 
++	/* Still not LIVE: no polled transfer started after the check above. */
++	if (quiet)
++		dx_fast_quiesced(dw, seq);
++
+ 	/* Allow new DMA submissions now that recovery is complete */
+ 	if (atomic_cmpxchg(&dw->dev_state, DX_DEV_RECOVERING, DX_DEV_LIVE) ==
+ 	    DX_DEV_RECOVERING)
+diff --git a/modules/pci_deepx/include/dw-edma-core.h b/modules/pci_deepx/include/dw-edma-core.h
+index 0475bee..bed181f 100644
+--- a/modules/pci_deepx/include/dw-edma-core.h
++++ b/modules/pci_deepx/include/dw-edma-core.h
+@@ -498,6 +498,12 @@ struct dw_edma {
+ 	struct dma_chan_lock        wr_dma_chan_locks[EDMA_MAX_WR_CH];
+ 	atomic_t					dev_state;      /* enum dx_dev_state */
+ 	atomic_t					recovery_epoch; /* incremented on each DMA channel reset/recovery */
++	/* Polled transfers that could not be stopped keep their memory until
++	 * a channel reset that started after them has seen every channel
++	 * idle (or reset the endpoint): qs_started counts reset attempts,
++	 * qs_done holds the attempt number of the last successful one. */
++	atomic_long_t				fast_qs_started;
++	atomic_long_t				fast_qs_done;
+ 	bool						init_completed; /* lazy re-init trigger for RT module */
+ 	int 						ref_count;	/* external module reference count */
+ 
+diff --git a/modules/pci_deepx/include/dx_buf_registry.h b/modules/pci_deepx/include/dx_buf_registry.h
+index bc96bd9..6f7774e 100644
+--- a/modules/pci_deepx/include/dx_buf_registry.h
++++ b/modules/pci_deepx/include/dx_buf_registry.h
+@@ -73,7 +73,8 @@ int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
+ int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
+                         struct sg_table *table, struct dx_reg_buf **out);
+ 
+-void dx_buf_quarantine(struct dx_reg_buf *reg);
++void dx_buf_quarantine(struct dx_reg_buf *reg, long seq);
++void dx_buf_registry_reap_quarantined(int dev_id, long seq);
+ void dx_buf_registry_release(struct dx_reg_buf *reg);
+ 
+ #endif /* DX_BUF_REGISTRY_H */
+diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
+index eb5a327..62bc80d 100644
+--- a/modules/rt/dxrt_fast.inc
++++ b/modules/rt/dxrt_fast.inc
+@@ -90,6 +90,7 @@ struct dx_fast_state {
+ 	bool failed;
+ 	/* The window may still be a DMA target (a polled block did not stop). */
+ 	bool keep_window;
++	long keep_seq;		/* dx_fast_quiesce_seq() after the last failed stop */
+ 	/* Per-queue geometry (FAST_OPT_SUBMIT), dropped when SCHEDULE runs. */
+ 	u32 capacity[DX_NORMAL_QUEUE_MAX], geom_ok, geom_gen;
+ 	bool mmio64;
+@@ -315,10 +316,9 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx, bool live)
+ 	for (i = 0; i < DX_FAST_PLANS; ++i)
+ 		kfree(s->plans[i]);
+ 	dx_fast_responses(ctx->binding, 0);
+-	if (s->keep_window)
+-		pr_err("dx_fast: leaking the DMA window, a polled transfer could not be stopped\n");
+-	else
+-		dx_fast_window_free(s->window);
++	/* Held until a later channel reset when a polled transfer could not
++	 * be stopped; ctx->binding stays referenced until the file is gone. */
++	dx_fast_window_retire(ctx->binding, s->window, s->keep_window, s->keep_seq);
+ 	kvfree(s);
+ 	ctx->fast = NULL;
+ }
+@@ -928,6 +928,14 @@ static void fast_trace_end(struct dxrt_file_ctx *ctx)
+ 	memcpy((u8 *)ctx->fast->results + DX_FT_PAGE_OFFSET, t->t, sizeof(t->t));
+ }
+ 
++static void fast_keep(struct dxrt_file_ctx *ctx, const struct dx_fast_xfer *x)
++{
++	if (x->unsafe) {
++		ctx->fast->keep_window = true;
++		ctx->fast->keep_seq = dx_fast_quiesce_seq(ctx->binding);
++	}
++}
++
+ static int fast_copy(struct dxrt_file_ctx *ctx, struct dx_fast_xfer *x, bool write)
+ {
+ 	struct dx_fast_state *s = ctx->fast;
+@@ -1034,7 +1042,7 @@ static int fast_finish(struct dxrt_file_ctx *ctx, int ret)
+ 		struct dx_fast_xfer x = {};
+ 
+ 		ret = fast_copy(ctx, &x, false);
+-		s->keep_window |= x.unsafe;
++		fast_keep(ctx, &x);
+ 	}
+ 	j->plan = NULL;
+ 	fast_trace_end(ctx);
+@@ -1086,7 +1094,7 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p,
+ 		if (!ret)
+ 			ret = err;
+ 	}
+-	s->keep_window |= x.unsafe;
++	fast_keep(ctx, &x);
+ 	if (!ret && async && fast_alive(ctx) && !atomic_read(&ctx->terminating) &&
+ 	    !fatal_signal_pending(current))
+ 		return 0;
