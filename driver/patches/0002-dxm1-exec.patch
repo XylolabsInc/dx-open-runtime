@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-14
-Subject: [PATCH 2/2] Add resident execution plans and shared-input batches
+Subject: [PATCH 2/9] Add resident execution plans and shared-input batches
 
 diff --git a/modules/include/dx_fast.h b/modules/include/dx_fast.h
 new file mode 100644

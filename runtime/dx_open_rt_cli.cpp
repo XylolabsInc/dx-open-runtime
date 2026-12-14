@@ -111,9 +111,9 @@ void model_command(int argc, char** argv) {
     if (!outputs.empty()) run_frames(rt, inputs, outputs, frames);
 }
 
-constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\\n"
-                       "           --inspect MODEL | --info | --caps | --dma-test\\n"
-                       "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\\n";
+constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\n"
+                       "           --inspect MODEL | --info | --caps | --dma-test | --recover [DEVICE] [--force]\n"
+                       "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\n";
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -127,9 +127,13 @@ int main(int argc, char** argv) try {
         model_command(argc, argv);
     } else if (mode == "--caps" && argc == 2) {
         const auto c = dx::driver_capabilities();
+        const auto ext = dx::driver_extensions();
         std::cout << "exec_abi=" << c.version << " ops=" << c.max_ops << " plans=" << c.max_plans
                   << " max_mapping=" << c.max_mapping << " max_spin_us=" << c.max_spin_us
-                  << " channels=" << c.channels << '\n';
+                  << " channels=" << c.channels << " extensions=" << ext.version
+                  << " features=" << ext.features << " ext_mapping=" << ext.max_mapping
+                  << " sg_bytes=" << ext.max_sg_bytes
+                  << " sg_blocks=" << ext.max_sg_blocks << " chain=" << ext.max_chain << '\n';
     } else if (mode == "--info" && argc == 2) {
         auto d = dx::device_info();
         std::cout << "DX-M1 type=" << d.type << " variant=" << d.variant
@@ -138,6 +142,18 @@ int main(int argc, char** argv) try {
                   << " base=0x" << std::hex << d.mem_addr << " size=0x" << d.mem_size << std::dec
                   << " dma_channels=" << d.num_dma_ch << " ddr_type=" << d.ddr_type
                   << " ddr_freq=" << d.ddr_freq << '\n';
+    } else if (mode == "--recover" && argc <= 4) {
+        std::string device = "/dev/dxrt0";
+        bool force = false, named = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--force" && !force) force = true;
+            else if (!a.starts_with("--") && !named) device = a, named = true;
+            else throw std::invalid_argument(usage);
+        }
+        const auto d = dx::recover_device(device, force);
+        std::cout << "recovered fw=" << d.fw_ver / 100 << '.' << d.fw_ver / 10 % 10 << '.'
+                  << d.fw_ver % 10 << '\n';
     } else if (mode == "--dma-test" && argc == 2) {
         auto r = dx::dma_test();
         std::cout << "4 MiB bit-exact write_GB/s=" << r.write_gbps

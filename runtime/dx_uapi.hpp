@@ -18,7 +18,7 @@ static_assert(sizeof(void*) == 8 && std::endian::native == std::endian::little);
 enum Command : int32_t {
     identify = 0, write_mem = 7, read_mem = 8,
     write_input_dma_ch0 = 11, read_output_dma_ch0 = 14,
-    schedule = 20, npu_run_req = 22, npu_run_resp = 23,
+    schedule = 20, npu_run_req = 22, npu_run_resp = 23, recovery = 25,
     npu_run_resp_v2 = 30, register_buffer = 32, unregister_buffer = 33
 };
 enum Schedule : int32_t { add = 1, remove = 2 };
@@ -84,7 +84,7 @@ static_assert(offsetof(Request, bound) == 112 && offsetof(Request, queue) == 116
 static_assert(sizeof(Response) == 40 && offsetof(Response, status) == 12);
 static_assert(offsetof(Response, proc_id) == 20 && offsetof(Response, dma_ch) == 28);
 
-// Fixed-width mirror of driver/include/dx_fast.h in the patched kernel tree.
+// Fixed-width mirror of modules/include/dx_fast.h in the patched kernel tree.
 inline constexpr uint32_t fast_version = 3, max_ops = 32;
 struct Capabilities {
     uint32_t version, max_ops, max_plans, max_mapping, max_spin_us, channels;
@@ -108,6 +108,23 @@ static_assert(sizeof(Plan) == 808 && offsetof(Plan, graph) == 40);
 static_assert(DXRT_IOCTL_FAST_CAPS == 0x80184440 && DXRT_IOCTL_FAST_PLAN == 0x43284441);
 static_assert(DXRT_IOCTL_EXEC_SYNC == 0x4442 && DXRT_IOCTL_EXEC_BATCH == 0x4443);
 
+// Keep FAST_CAPS at version 3 for clients using equality checks.
+inline constexpr uint32_t extension_version = 4, max_chain = 8;
+inline constexpr uint32_t feature_async = 1, feature_sg = 2, feature_chain = 4;
+struct CapabilitiesV2 {
+    uint32_t version, features, max_mapping, max_sg_bytes, max_sg_blocks, max_chain;
+};
+struct Chain {
+    uint32_t count, slots[max_chain];
+};
+inline constexpr auto DXRT_IOCTL_FAST_CAPS_V2 = _IOR('D', 0x44, CapabilitiesV2);
+inline constexpr auto DXRT_IOCTL_EXEC_SUBMIT = _IO('D', 0x45);
+inline constexpr auto DXRT_IOCTL_EXEC_WAIT = _IO('D', 0x46);
+inline constexpr auto DXRT_IOCTL_EXEC_CHAIN = _IOW('D', 0x47, Chain);
+static_assert(sizeof(CapabilitiesV2) == 24 && sizeof(Chain) == 36);
+static_assert(DXRT_IOCTL_FAST_CAPS_V2 == 0x80184444 && DXRT_IOCTL_EXEC_CHAIN == 0x40244447);
+static_assert(DXRT_IOCTL_EXEC_SUBMIT == 0x4445 && DXRT_IOCTL_EXEC_WAIT == 0x4446);
+
 // dxm1-open 3.1 with dxrt_driver fast_trace=1: after each EXEC the results page
 // holds u64 stamps at byte 2048 (slot 0 = magic). Slots 1..29 are
 // CLOCK_MONOTONIC ns, 30.. raw values; a zero slot was not reached.
@@ -123,6 +140,7 @@ enum TraceSlot : uint32_t {
     trace_exit = 24,
     trace_cpu = 30, trace_reply_cpu, trace_h2d_cpu, trace_d2h_cpu, // CPU + 1
     trace_mmio_read_ns, trace_options, trace_dma_polls,
+    trace_h2d_blocks, trace_d2h_blocks, // 3.2 polled eDMA blocks, zero on fallback
 };
 
 } // namespace dx::abi
