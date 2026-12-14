@@ -52,6 +52,11 @@ uint64_t now_ns() {
     throw std::runtime_error(what + ": " + std::strerror(errno));
 }
 
+// --huge: back registered buffers of 2 MiB or more with transparent huge
+// pages, so a polled SG list stays within fast_sg_max_blocks without an IOMMU.
+bool huge_pins = false;
+constexpr uint64_t huge = 2u << 20;
+
 constexpr size_t trace_offset = abi::fast_trace_offset, trace_slots = abi::fast_trace_slots,
                  raw_slot = abi::trace_cpu;
 
@@ -98,8 +103,11 @@ struct Device {
     }
     std::byte* pin(uint32_t bytes, abi::Direction dir) {
         void* ptr = nullptr;
-        if (posix_memalign(&ptr, page, bytes)) throw std::bad_alloc();
+        const bool thp = huge_pins && bytes >= huge;
+        const uint64_t span = thp ? (uint64_t(bytes) + huge - 1) / huge * huge : bytes;
+        if (posix_memalign(&ptr, thp ? huge : page, span)) throw std::bad_alloc();
         buffers.emplace_back(static_cast<std::byte*>(ptr), std::free);
+        if (thp && madvise(ptr, span, MADV_HUGEPAGE)) fail("madvise");
         std::memset(ptr, 0, bytes);
         abi::Registration reg{reinterpret_cast<uintptr_t>(ptr), bytes, dir, 0};
         abi::Message msg{abi::register_buffer, 0, &reg, sizeof reg};
@@ -324,6 +332,7 @@ int main(int argc, char** argv) try {
         else if (a == "--teardown") opt.teardown = true;
         else if (a == "--window-4m") opt.window4 = true;
         else if (a == "--sg") opt.sg = true;
+        else if (a == "--huge") huge_pins = true;
         else if (a == "--cpu") cpu = std::stoi(next());
         else if (a == "--bound") bound = std::stoi(next());
         else if (a == "--gap-us") gap_us = std::stoul(next());
@@ -333,7 +342,7 @@ int main(int argc, char** argv) try {
     }
     if (paths.empty() || (opt.window4 && opt.sg) || (opt.host_us && !opt.async) ||
         iters <= 0 || warm < 0 || cpu >= CPU_SETSIZE)
-        throw std::invalid_argument("usage: dispatch_bench [--window-4m | --sg] [--async [--host-us N]] "
+        throw std::invalid_argument("usage: dispatch_bench [--window-4m | --sg] [--huge] [--async [--host-us N]] "
                                     "[--teardown] [--batch N] [--iters N] [--spin-us N] graph.dxnn...");
     if (opt.async && !opt.host_us) opt.host_us = 50;
     if (cpu >= 0) {
