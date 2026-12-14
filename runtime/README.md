@@ -3,7 +3,7 @@
 
 # Runtime
 
-C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.0.0`](../driver/README.md) and DX-M1 firmware 2.7.6.
+C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.1.0`](../driver/README.md) (3.0.0 also works) and DX-M1 firmware 2.7.6.
 
 ## Build
 
@@ -65,8 +65,8 @@ python3 examples/generate.py /tmp/dx-build/dx_open_llm model/runtime model/build
 
 Common flags:
 
-- `--fast`: require `dxm1-open 3.0.0` Execution ABI 3 strictly (default probes ABI 3 automatically).
-- `--spin-us N`: completion spin budget in microseconds (`0..2000`, default `250`).
+- `--fast`: require Execution ABI 3 (`dxm1-open` 3.0.0 or later) strictly (default probes ABI 3 automatically).
+- `--spin-us N`: completion spin budget in microseconds (`0..2000`, default `250`). With 3.1.0 a single-graph call reads its reply from the response slot during this spin, so use at least the longest graph time (e.g. `2000`).
 - `--no-batch`: run LM-head shards serially instead of 3-core `EXEC_BATCH`.
 - `--plan`: print graph count and LPDDR5 footprint without opening `/dev/dxrt0`.
 - `--trace` / `--continuation-only`: teacher-forced logit dump (`<prompt>.logits.f32`).

@@ -1,0 +1,1694 @@
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Date: 2026-12-14
+Subject: [PATCH 3/3] Cut fast-path dispatch latency
+
+diff --git a/modules/include/dx_fast_trace.h b/modules/include/dx_fast_trace.h
+new file mode 100644
+index 0000000..c51c544
+--- /dev/null
++++ b/modules/include/dx_fast_trace.h
+@@ -0,0 +1,82 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++#ifndef DX_FAST_TRACE_H
++#define DX_FAST_TRACE_H
++
++#include <linux/ktime.h>
++#include <linux/smp.h>
++#include <linux/types.h>
++
++/* Per-call phase stamps for the fast ABI. Armed only while dxrt_driver's
++ * fast_trace parameter is set; copied to byte 2048 of the results page.
++ * Slots 1..29 are CLOCK_MONOTONIC ns, slots 30.. are raw values.
++ */
++#define DX_FT_MAGIC 0x44585452U
++#define DX_FT_DEVS 4
++#define DX_FT_PAGE_OFFSET 2048
++
++enum {
++	DX_FT_ENTRY = 1,
++	DX_FT_H2D = 2,		/* +0 prep, +1 bell, +2 isr, +3 cb, +4 seen, +5 exit */
++	DX_FT_SUB_START = 8,
++	DX_FT_SUB_FULL,
++	DX_FT_SUB_LOCKBELL,
++	DX_FT_SUB_LOCKED,
++	DX_FT_SUB_ENQ,
++	DX_FT_SUB_UNLOCK,
++	DX_FT_SUB_IRQDONE,
++	DX_FT_RESP_ISR = 15,
++	DX_FT_RESP_READ,
++	DX_FT_REAP_SEEN,
++	DX_FT_D2H = 18,		/* same layout as DX_FT_H2D */
++	DX_FT_EXIT = 24,
++	DX_FT_RAW = 30,
++	DX_FT_CPU = 30,
++	DX_FT_RESP_CPU,
++	DX_FT_H2D_CPU,
++	DX_FT_D2H_CPU,
++	DX_FT_BAR_NS,
++	DX_FT_OPTS,
++	DX_FT_POLLS,
++	DX_FT_SLOTS = 40,
++};
++
++enum { DX_FT_PREP, DX_FT_BELL, DX_FT_ISR, DX_FT_CB, DX_FT_SEEN, DX_FT_XEXIT };
++
++struct dx_fast_trace {
++	bool armed;
++	u64 t[DX_FT_SLOTS];
++};
++
++extern struct dx_fast_trace dx_fast_tr[DX_FT_DEVS];
++
++static inline bool dx_ft_on(int dev)
++{
++	return (unsigned int)dev < DX_FT_DEVS && unlikely(READ_ONCE(dx_fast_tr[dev].armed));
++}
++
++static inline void dx_ft_set(int dev, int slot, u64 v)
++{
++	if (dx_ft_on(dev))
++		WRITE_ONCE(dx_fast_tr[dev].t[slot], v);
++}
++
++static inline void dx_ft_first(int dev, int slot, u64 v)
++{
++	if (dx_ft_on(dev) && !READ_ONCE(dx_fast_tr[dev].t[slot]))
++		WRITE_ONCE(dx_fast_tr[dev].t[slot], v);
++}
++
++static inline void dx_ft_stamp(int dev, int slot)
++{
++	if (dx_ft_on(dev))
++		WRITE_ONCE(dx_fast_tr[dev].t[slot], ktime_get_ns());
++}
++
++/* Transfer phases: write == host-to-device. */
++static inline void dx_ft_xfer(int dev, bool write, int phase)
++{
++	dx_ft_stamp(dev, (write ? DX_FT_H2D : DX_FT_D2H) + phase);
++}
++
++#endif
+diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
+index 4184c5a..ee180f1 100644
+--- a/modules/include/dx_pcie_api.h
++++ b/modules/include/dx_pcie_api.h
+@@ -64,9 +64,20 @@ struct vm_area_struct;
+ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
+                                          struct vm_area_struct *vma, void **cpu);
+ void dx_fast_window_free(struct dx_fast_window *w);
+-void dx_fast_responses(struct dw_edma *dw, bool enabled);
++void dx_fast_responses(struct dw_edma *dw, u8 mode);
+ int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+                      u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);
++struct dx_fast_xfer {
++	void *chan, *lock;
++	int epoch, run;
++	bool write, active;
++	bool unsafe;	/* failed and could not be stopped: keep the window */
++};
++int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
++		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x);
++int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us);
++int dx_fast_resp_peek(struct dw_edma *dw, int ch, u32 id, void *response);
++u32 dx_fast_resp_id(struct dw_edma *dw, int ch);
+ 
+ /* PCIe EXternal API */
+ int dx_sgdma_init(int dev_id);
+diff --git a/modules/include/dxrt_drv.h b/modules/include/dxrt_drv.h
+index 7f14302..3fe9760 100644
+--- a/modules/include/dxrt_drv.h
++++ b/modules/include/dxrt_drv.h
+@@ -548,6 +548,14 @@ struct dxdev {
+     struct mutex request_queue2_mutex;
+     struct mutex request_high_queue_mutex;
+ 
++    /* Fast ABI (rt/dxrt_fast.inc). Request ids stay unique across
++     * sessions; fast_ack_due[q] (guarded by queue q's mutex) marks an
++     * enqueue whose irq_done ACK was not awaited; sched_gen changes on
++     * every SCHEDULE so cached queue geometry is re-read. */
++    atomic_t fast_serial;
++    bool fast_ack_due[DX_NORMAL_QUEUE_MAX + 1];
++    atomic_t sched_gen;
++
+     struct task_struct *request_handler;
+     wait_queue_head_t request_wq;
+     dxrt_request_list_t requests;
+diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
+index cbbc523..f25ecfc 100644
+--- a/modules/pci_deepx/dw-edma-core.c
++++ b/modules/pci_deepx/dw-edma-core.c
+@@ -42,6 +42,7 @@
+ #include "dx_pcie_api.h"
+ #include "dw-edma-thread.h"
+ #include "dx_message.h"
++#include "dx_fast_trace.h"
+ #include "dw-edma-mem.h"
+ 
+ #ifdef DX_DEBUG_ENABLE /*DEEPX MODIFIED*/
+@@ -2475,6 +2476,10 @@ static irqreturn_t user_irq_service(int irq, struct dx_dma_user_irq *user_irq)
+ 		pr_err("Invalid user_irq\n");
+ 		return IRQ_NONE;
+ 	}
++	if (dx_ft_on(user_irq->dw->idx)) {
++		dx_ft_first(user_irq->dw->idx, DX_FT_RESP_ISR, ktime_get_ns());
++		dx_ft_first(user_irq->dw->idx, DX_FT_RESP_CPU, raw_smp_processor_id() + 1);
++	}
+ 	dbg_irq("event irq data : %d[%p,%p]\n", user_irq->events_irq, &user_irq->events_irq, &user_irq->events_wq);
+ 
+ #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
+@@ -2804,6 +2809,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+ #ifdef DMA_PERF_MEASURE
+ 	struct dw_edma_info *info;
+ #endif
++	u64 isr_ns = dx_ft_on(dw->idx) ? ktime_get_ns() : 0;
++
+ 	if (!dx_pcie_ready(dw))
+ 		return IRQ_NONE;
+ 	if (write) {
+@@ -2831,6 +2838,12 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+ 	}
+ 
+ 	val &= mask;
++	if (val && isr_ns) {
++		/* eDMA WRITE (device to host) completes D2H, READ completes H2D. */
++		dx_ft_first(dw->idx, (write ? DX_FT_D2H : DX_FT_H2D) + DX_FT_ISR, isr_ns);
++		dx_ft_first(dw->idx, write ? DX_FT_D2H_CPU : DX_FT_H2D_CPU,
++			    raw_smp_processor_id() + 1);
++	}
+ #ifdef DMA_PERF_MEASURE
+ 	if (val && g_perf_enabled) {
+ 		for_each_set_bit(pos, &val, total) {
+@@ -3049,6 +3062,8 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
+ 		chan->request = EDMA_REQ_NONE;
+ 		chan->status = EDMA_ST_IDLE;
+ 		chan->aborted = false;
++		chan->fast_polling = false;
++		chan->fast_dirty = true;	/* first polled block reads CS */
+ 		atomic64_set(&chan->done_status_seen_cnt, 0);
+ 		atomic64_set(&chan->done_isr_cnt, 0);
+ 		atomic64_set(&chan->done_replay_cnt, 0);
+diff --git a/modules/pci_deepx/dw-edma-thread.c b/modules/pci_deepx/dw-edma-thread.c
+index 8b6648a..a848b26 100644
+--- a/modules/pci_deepx/dw-edma-thread.c
++++ b/modules/pci_deepx/dw-edma-thread.c
+@@ -24,6 +24,7 @@
+ #include <linux/sched/signal.h>
+ #include "dx_lib.h"
+ #include "dx_message.h"
++#include "dx_fast_trace.h"
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0))
+ #include <linux/sched/task.h>
+@@ -386,6 +387,7 @@ static void dw_edma_callback(void *arg)
+ 	bool write = READ_ONCE(info->profile_write);
+ 
+ 	/* The per-channel record outlives the submitting thread's stack. */
++	dx_ft_first(info->dev_n, (write ? DX_FT_H2D : DX_FT_D2H) + DX_FT_CB, ktime_get_ns());
+ 	dx_pcie_end_profile(PCIE_ISR_EXEC_T, len, info->dev_n, npu, write);
+ 	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, len, info->dev_n, npu, write);
+ 	smp_store_release(&info->dma_done.done, true);
+@@ -721,6 +723,10 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 	dev = chan->device->dev;
+ 	cb = info->cb;
+ 	dw_chan = dchan2dw_edma_chan(chan);
++	if (cb->fast)
++		dx_ft_xfer(info->dev_n, cb->write, DX_FT_PREP);
++	/* A later polled block must re-read this channel's status first. */
++	WRITE_ONCE(dw_chan->fast_dirty, true);
+ 
+ 	if (info->cb->npu_run) {
+ 		dw_chan->en_lie = true;
+@@ -905,6 +911,8 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 	 * Those paths safely complete the descriptor and wake us with
+ 	 * cb->result = -EIO. */
+ 	dx_pcie_start_profile(PCIE_DMA_XFER_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
++	if (cb->fast)
++		dx_ft_xfer(info->dev_n, cb->write, DX_FT_BELL);
+ 	dma_async_issue_pending(chan);
+ 
+ 
+@@ -915,6 +923,8 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ #endif
+ 
+ 	ret = dw_edma_wait_done(info, chan, start_epoch, true);
++	if (cb->fast)
++		dx_ft_xfer(info->dev_n, cb->write, DX_FT_SEEN);
+ 
+ 	dx_pcie_end_profile(PCIE_WAKEUP_LATENCY_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+ 
+@@ -1110,6 +1120,8 @@ err_alloc_descs:
+ 		sg_free_table(sgt);
+ 	dx_pcie_end_profile(PCIE_SG_FREE_T, cb->len, info->dev_n, cb->npu_id, cb->write);
+ 	info->done = true; 
++	if (cb->fast)
++		dx_ft_xfer(info->dev_n, cb->write, DX_FT_XEXIT);
+ 
+ 	return cb->result; // Return 0 on success, negative error code on failure
+ }
+@@ -1189,6 +1201,32 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
+ 	return ret;
+ }
+ 
++/* Polled fast-ABI blocks take the same per-direction run lock as
++ * dw_edma_run() for npu 0, so the two never program one channel at once.
++ */
++bool dw_edma_run_trylock(int dev_n, int ch)
++{
++	struct dw_edma_info *info;
++
++	if (dev_n < 0 || dev_n >= MAX_DEV_NUM || (unsigned int)ch >= EDMA_CH_END)
++		return false;
++	info = &test_info[dev_n][0][ch];
++	if (!mutex_trylock(&info->lock))
++		return false;
++	if (!info->init || !info->done) {
++		mutex_unlock(&info->lock);
++		return false;
++	}
++	return true;
++}
++EXPORT_SYMBOL_GPL(dw_edma_run_trylock);
++
++void dw_edma_run_unlock(int dev_n, int ch)
++{
++	mutex_unlock(&test_info[dev_n][0][ch].lock);
++}
++EXPORT_SYMBOL_GPL(dw_edma_run_unlock);
++
+ int dw_edma_thread_init(int dev_n)
+ {
+ 	struct dw_edma_info *info;
+diff --git a/modules/pci_deepx/dw-edma-v0-core.c b/modules/pci_deepx/dw-edma-v0-core.c
+index 561c6e4..d587e03 100644
+--- a/modules/pci_deepx/dw-edma-v0-core.c
++++ b/modules/pci_deepx/dw-edma-v0-core.c
+@@ -565,10 +565,12 @@ static void notify_peer_channels(struct dw_edma_chan *initiator)
+ 	for (i = start; i < end; i++) {
+ 		struct dw_edma_chan *peer = &dw->chan[i];
+ 
++		/* Every channel of this direction was reset. */
++		WRITE_ONCE(peer->fast_dirty, true);
+ 		if (peer == initiator)
+ 			continue;
+ 
+-		if (peer->status == EDMA_ST_BUSY) {
++		if (peer->status == EDMA_ST_BUSY || READ_ONCE(peer->fast_polling)) {
+ 			pr_warn("CH%d: peer channel killed by engine_en cycle (initiator CH%d)\n",
+ 				peer->id, initiator->id);
+ 			WRITE_ONCE(peer->hw_err, true);
+@@ -704,6 +706,9 @@ static void edma_reprogram_hw(struct dw_edma *dw)
+ {
+ 	int i;
+ 
++	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++)
++		WRITE_ONCE(dw->chan[i].fast_dirty, true);
++
+ 	/* Clean slate — mask and clear all pending interrupts */
+ 	SET_BOTH_32(dw, int_mask,
+ 		    EDMA_V0_DONE_INT_MASK | EDMA_V0_ABORT_INT_MASK);
+@@ -1821,6 +1826,100 @@ static void dw_edma_v0_xfer_llm_not(struct dw_edma_chunk *chunk)
+ 		  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
+ }
+ 
++/*
++ * Fast ABI: program one non-linked-list block with RIE/LIE clear, so the
++ * transfer raises neither the host MSI nor the EP-local interrupt. The
++ * caller owns the channel (chan ownership lock, no dmaengine descriptor in
++ * flight) and polls dw_edma_v0_core_fast_poll() for completion. All writes
++ * are posted; the doorbell is last.
++ */
++void dw_edma_v0_core_fast_start(struct dw_edma_chan *chan, u64 sar, u64 dar, u32 len)
++{
++	struct dw_edma *dw = chan->chip->dw;
++
++	SET_CH_32(dw, chan->dir, chan->id, ch_control1, 0);
++	SET_CH_32(dw, chan->dir, chan->id, transfer_size, len);
++	SET_CH_32(dw, chan->dir, chan->id, sar.lsb, lower_32_bits(sar));
++	SET_CH_32(dw, chan->dir, chan->id, sar.msb, upper_32_bits(sar));
++	SET_CH_32(dw, chan->dir, chan->id, dar.lsb, lower_32_bits(dar));
++	SET_CH_32(dw, chan->dir, chan->id, dar.msb, upper_32_bits(dar));
++	WRITE_ONCE(chan->last_xfer_start_jiffies, jiffies);
++	SET_RW_32(dw, chan->dir, doorbell,
++		  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
++}
++
++/* 1: done, 0: not yet, <0: error. The MMIO read cannot pass the doorbell
++ * (PCIe ordering), and its completion cannot pass the channel's earlier
++ * device-to-host data writes, so "done" implies the data is visible. A
++ * stopped channel with bytes left has not consumed the doorbell yet.
++ */
++int dw_edma_v0_core_fast_poll(struct dw_edma_chan *chan)
++{
++	struct dw_edma *dw = chan->chip->dw;
++	u32 ctrl = GET_CH_32(dw, chan->dir, chan->id, ch_control1);
++	u32 cs;
++
++	if (ctrl == U32_MAX)
++		return -ENODEV;
++	cs = FIELD_GET(EDMA_V0_CH_STATUS_MASK, ctrl);
++	if (cs == 2)
++		return -EIO;
++	if (cs != 3)
++		return 0;
++	return GET_CH_32(dw, chan->dir, chan->id, transfer_size) == 0;
++}
++
++/* Stop a polled block that did not complete. Whenever bytes remain (it
++ * may be running, or not have consumed its doorbell yet) ring STOP and
++ * wait for CS to leave RUNNING, falling back to an engine_en cycle; soft
++ * reset on CS=2. Process context, channel owned by the caller. True if CS
++ * is 0 or 3 afterwards.
++ */
++bool dw_edma_v0_core_fast_abort(struct dw_edma_chan *chan)
++{
++	struct dw_edma *dw = chan->chip->dw;
++	u32 cs, left;
++	int i;
++
++	if (dw_edma_v0_core_ch_status_checked(chan, &cs))
++		return false;
++	left = GET_CH_32(dw, chan->dir, chan->id, transfer_size);
++	if (left == U32_MAX)
++		return false;
++	if (cs == 1 || left) {
++		SET_RW_32(dw, chan->dir, doorbell, EDMA_V0_DOORBELL_STOP |
++			  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
++		for (i = 0; i < 1000 && cs == 1; i++) {
++			udelay(1);
++			if (dw_edma_v0_core_ch_status_checked(chan, &cs))
++				return false;
++		}
++		if (cs == 1) {
++			dw_edma_v0_core_engine_cycle(chan);
++			if (dw_edma_v0_core_ch_status_checked(chan, &cs))
++				return false;
++		}
++	}
++	if (cs == 2) {
++		dw_edma_v0_core_ch_soft_reset(chan);
++		if (dw_edma_v0_core_ch_status_checked(chan, &cs))
++			return false;
++	}
++	return cs == 0 || cs == 3;
++}
++
++/* Drop the Done/Abort status a polled block left behind, so a later
++ * interrupt-driven transfer cannot mistake it for its own completion.
++ */
++void dw_edma_v0_core_fast_clear(struct dw_edma_chan *chan)
++{
++	struct dw_edma *dw = chan->chip->dw;
++
++	SET_RW_32(dw, chan->dir, int_clear,
++		  FIELD_PREP(EDMA_V0_DONE_INT_MASK, BIT(chan->id)) |
++		  FIELD_PREP(EDMA_V0_ABORT_INT_MASK, BIT(chan->id)));
++}
++
+ void dw_edma_v0_core_engine_disable(struct dw_edma_chan *chan)
+ {
+ 	struct dw_edma *dw = chan->chip->dw;
+diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
+index 8dc6e25..b257296 100644
+--- a/modules/pci_deepx/dx_fast_dma.inc
++++ b/modules/pci_deepx/dx_fast_dma.inc
+@@ -1,6 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ 
++#include "dx_fast_trace.h"
++
++struct dx_fast_trace dx_fast_tr[DX_FT_DEVS];
++EXPORT_SYMBOL_GPL(dx_fast_tr);
++
++/* Test hook (one shot): abandon the next polled block (1) or the next
++ * device-to-host block (2) right after its doorbell, so
++ * dx_fast_pdma_wait() stops a live transfer. */
++static uint fast_dma_fault;
++module_param(fast_dma_fault, uint, 0644);
++MODULE_PARM_DESC(fast_dma_fault, "Test only: abort the next polled DMA block (1) or D2H block (2)");
++
+ /* The RT file owns this window. File-backed VMAs retain the file reference.
+  * Never rediscover a device by minor when dropping a detached window.
+  */
+@@ -99,3 +111,158 @@ int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+ 	return ret < 0 ? ret : (ret || cb.result ? -EIO : 0);
+ }
+ EXPORT_SYMBOL_GPL(dx_fast_transfer);
++
++/*
++ * Polled transfer on the coherent window (fast_opt bit 2). Bypasses
++ * dmaengine: no descriptor allocation, no completion MSI, no ISR status
++ * reads and no tasklet. The run lock and channel ownership of
++ * dw_edma_run() exclude dmaengine users of the same channel until
++ * dx_fast_pdma_wait() returns; a busy, failed or unidle channel is
++ * refused with -EAGAIN and the caller falls back to dmaengine.
++ */
++int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
++		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x)
++{
++	struct dma_chan *dchan = write ? dw->rd_dma_chan[0] : dw->wr_dma_chan[0];
++	int run = write ? 0 : 1;
++	struct dw_edma_chan *chan;
++	struct dma_chan_lock *lock;
++	unsigned long flags, vflags;
++	bool busy;
++	u32 cs;
++	u64 host;
++
++	x->active = false;
++	if (!dx_pcie_ready(dw) || !dchan || !dchan->device ||
++	    dchan->device->dev != w->dev || !len)
++		return -ENODEV;
++	if (offset < PAGE_SIZE || offset > w->bytes || len > w->bytes - offset)
++		return -ERANGE;
++	chan = dchan2dw_edma_chan(dchan);
++	if (chan->dir == EDMA_DIR_READ ? chan->id >= EDMA_MAX_RD_CH : chan->id >= EDMA_MAX_WR_CH)
++		return -EINVAL;
++	if (!dw_edma_run_trylock(dw->idx, run))
++		return -EAGAIN;
++	lock = chan->dir == EDMA_DIR_READ ? &dw->rd_dma_chan_locks[chan->id] :
++					    &dw->wr_dma_chan_locks[chan->id];
++	if (!dx_dma_try_acquire_chan_ownership(lock, &flags)) {
++		dw_edma_run_unlock(dw->idx, run);
++		return -EAGAIN;
++	}
++	spin_lock_irqsave(&chan->vc.lock, vflags);
++	busy = READ_ONCE(chan->xfer_started) || chan->status != EDMA_ST_IDLE ||
++	       READ_ONCE(chan->hw_err) || atomic_read(&dw->dev_state) != DX_DEV_LIVE;
++	spin_unlock_irqrestore(&chan->vc.lock, vflags);
++	/* After a failure or a dmaengine transfer, start only from CS 0 or 3. */
++	if (!busy && READ_ONCE(chan->fast_dirty)) {
++		busy = dw_edma_v0_core_ch_status_checked(chan, &cs) || (cs != 0 && cs != 3);
++		if (!busy)
++			WRITE_ONCE(chan->fast_dirty, false);
++	}
++	if (busy) {
++		dx_dma_release_chan_ownership(lock, &flags);
++		dw_edma_run_unlock(dw->idx, run);
++		return -EAGAIN;
++	}
++	host = w->dma + offset;
++	x->chan = chan;
++	x->lock = lock;
++	x->run = run;
++	x->epoch = atomic_read(&dw->recovery_epoch);
++	x->write = write;
++	x->active = true;
++	WRITE_ONCE(chan->fast_polling, true);
++	dx_ft_xfer(dw->idx, write, DX_FT_PREP);
++	dma_wmb();
++	dx_ft_xfer(dw->idx, write, DX_FT_BELL);
++	if (write)	/* eDMA READ channel: host memory to device DRAM */
++		dw_edma_v0_core_fast_start(chan, host, ep, len);
++	else		/* eDMA WRITE channel: device DRAM to host memory */
++		dw_edma_v0_core_fast_start(chan, ep, host, len);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dx_fast_pdma_start);
++
++/*
++ * Ownership is released only once the block can no longer write host
++ * memory: completed, stopped by STOP doorbell or engine reset, or killed by
++ * recovery (epoch change, hw_err, dead link). If the channel cannot be
++ * stopped, x->unsafe tells the caller to keep the window allocated.
++ */
++int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us)
++{
++	struct dw_edma_chan *chan = x->chan;
++	u64 start = ktime_get_ns(), now;
++	u64 spin_end = start + (u64)max(spin_us, 100U) * NSEC_PER_USEC;
++	u64 deadline = start + 500ULL * NSEC_PER_MSEC;
++	unsigned long flags;
++	u32 polls = 0;
++	int ret;
++
++	if (!x->active)
++		return -EINVAL;
++	if (unlikely(READ_ONCE(fast_dma_fault)) &&
++	    ((!x->write && cmpxchg(&fast_dma_fault, 2, 0) == 2) ||
++	     cmpxchg(&fast_dma_fault, 1, 0) == 1)) {
++		pr_info("dx_fast: fast_dma_fault: abandoning a live %s block\n",
++			x->write ? "H2D" : "D2H");
++		ret = -ETIMEDOUT;
++		goto failed;
++	}
++	for (;;) {
++		if (atomic_read(&dw->recovery_epoch) != x->epoch ||
++		    READ_ONCE(chan->hw_err) || !dx_pcie_ready(dw)) {
++			ret = -ECANCELED;	/* recovery owns the channel */
++			break;
++		}
++		polls++;
++		ret = dw_edma_v0_core_fast_poll(chan);
++		if (ret)
++			break;
++		now = ktime_get_ns();
++		if (now > deadline) {
++			ret = -ETIMEDOUT;
++			break;
++		}
++		if (now < spin_end && !need_resched())
++			cpu_relax();
++		else
++			usleep_range(5, 20);
++	}
++failed:
++	dx_ft_xfer(dw->idx, x->write, DX_FT_SEEN);
++	if (dx_ft_on(dw->idx))
++		dx_fast_tr[dw->idx].t[DX_FT_POLLS] += polls;
++	if (ret == 1) {
++		dw_edma_v0_core_fast_clear(chan);
++		ret = 0;
++	} else {
++		if (ret == -ETIMEDOUT || ret == -EIO) {
++			/* Still ours: stop it before anyone reuses the window. */
++			bool idle = dw_edma_v0_core_fast_abort(chan);
++
++			dw_edma_v0_core_fast_clear(chan);
++			if (!idle) {
++				x->unsafe = true;
++#if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
++				dx_pcie_enqueue_event_response(dw->idx,
++							       ERR_PCIE_DMA_CH_FAIL(chan->id));
++#endif
++			}
++		}
++		WRITE_ONCE(chan->fast_dirty, true);
++		pr_err_ratelimited("dx_fast: polled %s transfer failed (%d) after %u polls%s\n",
++				   x->write ? "H2D" : "D2H", ret, polls,
++				   x->unsafe ? ", channel not stopped" : "");
++		if (ret == -ECANCELED)
++			ret = -EIO;
++	}
++	dma_rmb();
++	WRITE_ONCE(chan->fast_polling, false);
++	x->active = false;
++	dx_dma_release_chan_ownership(x->lock, &flags);
++	dw_edma_run_unlock(dw->idx, x->run);
++	dx_ft_xfer(dw->idx, x->write, DX_FT_XEXIT);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dx_fast_pdma_wait);
+diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
+index 774ef44..b68b87d 100644
+--- a/modules/pci_deepx/dx_message.c
++++ b/modules/pci_deepx/dx_message.c
+@@ -21,6 +21,7 @@
+ #include "dx_message.h"
+ #include "dx_cdev_ctrl.h"
+ #include "dx_mmio_compat.h"
++#include "dx_fast_trace.h"
+ 
+ #define MSGRAM_MSG_OFFSET_V3       (0x7000) /* Base address of message */
+ #define MSGRAM_REQUEST0_OFFSET_V3  (0x1000)
+@@ -202,12 +203,71 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
+ }
+ EXPORT_SYMBOL_GPL(dx_pcie_is_response_queue_empty);
+ 
+-void dx_fast_responses(struct dw_edma *dw, bool enabled)
++void dx_fast_responses(struct dw_edma *dw, u8 mode)
+ {
+-	WRITE_ONCE(dw->short_response, enabled);
++	WRITE_ONCE(dw->short_response, mode);
+ }
+ EXPORT_SYMBOL_GPL(dx_fast_responses);
+ 
++/* Identity, status and timing fields precede the echoed DMA words. */
++#define DX_FAST_RESP_HEAD offsetof(dx_pcie_response_t, data)
++
++static void dx_fast_resp_head(const void __iomem *src, dx_pcie_response_t *r)
++{
++	u64 b[DX_FAST_RESP_HEAD / 8];
++	unsigned int i;
++
++	BUILD_BUG_ON(DX_FAST_RESP_HEAD != 32);
++	for (i = 0; i < ARRAY_SIZE(b); i++)
++		b[i] = readq(src + 8 * i);
++	memset(r, 0, sizeof(*r));
++	memcpy(r, b, sizeof(b));
++}
++
++u32 dx_fast_resp_id(struct dw_edma *dw, int ch)
++{
++	if (!dw || !dw->dx_msg || ch < 0 || ch >= DX_PCIE_RESP_NUM)
++		return 0;
++	return readl(dw->dx_msg->response[ch]);
++}
++EXPORT_SYMBOL_GPL(dx_fast_resp_id);
++
++/* Poll one response slot for @id without consuming it. The ISR still runs
++ * and queues the same response; the fast path compares and discards that
++ * copy. 64-bit reads: {req_id, inf_time} to poll, then {argmax,
++ * model_type, model_format, status} and {ppu_filter_num, proc_id}, then
++ * the first two again. Firmware 2.7.6 writes the record field by field and
++ * req_id can land before inf_time, so the record is taken only when the
++ * second reads equal the first; otherwise the caller polls again. The queue and channel words are not read; the caller fills them.
++ * Returns 1 on a match.
++ */
++int dx_fast_resp_peek(struct dw_edma *dw, int ch, u32 id, void *response)
++{
++	const void __iomem *src;
++	dx_pcie_response_t *r = response;
++	u64 b[3];
++
++	BUILD_BUG_ON(offsetof(dx_pcie_response_t, inf_time) != 4 ||
++		     offsetof(dx_pcie_response_t, argmax) != 8 ||
++		     offsetof(dx_pcie_response_t, status) != 12 ||
++		     offsetof(dx_pcie_response_t, ppu_filter_num) != 16 ||
++		     offsetof(dx_pcie_response_t, proc_id) != 20);
++	if (!dw || !dw->dx_msg || ch < 0 || ch >= DX_PCIE_RESP_NUM)
++		return -EINVAL;
++	src = dw->dx_msg->response[ch];
++	b[0] = readq(src);
++	if (lower_32_bits(b[0]) != id)
++		return 0;
++	b[1] = readq(src + 8);
++	b[2] = readq(src + 16);
++	if (readq(src) != b[0] || readq(src + 8) != b[1])
++		return 0;
++	memset(r, 0, sizeof(*r));
++	memcpy(r, b, sizeof(b));
++	return 1;
++}
++EXPORT_SYMBOL_GPL(dx_fast_resp_peek);
++
+ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+ {
+ 	unsigned long flags;
+@@ -238,7 +298,10 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+ 		list_del_init(&entry->list);
+ 	}
+ 
+-	if (READ_ONCE(dw->short_response)) {
++	if (READ_ONCE(dw->short_response) == 2) {
++		/* Fast sessions use neither the echoed words nor bandwidth. */
++		dx_fast_resp_head(dx_msg->response[dma_ch], &entry->response);
++	} else if (READ_ONCE(dw->short_response)) {
+ 		/* v3 owns its DMA addresses. Skip six echoed address/length
+ 		 * words while retaining status, identity and bandwidth data. */
+ 		const void __iomem *src = dx_msg->response[dma_ch];
+@@ -252,6 +315,7 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+ 		dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch],
+ 				   sizeof(entry->response));
+ 	}
++	dx_ft_first(dev_id, DX_FT_RESP_READ, ktime_get_ns());
+ 	proc_id = entry->response.proc_id;
+ 	list_add_tail(&entry->list, &dx_msg->responses[dma_ch].list);
+ 	dbg_msg("%s: dev_id %d, ch %d, req_id %d, proc_id %d, pool %d",
+diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
+index 89d6baa..34030f2 100644
+--- a/modules/pci_deepx/dx_sgdma.c
++++ b/modules/pci_deepx/dx_sgdma.c
+@@ -560,6 +560,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 	}
+ 
+ 	pr_info("[%s] resetting DMA channels for dev %d\n", __func__, dev_id);
++	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++)
++		WRITE_ONCE(dw->chan[i].fast_dirty, true);
+ 
+ 	/* Guard against use-after-free during concurrent PCI remove */
+ 	if (atomic_read(&dw->dev_state) == DX_DEV_REMOVING) {
+diff --git a/modules/pci_deepx/include/dw-edma-core.h b/modules/pci_deepx/include/dw-edma-core.h
+index dcaa5ad..0475bee 100644
+--- a/modules/pci_deepx/include/dw-edma-core.h
++++ b/modules/pci_deepx/include/dw-edma-core.h
+@@ -254,6 +254,11 @@ struct dw_edma_chan {
+ 	enum dw_edma_status		status;
+ 	u8						configured;
+ 	u8 						en_lie;   /* Generate a local interrupt to start npu */
++	/* Fast ABI: a polled block owns the channel (peer engine resets must
++	 * flag it like a busy channel), and CS must be re-read before the next
++	 * polled block after a failure or any dmaengine transfer. */
++	bool					fast_polling;
++	bool					fast_dirty;
+ 	bool					is_llm;   /* Enable Linked List Mode */
+ 	bool					aborted;  /* Set by abort ISR, checked by sg_process */
+ 	bool					hw_err;   /* Channel stuck in CS=2, HW irrecoverable */
+@@ -451,7 +456,7 @@ struct dw_edma {
+ 	struct completion io_drained;
+ 	bool published;
+ 	bool shutting_down;
+-	bool short_response;
++	u8 short_response;	/* 0: full, 1: skip echoed words, 2: 64-bit reads, no bandwidth */
+ 	bool resume_handshake;
+ 	bool restore_d3cold;
+ 	struct pci_saved_state *probe_state;
+diff --git a/modules/pci_deepx/include/dw-edma-thread.h b/modules/pci_deepx/include/dw-edma-thread.h
+index 967693d..5c45a7c 100644
+--- a/modules/pci_deepx/include/dw-edma-thread.h
++++ b/modules/pci_deepx/include/dw-edma-thread.h
+@@ -46,6 +46,8 @@ struct dw_edma_info {
+ };
+ 
+ extern int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, int ch);
++bool dw_edma_run_trylock(int dev_n, int ch);
++void dw_edma_run_unlock(int dev_n, int ch);
+ extern int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected);
+ extern void dw_edma_dma_deallocation(struct dma_chan **_chan);
+ 
+diff --git a/modules/pci_deepx/include/dw-edma-v0-core.h b/modules/pci_deepx/include/dw-edma-v0-core.h
+index 5f24727..3eafeb5 100644
+--- a/modules/pci_deepx/include/dw-edma-v0-core.h
++++ b/modules/pci_deepx/include/dw-edma-v0-core.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -38,6 +40,11 @@ int dw_edma_v0_core_launch_precopied(struct dw_edma_chunk *chunk);
+ int dw_edma_v0_core_device_config(struct dw_edma_chan *chan);
+ void dw_edma_v0_core_engine_disable(struct dw_edma_chan *chan);
+ void dw_edma_v0_core_engine_enable(struct dw_edma_chan *chan);
++/* Fast ABI polled single-block transfers (no completion interrupt). */
++void dw_edma_v0_core_fast_start(struct dw_edma_chan *chan, u64 sar, u64 dar, u32 len);
++int dw_edma_v0_core_fast_poll(struct dw_edma_chan *chan);
++void dw_edma_v0_core_fast_clear(struct dw_edma_chan *chan);
++bool dw_edma_v0_core_fast_abort(struct dw_edma_chan *chan);
+ /* eDMA debug fs callbacks */
+ void dw_edma_v0_core_debugfs_on(struct dw_edma_chip *chip);
+ void dw_edma_v0_core_debugfs_off(struct dw_edma_chip *chip);
+diff --git a/modules/rt/dxrt_drv_message.c b/modules/rt/dxrt_drv_message.c
+index d0a16f7..7d05941 100644
+--- a/modules/rt/dxrt_drv_message.c
++++ b/modules/rt/dxrt_drv_message.c
+@@ -700,6 +700,8 @@ static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fil
+                 ret = -EINVAL;
+             }
+             pr_debug("%d: %s: sub_cmd:%d, bound:%d, queue:%d\n", num, __func__, msg->sub_cmd, data.bound, data.queue);
++            if (ret == 0)
++                atomic_inc(&dev->sched_gen);
+             if (ret == 0) {
+                 if (dev->msg) {
+                     void __iomem *data_base = DXRT_MSG_DATA_ADDR(dev);
+@@ -850,6 +852,12 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
+         return -EBUSY;
+ 
+     mutex_lock(lock);
++    /* A fast session may have left this queue's last ACK unobserved. */
++    if (q_num >= 0 && q_num <= DX_NORMAL_QUEUE_MAX && dev->fast_ack_due[q_num]) {
++        if (dxrt_enqueue_irq_done(queue))
++            pr_warn("%s: owed enqueue ACK never arrived\n", __func__);
++        dev->fast_ack_due[q_num] = false;
++    }
+     if (dxrt_is_queue_full(queue)) {
+         ret = -EBUSY;
+         pr_debug( "%s: %d rejected.\n", __func__, req->req_id);
+diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
+index 9c6411a..bad4bbf 100644
+--- a/modules/rt/dxrt_fast.inc
++++ b/modules/rt/dxrt_fast.inc
+@@ -1,21 +1,206 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ 
++#include <linux/hrtimer.h>
++#include <linux/moduleparam.h>
++#include <linux/pm_qos.h>
++#include <linux/version.h>
+ #include <linux/sched/signal.h>
+ #include "dx_fast.h"
++#include "dx_fast_trace.h"
++
++/* Dispatch options for the ABI 3 ioctls, read once per call. Each bit is
++ * independent unless noted; fast_opt=0 restores the dxm1-open 3.0.0 sequence.
++ */
++enum {
++	FAST_OPT_SUBMIT = 1U << 0,	/* cached queue geometry, fewer MMIO reads */
++	FAST_OPT_RESP = 1U << 1,	/* 64-bit response reads, no bandwidth words */
++	FAST_OPT_PDMA = 1U << 2,	/* polled eDMA on the coherent window */
++	FAST_OPT_OVERLAP = 1U << 3,	/* H2D overlaps the queue lock (needs PDMA) */
++	FAST_OPT_RPOLL = 1U << 4,	/* poll the response slot while spinning */
++	/* 1U << 5 was a lock-free submit: firmware 2.7.6 never acknowledges it. */
++	FAST_OPT_PRIO = 1U << 6,	/* request prior = N_PRIORITY_HIGH */
++	FAST_OPT_BOUND = 1U << 7,	/* request bound = fast_bound */
++	FAST_OPT_NOACK = 1U << 8,	/* do not wait for the enqueue ACK */
++};
++
++#define FAST_OPT_DEFAULT (FAST_OPT_SUBMIT | FAST_OPT_RESP | FAST_OPT_PDMA | FAST_OPT_OVERLAP | \
++			  FAST_OPT_RPOLL | FAST_OPT_PRIO | FAST_OPT_NOACK)
++static uint fast_opt = FAST_OPT_DEFAULT;
++module_param(fast_opt, uint, 0644);
++MODULE_PARM_DESC(fast_opt, "Fast ABI dispatch options (bitmask, default 0x15f, 0 = 3.0.0 behaviour)");
++static uint fast_bound = N_BOUND_INF_ONLY_NPU0;
++module_param(fast_bound, uint, 0644);
++MODULE_PARM_DESC(fast_bound, "npu_bound_op used with fast_opt bit 7");
++static int fast_qos_us = -1;
++module_param(fast_qos_us, int, 0644);
++MODULE_PARM_DESC(fast_qos_us, "CPU wakeup latency limit (us) held while a fast window is mapped, -1 = none");
++static uint fast_keepalive_us;
++module_param(fast_keepalive_us, uint, 0644);
++MODULE_PARM_DESC(fast_keepalive_us, "Read one message-RAM word at this period (us) for 20 ms after each fast call, 0 = off");
++static int fast_keepalive_cpu = -1;
++module_param(fast_keepalive_cpu, int, 0644);
++MODULE_PARM_DESC(fast_keepalive_cpu, "CPU that runs the keep-alive timer, -1 = the calling CPU");
++/* Test hook, one shot: 1 fails the next accepted reply as if the firmware
++ * had returned an error status (dx_dma fast_dma_fault aborts a DMA block).
++ */
++static uint dx_fast_fault;
++module_param_named(fast_fault, dx_fast_fault, uint, 0644);
++MODULE_PARM_DESC(fast_fault, "Test only: 1 = fail the next reply (one shot)");
++static uint fast_trace;
++module_param(fast_trace, uint, 0644);
++MODULE_PARM_DESC(fast_trace, "Copy per-call phase stamps to byte 2048 of the results page");
++
++#define FAST_RP_RING 8
+ 
+ /* Only the first page of the mapping is used for results. The driver never
+  * reads that page. Plans and the engine's DMA addresses live in kernel RAM.
+  */
++/* A reply taken from the response slot, kept until its ISR copy arrives
++ * so the two can be compared.
++ */
++struct dx_fast_rp {
++	u32 id, inf_time, proc_id;
++	s32 status;
++	u16 argmax;
++};
++
+ struct dx_fast_state {
+ 	struct dx_fast_window *window;
+ 	dxrt_response_t *results;
+ 	size_t bytes;
+-	u32 epoch, serial;
++	u32 epoch;
+ 	bool failed;
++	/* The window may still be a DMA target (a polled block did not stop). */
++	bool keep_window;
++	/* Per-queue geometry (FAST_OPT_SUBMIT), dropped when SCHEDULE runs. */
++	u32 capacity[DX_NORMAL_QUEUE_MAX], geom_ok, geom_gen;
++	bool mmio64;
++	u32 bar_ns;
++	/* Response slots that already carried one of our replies (RPOLL),
++	 * replies taken from the slot whose ISR copy is still due, and a
++	 * session-wide stop if the two ever disagree.
++	 */
++	bool rp_seen[DX_PCIE_RESP_NUM], rp_off;
++	int rp_ch;
++	u32 rp_queue, rp_pending;
++	struct dx_fast_rp rp_done[FAST_RP_RING];
++	struct pm_qos_request qos;
++	/* Keep-alive reads between calls (fast_keepalive_us). */
++	struct hrtimer ka;
++	u32 __iomem *ka_word;
++	struct dxdev *ka_dev;
++	struct dw_edma *ka_dw;
++	u64 ka_last;
++	bool ka_on;
+ 	struct dx_fast_plan *plans[DX_FAST_PLANS];
+ };
+ 
++static void fast_drain(struct dxrt_file_ctx *ctx);
++static int fast_poll_word(u32 __iomem *word, u32 value, bool equal, bool tight);
++
++static dxrt_queue_t __iomem *fast_queue(struct dxdev *d, u32 q, struct mutex **lock)
++{
++	switch (q) {
++	case DX_NORMAL_QUEUE0:
++		*lock = &d->request_queue_mutex;
++		return d->request_queue;
++	case DX_NORMAL_QUEUE1:
++		*lock = &d->request_queue1_mutex;
++		return d->request_queue1;
++	case DX_NORMAL_QUEUE2:
++		*lock = &d->request_queue2_mutex;
++		return d->request_queue2;
++	default:
++		return NULL;
++	}
++}
++
++/* One-time MMIO probe: mean latency of a 32-bit message-RAM read, and
++ * whether a 64-bit read returns the same constant pair as two 32-bit reads.
++ */
++static void fast_probe(struct dx_fast_state *s, struct dxdev *d)
++{
++	dxrt_queue_t __iomem *q = d->request_queue;
++	u32 cap, size, i;
++	u64 t0, pair;
++
++	if (!q)
++		return;
++	t0 = ktime_get_ns();
++	for (i = 0; i < 16; i++)
++		cap = readl(&q->max_count);
++	s->bar_ns = (ktime_get_ns() - t0) / 16;
++	size = readl(&q->elem_size);
++	BUILD_BUG_ON(offsetof(dxrt_queue_t, elem_size) != offsetof(dxrt_queue_t, max_count) + 4);
++	BUILD_BUG_ON(offsetof(dxrt_queue_t, max_count) % 8 || offsetof(dxrt_queue_t, rear) % 8);
++	pair = readq(&q->max_count);
++	s->mmio64 = pair == ((u64)size << 32 | cap) && cap && cap != U32_MAX;
++}
++
++/* Periodic MMIO reads keep the PCIe/DMA path out of its idle state while
++ * the host computes between dependent graphs. Stops 20 ms after the last
++ * call, on recovery, or when the parameter is cleared.
++ */
++static u32 fast_ka_period(void)
++{
++	u32 period = READ_ONCE(fast_keepalive_us);
++
++	return period ? max(period, 5U) : 0;	/* at most 200 kHz */
++}
++
++static enum hrtimer_restart fast_ka_fire(struct hrtimer *t)
++{
++	struct dx_fast_state *s = container_of(t, struct dx_fast_state, ka);
++	struct dxdev *d = s->ka_dev;
++	u32 period = fast_ka_period();
++	struct dw_edma *dw;
++
++	if (!period || ktime_get_ns() - READ_ONCE(s->ka_last) > 20 * NSEC_PER_MSEC ||
++	    atomic_read(&d->recovering) || dxrt_dev_state_errno(d) ||
++	    atomic_read(&d->recovery_epoch) != s->epoch)
++		goto stop;
++	dw = dx_pcie_io_begin(d->id, s->ka_dw);
++	if (!dw)
++		goto stop;
++	if (dx_pcie_ready(dw))
++		(void)readl(s->ka_word);
++	dx_pcie_io_end(dw);
++	hrtimer_forward_now(t, ns_to_ktime((u64)period * NSEC_PER_USEC));
++	return HRTIMER_RESTART;
++stop:
++	WRITE_ONCE(s->ka_on, false);
++	return HRTIMER_NORESTART;
++}
++
++static void fast_ka_start(void *arg)
++{
++	struct dx_fast_state *s = arg;
++
++	hrtimer_start(&s->ka, ns_to_ktime((u64)fast_ka_period() * NSEC_PER_USEC),
++		      HRTIMER_MODE_REL_PINNED);
++}
++
++/* A timer on the calling CPU interrupts that CPU's polling and host math;
++ * fast_keepalive_cpu moves it to a spare CPU. The IPI is synchronous so no
++ * arming can be in flight when release cancels the timer.
++ */
++static void fast_ka_arm(struct dx_fast_state *s)
++{
++	int cpu = READ_ONCE(fast_keepalive_cpu);
++
++	WRITE_ONCE(s->ka_last, ktime_get_ns());
++	if (!fast_ka_period() || !s->ka_word || READ_ONCE(s->ka_on))
++		return;
++	WRITE_ONCE(s->ka_on, true);
++	if (cpu >= 0 && cpu < nr_cpu_ids && cpu_online(cpu) && cpu != raw_smp_processor_id()) {
++		if (smp_call_function_single(cpu, fast_ka_start, s, 1))
++			WRITE_ONCE(s->ka_on, false);
++	} else {
++		fast_ka_start(s);
++	}
++}
++
+ void dxrt_fast_release(struct dxrt_file_ctx *ctx)
+ {
+ 	struct dx_fast_state *s = ctx->fast;
+@@ -25,10 +210,49 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx)
+ 		atomic_dec(&ctx->dx->open_files);
+ 		return;
+ 	}
++	if (s->rp_pending) {
++		/* Leave no ISR copy of a slot-polled reply for the next session. */
++		u64 end = ktime_get_ns() + 5 * NSEC_PER_MSEC;
++
++		do {
++			fast_drain(ctx);
++			if (!s->rp_pending)
++				break;
++			usleep_range(50, 100);
++		} while (ktime_get_ns() < end);
++	}
++	/* Collect ACKs this session did not wait for (FAST_OPT_NOACK). */
++	{
++		struct dw_edma *dw = dx_pcie_io_begin(ctx->dx->id, ctx->binding);
++
++		for (i = 0; i < DX_NORMAL_QUEUE_MAX; i++) {
++			struct mutex *lock;
++			dxrt_queue_t __iomem *q = fast_queue(ctx->dx, i, &lock);
++
++			if (!q)
++				continue;
++			mutex_lock(lock);
++			if (ctx->dx->fast_ack_due[i]) {
++				if (dw && dx_pcie_ready(dw) &&
++				    fast_poll_word(&q->irq_done, 1, false, true))
++					pr_warn("dx_fast: queue %u enqueue ACK never arrived\n", i);
++				ctx->dx->fast_ack_due[i] = false;
++			}
++			mutex_unlock(lock);
++		}
++		if (dw)
++			dx_pcie_io_end(dw);
++	}
++	hrtimer_cancel(&s->ka);
++	if (cpu_latency_qos_request_active(&s->qos))
++		cpu_latency_qos_remove_request(&s->qos);
+ 	for (i = 0; i < DX_FAST_PLANS; ++i)
+ 		kfree(s->plans[i]);
+-	dx_fast_responses(ctx->binding, false);
+-	dx_fast_window_free(s->window);
++	dx_fast_responses(ctx->binding, 0);
++	if (s->keep_window)
++		pr_err("dx_fast: leaking the DMA window, a polled transfer could not be stopped\n");
++	else
++		dx_fast_window_free(s->window);
+ 	kvfree(s);
+ 	atomic_set(&ctx->dx->open_files, 0);
+ }
+@@ -68,8 +292,27 @@ int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma)
+ 		goto restore;
+ 	}
+ 	s->results = cpu;
++	fast_probe(s, dx);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
++	hrtimer_setup(&s->ka, fast_ka_fire, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++#else
++	hrtimer_init(&s->ka, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	s->ka.function = fast_ka_fire;
++#endif
++	s->ka_dev = dx;
++	s->ka_dw = ctx->binding;
++	s->ka_word = dx->request_queue ? &dx->request_queue->max_count : NULL;
++	/* The session is now the only user: no earlier reply may reach it.
++	 * Counters first: a reply racing in leaves a count without an entry,
++	 * which fast_drain() resets, never an entry without a count. */
++	dxrt_clear_all_pending(dx);
++	dx_pcie_clear_response_queue(dx->id);
++	/* Completion IRQs land on fixed CPUs; a deep C-state there delays
++	 * every DMA and reply interrupt of the session. */
++	if (READ_ONCE(fast_qos_us) >= 0)
++		cpu_latency_qos_add_request(&s->qos, READ_ONCE(fast_qos_us));
+ 	ctx->fast = s;
+-	dx_fast_responses(dw, true);
++	dx_fast_responses(dw, 1);
+ 	ret = 0;
+ 	goto out;
+ restore:
+@@ -129,30 +372,217 @@ static int fast_validate(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p
+ 	return 0;
+ }
+ 
+-static int fast_submit(struct dxrt_file_ctx *ctx, dxrt_request_acc_t *req)
++static bool fast_alive(struct dxrt_file_ctx *ctx)
+ {
+ 	struct dxdev *d = ctx->dx;
+-	int ret = get_queue_from_sched_op(d, N_BOUND_NORMAL, &req->queue);
+ 
++	return !atomic_read(&d->recovering) && !dxrt_dev_state_errno(d) &&
++	       dx_pcie_ready(ctx->binding) &&
++	       atomic_read(&d->recovery_epoch) == ctx->fast->epoch;
++}
++
++/* Poll an MMIO word for a value (or its absence) with the 3.0.0 budget of
++ * about one second. Without FAST_OPT_SUBMIT every miss waits 1 us, as the
++ * stock helpers do; with it the read latency itself paces the loop.
++ */
++static int fast_poll_word(u32 __iomem *word, u32 value, bool equal, bool tight)
++{
++	u64 deadline = ktime_get_ns() + NSEC_PER_SEC;
++
++	for (;;) {
++		u32 v = readl(word);
++
++		if (v == U32_MAX)	/* surprise removal or a dead link */
++			return -ENODEV;
++		if ((v == value) == equal)
++			return 0;
++		if (ktime_get_ns() > deadline)
++			return -ETIMEDOUT;
++		if (tight)
++			cpu_relax();
++		else
++			udelay(1);
++	}
++}
++
++/* Queue handshake, split so the host-to-device copy can run during the
++ * lock round trip. Matches dxrt_npu_run_requset_acc() step for step when
++ * no option is set.
++ */
++static int fast_lock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 queue, u32 opts)
++{
++	struct dx_fast_state *s = ctx->fast;
++	struct dxdev *d = ctx->dx;
++	int dev = d->id, ret;
++
++	if (opts & FAST_OPT_SUBMIT) {
++		u32 gen = atomic_read(&d->sched_gen);
++
++		if (s->geom_gen != gen) {
++			s->geom_ok = 0;
++			s->geom_gen = gen;
++		}
++		if (!(s->geom_ok & BIT(queue))) {
++			u32 size = readl(&q->elem_size), cap = readl(&q->max_count);
++
++			/* dxrt_enqueue() refuses a disabled queue the same way. */
++			if (!readl(&q->enable))
++				return -EINVAL;
++			if (size != sizeof(dxrt_request_acc_t) || !cap ||
++			    cap > sizeof(q->buffer) / sizeof(dxrt_request_acc_t))
++				return -EIO;
++			s->capacity[queue] = cap;
++			s->geom_ok |= BIT(queue);
++		}
++	} else if (dxrt_is_queue_full(q)) {
++		return -EBUSY;
++	}
++	if (d->fast_ack_due[queue]) {
++		ret = fast_poll_word(&q->irq_done, 1, false, true);
++		if (ret) {
++			pr_err("dx_fast: previous enqueue never acknowledged (%d)\n", ret);
++			return -EINVAL;
++		}
++		d->fast_ack_due[queue] = false;
++	}
++	dx_ft_stamp(dev, DX_FT_SUB_FULL);
++	dxrt_lock_queue(q);
++	(void)dx_pcie_notify_req_to_device(dev, queue, 1);
++	dx_ft_stamp(dev, DX_FT_SUB_LOCKBELL);
++	ret = fast_poll_word(&q->flag, 1, true, opts & FAST_OPT_SUBMIT);
++	dx_ft_stamp(dev, DX_FT_SUB_LOCKED);
++	if (ret) {
++		/* As dxrt_npu_run_requset_acc(): leave it; an UNLOCK doorbell
++		 * without an enqueue is not part of the firmware protocol. */
++		pr_err("dx_fast: queue lock not acknowledged (%d)\n", ret);
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static void fast_unlock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 queue)
++{
++	dxrt_unlock_queue(q);
++	(void)dx_pcie_notify_req_to_device(ctx->dx->id, queue, 0);
++}
++
++static int fast_post(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 queue,
++		     dxrt_request_acc_t *req, u32 opts)
++{
++	struct dx_fast_state *s = ctx->fast;
++	int dev = ctx->dx->id, ret;
++
++	if (!(opts & FAST_OPT_SUBMIT)) {
++		ret = dxrt_enqueue(q, req);
++	} else {
++		u32 rear, count, access;
++		u64 pair;
++
++		/* Host and firmware both update the indices: read them under
++		 * the lock, but trust the geometry read at session start.
++		 */
++		if (s->mmio64) {
++			pair = readq(&q->rear);
++			rear = lower_32_bits(pair);
++			count = upper_32_bits(pair);
++		} else {
++			rear = readl(&q->rear);
++			count = readl(&q->count);
++		}
++		if (count >= s->capacity[queue]) {
++			pr_warn_ratelimited("dx_fast: queue %u full (count %u)\n", queue, count);
++			ret = -EBUSY;
++			goto out;
++		}
++		if (rear >= s->capacity[queue]) {
++			ret = -EIO;
++			goto out;
++		}
++		dx_memcpy_toio32((u8 __iomem *)q + offsetof(dxrt_queue_t, buffer) +
++				 rear * sizeof(*req), req, sizeof(*req));
++		wmb();
++		writel((rear + 1) % s->capacity[queue], &q->rear);
++		access = readl(&q->acces_count);
++		writel(access + 1, &q->acces_count);
++		writel(count + 1, &q->count);
++		wmb();
++		dxrt_enqueue_irq_notify(q);
++		ret = 0;
++	}
++out:
++	dx_ft_stamp(dev, DX_FT_SUB_ENQ);
++	fast_unlock(ctx, q, queue);
++	dx_ft_stamp(dev, DX_FT_SUB_UNLOCK);
+ 	if (ret)
+ 		return ret;
+-	if (atomic_read(&d->recovering) || dxrt_dev_state_errno(d) ||
+-	    !dx_pcie_ready(ctx->binding) ||
+-	    atomic_read(&d->recovery_epoch) != ctx->fast->epoch)
+-		return -EIO;
+-	switch (req->queue) {
+-	case DX_NORMAL_QUEUE0:
+-		return dxrt_npu_run_requset_acc(d, req, d->request_queue,
+-						&d->request_queue_mutex, req->queue);
+-	case DX_NORMAL_QUEUE1:
+-		return dxrt_npu_run_requset_acc(d, req, d->request_queue1,
+-						&d->request_queue1_mutex, req->queue);
+-	case DX_NORMAL_QUEUE2:
+-		return dxrt_npu_run_requset_acc(d, req, d->request_queue2,
+-						&d->request_queue2_mutex, req->queue);
+-	default:
++	if (opts & FAST_OPT_NOACK) {
++		/* The firmware clears irq_done once it has taken the request;
++		 * the next lock on this queue (fast or legacy) checks it. */
++		ctx->dx->fast_ack_due[queue] = true;
++		return 0;
++	}
++	if (!(opts & FAST_OPT_SUBMIT))
++		udelay(1);	/* dxrt_enqueue_irq_done() waits before its first read */
++	if (fast_poll_word(&q->irq_done, 1, false, opts & FAST_OPT_SUBMIT)) {
++		pr_err("enqueue interrupt handshake timeout(%d)\n", req->req_id);
+ 		return -EINVAL;
+ 	}
++	dx_ft_stamp(dev, DX_FT_SUB_IRQDONE);
++	return 0;
++}
++
++/* @x, when set, is a host-to-device copy still in flight. It must finish
++ * before the request becomes visible, so wait for it inside the lock. Once
++ * the lock is held the request is posted even if that copy failed (the
++ * firmware protocol has no unlock without an enqueue); the copy error is
++ * returned in *@copy_err and the caller reaps the reply before failing.
++ */
++static int fast_submit(struct dxrt_file_ctx *ctx, dxrt_request_acc_t *req, u32 opts,
++		       struct dx_fast_xfer *x, u32 spin_us, int *copy_err)
++{
++	struct dxdev *d = ctx->dx;
++	dxrt_queue_t __iomem *q;
++	struct mutex *lock;
++	int ret = -ENOENT, err;
++
++	if (opts & FAST_OPT_BOUND) {
++		u32 bound = READ_ONCE(fast_bound);
++
++		if (bound < N_BOUND_INF_MAX) {
++			ret = get_queue_from_sched_op(d, bound, &req->queue);
++			if (!ret)
++				req->bound = bound;
++		}
++	}
++	if (ret)
++		ret = get_queue_from_sched_op(d, N_BOUND_NORMAL, &req->queue);
++	if (opts & FAST_OPT_PRIO)
++		req->prior = N_PRIORITY_HIGH;
++
++	dx_ft_stamp(d->id, DX_FT_SUB_START);
++	if (!ret && !fast_alive(ctx))
++		ret = -EIO;
++	q = ret ? NULL : fast_queue(d, req->queue, &lock);
++	if (!ret && !q)
++		ret = req->queue > DX_NORMAL_QUEUE2 ? -EINVAL : -ENODEV;
++	if (!ret && atomic_read(&d->recovering))
++		ret = -EBUSY;
++	if (ret) {
++		if (x && x->active)
++			dx_fast_pdma_wait(ctx->binding, x, spin_us);
++		return ret;
++	}
++	mutex_lock(lock);
++	ret = fast_lock(ctx, q, req->queue, opts);
++	if (x && x->active) {
++		err = dx_fast_pdma_wait(ctx->binding, x, spin_us);
++		if (err)
++			*copy_err = err;
++	}
++	if (!ret)
++		ret = fast_post(ctx, q, req->queue, req, opts);
++	mutex_unlock(lock);
++	return ret;
+ }
+ 
+ /* Firmware assigns the response channel. Completion order can differ
+@@ -178,64 +608,231 @@ static bool fast_changed(struct dxrt_file_ctx *ctx)
+ 		dx_pcie_detached(ctx->binding);
+ }
+ 
+-/* An accepted job must retire even when the caller is interrupted. Stop
+- * spinning on pressure or a fatal signal and use a bounded drain wait.
++/* rpoll is only used while the ring has a free entry. */
++static void fast_rp_remember(struct dx_fast_state *s, const dx_pcie_response_t *r)
++{
++	u32 i;
++
++	for (i = 0; i < FAST_RP_RING; i++) {
++		if (!s->rp_done[i].id) {
++			s->rp_done[i] = (struct dx_fast_rp) {
++				.id = r->req_id, .inf_time = r->inf_time,
++				.proc_id = r->proc_id, .status = r->status,
++				.argmax = r->argmax,
++			};
++			s->rp_pending++;
++			return;
++		}
++	}
++}
++
++/* @r is a queued ISR copy. If its id was taken from the slot, compare the
++ * two reads and consume the entry. A mismatch stops slot polling for the
++ * session; an error the slot read missed fails the session.
+  */
+-static int fast_reap(struct dxrt_file_ctx *ctx, u32 *ids, u32 submitted, u32 spin_us)
++static bool fast_rp_take(struct dxrt_file_ctx *ctx, const dx_pcie_response_t *r)
++{
++	struct dx_fast_state *s = ctx->fast;
++	u32 i;
++
++	for (i = 0; i < FAST_RP_RING; i++) {
++		struct dx_fast_rp *e = &s->rp_done[i];
++
++		if (!e->id || e->id != r->req_id)
++			continue;
++		if (e->status != r->status || e->inf_time != r->inf_time ||
++		    e->argmax != r->argmax || e->proc_id != r->proc_id) {
++			pr_warn("dx_fast: reply %u slot/ISR mismatch (status %d/%d, time %u/%u); slot polling off\n",
++				r->req_id, e->status, r->status, e->inf_time, r->inf_time);
++			s->rp_off = true;
++			if (r->status && !e->status)
++				s->failed = true;
++		}
++		e->id = 0;
++		s->rp_pending--;
++		return true;
++	}
++	return false;
++}
++
++/* Nothing is outstanding when a call starts: anything queued is the ISR
++ * copy of a slot-read reply or stale, and a count without an entry is
++ * reset so it cannot satisfy the next wait.
++ */
++static void fast_drain(struct dxrt_file_ctx *ctx)
+ {
+ 	struct dxdev *d = ctx->dx;
+-	dx_pcie_response_t r = {};
+-	u32 index;
++	dx_pcie_response_t r;
+ 	int ch;
+-	u64 end;
+ 
+-	if (spin_us) {
+-		end = ktime_get_ns() + (u64)spin_us * NSEC_PER_USEC;
+-		while (!fast_changed(ctx) && !need_resched() &&
+-		       !fatal_signal_pending(current) && ktime_get_ns() < end)
+-			cpu_relax();
++	for (ch = 0; ch < DX_PCIE_RESP_NUM; ch++) {
++		while (atomic_read(&d->response_pending[ch]) > 0) {
++			if (dx_pcie_dequeue_response(d->id, ch, &r)) {
++				atomic_set(&d->response_pending[ch], 0);
++				break;
++			}
++			atomic_dec_if_positive(&d->response_pending[ch]);
++			if (!fast_rp_take(ctx, &r))
++				pr_warn_ratelimited("dx_fast: dropped stale reply %u on ch %d\n",
++						    r.req_id, ch);
++		}
+ 	}
+-	if (!wait_event_timeout(d->response_wq[0], fast_changed(ctx),
+-				msecs_to_jiffies(3000)))
+-		return -ETIMEDOUT;
+-	if (!dx_pcie_ready(ctx->binding) || atomic_read(&d->recovering) ||
+-	    dxrt_dev_state_errno(d) || atomic_read(&d->recovery_epoch) != ctx->fast->epoch)
+-		return -EIO;
+-	ch = fast_ready_channel(d);
+-	if (ch < 0 || dx_pcie_dequeue_response(d->id, ch, &r))
+-		return -ENODATA;
+-	atomic_dec_if_positive(&d->response_pending[ch]);
+-	if (!r.req_id || r.proc_id != ctx->owner_tgid || r.dma_ch != ch ||
+-	    r.status || r.model_type)
++}
++
++static bool fast_outstanding(const u32 *ids, u32 submitted, u32 id)
++{
++	u32 i;
++
++	for (i = 0; id && i < submitted; i++)
++		if (ids[i] == id)
++			return true;
++	return false;
++}
++
++static int fast_accept(struct dxrt_file_ctx *ctx, u32 *ids, u32 submitted,
++		       const dx_pcie_response_t *r, int ch)
++{
++	u32 index;
++
++	if (unlikely(READ_ONCE(dx_fast_fault) == 1) && cmpxchg(&dx_fast_fault, 1, 0) == 1) {
++		pr_info("dx_fast: fast_fault: failing reply %u\n", r->req_id);
++		return -EPROTO;
++	}
++	if (!r->req_id || r->proc_id != ctx->owner_tgid || r->dma_ch != ch ||
++	    r->status || r->model_type)
+ 		return -EPROTO;
+ 	for (index = 0; index < submitted; index++)
+-		if (ids[index] == r.req_id)
++		if (ids[index] == r->req_id)
+ 			break;
+ 	if (index == submitted)
+ 		return -EPROTO;
+ 	ids[index] = 0;
+ 	ctx->fast->results[index] = (dxrt_response_t) {
+-		.req_id = r.req_id, .inf_time = r.inf_time, .argmax = r.argmax,
+-		.model_type = r.model_type, .status = r.status,
+-		.ppu_filter_num = r.ppu_filter_num, .proc_id = r.proc_id,
+-		.queue = r.queue, .dma_ch = r.dma_ch,
+-		.ddr_rd_bw = r.ddr_rd_bw, .ddr_wr_bw = r.ddr_wr_bw,
++		.req_id = r->req_id, .inf_time = r->inf_time, .argmax = r->argmax,
++		.model_type = r->model_type, .status = r->status,
++		.ppu_filter_num = r->ppu_filter_num, .proc_id = r->proc_id,
++		.queue = r->queue, .dma_ch = r->dma_ch,
++		.ddr_rd_bw = r->ddr_rd_bw, .ddr_wr_bw = r->ddr_wr_bw,
+ 	};
+ 	return 0;
+ }
+ 
+-static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
++/* An accepted job must retire even when the caller is interrupted. Stop
++ * spinning on pressure or a fatal signal and use a bounded drain wait.
++ * With @rpoll the spin also reads the response slot of a single request.
++ */
++static int fast_reap(struct dxrt_file_ctx *ctx, u32 *ids, u32 submitted, u32 spin_us,
++		     bool rpoll)
++{
++	struct dx_fast_state *s = ctx->fast;
++	struct dxdev *d = ctx->dx;
++	dx_pcie_response_t r = {};
++	u64 end = ktime_get_ns() + (u64)spin_us * NSEC_PER_USEC;
++	int ch, ret;
++
++	rpoll = rpoll && s->mmio64 && !s->rp_off && submitted == 1 &&
++		s->rp_seen[s->rp_ch] && s->rp_pending < FAST_RP_RING;
++	for (;;) {
++		while (spin_us && !fast_changed(ctx) && !need_resched() &&
++		       !fatal_signal_pending(current) && ktime_get_ns() < end) {
++			if (rpoll && dx_fast_resp_peek(ctx->binding, s->rp_ch, ids[0], &r) == 1) {
++				dx_ft_stamp(d->id, DX_FT_REAP_SEEN);
++				/* The slot carried our replies before. The queue and
++				 * channel words are not read on this path. */
++				r.dma_ch = s->rp_ch;
++				r.queue = s->rp_queue;
++				/* Its ISR copy follows whether or not this is accepted. */
++				fast_rp_remember(s, &r);
++				return fast_accept(ctx, ids, submitted, &r, s->rp_ch);
++			}
++			cpu_relax();
++		}
++		if (!wait_event_timeout(d->response_wq[0], fast_changed(ctx),
++					msecs_to_jiffies(3000)))
++			return -ETIMEDOUT;
++		if (!fast_alive(ctx))
++			return -EIO;
++		ch = fast_ready_channel(d);
++		if (ch < 0 || dx_pcie_dequeue_response(d->id, ch, &r))
++			return -ENODATA;
++		atomic_dec_if_positive(&d->response_pending[ch]);
++		if (s->rp_pending && fast_rp_take(ctx, &r))
++			continue;
++		if (!fast_outstanding(ids, submitted, r.req_id)) {
++			/* Not ours to judge: a reply from an earlier, abandoned call. */
++			pr_warn_ratelimited("dx_fast: dropped stale reply %u on ch %d\n",
++					    r.req_id, ch);
++			continue;
++		}
++		dx_ft_stamp(d->id, DX_FT_REAP_SEEN);
++		ret = fast_accept(ctx, ids, submitted, &r, ch);
++		if (!ret && submitted == 1) {
++			s->rp_seen[ch] = true;
++			s->rp_ch = ch;
++			s->rp_queue = r.queue;
++		}
++		return ret;
++	}
++}
++
++static void fast_trace_begin(struct dxrt_file_ctx *ctx, u32 opts)
++{
++	int dev = ctx->dx->id;
++	struct dx_fast_trace *t;
++
++	if (!READ_ONCE(fast_trace) || dev >= DX_FT_DEVS)
++		return;
++	t = &dx_fast_tr[dev];
++	memset(t->t, 0, sizeof(t->t));
++	t->t[0] = DX_FT_MAGIC;
++	t->t[DX_FT_ENTRY] = ktime_get_ns();
++	t->t[DX_FT_CPU] = raw_smp_processor_id() + 1;
++	t->t[DX_FT_OPTS] = opts;
++	t->t[DX_FT_BAR_NS] = ctx->fast->bar_ns;
++	smp_wmb();
++	WRITE_ONCE(t->armed, true);
++}
++
++static void fast_trace_end(struct dxrt_file_ctx *ctx)
++{
++	int dev = ctx->dx->id;
++	struct dx_fast_trace *t;
++
++	if (!dx_ft_on(dev))
++		return;
++	t = &dx_fast_tr[dev];
++	t->t[DX_FT_EXIT] = ktime_get_ns();
++	WRITE_ONCE(t->armed, false);
++	smp_wmb();
++	memcpy((u8 *)ctx->fast->results + DX_FT_PAGE_OFFSET, t->t, sizeof(t->t));
++}
++
++static int fast_execute_plan(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p, u32 opts,
++			     struct dx_fast_xfer *x)
+ {
+ 	struct dx_fast_state *s = ctx->fast;
+ 	u64 base = ctx->fast_info.mem_addr;
+ 	u32 start = p->input_offset + p->input_bytes;
+ 	u32 offset = start, submitted = 0, retired = 0, ids[DX_FAST_OPS];
+-	int ret = 0;
++	bool pdma = (opts & FAST_OPT_PDMA) && !p->input_va;
++	int ret = 0, copy_err = 0;
+ 
++	if (!(opts & FAST_OPT_PDMA))
++		opts &= ~FAST_OPT_OVERLAP;
++	dx_fast_responses(ctx->binding, (opts & FAST_OPT_RESP) && s->mmio64 ? 2 : 1);
++	fast_drain(ctx);
++	if (s->failed)		/* a drained ISR copy showed an earlier error */
++		return -EIO;
+ 	if (!(p->flags & DX_FAST_SKIP_IN)) {
+-		ret = dx_fast_transfer(ctx->binding, s->window, ctx,
+-					base + p->input_offset, p->input_va, PAGE_SIZE,
+-					p->input_bytes, true, p->spin_us);
++		ret = pdma ? dx_fast_pdma_start(ctx->binding, s->window, base + p->input_offset,
++						PAGE_SIZE, p->input_bytes, true, x) : -EAGAIN;
++		if (ret == -EAGAIN) {
++			ret = dx_fast_transfer(ctx->binding, s->window, ctx,
++					       base + p->input_offset, p->input_va, PAGE_SIZE,
++					       p->input_bytes, true, p->spin_us);
++		} else if (!ret && !(opts & FAST_OPT_OVERLAP)) {
++			ret = dx_fast_pdma_wait(ctx->binding, x, p->spin_us);
++		}
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -259,21 +856,34 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
+ 				ret = -EINTR;
+ 				break;
+ 			}
+-			if (!++s->serial)
+-				++s->serial;
+-			req.req_id = s->serial;
+-			ret = fast_submit(ctx, &req);
++			req.req_id = atomic_inc_return(&ctx->dx->fast_serial);
++			if (!req.req_id)
++				req.req_id = atomic_inc_return(&ctx->dx->fast_serial);
++			ret = fast_submit(ctx, &req, opts, x->active ? x : NULL, p->spin_us,
++					  &copy_err);
+ 			if (ret)
+ 				break;
+ 			ids[submitted] = req.req_id;
+ 			offset += g->output_arena;
+ 			submitted++;
++			if (copy_err) {
++				/* Posted on a failed copy: reap it, submit no more. */
++				ret = copy_err;
++				break;
++			}
++		}
++		if (x->active) {
++			/* fast_submit() failed before it could reach the copy. */
++			int err = dx_fast_pdma_wait(ctx->binding, x, 0);
++
++			if (!ret)
++				ret = err;
+ 		}
+ 		if (retired == submitted)
+ 			break;
+ 		{
+-			int err = fast_reap(ctx, ids, submitted,
+-					    ret ? 0 : p->spin_us);
++			int err = fast_reap(ctx, ids, submitted, ret ? 0 : p->spin_us,
++					    opts & FAST_OPT_RPOLL);
+ 			if (!ret)
+ 				ret = err;
+ 		}
+@@ -284,9 +894,25 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
+ 	if (atomic_read(&ctx->dx->recovery_epoch) != s->epoch ||
+ 	    atomic_read(&ctx->dx->recovering) || dxrt_dev_state_errno(ctx->dx))
+ 		return -EIO;
+-	return dx_fast_transfer(ctx->binding, s->window, ctx, base + start,
+-				p->output_va, PAGE_SIZE + p->input_bytes,
+-				fast_read_bytes(p), false, p->spin_us);
++	ret = pdma ? dx_fast_pdma_start(ctx->binding, s->window, base + start,
++					PAGE_SIZE + p->input_bytes, fast_read_bytes(p), false, x) :
++		     -EAGAIN;
++	if (ret == -EAGAIN)
++		return dx_fast_transfer(ctx->binding, s->window, ctx, base + start,
++					p->output_va, PAGE_SIZE + p->input_bytes,
++					fast_read_bytes(p), false, p->spin_us);
++	return ret ? ret : dx_fast_pdma_wait(ctx->binding, x, p->spin_us);
++}
++
++/* A polled block that could not be stopped pins the window until close. */
++static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p, u32 opts)
++{
++	struct dx_fast_xfer x = {};
++	int ret = fast_execute_plan(ctx, p, opts, &x);
++
++	if (x.unsafe)
++		ctx->fast->keep_window = true;
++	return ret;
+ }
+ 
+ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg)
+@@ -294,12 +920,14 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+ 	struct dxdev *d = ctx->dx;
+ 	struct dx_fast_state *s = ctx->fast;
+ 	struct dx_fast_plan *p;
++	u32 opts;
+ 	int ret;
+ 
+ 	static_assert(sizeof(struct dx_fast_caps) == 24);
+ 	static_assert(sizeof(struct dx_fast_plan) == 808);
+ 	static_assert(sizeof(dxrt_response_t) == 40);
+-	static_assert(sizeof(dxrt_response_t) * DX_FAST_OPS <= PAGE_SIZE);
++	static_assert(sizeof(dxrt_response_t) * DX_FAST_OPS <= DX_FT_PAGE_OFFSET);
++	static_assert(DX_FT_PAGE_OFFSET + DX_FT_SLOTS * sizeof(u64) <= PAGE_SIZE);
+ 	if (!current->mm || ctx->owner_tgid != current->tgid || atomic_read(&ctx->terminating))
+ 		return -ECANCELED;
+ 	if (cmd == DXRT_IOCTL_FAST_CAPS) {
+@@ -329,7 +957,12 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+ 	if (arg >= DX_FAST_PLANS || !(p = s->plans[arg]) ||
+ 	    (cmd == DXRT_IOCTL_EXEC_BATCH) != (p->count > 1))
+ 		return -EINVAL;
+-	ret = fast_execute(ctx, p);
++	opts = READ_ONCE(fast_opt);
++	fast_trace_begin(ctx, opts);
++	ret = fast_execute(ctx, p, opts);
++	fast_trace_end(ctx);
++	if (!ret)
++		fast_ka_arm(s);
+ 	if (ret)
+ 		s->failed = true;
+ 	return ret == -ERESTARTSYS ? -EINTR : ret;
