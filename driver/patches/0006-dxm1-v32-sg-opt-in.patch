@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-15
-Subject: [PATCH 6/8] Make polled SG opt-in and bound its blocks at 1 MiB
+Subject: [PATCH 6/9] Make polled SG opt-in and bound its blocks at 1 MiB
 
 Polled scatter-gather DMA for registered buffers was enabled by fast_opt
 bit 2, which is in the default mask, so registered plans of unmodified

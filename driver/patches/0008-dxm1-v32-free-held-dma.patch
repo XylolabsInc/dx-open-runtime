@@ -1,7 +1,7 @@
 SPDX-License-Identifier: GPL-2.0-only
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 Date: 2026-12-15
-Subject: [PATCH 8/8] Free held DMA memory after a channel reset
+Subject: [PATCH 8/9] Free held DMA memory after a channel reset
 
 A polled transfer that could not be stopped quarantined its registered
 buffer and leaked its coherent window until PCI remove (or forever).
