@@ -120,9 +120,10 @@ transfer fails without replay. Trace words 37 and 38 give the H2D and D2H
 polled block counts. Zero means the direction was skipped or used dmaengine.
 
 A polled block that cannot be stopped leaves its window or registered buffer
-allocated. The driver frees it after the next DMA channel reset that finds
-every channel idle or resets the endpoint (`dx_open_rt --recover` runs one),
-or when the device is removed.
+allocated. The driver frees it after a DMA channel reset that starts after the
+failure and finds every channel idle or resets the endpoint
+(`dx_open_rt --recover` runs one), or when the device is removed. A transfer
+cut short by a reset is freed by the following reset.
 
 ## Dispatch latency
 
