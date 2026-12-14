@@ -131,7 +131,8 @@ int main(int argc, char** argv) try {
         std::cout << "exec_abi=" << c.version << " ops=" << c.max_ops << " plans=" << c.max_plans
                   << " max_mapping=" << c.max_mapping << " max_spin_us=" << c.max_spin_us
                   << " channels=" << c.channels << " extensions=" << ext.version
-                  << " features=" << ext.features << " sg_bytes=" << ext.max_sg_bytes
+                  << " features=" << ext.features << " ext_mapping=" << ext.max_mapping
+                  << " sg_bytes=" << ext.max_sg_bytes
                   << " sg_blocks=" << ext.max_sg_blocks << " chain=" << ext.max_chain << '\n';
     } else if (mode == "--info" && argc == 2) {
         auto d = dx::device_info();

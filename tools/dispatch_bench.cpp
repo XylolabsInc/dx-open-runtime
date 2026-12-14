@@ -179,7 +179,8 @@ void load(Device& dev, std::vector<Graph>& graphs, const std::vector<std::string
     if ((opt.async || opt.teardown) && (dev.ext.version != abi::extension_version ||
                                        !(dev.ext.features & abi::feature_async)))
         throw std::runtime_error("async support required");
-    if (opt.window4 && dev.caps.max_mapping < four_mib)
+    const uint64_t max_map = dev.ext.max_mapping ? std::max<uint64_t>(dev.caps.max_mapping, dev.ext.max_mapping) : dev.caps.max_mapping;
+    if (opt.window4 && max_map < four_mib)
         throw std::runtime_error("4 MiB window unavailable");
     uint64_t top = dev.info.mem_size, mapped = opt.window4 ? four_mib : page;
     for (size_t i = 0; i < paths.size(); ++i) {
@@ -200,7 +201,7 @@ void load(Device& dev, std::vector<Graph>& graphs, const std::vector<std::string
             std::max(m.input_bytes, g.output_bytes) <= four_mib ||
             std::max(m.input_bytes, g.output_bytes) > dev.ext.max_sg_bytes))
             throw std::runtime_error("--sg needs a transfer over 4 MiB and at most 32 MiB");
-        if (size > dev.caps.max_mapping || opt.sg) {
+        if (size > max_map || opt.sg) {
             g.input = dev.pin(m.input_bytes, abi::h2c);
             g.output = dev.pin(g.output_bytes, abi::c2h);
         } else {

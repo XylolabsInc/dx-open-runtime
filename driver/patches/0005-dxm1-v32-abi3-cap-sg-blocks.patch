@@ -1,0 +1,82 @@
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Date: 2026-12-15
+Subject: [PATCH 5/5] Keep ABI 3 max_mapping at 1 MiB and bound polled SG block count
+
+Legacy ABI 3 clients pass FAST_CAPS.max_mapping directly to mmap(),
+which fails with ENOMEM on hosts without free order-10 (4 MiB) buddy
+pages. Report 1 MiB in FAST_CAPS while keeping 4 MiB in FAST_CAPS_V2
+and dx_fast_window_map() for ABI 4 clients that request exact-fit
+windows with step-down fallback.
+
+Also bound polled SG transfers to fast_sg_max_blocks (default 32,
+tunable up to 1024) so heavily fragmented multi-megabyte buffers fall
+back to hardware linked-list dmaengine instead of issuing hundreds of
+sequential polled doorbells.
+
+diff --git a/modules/include/dx_fast.h b/modules/include/dx_fast.h
+index a411687..9201643 100644
+--- a/modules/include/dx_fast.h
++++ b/modules/include/dx_fast.h
+@@ -9,6 +9,7 @@
+ #define DX_FAST_VERSION 3U
+ #define DX_FAST_OPS 32U
+ #define DX_FAST_PLANS 1024U
++#define DX_FAST_MAP_V3 (1U << 20)
+ #define DX_FAST_MAP (1U << 22)
+ #define DX_FAST_EXT_VERSION 4U
+ #define DX_FAST_ASYNC 1U
+diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
+index 6deabc5..508d9b7 100644
+--- a/modules/pci_deepx/dx_fast_dma.inc
++++ b/modules/pci_deepx/dx_fast_dma.inc
+@@ -14,6 +14,10 @@ static uint fast_dma_fault;
+ module_param(fast_dma_fault, uint, 0644);
+ MODULE_PARM_DESC(fast_dma_fault, "Test only: abort the next polled DMA block (1) or D2H block (2)");
+ 
++static uint fast_sg_max_blocks = 32;
++module_param(fast_sg_max_blocks, uint, 0644);
++MODULE_PARM_DESC(fast_sg_max_blocks, "Max coalesced SG blocks for polled eDMA before dmaengine fallback");
++
+ /* The RT file owns this window. File-backed VMAs retain the file reference.
+  * Never rediscover a device by minor when dropping a detached window.
+  */
+@@ -235,6 +239,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+ {
+ 	const u64 boundary = dma_get_seg_boundary(w->dev);
+ 	const u32 max_seg = dma_get_max_seg_size(w->dev);
++	const u32 block_cap = min_t(u32, READ_ONCE(fast_sg_max_blocks), DX_FAST_SG_BLOCKS);
+ 	struct dx_fast_block *block = NULL;
+ 	struct sg_table table;
+ 	struct scatterlist *sg;
+@@ -242,7 +247,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+ 	int ret;
+ 
+ 	*x = (struct dx_fast_xfer) {};
+-	if (len > DX_FAST_SG_BYTES)
++	if (!block_cap || len > DX_FAST_SG_BYTES)
+ 		return -EAGAIN;
+ 	ret = dx_buf_borrow_owned(dw->idx, va, len, write, owner, &table, &x->reg);
+ 	if (ret)
+@@ -261,7 +266,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+ 			block->len += bytes;
+ 			continue;
+ 		}
+-		if (n == DX_FAST_SG_BLOCKS) {
++		if (n == block_cap) {
+ 			ret = -EAGAIN;
+ 			goto put;
+ 		}
+diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
+index 49a926c..b7e0d6b 100644
+--- a/modules/rt/dxrt_fast.inc
++++ b/modules/rt/dxrt_fast.inc
+@@ -1152,7 +1152,7 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+ 		return -ECANCELED;
+ 	if (cmd == DXRT_IOCTL_FAST_CAPS) {
+ 		struct dx_fast_caps caps = { DX_FAST_VERSION, DX_FAST_OPS, DX_FAST_PLANS,
+-			DX_FAST_MAP, DX_FAST_SPIN, ctx->fast_info.num_dma_ch };
++			DX_FAST_MAP_V3, DX_FAST_SPIN, ctx->fast_info.num_dma_ch };
+ 
+ 		if (!ctx->fast_info.mem_size)
+ 			return -EOPNOTSUPP;
