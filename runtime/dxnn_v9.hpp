@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 #pragma once
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -170,46 +172,60 @@ public:
 };
 } // namespace v9
 
+enum class DType { f32, u8 };
+
 struct Tensor {
     std::string name;
     std::vector<uint32_t> shape;
     uint32_t offset, bytes;
     size_t batch, rows, channels, stride;
+    DType dtype;
     bool transpose;
 
     size_t elements() const { return batch * rows * channels; }
+    size_t element_bytes() const { return dtype == DType::f32 ? sizeof(float) : 1; }
+    size_t logical_bytes() const { return elements() * element_bytes(); }
 
-    // Offsets and sizes in the memory map are bytes. Strides are FP32 elements.
+    void pack(std::span<const std::byte> raw, std::span<std::byte> dma) const {
+        convert<true>(raw, dma);
+    }
+    void unpack(std::span<const std::byte> dma, std::span<std::byte> raw) const {
+        convert<false>(raw, dma);
+    }
+    void pack(std::span<const float> raw, std::span<float> dma) const {
+        pack(std::as_bytes(raw), std::as_writable_bytes(dma));
+    }
+    void unpack(std::span<const float> dma, std::span<float> raw) const {
+        unpack(std::as_bytes(dma), std::as_writable_bytes(raw));
+    }
+
+private:
     template<bool Pack, class Raw, class Encoded>
     void convert(std::span<Raw> raw, std::span<Encoded> dma) const {
-        if (raw.size() != elements() || dma.size_bytes() < uint64_t(offset) + bytes)
+        if (raw.size() != logical_bytes() || dma.size() < uint64_t(offset) + bytes)
             throw std::invalid_argument("tensor size mismatch: " + name);
-        auto* data = dma.data() + offset / sizeof(float);
+        const auto width = channels * element_bytes();
         for (size_t n = 0; n < batch; ++n) {
-            auto* plane = raw.data() + n * rows * channels;
+            auto* plane = raw.data() + n * rows * width;
             for (size_t r = 0; r < rows; ++r) {
-                auto* row = data + (n * rows + r) * stride;
-                if (transpose) {
+                auto* row = dma.data() + offset + (n * rows + r) * stride;
+                if (transpose && rows > 1) {
+                    // Only float tensors have a channel transpose.
                     for (size_t c = 0; c < channels; ++c) {
-                        if constexpr (Pack) row[c] = plane[c * rows + r];
-                        else plane[c * rows + r] = row[c];
+                        auto* raw_element = plane + (c * rows + r) * sizeof(float);
+                        auto* encoded_element = row + c * sizeof(float);
+                        if constexpr (Pack) std::memcpy(encoded_element, raw_element, sizeof(float));
+                        else std::memcpy(raw_element, encoded_element, sizeof(float));
                     }
                 } else {
-                    if constexpr (Pack) std::copy_n(plane + r * channels, channels, row);
-                    else std::copy_n(row, channels, plane + r * channels);
+                    if constexpr (Pack) std::memcpy(row, plane + r * width, width);
+                    else std::memcpy(plane + r * width, row, width);
                 }
-                if constexpr (Pack) std::fill(row + channels, row + stride, 0.f);
+                if constexpr (Pack) std::memset(row + width, 0, stride - width);
             }
         }
     }
-    void pack(std::span<const float> raw, std::span<float> dma) const {
-        convert<true>(raw, dma);
-    }
-    void unpack(std::span<const float> dma, std::span<float> raw) const {
-        convert<false>(raw, dma);
-    }
 };
-
 struct Model {
     v9::Blob rmap, weight;
     uint32_t commands, input_bytes, output_bytes, output_arena;
@@ -223,38 +239,55 @@ inline Tensor tensor(const Json& j, const std::string& region, uint32_t limit) {
     require(!t.name.empty() && t.name.find_first_not_of(
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") == std::string::npos,
         "unsupported tensor name");
-    require(j["dtype"].str() == "FLOAT32" && j["dtype_encoded"].str() == "FLOAT32" &&
-            j["align_unit"].u32() == 64 && j["layout"].str() == "ALIGNED" &&
+    const auto& type = j["dtype"].str();
+    const auto& layout = j["layout"].str();
+    const bool image = region == "INPUT" && type == "UINT8" && layout == "PRE_IM2COL";
+    require((image || (type == "FLOAT32" && layout == "ALIGNED")) &&
+            type == j["dtype_encoded"].str() && j["align_unit"].u32() == 64 &&
             j["scale"].kind == Json::null && j["bias"].kind == Json::null, "encoding " + t.name);
+    t.dtype = image ? DType::u8 : DType::f32;
     const auto& mem = j["memory"];
     t.offset = mem["offset"].u32();
     t.bytes = mem["size"].u32();
     require(mem["name"].str() == region && mem["type"].str() == "DRAM" &&
             t.offset % 64 == 0 && uint64_t(t.offset) + t.bytes <= limit, "extent " + t.name);
-    for (auto& dim : j["shape"].list()) t.shape.push_back(dim.u32());
-    require(!t.shape.empty(), "empty shape");
+    for (auto& dim : j["shape"].list()) {
+        require(dim.u32() != 0, "zero tensor dimension");
+        t.shape.push_back(dim.u32());
+    }
+    require(!t.shape.empty() && t.shape.size() <= 8, "tensor rank");
     t.transpose = j["transpose"].kind != Json::null;
     auto encoded = t.shape;
     if (t.transpose) {
-        require(j["transpose"].str() == "CHANNEL_FIRST_TO_LAST" && encoded.size() >= 3,
-                "transpose " + t.name);
+        const auto& transform = j["transpose"].str();
+        require(!image && (transform == "CHANNEL_FIRST_TO_LAST" ||
+                           (region == "OUTPUT" && transform == "CHANNEL_LAST_TO_FIRST")) &&
+                encoded.size() >= 3, "transpose " + t.name);
         std::rotate(encoded.begin() + 1, encoded.begin() + 2, encoded.end());
     }
     const auto& declared = j["shape_encoded"].list();
     require(declared.size() == encoded.size(), "encoded rank");
+    for (size_t i = 0; i < encoded.size(); ++i)
+        require(declared[i].u32() == encoded[i], "encoded shape");
+    const auto align = [](size_t size) { return (size + 63) / 64 * 64; };
     t.batch = encoded.size() > 1 ? encoded.front() : 1;
-    t.channels = encoded.back();
-    t.stride = (t.channels + 63) / 64 * 64;
-    size_t size = t.stride * sizeof(float);
-    for (size_t i = 0; i < encoded.size(); ++i) {
-        require(encoded[i] && declared[i].u32() == encoded[i], "encoded shape");
-        if (i + 1 < encoded.size()) {
-            require(size <= t.bytes / encoded[i], "oversize tensor");
-            size *= encoded[i];
+    if (image) {
+        require(encoded.size() == 4 && encoded[3] == 3, "expected a packed RGB image");
+        t.channels = size_t(encoded[2]) * encoded[3];
+        t.stride = align(t.channels);
+        require(t.stride <= t.bytes / encoded[1] / t.batch, "oversize image");
+        t.rows = encoded[1];
+    } else {
+        t.channels = encoded.back();
+        t.stride = align(t.channels) * sizeof(float);
+        t.rows = 1;
+        for (size_t i = 1; i + 1 < encoded.size(); ++i) {
+            require(t.rows <= t.bytes / encoded[i], "oversize tensor");
+            t.rows *= encoded[i];
         }
     }
-    require(size == t.bytes, "stride " + t.name);
-    t.rows = size / sizeof(float) / t.batch / t.stride;
+    require(t.stride <= t.bytes / t.batch / t.rows &&
+            t.stride * t.batch * t.rows == t.bytes, "stride " + t.name);
     return t;
 }
 

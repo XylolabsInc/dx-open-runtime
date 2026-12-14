@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 # Observe an operator-controlled idle hotplug. Never open the NPU or write sysfs.
 set -euo pipefail
 shopt -s nullglob

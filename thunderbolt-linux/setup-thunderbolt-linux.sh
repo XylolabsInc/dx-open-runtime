@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 set -euo pipefail
 
 die() { printf '%s\n' "$*" >&2; exit 1; }

@@ -1,4 +1,5 @@
 dxm1-open-runtime
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 The userspace runtime, scripts, and udev rule are licensed under MIT. See LICENSE.
 

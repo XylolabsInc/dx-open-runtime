@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 #pragma once
 #include <bit>
 #include <cstddef>

@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: MIT
+     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
+
 # DX-M1 over Thunderbolt 3/4 and USB4
 
 This patch targets DEEPX `dxrt-driver-dkms-2.7.0-2` on Linux 7.0. It requires an M.2 enclosure with PCIe tunneling and a DX-M1 endpoint (`1ff4:0100`).

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+cmake_minimum_required(VERSION 3.20)
+project(dxm1_open_runtime VERSION 2.0.0 LANGUAGES CXX)
+
+add_library(dx_open_rt_lib STATIC dx_open_rt.cpp)
+add_library(dx::open_rt ALIAS dx_open_rt_lib)
+set_target_properties(dx_open_rt_lib PROPERTIES OUTPUT_NAME dx_open_rt)
+target_compile_features(dx_open_rt_lib PUBLIC cxx_std_20)
+target_include_directories(dx_open_rt_lib PUBLIC .)
+
+add_executable(dx_open_rt dx_open_rt_cli.cpp)
+target_link_libraries(dx_open_rt PRIVATE dx_open_rt_lib)
+
+add_executable(dx_open_llm dx_open_llm.cpp)
+target_link_libraries(dx_open_llm PRIVATE dx_open_rt_lib)
+option(DX_OPEN_NATIVE "Use local CPU instructions and SIMD reductions" OFF)
+if(DX_OPEN_NATIVE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(dx_open_llm PRIVATE -march=native -fopenmp-simd)
+    target_compile_definitions(dx_open_llm PRIVATE DX_OPEN_SIMD)
+endif()
