@@ -65,27 +65,28 @@ Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and 
 | `fast_qos_us` | `-1` | CPU wakeup-latency limit held while a fast window is mapped |
 | `fast_trace` | `0` | Copy per-call phase stamps to byte 2048 of the results page (`runtime/dx_uapi.hpp`, `fast_trace_*`) |
 | `fast_bound` | `1` | `npu_bound_op` for bit 7 |
+| `fast_fault`, `dx_dma fast_dma_fault` | `0` | Test only, one shot: fail the next reply / abandon the next polled DMA block |
 
 | Bit | Name | Change |
 | --- | --- | --- |
-| 0 | submit | Queue geometry read once per session; indices read under the lock with one 64-bit read; MMIO polls without `udelay(1)` |
+| 0 | submit | Queue geometry and enable flag read once per queue until the next `SCHEDULE`; indices read under the lock with one 64-bit read; MMIO polls without `udelay(1)` |
 | 1 | resp | Reply ISR reads 32 bytes with four 64-bit reads (bandwidth words are left 0) |
-| 2 | pdma | Coherent-window copies program eDMA channel 0 directly, without completion interrupt, and poll channel status |
+| 2 | pdma | Coherent-window copies program eDMA channel 0 directly, without completion interrupt, and poll channel status, under the same run lock and channel ownership as dmaengine transfers; a block that does not finish is stopped (STOP doorbell, soft or engine reset) before the channel is released |
 | 3 | overlap | The host-to-device copy runs during the queue-lock handshake; the request is written after the copy completes |
-| 4 | rpoll | A single-graph `EXEC_SYNC` reads its reply from the response slot while spinning; the ISR copy is dropped |
+| 4 | rpoll | A single-graph `EXEC_SYNC` reads its reply (id, time, status, `proc_id`) from the response slot while spinning; the ISR copy is compared with it and dropped, and a mismatch turns slot reads off for the session |
 | 6 | prio | Requests carry `prior = N_PRIORITY_HIGH` |
 | 7 | bound | Requests carry `bound = fast_bound` (needs a matching `SCHEDULE` add); not in the default |
-| 8 | noack | Do not wait for the enqueue ACK; the next lock on the queue checks it |
+| 8 | noack | Do not wait for the enqueue ACK; the next lock on the queue, fast or legacy, and session close check it |
 
-64-bit message-RAM reads are used only after a per-session check that one 64-bit read matches two 32-bit reads. Registered-buffer plans keep the dmaengine path. Firmware 2.7.6 does not acknowledge an enqueue without the queue-lock handshake, so the lock stays.
+64-bit message-RAM reads are used only after a per-session check that one 64-bit read matches two 32-bit reads. Registered-buffer plans keep the dmaengine path. Request ids are unique per device across sessions, and each call starts by dropping any queued reply. Firmware 2.7.6 does not acknowledge an enqueue without the queue-lock handshake, so the lock stays.
 
-Measured on one DX-M1 (Ryzen 5 9600X host, PCIe Gen3 ×4, firmware 2.7.6), outputs byte-identical across settings. Per call: eight LFM3-1.7B layer graphs, 300 calls each with a 100 µs host gap, wall minus firmware time, median of three alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, alternating runs.
+Measured on one DX-M1 (Ryzen 5 9600X host, PCIe Gen3 ×4, firmware 2.7.6), outputs byte-identical across settings. Per call: eight LFM3-1.7B layer graphs, 300 calls each with a 100 µs host gap, wall minus firmware time, median of three alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, three alternating pairs.
 
 | Setting | µs per call | LFM3-1.7B ms/token | Qwen3-0.6B ms/token |
 | --- | ---: | ---: | ---: |
-| `fast_opt=0` (3.0.0 sequence) | 114.8 | 55.67 | 30.31 |
-| default `0x15f` | 68.2 | 51.18 | 25.19 |
-| default + `fast_keepalive_us=10 fast_keepalive_cpu=11` | 64.6 | — | 25.12 |
+| `fast_opt=0` (3.0.0 sequence) | 116.8 | 55.72 | 29.86 |
+| default `0x15f` | 71.7 | 52.16 | 25.80 |
+| default + `fast_keepalive_us=10 fast_keepalive_cpu=11` | 69.4 | — | — |
 
 About 36 µs of the remaining time per call is firmware time between the unlock doorbell and the reply that `inf_time` does not count; it does not change with graph size or host-side settings.
 
