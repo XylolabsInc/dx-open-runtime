@@ -108,4 +108,21 @@ static_assert(sizeof(Plan) == 808 && offsetof(Plan, graph) == 40);
 static_assert(DXRT_IOCTL_FAST_CAPS == 0x80184440 && DXRT_IOCTL_FAST_PLAN == 0x43284441);
 static_assert(DXRT_IOCTL_EXEC_SYNC == 0x4442 && DXRT_IOCTL_EXEC_BATCH == 0x4443);
 
+// dxm1-open 3.1 with dxrt_driver fast_trace=1: after each EXEC the results page
+// holds u64 stamps at byte 2048 (slot 0 = magic). Slots 1..29 are
+// CLOCK_MONOTONIC ns, 30.. raw values; a zero slot was not reached.
+inline constexpr size_t fast_trace_offset = 2048, fast_trace_slots = 40;
+inline constexpr uint64_t fast_trace_magic = 0x44585452; // "DXTR"
+enum TraceSlot : uint32_t {
+    trace_entry = 1,
+    trace_h2d = 2,      // +0 prep, +1 doorbell, +2 ISR, +3 callback, +4 seen, +5 exit
+    trace_submit = 8, trace_full, trace_lock_bell, trace_locked, trace_enqueued,
+    trace_unlocked, trace_acked,
+    trace_reply_isr = 15, trace_reply_read, trace_reply_seen,
+    trace_d2h = 18,     // same layout as trace_h2d
+    trace_exit = 24,
+    trace_cpu = 30, trace_reply_cpu, trace_h2d_cpu, trace_d2h_cpu, // CPU + 1
+    trace_mmio_read_ns, trace_options, trace_dma_polls,
+};
+
 } // namespace dx::abi
