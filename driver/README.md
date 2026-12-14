@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-# DX-M1 Linux driver (`dxm1-open 3.2.1`)
+# DX-M1 Linux driver (`dxm1-open 3.2.2`)
 
 DKMS patchset for `dx_dma` and `dxrt_driver` built on [DEEPX-AI/dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0). The patchset includes the following changes.
 
-- A [4 MiB window, polled scatter-gather DMA and asynchronous execution](patches/0004-dxm1-v32-window-async-pdma.patch).
+- A [4 MiB window, polled scatter-gather DMA and asynchronous execution](patches/0004-dxm1-v32-window-async-pdma.patch), with [an ABI 3 mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch), [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch), [no device lockout on stale replies or timeouts](patches/0007-dxm1-v32-no-lockout.patch) and [freeing of abandoned DMA memory after a channel reset](patches/0008-dxm1-v32-free-held-dma.patch).
 - Shared DMA mappings, synchronous execution (`EXEC_SYNC`), and 3-core batched execution (`EXEC_BATCH`).
 - Thunderbolt/USB4 PCIe lifetime and link-recovery handling ([0001-dxm1-thunderbolt-usb4-resilience.patch](patches/0001-dxm1-thunderbolt-usb4-resilience.patch)).
 - Lower fast-path dispatch latency: polled DMA, fewer message-RAM reads, replies read from the response slot ([0003-dxm1-dispatch-latency.patch](patches/0003-dxm1-dispatch-latency.patch), see [Dispatch latency](#dispatch-latency)).
@@ -19,7 +19,7 @@ Requires kernel headers, `dkms`, `git`, `make`, and a clean upstream driver sour
 sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
 ```
 
-`install.sh` stages `/usr/src/dxm1-open-3.2.1`, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS entries, builds and installs `dxm1-open 3.2.1` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes default to mode `0660`; grant access via a udev rule (e.g. `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
+`install.sh` stages `/usr/src/dxm1-open-3.2.2`, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS entries, builds and installs `dxm1-open 3.2.2` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes default to mode `0660`; grant access via a udev rule (e.g. `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
 
 Check the installed version and capabilities.
 
@@ -33,8 +33,8 @@ To uninstall the driver, close all clients and run the following commands.
 
 ```sh
 sudo rmmod dxrt_driver dx_dma
-sudo dkms remove -m dxm1-open -v 3.2.1 --all
-sudo rm -rf /usr/src/dxm1-open-3.2.1 && sudo depmod -a
+sudo dkms remove -m dxm1-open -v 3.2.2 --all
+sudo rm -rf /usr/src/dxm1-open-3.2.2 && sudo depmod -a
 ```
 
 ## Build without installing
@@ -50,7 +50,7 @@ Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and 
 
 | ioctl | Number | Purpose |
 | --- | --- | --- |
-| `FAST_CAPS` | `0x80184440` | Query ABI version (`3`), max ops (`32`), plan slots (`1024`), mapping limit (`4 MiB`, including the results page), max spin (`2000 µs`), and channels (`3`) |
+| `FAST_CAPS` | `0x80184440` | Query ABI version (`3`), max ops (`32`), plan slots (`1024`), mapping limit (`1 MiB`, including the results page), max spin (`2000 µs`), and channels (`3`) |
 | `FAST_PLAN` | `0x43284441` | Register a single-graph or multi-graph execution plan in slot `0..1023` |
 | `EXEC_SYNC` | `0x4442` | Execute one planned graph synchronously over mapped/pinned DMA |
 | `EXEC_BATCH` | `0x4443` | Dispatch `2..32` independent graphs sharing one input across up to 3 active NPU channels |
@@ -62,7 +62,9 @@ That reply keeps version 3, its 24-byte layout, and its 1 MiB `max_mapping` so
 older ABI 3 callers that map `caps.max_mapping` directly do not fail on hosts
 without free order-10 pages. A separate query (`FAST_CAPS_V2`) returns version 4,
 feature bits, and the 4 MiB mapping limit for callers that size windows to fit
-and fall back to smaller mappings on `ENOMEM`.
+and fall back to smaller mappings on `ENOMEM`. Only `FAST_CAPS_V2` reports
+4 MiB. A mapping above 1 MiB is allocated without retrying reclaim or
+compaction, so it fails fast when no order-10 block is free.
 On drivers returning `EINVAL`, `ENOTTY` or `EOPNOTSUPP` for the new query,
 use ABI 3 alone.
 
@@ -74,13 +76,19 @@ use ABI 3 alone.
 | `EXEC_CHAIN` | `0x40244447` | Pointer to a count and eight u32 slots. Run 2 to 8 single-graph plans synchronously |
 
 Feature bits 0, 1 and 2 advertise asynchronous execution, polled SG and
-chaining respectively. One file can own one outstanding plan. A second
+chaining respectively. Bit 1 is set only while `fast_opt` bit 9 is enabled.
+One file can own one outstanding plan. A second
 submission, plan change, chain, synchronous run or scheduler deletion returns
 `EBUSY` while a request is pending. A missing or wrong wait slot returns
 `EINVAL` and leaves the actual request intact. Callers must wait successfully
 before reading output or reusing the arena. Closing drains accepted requests
 without starting further graphs or copying outputs. If firmware fails to
-retire a request, the driver blocks further execution until recovery.
+retire a request within 3 s of the previous reply, or a queue lock or enqueue
+ACK times out, the device may still be using device memory: the driver fails
+further calls with `EIO` until recovery. Close all clients and run
+`dx_open_rt --recover` (`DXRT_CMD_RECOVERY`), or reload `dxrt_driver`.
+A reply on an unexpected channel fails only its call, and a late interrupt
+copy of a reply already read from the response slot is dropped.
 
 For a chain, set `SKIP_OUT` on every producer, `SKIP_IN` on every consumer
 and both on interior plans. Each consumer input must start at the preceding
@@ -99,14 +107,22 @@ registered before `mmap`, with a results-only mapping if all graphs are pinned.
 Only pinned buffers count against the registration limits, including the
 process's `RLIMIT_MEMLOCK`. Check `ulimit -l` for large graphs.
 
-The SG path handles up to 32 MiB per direction and up to `fast_sg_max_blocks`
-coalesced DMA blocks (default 32, tunable up to 1024 via
+Polled SG for registered buffers is off by default (`fast_opt` bit 9). With
+the bit clear, registered buffers use dmaengine as in 3.1.0. The SG path
+handles up to 32 MiB per direction and up to `fast_sg_max_blocks` DMA blocks
+of at most 1 MiB each (default 32, tunable up to 1024 via
 `/sys/module/dx_dma/parameters/fast_sg_max_blocks`). It uses channel 0 under
-the dmaengine run and ownership locks. Contiguous addresses are joined within
-segment limits. Busy channels and fragmented lists exceeding
-`fast_sg_max_blocks` fall back to dmaengine before the first doorbell. A partial
+the dmaengine run and ownership locks. Contiguous addresses are joined and
+long entries split at 1 MiB within segment limits. Busy channels and
+fragmented lists exceeding `fast_sg_max_blocks` fall back to dmaengine before
+the first doorbell. A partial
 transfer fails without replay. Trace words 37 and 38 give the H2D and D2H
 polled block counts. Zero means the direction was skipped or used dmaengine.
+
+A polled block that cannot be stopped leaves its window or registered buffer
+allocated. The driver frees it after the next DMA channel reset that finds
+every channel idle or resets the endpoint (`dx_open_rt --recover` runs one),
+or when the device is removed.
 
 ## Dispatch latency
 
@@ -126,12 +142,13 @@ The following `dxrt_driver` parameters are writable under
 | --- | --- | --- |
 | 0 | submit | Queue geometry and enable flag read once per queue until the next `SCHEDULE`; indices read under the lock with one 64-bit read; MMIO polls without `udelay(1)` |
 | 1 | resp | Reply ISR reads 32 bytes with four 64-bit reads (bandwidth words are left 0) |
-| 2 | pdma | Coherent and eligible registered copies program eDMA channel 0 directly, without completion interrupt, and poll channel status, under the same run lock and channel ownership as dmaengine transfers; a block that does not finish is stopped (STOP doorbell, soft or engine reset) before the channel is released |
+| 2 | pdma | Copies to and from the mapped window program eDMA channel 0 directly, without completion interrupt, and poll channel status, under the same run lock and channel ownership as dmaengine transfers; a block that does not finish is stopped (STOP doorbell, soft or engine reset) before the channel is released |
 | 3 | overlap | The host-to-device copy runs during the queue-lock handshake; the request is written after the copy completes |
 | 4 | rpoll | A single-graph `EXEC_SYNC` or `EXEC_WAIT` reads its reply (id, time, status, `proc_id`) from the response slot while spinning |
 | 6 | prio | Requests carry `prior = N_PRIORITY_HIGH` |
 | 7 | bound | Requests carry `bound = fast_bound` (needs a matching `SCHEDULE` add); not in the default |
 | 8 | noack | Do not wait for the enqueue ACK; the next lock on the queue, fast or legacy, and session close check it |
+| 9 | psg | Registered-buffer copies use polled SG (as bit 2, block by block); not in the default |
 
 64-bit message-RAM reads are used only after a per-session check that one 64-bit read matches two 32-bit reads. A new plan starts by draining stale replies. `EXEC_WAIT` preserves early replies. Unknown IDs are dropped.
 

@@ -19,16 +19,16 @@
   <br>
   <img alt="DEEPX DX-M1" src="https://img.shields.io/badge/DEEPX-DX--M1-0B4F9C">
   <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&amp;logoColor=white">
-  <img alt="Linux driver dxm1-open 3.2.0" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.2.0-FCC624?logo=linux&amp;logoColor=black">
+  <img alt="Linux driver dxm1-open 3.2.2" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.2.2-FCC624?logo=linux&amp;logoColor=black">
   <img alt="Thunderbolt / USB4" src="https://img.shields.io/badge/Thunderbolt-USB4-555555">
   <img alt="License: Apache-2.0 + GPL-2.0 driver" src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20GPL--2.0%20driver-555555">
 </p>
 
-Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.2.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
+Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.2.2`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
 
 ## Performance
 
-These results predate 3.2.0. The benchmarks ran on DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, firmware 2.7.6, Linux 7.0.0-48-generic). Outputs match vendor DX-RT bit for bit (`max_abs_diff = 0`).
+These results predate 3.2. The benchmarks ran on DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, firmware 2.7.6, Linux 7.0.0-48-generic). Outputs match vendor DX-RT bit for bit (`max_abs_diff = 0`).
 
 | LLM (greedy decode) | Graphs | Vendor DX-RT (tokens/s) | Open runtime (tokens/s) | Speedup |
 | --- | ---: | ---: | ---: | ---: |
@@ -48,7 +48,7 @@ Full receipts and FP32 accuracy (`LFM3-1.7B`: `0.9969` cosine, `92.05%` top-1) a
 
 ## Quickstart
 
-Install the DKMS driver (`dxm1-open 3.2.0`, see [driver/README.md](driver/README.md)):
+Install the DKMS driver (`dxm1-open 3.2.2`, see [driver/README.md](driver/README.md)):
 
 ```sh
 sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
