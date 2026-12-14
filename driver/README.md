@@ -65,7 +65,7 @@ Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and 
 | `fast_qos_us` | `-1` | CPU wakeup-latency limit held while a fast window is mapped |
 | `fast_trace` | `0` | Copy per-call phase stamps to byte 2048 of the results page (`runtime/dx_uapi.hpp`, `fast_trace_*`) |
 | `fast_bound` | `1` | `npu_bound_op` for bit 7 |
-| `fast_fault`, `dx_dma fast_dma_fault` | `0` | Test only, one shot: fail the next reply / abandon the next polled DMA block |
+| `fast_fault`, `dx_dma fast_dma_fault` | `0` | Test only, one shot: fail the next reply / abandon the next polled DMA block (`1`) or device-to-host block (`2`) |
 
 | Bit | Name | Change |
 | --- | --- | --- |
@@ -78,7 +78,9 @@ Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and 
 | 7 | bound | Requests carry `bound = fast_bound` (needs a matching `SCHEDULE` add); not in the default |
 | 8 | noack | Do not wait for the enqueue ACK; the next lock on the queue, fast or legacy, and session close check it |
 
-64-bit message-RAM reads are used only after a per-session check that one 64-bit read matches two 32-bit reads. Registered-buffer plans keep the dmaengine path. Request ids are unique per device across sessions, and each call starts by dropping any queued reply. Firmware 2.7.6 does not acknowledge an enqueue without the queue-lock handshake, so the lock stays.
+64-bit message-RAM reads are used only after a per-session check that one 64-bit read matches two 32-bit reads. Registered-buffer plans keep the dmaengine path. Each call starts by dropping any queued reply, and a reply with an unknown id is dropped rather than failing the call. Firmware 2.7.6 does not acknowledge an enqueue without the queue-lock handshake, so the lock stays.
+
+`req_id` in result records is unique per device and keeps counting across sessions; it no longer restarts at 1 for each open file.
 
 Measured on one DX-M1 (Ryzen 5 9600X host, PCIe Gen3 ×4, firmware 2.7.6), outputs byte-identical across settings. Per call: eight LFM3-1.7B layer graphs, 300 calls each with a 100 µs host gap, wall minus firmware time, median of three alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, three alternating pairs.
 
