@@ -26,8 +26,6 @@
 
 Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.1.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
 
-[Runtime](runtime/README.md) · [Driver](driver/README.md) · [Tools](tools/README.md) · [Thunderbolt](thunderbolt-linux/README.md) · [LFM3-1.7B weights](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [Benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
-
 ## Performance
 
 Measured on DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, firmware 2.7.6, Linux 7.0.0-48-generic). Outputs match vendor DX-RT bit for bit (`max_abs_diff = 0`).
