@@ -48,7 +48,7 @@ struct Mapping {
 
 class Device {
     Fd handle;
-    bool scheduled = false;
+    bool scheduled = false, outstanding = false;
     uint32_t bound = 0;
 public:
     abi::DeviceInfo info{};
@@ -65,6 +65,15 @@ public:
             caps.channels != info.num_dma_ch || sysconf(_SC_PAGESIZE) != device_page)
             return {};
         return caps;
+    }
+
+    abi::CapabilitiesV2 extensions() const {
+        abi::CapabilitiesV2 ext{};
+        if (ioctl(handle.fd, abi::DXRT_IOCTL_FAST_CAPS_V2, &ext) < 0) {
+            if (errno == EINVAL || errno == ENOTTY || errno == EOPNOTSUPP) return {};
+            throw std::system_error(errno, std::generic_category(), "FAST_CAPS_V2");
+        }
+        return ext.version == abi::extension_version ? ext : abi::CapabilitiesV2{};
     }
 
     bool map(size_t bytes) {
@@ -87,6 +96,18 @@ public:
         const auto cmd = batch ? abi::DXRT_IOCTL_EXEC_BATCH : abi::DXRT_IOCTL_EXEC_SYNC;
         if (ioctl(handle.fd, cmd, static_cast<unsigned long>(slot)) < 0)
             throw std::system_error(errno, std::generic_category(), batch ? "EXEC_BATCH" : "EXEC_SYNC");
+    }
+
+    void submit(uint32_t slot) {
+        if (ioctl(handle.fd, abi::DXRT_IOCTL_EXEC_SUBMIT, static_cast<unsigned long>(slot)) < 0)
+            throw std::system_error(errno, std::generic_category(), "EXEC_SUBMIT");
+        outstanding = true;
+    }
+
+    void wait(uint32_t slot) {
+        if (ioctl(handle.fd, abi::DXRT_IOCTL_EXEC_WAIT, static_cast<unsigned long>(slot)) < 0)
+            throw std::system_error(errno, std::generic_category(), "EXEC_WAIT");
+        outstanding = false;
     }
 
     abi::Response result(size_t index) const {
@@ -126,7 +147,9 @@ public:
     }
 
     ~Device() {
-        if (scheduled) {
+        // An outstanding plan still owns its schedule. The driver's release
+        // path drains it and balances the schedule before admitting clients.
+        if (scheduled && !outstanding) {
             try { send(abi::schedule, &bound, sizeof bound, abi::remove); }
             catch (const std::exception& e) { std::cerr << "schedule cleanup: " << e.what() << '\n'; }
         }
@@ -169,6 +192,16 @@ struct ResidentGraph {
     abi::Request request{};
 };
 
+bool shared_layout(const Model& first, const Model& m) {
+    if (first.inputs.size() != 1 || m.inputs.size() != 1 || m.outputs.size() != 1 ||
+        first.input_bytes != m.input_bytes || m.outputs[0].dtype != DType::f32)
+        return false;
+    const auto& a = first.inputs[0];
+    const auto& b = m.inputs[0];
+    return a.dtype == DType::f32 && b.dtype == DType::f32 && a.shape == b.shape &&
+           a.offset == b.offset && a.transpose == b.transpose && a.stride == b.stride && a.bytes == b.bytes;
+}
+
 std::vector<v9::Container> open_models(std::span<const std::filesystem::path> paths) {
     if (paths.empty()) throw std::invalid_argument("a session needs at least one graph");
     std::vector<v9::Container> files;
@@ -198,6 +231,7 @@ HostData host_data(const Tensor& t) {
 
 abi::DeviceInfo device_info() { return Device().info; }
 abi::Capabilities driver_capabilities() { return Device().capabilities(); }
+abi::CapabilitiesV2 driver_extensions() { return Device().extensions(); }
 
 Model inspect(const std::filesystem::path& path) {
     v9::Container file(path);
@@ -232,9 +266,11 @@ struct Session::Impl {
     size_t pinned = 0;
     uint32_t serial = 0;
     bool pending = false;
+    bool async = false;
+    size_t async_slot = SIZE_MAX;
 
     uint32_t spin = 0, batch_capacity = 0;
-    size_t batch_first = 0, batch_count = 0;
+    size_t batch_first = 0, batch_count = 0, batch_elements = 0;
     uint64_t available = 0;
 
     abi::FastGraph descriptor(size_t index) const {
@@ -248,10 +284,9 @@ struct Session::Impl {
             ? abi::Capabilities{} : device.capabilities();
         bool fast = caps.version && graphs.size() <= caps.max_plans;
         if (fast && spin_us > caps.max_spin_us) throw std::invalid_argument("spin budget too large");
-        uint64_t arena = 0, payload = 0;
+        uint64_t arena = 0;
         for (const auto& g : graphs) {
             arena = std::max(arena, uint64_t(g.model.input_bytes) + g.model.output_arena);
-            payload = std::max(payload, uint64_t(g.model.input_bytes) + g.model.output_bytes);
         }
         const uint64_t activation_end = device_page + align_page(arena);
         uint64_t top = device.info.mem_size;
@@ -269,8 +304,6 @@ struct Session::Impl {
         used = activation_end + device.info.mem_size - top;
         if (mode == Submission::fast && !fast)
             throw std::runtime_error("v3 driver required");
-        bool coherent = fast && payload + device_page <= caps.max_mapping;
-        if (!coherent) fast = prepare_buffers() && fast;
         for (size_t i = 0; i < graphs.size(); ++i) {
             auto& [model, request] = graphs[i];
             request.proc_id = ::getpid();
@@ -279,20 +312,45 @@ struct Session::Impl {
             device.upload(files[i], model.weight, request.weight_offset);
         }
         device.schedule();
+        const bool batches = graphs.size() > 1 && graphs.size() < caps.max_plans && caps.channels == 3;
         if (fast) {
-            const size_t bytes = !coherent ? device_page :
-                graphs.size() > 1 ? caps.max_mapping : align_page(device_page + payload);
-            if (!device.map(bytes)) {
-                if (coherent) prepare_buffers();
-                fast = false;
+            const auto ext = device.extensions();
+            // A successful mmap makes registration unavailable. For each
+            // smaller attempt register only the graphs that no longer fit.
+            uint64_t single = device_page, batch = device_page;
+            for (size_t i = 0; i < graphs.size(); ++i) {
+                const auto& m = graphs[i].model;
+                if (mapping_size(m) <= caps.max_mapping)
+                    single = std::max(single, mapping_size(m));
+                if (!batches) continue;
+                uint64_t needed = device_page + m.input_bytes;
+                for (size_t j = i; j < graphs.size() && j - i < caps.max_ops; ++j) {
+                    const auto& next = graphs[j].model;
+                    if (!shared_layout(m, next)) break;
+                    needed += next.output_arena;
+                    if (needed > caps.max_mapping || needed - device_page > available) break;
+                    if (j != i) batch = std::max(batch, align_page(needed));
+                }
             }
+            uint64_t bytes = std::max(single, batch);
+            while (prepare_buffers(bytes)) {
+                if (device.map(bytes)) break;
+                if (bytes > single) bytes = single;
+                else if (bytes > (1u << 20)) bytes = 1u << 20;
+                else if (bytes > device_page) bytes = device_page;
+                else break;
+            }
+            fast = device.window.data != nullptr;
+            async = fast && (ext.features & abi::feature_async);
         }
         if (!fast) {
-            if (mode == Submission::fast) throw std::runtime_error("v3 DMA resources unavailable");
+            if (mode == Submission::fast)
+                throw std::runtime_error("fast DMA unavailable (check coherent memory and RLIMIT_MEMLOCK)");
+            prepare_buffers(0);
             return;
         }
         spin = spin_us;
-        if (coherent && graphs.size() < caps.max_plans && caps.channels == 3 && graphs.size() > 1) {
+        if (batches && device.window.bytes > device_page) {
             batch_capacity = caps.max_ops;
             // Reserve a disjoint region below the first command blob. The mapping
             // holds a result page followed by the activation arena.
@@ -308,7 +366,7 @@ struct Session::Impl {
             plan.input_offset = device_page;
             plan.input_bytes = model.input_bytes;
             plan.graph[0] = descriptor(i);
-            if (coherent) {
+            if (mapping_size(model) <= device.window.bytes) {
                 auto* base = device.window.data + device_page;
                 r.input = device.memory(base, device_page, model.input_bytes);
                 r.output = device.memory(base + model.input_bytes, device_page + model.input_bytes,
@@ -321,8 +379,13 @@ struct Session::Impl {
         }
     }
 
-    bool prepare_buffers() {
+    static uint64_t mapping_size(const Model& m) {
+        return align_page(device_page + m.input_bytes + m.output_bytes);
+    }
+
+    bool prepare_buffers(uint64_t window) {
         for (auto& [model, r] : graphs) {
+            if (mapping_size(model) <= window) continue;
             r.input = buffer(inputs, device_page, model.input_bytes, abi::h2c);
             r.output = buffer(outputs, device_page + model.input_bytes, model.output_bytes, abi::c2h);
         }
@@ -339,18 +402,50 @@ struct Session::Impl {
         return device.memory(it->second.get(), offset, bytes);
     }
 
-    abi::Response run(size_t index, std::span<const Input> in, std::span<const Output> out) {
-        if (pending) throw std::runtime_error("previous request incomplete");
-        auto& [model, request] = graphs.at(index);
-        if (model.inputs.size() != in.size() || model.outputs.size() != out.size())
-            throw std::invalid_argument("graph input or output count mismatch");
-        for (size_t i = 0; i < out.size(); ++i)
-            if (out[i].size() != model.outputs[i].logical_bytes())
-                throw std::invalid_argument("output size mismatch: " + model.outputs[i].name);
+    void pack(size_t index, std::span<const Input> in) {
+        if (pending) throw std::logic_error("previous request incomplete");
+        auto& [m, r] = graphs.at(index);
+        if (m.inputs.size() != in.size()) throw std::invalid_argument("input count mismatch");
+        auto dma = Output(reinterpret_cast<std::byte*>(r.input.data), r.input.size);
+        for (size_t i = 0; i < in.size(); ++i) m.inputs[i].pack(in[i], dma);
+    }
 
-        auto dma_in = Output(reinterpret_cast<std::byte*>(request.input.data), request.input.size);
-        auto dma_out = Input(reinterpret_cast<const std::byte*>(request.output.data), request.output.size);
-        for (size_t i = 0; i < in.size(); ++i) model.inputs[i].pack(in[i], dma_in);
+    void check_outputs(size_t index, std::span<const Output> out) const {
+        const auto& m = graphs.at(index).model;
+        if (m.outputs.size() != out.size()) throw std::invalid_argument("output count mismatch");
+        for (size_t i = 0; i < out.size(); ++i)
+            if (out[i].size() != m.outputs[i].logical_bytes())
+                throw std::invalid_argument("output size mismatch: " + m.outputs[i].name);
+    }
+
+    void unpack(size_t index, std::span<const Output> out) const {
+        const auto& [m, r] = graphs.at(index);
+        auto dma = Input(reinterpret_cast<const std::byte*>(r.output.data), r.output.size);
+        for (size_t i = 0; i < out.size(); ++i) m.outputs[i].unpack(dma, out[i]);
+    }
+
+    void require_async() const {
+        if (!async) throw std::system_error(EOPNOTSUPP, std::generic_category(), "async execution");
+        if (pending) throw std::logic_error("previous request incomplete");
+    }
+
+    void submit(size_t slot) {
+        device.submit(slot);
+        async_slot = slot;
+        pending = true;
+    }
+
+    void wait(size_t slot) {
+        if (!pending || async_slot != slot) throw std::logic_error("no matching async submission");
+        device.wait(slot);
+        async_slot = SIZE_MAX;
+        pending = false;
+    }
+
+    abi::Response run(size_t index, std::span<const Input> in, std::span<const Output> out) {
+        check_outputs(index, out);
+        pack(index, in);
+        auto& request = graphs[index].request;
         if (++serial == 0) ++serial;
         request.req_id = serial;
         pending = true;
@@ -374,8 +469,57 @@ struct Session::Impl {
                                          " status=" + std::to_string(response.status));
         }
         pending = false;
-        for (size_t i = 0; i < out.size(); ++i) model.outputs[i].unpack(dma_out, out[i]);
+        unpack(index, out);
         return response;
+    }
+
+    // Return false when the synchronous API should run individual plans.
+    bool prepare_batch(size_t first, size_t count, std::span<const float> input, size_t& elements) {
+        if (pending) throw std::logic_error("previous request incomplete");
+        if (!count || first >= graphs.size() || count > graphs.size() - first)
+            throw std::out_of_range("invalid graph range");
+        const auto& initial = graphs[first].model;
+        uint64_t required = initial.input_bytes;
+        elements = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& m = graphs[first + i].model;
+            if (!shared_layout(initial, m) || m.inputs[0].elements() != input.size())
+                throw std::invalid_argument("incompatible shared FP32 tensors");
+            elements += m.outputs[0].elements();
+            required += m.output_arena;
+        }
+        if (count == 1 || count > batch_capacity || required > available)
+            return false;
+        if (batch_first != first || batch_count != count) {
+            abi::Plan plan{};
+            plan.slot = graphs.size();
+            plan.count = count;
+            plan.spin_us = spin;
+            plan.input_offset = device_page;
+            plan.input_bytes = initial.input_bytes;
+            for (size_t i = 0; i < count; ++i) plan.graph[i] = descriptor(first + i);
+            device.install(plan);
+            batch_first = first;
+            batch_count = count;
+            batch_elements = elements;
+        }
+        auto* base = device.window.data + device_page;
+        initial.inputs[0].pack(std::as_bytes(input), Output(base, initial.input_bytes));
+        return true;
+    }
+
+    uint64_t unpack_batch(std::span<float> output) const {
+        auto* src = device.window.data + device_page + graphs[batch_first].model.input_bytes;
+        uint64_t us = 0;
+        for (size_t i = 0; i < batch_count; ++i) {
+            const auto& m = graphs[batch_first + i].model;
+            us += device.result(i).inf_time;
+            auto n = m.outputs[0].elements();
+            m.outputs[0].unpack(Input(src, m.output_bytes), std::as_writable_bytes(output.first(n)));
+            output = output.subspan(n);
+            src += m.output_arena;
+        }
+        return us;
     }
 };
 
@@ -390,6 +534,19 @@ Residency Session::residency() const {
 abi::Response Session::run(size_t graph, std::span<const Input> in, std::span<const Output> out) {
     return impl->run(graph, in, out);
 }
+bool Session::async_supported() const { return impl->async; }
+void Session::submit_async(size_t graph, std::span<const Input> in) {
+    impl->require_async();
+    impl->pack(graph, in);
+    impl->submit(graph);
+}
+abi::Response Session::wait_async(size_t graph, std::span<const Output> out) {
+    impl->check_outputs(graph, out);
+    impl->wait(graph);
+    const auto r = impl->device.result(0);
+    impl->unpack(graph, out);
+    return r;
+}
 abi::Response Session::run_f32(size_t graph, std::span<const float> in, std::span<float> out) {
     const auto& m = model(graph);
     if (m.inputs.size() != 1 || m.outputs.size() != 1 || m.inputs[0].dtype != DType::f32 ||
@@ -401,63 +558,37 @@ abi::Response Session::run_f32(size_t graph, std::span<const float> in, std::spa
 uint64_t Session::run_shared_f32(size_t first, size_t count, std::span<const float> input,
                                  std::span<float> output) {
     auto& s = *impl;
-    if (s.pending) throw std::runtime_error("previous request incomplete");
-    if (!count || first >= s.graphs.size() || count > s.graphs.size() - first)
-        throw std::out_of_range("invalid graph range");
-    const auto& initial = model(first);
-    size_t remaining = output.size();
-    uint64_t required = initial.input_bytes;
-    for (size_t i = 0; i < count; ++i) {
-        const auto& m = model(first + i);
-        if (m.inputs.size() != 1 || m.outputs.size() != 1 || m.inputs[0].dtype != DType::f32 ||
-            m.outputs[0].dtype != DType::f32 || m.inputs[0].elements() != input.size() ||
-            m.outputs[0].elements() > remaining || m.input_bytes != initial.input_bytes ||
-            m.inputs[0].shape != initial.inputs[0].shape || m.inputs[0].offset != initial.inputs[0].offset ||
-            m.inputs[0].transpose != initial.inputs[0].transpose ||
-            m.inputs[0].stride != initial.inputs[0].stride || m.inputs[0].bytes != initial.inputs[0].bytes)
-            throw std::invalid_argument("incompatible shared FP32 tensors");
-        remaining -= m.outputs[0].elements();
-        required += m.output_arena;
+    size_t elements;
+    const bool batch = s.prepare_batch(first, count, input, elements);
+    if (elements != output.size()) throw std::invalid_argument("wrong concatenated output size");
+    if (batch) {
+        s.pending = true;
+        s.device.execute(s.graphs.size(), true);
+        s.pending = false;
+        return s.unpack_batch(output);
     }
-    if (remaining) throw std::invalid_argument("wrong concatenated output size");
     uint64_t us = 0;
-    if (count == 1 || count > s.batch_capacity || required > s.available ||
-        required + device_page > s.device.window.bytes) {
-        for (size_t i = 0; i < count; ++i) {
-            auto n = model(first + i).outputs.front().elements();
-            us += run_f32(first + i, input, output.first(n)).inf_time;
-            output = output.subspan(n);
-        }
-        return us;
-    }
-    const uint32_t slot = s.graphs.size();
-    if (s.batch_first != first || s.batch_count != count) {
-        abi::Plan plan{};
-        plan.slot = slot;
-        plan.count = count;
-        plan.spin_us = s.spin;
-        plan.input_offset = device_page;
-        plan.input_bytes = initial.input_bytes;
-        for (size_t i = 0; i < count; ++i) plan.graph[i] = s.descriptor(first + i);
-        s.device.install(plan);
-        s.batch_first = first;
-        s.batch_count = count;
-    }
-    auto* base = s.device.window.data + device_page;
-    initial.inputs[0].pack(std::as_bytes(input), Output(base, initial.input_bytes));
-    s.pending = true;
-    s.device.execute(slot, true);
-    auto* src = base + initial.input_bytes;
     for (size_t i = 0; i < count; ++i) {
-        const auto& m = model(first + i);
-        us += s.device.result(i).inf_time;
-        auto n = m.outputs[0].elements();
-        m.outputs[0].unpack(Input(src, m.output_bytes), std::as_writable_bytes(output.first(n)));
+        auto n = model(first + i).outputs.front().elements();
+        us += run_f32(first + i, input, output.first(n)).inf_time;
         output = output.subspan(n);
-        src += m.output_arena;
     }
-    s.pending = false;
     return us;
+}
+
+void Session::submit_shared_f32_async(size_t first, size_t count, std::span<const float> input) {
+    impl->require_async();
+    size_t elements;
+    if (!impl->prepare_batch(first, count, input, elements))
+        throw std::invalid_argument("async batch requires a shared-input plan that fits the window");
+    impl->submit(impl->graphs.size());
+}
+
+uint64_t Session::wait_shared_f32_async(std::span<float> output) {
+    if (output.size() != impl->batch_elements)
+        throw std::invalid_argument("wrong concatenated output size");
+    impl->wait(impl->graphs.size());
+    return impl->unpack_batch(output);
 }
 
 struct Runtime::Impl {
@@ -498,4 +629,7 @@ std::span<const float> Runtime::output(const std::string& name) const {
     return std::get<std::vector<float>>(impl->outputs.at(name));
 }
 abi::Response Runtime::run() { return impl->session.run(0, impl->input_views, impl->output_views); }
+bool Runtime::async_supported() const { return impl->session.async_supported(); }
+void Runtime::submit_async() { impl->session.submit_async(0, impl->input_views); }
+abi::Response Runtime::wait_async() { return impl->session.wait_async(0, impl->output_views); }
 } // namespace dx
