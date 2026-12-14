@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-//! Reader for DX-COM DXNN v9 single-NPU-graph models (M1A, 4K MAC).
+//! Reader for DX-COM DXNN v9 single-NPU-graph models (M1A, 4K MAC). A model may also start
+//! with CPU graphs that only feed the NPU graph (a `Cast` of a uint8 input); only the NPU
+//! graph is described and the host supplies its inputs directly.
 
 pub mod container;
 pub mod json;
@@ -66,14 +68,19 @@ pub fn parse(file: &mut Container) -> Result<Model> {
     let graph = file.metadata(data.get("graph_info")?)?;
     let nodes = graph.get("graphs")?.list()?;
     let order = graph.get("toposort_order")?.list()?;
+    require(!nodes.is_empty() && nodes.len() == order.len(), "graph order")?;
+    let mut devices = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        devices.push(n.get("device")?.str()?);
+    }
+    let npu = nodes.len() - 1;
     require(
-        nodes.len() == 1
-            && order.len() == 1
-            && nodes[0].get("device")?.str()? == "NPU"
-            && nodes[0].get("name")?.str()? == order[0].str()?,
+        devices[npu] == "NPU"
+            && devices[..npu].iter().all(|&d| d == "CPU")
+            && nodes[npu].get("name")?.str()? == order[npu].str()?,
         "expected one NPU graph",
     )?;
-    let name = order[0].str()?;
+    let name = order[npu].str()?;
     let compiled = data.get("compiled_data")?.get("M1A_4K")?.get(name)?;
     let info = file.metadata(compiled.get("rmap_info")?)?;
     require(
@@ -105,14 +112,21 @@ pub fn parse(file: &mut Container) -> Result<Model> {
     m.output_arena = size("OUTPUT")?;
     require(m.input_bytes.is_multiple_of(64) && m.output_arena.is_multiple_of(64), "arena alignment")?;
     let tensors = |key: &str, region: &str, limit: u32| -> Result<Vec<Tensor>> {
-        let names = graph.get(key)?.list()?;
+        // The NPU graph's own tensor names (the model's when it has no CPU graphs).
+        let mut names = Vec::new();
+        if npu == 0 {
+            for n in graph.get(key)?.list()? {
+                names.push(n.str()?);
+            }
+        } else {
+            for n in nodes[npu].get(key)?.list()? {
+                names.push(n.get("name")?.str()?);
+            }
+        }
         let mut result: Vec<Tensor> = Vec::new();
         for j in info.get(key)?.list()? {
             let t = tensor::tensor(j, region, limit)?;
-            let mut count = 0;
-            for n in names {
-                count += usize::from(n.str()? == t.name);
-            }
+            let count = names.iter().filter(|&&n| n == t.name).count();
             require(count == 1, &format!("graph tensor {}", t.name))?;
             for prev in &result {
                 require(
