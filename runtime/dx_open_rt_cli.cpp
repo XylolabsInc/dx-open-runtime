@@ -111,9 +111,9 @@ void model_command(int argc, char** argv) {
     if (!outputs.empty()) run_frames(rt, inputs, outputs, frames);
 }
 
-constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\\n"
-                       "           --inspect MODEL | --info | --caps | --dma-test\\n"
-                       "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\\n";
+constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\n"
+                       "           --inspect MODEL | --info | --caps | --dma-test | --recover\n"
+                       "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\n";
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -142,6 +142,11 @@ int main(int argc, char** argv) try {
                   << " base=0x" << std::hex << d.mem_addr << " size=0x" << d.mem_size << std::dec
                   << " dma_channels=" << d.num_dma_ch << " ddr_type=" << d.ddr_type
                   << " ddr_freq=" << d.ddr_freq << '\n';
+    } else if (mode == "--recover" && argc == 2) {
+        dx::recover_device();
+        const auto d = dx::device_info();
+        std::cout << "recovered fw=" << d.fw_ver / 100 << '.' << d.fw_ver / 10 % 10 << '.'
+                  << d.fw_ver % 10 << '\n';
     } else if (mode == "--dma-test" && argc == 2) {
         auto r = dx::dma_test();
         std::cout << "4 MiB bit-exact write_GB/s=" << r.write_gbps

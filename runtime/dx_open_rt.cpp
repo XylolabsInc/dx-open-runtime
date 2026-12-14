@@ -230,6 +230,17 @@ HostData host_data(const Tensor& t) {
 } // namespace
 
 abi::DeviceInfo device_info() { return Device().info; }
+
+void recover_device() {
+    // No IDENTIFY first: a fenced device refuses everything except recovery.
+    Fd handle;
+    if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "/dev/dxrt0");
+    if (flock(handle.fd, LOCK_EX | LOCK_NB))
+        throw std::system_error(errno, std::generic_category(), "lock /dev/dxrt0");
+    abi::Message message{abi::recovery, 0, nullptr, 0};
+    if (ioctl(handle.fd, abi::DXRT_IOCTL_MESSAGE, &message) < 0)
+        throw std::system_error(errno, std::generic_category(), "DXRT recovery");
+}
 abi::Capabilities driver_capabilities() { return Device().capabilities(); }
 abi::CapabilitiesV2 driver_extensions() { return Device().extensions(); }
 
