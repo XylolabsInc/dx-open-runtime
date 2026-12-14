@@ -84,7 +84,7 @@ Pass --prompt-file with the model's chat template already rendered for chat. For
 
 ### LFM3-1.7B hybrid decoder
 
-Pass `--lfm3` for `LiquidAI/LFM3-1.7B` (24 hybrid layers: 13 gated width-7 short convolutions, 6 full-attention layers with 0.5 partial RoPE, and 5 sliding-window attention layers with window 256, sandwich RMSNorm, and a tied 128,000-token LM head). Use `--fp32 layers.f32` instead of `--graphs` for host FP32 parity runs, or `--plan` to print graph count and device residency bytes without opening `/dev/dxrt0`.
+Download the precompiled 114-graph pack from [Xylolabs/LFM3-1.7B-DX-M1](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) (`huggingface-cli download Xylolabs/LFM3-1.7B-DX-M1 --local-dir lfm3`), then pass `--lfm3` for `LiquidAI/LFM3-1.7B` (24 hybrid layers: 13 gated width-7 short convolutions, 6 full-attention layers with 0.5 partial RoPE, and 5 sliding-window attention layers with window 256, sandwich RMSNorm, and a tied 128,000-token LM head). Use `--fp32 layers.f32` instead of `--graphs` for host FP32 parity runs, or `--plan` to print graph count and device residency bytes without opening `/dev/dxrt0`.
 
 | File | Contents |
 | --- | --- |
