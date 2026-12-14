@@ -13,55 +13,49 @@
 
 </div>
 
-Run DXNN v9 models on DEEPX DX-M1 through /dev/dxrt0. The C++20 runtime supports resident LLM decoding, vision inference, and openpilot model replay with zero libdxrt.so linkage.
+Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.0.0`) for running DXNN v9 models on DEEPX DX-M1 over `/dev/dxrt0`, with no `libdxrt.so` dependency.
 
-[Build and usage](runtime/README.md) · [LFM3-1.7B weights](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [dxm1-openpilot](https://github.com/XylolabsInc/dxm1-openpilot) · [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
+[Runtime](runtime/README.md) · [Driver](driver/README.md) · [Tools](tools/README.md) · [Thunderbolt](thunderbolt-linux/README.md) · [LFM3-1.7B weights](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [Benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
 
-## DX-M1 results
+## Performance
 
-The [Linux driver](driver/README.md) (`dxm1-open 3.0.0`) adds shared DMA mappings, synchronous execution (`EXEC_SYNC`), and 3-core batched execution (`EXEC_BATCH`). Measurements used the same DXNN graphs on PCIe Gen3 ×4 M.2 cards running firmware 2.7.6 and Linux 7.0.0-48-generic. Vendor DX-RT (3.5.1 for LFM3; 3.5.0 for earlier SmolLM2, Qwen3, and vision baselines) ran on stock driver 2.7.0; `dxm1-open-runtime` ran on `dxm1-open 3.0.0`.
+Measured on DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, firmware 2.7.6, Linux 7.0.0-48-generic). Outputs match vendor DX-RT bit for bit (`max_abs_diff = 0`).
 
-| Model | Graphs | Vendor DX-RT ms/token | Open runtime ms/token | Open runtime tokens/s | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| SmolLM2-135M-Instruct | 126 | 27.826 | 15.701 | 63.69 | 1.77× |
-| Qwen3-0.6B | 131 | 42.535 | 27.503 | 36.36 | 1.55× |
-| [LiquidAI/LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | 114 | 80.341 | 56.324 | 17.75 | 1.43× |
+| LLM (greedy decode) | Graphs | Vendor DX-RT (tokens/s) | Open runtime (tokens/s) | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| SmolLM2-135M-Instruct | 126 | 35.94 | 63.69 | 1.77× |
+| Qwen3-0.6B | 131 | 23.51 | 36.36 | 1.55× |
+| [LiquidAI/LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | 114 | 12.45 | 17.75 | 1.43× |
 
-Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps, 36 Qwen3 steps, and 106 LFM3 steps across eight English, Korean, math, and code prompts. Both stacks produced identical token IDs on all prompts. All 25,623,040 SmolLM2/Qwen3 logits and all 38,656,000 LFM3 teacher-forced logits matched byte for byte across stacks. On LFM3-1.7B the resident pack uses 1,739,259,904 bytes of device LPDDR5, reaches 0.996870 mean cosine similarity against PyTorch FP32 (278 of 302 top-1 matches), and reaches 0.997446 mean cosine at context length 1,075 with sliding-window attention and short-convolution state active. Qwen3 answered “대한민국의 수도는 서울입니다.” and LFM3 answered “대한민국의 수도는 **서울**입니다.” Both SmolLM2 and Qwen3 reached position 1,032 with a 2,048-token cache.
+| Vision / openpilot (1 stream) | Vendor DX-RT | Open runtime | Speedup |
+| --- | ---: | ---: | ---: |
+| ResNet-50 | 415.7 FPS | 464.0 FPS | 1.12× |
+| MobileNetV2 | 987.0 FPS | 1,234.3 FPS | 1.25× |
+| YOLO11n | 73.7 FPS | 96.0 FPS | 1.30× |
+| Springbock driving | 79.5 FPS | 95.6 FPS | 1.20× |
+| Super Leicht 2 monitoring | 79.6 FPS | 98.5 FPS | 1.24× |
 
-| Model | Vendor DX-RT ms | Open runtime ms | Open runtime FPS | Speedup | Replay frames |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ResNet-50 | 2.405 | 2.155 | 464.04 | 1.12× | 40 |
-| MobileNetV2 | 1.013 | 0.810 | 1234.32 | 1.25× | 40 |
-| YOLO11n | 13.561 | 10.413 | 96.03 | 1.30× | 5 |
-| Springbock driving | 12.582 | 10.456 | 95.64 | 1.20× | 30 |
-| Super Leicht 2 driver monitoring | 12.571 | 10.157 | 98.46 | 1.24× | 30 |
+Full receipts and FP32 accuracy (`LFM3-1.7B`: `0.9969` cosine, `92.05%` top-1) are in [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md) and [LFM3-1.7B-DX-M1](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1/blob/main/BENCHMARKS.md).
 
-Vision timings include packing, transfers, execution and unpacking for one stream. Each run repeated frame zero 100 times after ten warmups. The vendor DX-RT measurements include the Python binding. The open runtime used C++. All 145 replay frames produced byte-identical FP32 outputs. The vendor runtime also reproduced the same outputs and LLM continuations with the `dxm1-open` modules.
+## Quickstart
 
-## LFM3-1.7B quickstart
+Install the DKMS driver (`dxm1-open 3.0.0`, see [driver/README.md](driver/README.md)):
 
-Download the compiled 114-graph DXNN v9 package from [Xylolabs/LFM3-1.7B-DX-M1](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1), build the runtime, and run decode:
+```sh
+sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
+```
+
+Build the runtime and run [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1):
 
 ```sh
 huggingface-cli download Xylolabs/LFM3-1.7B-DX-M1 --local-dir lfm3-dxm1
 cmake -S runtime -B /tmp/dxm1-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
 cmake --build /tmp/dxm1-build --parallel
-/tmp/dxm1-build/dx_open_llm --lfm3 --plan --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs
+/tmp/dxm1-build/dx_open_rt --caps
 /tmp/dxm1-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 
-`lfm3-dxm1/pack/` bundles `tokenizer.json`, `chat_template.jinja`, and the host runtime files from `LiquidAI/LFM3-1.7B`. See [runtime/README.md](runtime/README.md#lfm3-17b-hybrid-decoder) for flag details and [tools/README.md](tools/README.md#lfm3-17b-preparation-and-compilation) to recompile from source weights.
-
-## Weight packing
-
-Two DX-COM 2.5.1 builds of a 576 × 576 pointwise convolution had identical 3,840-byte register maps. Each weight blob stored a 4,608-byte prefix followed by signed INT8 weights in groups of 64 output channels. Within a group, bytes for all 64 outputs are consecutive for each input channel. Repacking the second matrix into the first container reproduced the output of the second build on four DX-M1 inputs. [Reproduce the probe](tools/probe_weights.py).
-
-## Linux Thunderbolt and USB4
-
-The [driver patch and setup guide](thunderbolt-linux/README.md) cover Thunderbolt 3/4 and USB4 M.2 enclosures. The patched modules built on Linux 7.0.0-48-generic. Physical enclosure hotplug testing is pending.
-
 ## License
 
-The runtime and examples use [MIT](LICENSE). The Linux driver patches and files under `driver/` use GPL-2.0-only. See [NOTICE](NOTICE).
+Runtime, tools, and examples: [MIT](LICENSE). Kernel patches under `driver/`: `GPL-2.0-only`. See [NOTICE](NOTICE).
