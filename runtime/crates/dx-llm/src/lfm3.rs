@@ -183,9 +183,24 @@ pub struct Backend {
 
 impl Backend {
     pub fn open(graphs: &[Projection], submission: Submission, spin_us: u32) -> Result<Self> {
+        Self::with_groups(graphs, &[], submission, spin_us)
+    }
+
+    /// Like [`Backend::open`], with shared-input groups `(first, count)` (output-channel tiles).
+    pub fn with_groups(
+        graphs: &[Projection],
+        groups: &[(usize, usize)],
+        submission: Submission,
+        spin_us: u32,
+    ) -> Result<Self> {
         resident_bytes(graphs)?;
         let paths: Vec<&Path> = graphs.iter().map(|g| g.path.as_path()).collect();
-        Ok(Self { session: Session::new(&paths, submission, spin_us)? })
+        let session = if groups.is_empty() {
+            Session::new(&paths, submission, spin_us)?
+        } else {
+            Session::with_groups(&paths, submission, spin_us, groups)?
+        };
+        Ok(Self { session })
     }
 
     fn run(&mut self, graph: usize, input: &[f32], output: &mut [f32]) -> Result<f64> {
@@ -266,6 +281,55 @@ impl Backend {
     }
 }
 
+/// The device's own FP32 -> INT8 input conversion, matched bit for bit on silicon: `x` truncated
+/// to FP24, times INV rounded to FP24, plus OFF rounded to FP24, then rounded to nearest even.
+/// INV and OFF are the [-1, 1] input constants of the deployed projections. INT8-input
+/// ("FORMATTED") prefill graphs take these values directly, a quarter of the FP32 bytes.
+const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
+const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
+
+fn fp24_trunc(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() & !0xff)
+}
+
+fn fp24_round(v: f32) -> f32 {
+    let u = v.to_bits();
+    f32::from_bits(u.wrapping_add(0x7f + ((u >> 8) & 1)) & !0xff)
+}
+
+fn device_input_q(v: f32) -> i8 {
+    fp24_round(fp24_round(fp24_trunc(v) * INPUT_INV) + INPUT_OFF).round_ties_even().clamp(-128.0, 127.0) as i8
+}
+
+/// Decode tiles for a projection kind (`ffn` for fused feed-forward slices): `LFM3_TILE_SPEC`
+/// ("ffn:2"), off by default. `LFM3_NO_TILES=1` turns tiles off.
+fn decode_tiles(kind: &str) -> usize {
+    if env_set("LFM3_NO_TILES") {
+        return 0;
+    }
+    let spec = std::env::var("LFM3_TILE_SPEC").unwrap_or_default();
+    spec.split(',')
+        .filter_map(|item| item.split_once(':'))
+        .find(|(k, _)| *k == kind)
+        .and_then(|(_, t)| t.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Prefill output-channel tiles for a projection kind (`operator_in`, ...): `LFM3_PF_TILE_SPEC`
+/// ("operator_in:2,gate_up:3,down:2", the default; kinds not listed stay whole) when the
+/// `pXX_<kind>_tT_J` graphs exist. `LFM3_NO_TILES=1` turns tiles off.
+fn prefill_tiles(kind: &str) -> usize {
+    if env_set("LFM3_NO_TILES") {
+        return 0;
+    }
+    let spec = std::env::var("LFM3_PF_TILE_SPEC").unwrap_or_else(|_| "operator_in:2,gate_up:3,down:2".into());
+    spec.split(',')
+        .filter_map(|item| item.split_once(':'))
+        .find(|(k, _)| *k == kind)
+        .and_then(|(_, t)| t.parse().ok())
+        .unwrap_or(0)
+}
+
 /// One batched prefill projection: `rows` token rows of `k` inputs (row stride `xs`) to `n`
 /// outputs (row stride `ys`). Every row gets the deployed input scale and its own gain;
 /// rows past `count` are zero.
@@ -297,6 +361,7 @@ fn prefill_project(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
+    group: Option<usize>,
     scales: &[f32],
     gain: &mut [f32],
     io: Rows<'_>,
@@ -316,57 +381,120 @@ fn prefill_project(
     let bad = || Error::runtime(format!("unexpected LFM3 prefill I/O in graph {graph}"));
     for &i in &order {
         let t = &m.inputs[i];
-        if t.dtype != DType::F32 || t.batch != 1 || t.rows != rows || t.channels != part || t.stride < part * 4 {
+        let int8 = t.dtype == DType::I8 && t.blocked && order.len() == 1 && part.is_multiple_of(64);
+        if !(t.dtype == DType::F32 || int8) || t.batch != 1 || t.rows != rows || t.channels != part {
+            return Err(bad());
+        }
+        if t.dtype == DType::F32 && t.stride < part * 4 {
             return Err(bad());
         }
     }
-    let o = &m.outputs.first().ok_or_else(bad)?;
-    if m.outputs.len() != 1 || o.dtype != DType::F32 || o.rows != rows || o.channels < n || o.stride < n * 4 {
-        return Err(bad());
+    if group.is_none() {
+        let o = &m.outputs.first().ok_or_else(bad)?;
+        if m.outputs.len() != 1 || o.dtype != DType::F32 || o.rows != rows || o.channels < n || o.stride < n * 4 {
+            return Err(bad());
+        }
     }
     let gain = &*gain;
-    let start = Instant::now();
-    let (r, ()) = session.run_raw_with(
-        graph,
-        |m, buf| {
-            for (j, &i) in order.iter().enumerate() {
-                let t = &m.inputs[i];
-                let (offset, stride) = (t.offset as usize, t.stride);
-                let region = buf.get_mut(offset..offset + rows * stride).ok_or_else(bad)?;
-                for (row, chunk) in region.chunks_exact_mut(stride).enumerate() {
-                    let dst: &mut [f32] = bytemuck::try_cast_slice_mut(chunk).map_err(|_| bad())?;
+    let fill = |m: &Model, buf: &mut [u8]| -> Result<()> {
+        let t = &m.inputs[order[0]];
+        if t.dtype == DType::I8 {
+            // Blocks of 64 channels: byte ((c / 64) * rows + r) * 64 + c % 64.
+            let region = buf.get_mut(t.offset as usize..(t.offset + t.bytes) as usize).ok_or_else(bad)?;
+            for row in 0..rows {
+                let inv = if row < count { 1.0 / gain[row] } else { 0.0 };
+                for c0 in (0..part).step_by(64) {
+                    let at = t.blocked_index(row, c0);
+                    let dst = &mut region[at..at + 64];
                     if row >= count {
-                        dst.fill(0.0);
+                        dst.fill(device_input_q(0.0) as u8);
                         continue;
                     }
-                    let inv = 1.0 / gain[row];
-                    let src = &x[row * xs + j * part..row * xs + (j + 1) * part];
-                    let s = &in_s[j * part..(j + 1) * part];
-                    for ((d, &v), &s) in dst.iter_mut().zip(src).zip(s) {
-                        *d = (v * s) * inv;
+                    let src = &x[row * xs + c0..row * xs + c0 + 64];
+                    for ((d, &v), &s) in dst.iter_mut().zip(src).zip(&in_s[c0..c0 + 64]) {
+                        *d = device_input_q((v * s) * inv) as u8;
                     }
-                    dst[part..].fill(0.0);
                 }
             }
-            Ok(())
-        },
-        |m, buf| {
-            let o = &m.outputs[0];
+            return Ok(());
+        }
+        for (j, &i) in order.iter().enumerate() {
+            let t = &m.inputs[i];
+            let (offset, stride) = (t.offset as usize, t.stride);
+            let region = buf.get_mut(offset..offset + rows * stride).ok_or_else(bad)?;
+            for (row, chunk) in region.chunks_exact_mut(stride).enumerate() {
+                let dst: &mut [f32] = bytemuck::try_cast_slice_mut(chunk).map_err(|_| bad())?;
+                if row >= count {
+                    dst.fill(0.0);
+                    continue;
+                }
+                let inv = 1.0 / gain[row];
+                let src = &x[row * xs + j * part..row * xs + (j + 1) * part];
+                let s = &in_s[j * part..(j + 1) * part];
+                for ((d, &v), &s) in dst.iter_mut().zip(src).zip(s) {
+                    *d = (v * s) * inv;
+                }
+                dst[part..].fill(0.0);
+            }
+        }
+        Ok(())
+    };
+    let start = Instant::now();
+    if let Some(id) = group {
+        let (us, ()) = session.run_group_with(id, fill, |models, buf, offsets| {
+            // Tile j holds output columns n0..n0 + c of the projection.
+            let mut tiles = Vec::with_capacity(models.len());
+            let mut n0 = 0;
+            for (m, &base) in models.iter().zip(offsets) {
+                let o = m.outputs.first().ok_or_else(bad)?;
+                if m.outputs.len() != 1 || o.dtype != DType::F32 || o.rows != rows {
+                    return Err(bad());
+                }
+                let c = o.channels.min(n - n0);
+                tiles.push((base + o.offset as usize, o.stride, n0, c));
+                n0 += c;
+                if n0 == n {
+                    break;
+                }
+            }
+            if n0 != n {
+                return Err(bad());
+            }
             // Only the wide gate/up output is worth splitting; the 2048-wide ones lose to the
             // thread hand-off.
             let pool = pool.filter(|_| count * n >= PARALLEL_ROWS_ELEMENTS);
             each_row(pool, y, ys, count, |row, dst| {
-                let at = o.offset as usize + row * o.stride;
-                let src: &[f32] =
-                    bytemuck::try_cast_slice(buf.get(at..at + n * 4).ok_or_else(bad)?).map_err(|_| bad())?;
                 let g = gain[row];
-                for ((d, &v), &s) in dst[..n].iter_mut().zip(src).zip(out_s) {
-                    *d = v * (s * g);
+                for &(base, stride, n0, c) in &tiles {
+                    let at = base + row * stride;
+                    let src: &[f32] =
+                        bytemuck::try_cast_slice(buf.get(at..at + c * 4).ok_or_else(bad)?).map_err(|_| bad())?;
+                    for ((d, &v), &s) in dst[n0..n0 + c].iter_mut().zip(src).zip(&out_s[n0..n0 + c]) {
+                        *d = v * (s * g);
+                    }
                 }
                 Ok(())
             })
-        },
-    )?;
+        })?;
+        time.runtime += ms(start);
+        time.device += us as f64 / 1000.0;
+        return Ok(());
+    }
+    let (r, ()) = session.run_raw_with(graph, fill, |m, buf| {
+        let o = &m.outputs[0];
+        // Only the wide gate/up output is worth splitting; the 2048-wide ones lose to the
+        // thread hand-off.
+        let pool = pool.filter(|_| count * n >= PARALLEL_ROWS_ELEMENTS);
+        each_row(pool, y, ys, count, |row, dst| {
+            let at = o.offset as usize + row * o.stride;
+            let src: &[f32] = bytemuck::try_cast_slice(buf.get(at..at + n * 4).ok_or_else(bad)?).map_err(|_| bad())?;
+            let g = gain[row];
+            for ((d, &v), &s) in dst[..n].iter_mut().zip(src).zip(out_s) {
+                *d = v * (s * g);
+            }
+            Ok(())
+        })
+    })?;
     time.runtime += ms(start);
     time.device += f64::from(r.inf_time) / 1000.0;
     Ok(())
@@ -377,6 +505,10 @@ fn prefill_project(
 struct Prefill {
     rows: usize,
     graph: Vec<[usize; 4]>,
+    /// Shared-input group of each projection's tiles (`pXX_<kind>_tT_J`), when tiled.
+    group: Vec<[Option<usize>; 4]>,
+    /// Group requests `(first graph, tiles)` for the session.
+    specs: Vec<(usize, usize)>,
     scale: Vec<[usize; 4]>,
     h: Vec<f32>,
     n: Vec<f32>,
@@ -485,6 +617,9 @@ pub struct Lfm3 {
     pair_head: Vec<bool>,
     /// Each layer's feed-forward block is one fused graph.
     fused_ffn: bool,
+    /// Fused feed-forward blocks run as intermediate-dimension slices (`lXX_ffn_tT_J`): per
+    /// graph index, `(group, slices)` when a slice group starts there.
+    ffn_slices: Vec<Option<(usize, usize)>>,
     /// Each convolution layer's ShortConv operator is one fused graph.
     fused_conv: bool,
     prefill: Prefill,
@@ -551,6 +686,20 @@ impl Lfm3 {
                     for (i, g) in graphs_list.iter().enumerate() {
                         let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                         if i < head_first && stem.ends_with("_gate_up") {
+                            let t = decode_tiles("ffn");
+                            let slice = |j: usize| graph_dir.join(format!("{}_ffn_t{t}_{j}.dxnn", &stem[..3]));
+                            if t > 1 && slice(0).exists() {
+                                // T slices over the intermediate dimension, summed on the host
+                                for j in 0..t {
+                                    list.push(Projection {
+                                        path: slice(j),
+                                        input: WIDTH,
+                                        output: WIDTH,
+                                        padded: WIDTH,
+                                    });
+                                }
+                                continue;
+                            }
                             let path = graph_dir.join(format!("{}_ffn.dxnn", &stem[..3]));
                             list.push(Projection { path, input: WIDTH, output: WIDTH, padded: WIDTH });
                         } else if !(i < head_first && stem.ends_with("_down")) {
@@ -617,12 +766,22 @@ impl Lfm3 {
                             scale_ids[k] = offset;
                             offset += g.input + g.output;
                             graph_ids[k] = graphs_list.len();
-                            graphs_list.push(Projection {
-                                path: graph_dir.join(format!("p{i:02}{kind}.dxnn")),
-                                input: 0,
-                                output: 0,
-                                padded: 0,
-                            });
+                            let stem = format!("p{i:02}{kind}");
+                            let tiles = prefill_tiles(&kind[1..]);
+                            let tile = |j: usize| graph_dir.join(format!("{stem}_t{tiles}_{j}.dxnn"));
+                            if tiles > 1 && tile(0).exists() {
+                                prefill.specs.push((graph_ids[k], tiles));
+                                for j in 0..tiles {
+                                    graphs_list.push(Projection { path: tile(j), input: 0, output: 0, padded: 0 });
+                                }
+                            } else {
+                                graphs_list.push(Projection {
+                                    path: graph_dir.join(format!("{stem}.dxnn")),
+                                    input: 0,
+                                    output: 0,
+                                    padded: 0,
+                                });
+                            }
                         }
                         prefill.graph.push(graph_ids);
                         prefill.scale.push(scale_ids);
@@ -693,6 +852,7 @@ impl Lfm3 {
             batch_head: false,
             pair_head,
             fused_ffn,
+            ffn_slices: Vec::new(),
             fused_conv,
             prefill,
             conv_sum: vec![0.0; WIDTH],
@@ -702,7 +862,27 @@ impl Lfm3 {
             pool: None,
         };
         if model.dense.is_none() {
-            let backend = Backend::open(&model.graphs, submission, spin_us)?;
+            // Feed-forward slice groups start at each lXX_ffn_tT_0 in the final graph list.
+            let mut ffn_specs = Vec::new();
+            for (i, g) in model.graphs.iter().enumerate() {
+                let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let slices = stem
+                    .strip_suffix("_0")
+                    .and_then(|s| s.split_once("_ffn_t"))
+                    .and_then(|(_, t)| t.parse::<usize>().ok());
+                if let Some(t) = slices.filter(|&t| t > 1) {
+                    ffn_specs.push((i, t));
+                }
+            }
+            let specs: Vec<(usize, usize)> = ffn_specs.iter().chain(&model.prefill.specs).copied().collect();
+            let backend = Backend::with_groups(&model.graphs, &specs, submission, spin_us)?;
+            model.ffn_slices = vec![None; model.graphs.len()];
+            for &(first, t) in &ffn_specs {
+                model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
+            }
+            let groups: Vec<[Option<usize>; 4]> =
+                model.prefill.graph.iter().map(|ids| ids.map(|first| backend.session.group_of(first))).collect();
+            model.prefill.group = groups;
             if let Some(first) = model.prefill.graph.first() {
                 let rows = backend.session.model(first[0])?.inputs.first().map_or(0, |t| t.rows);
                 if rows == 0 {
@@ -842,6 +1022,42 @@ impl Lfm3 {
         let (src, out) = (&self.normalized, &mut self.projected);
         let start = Instant::now();
         let backend = self.backend.as_mut().expect("NPU backend");
+        if let Some(&Some((id, slices))) = self.ffn_slices.get(self.graph) {
+            // One EXEC_BATCH over the slices; each returns a partial block output, summed in order.
+            let bad = || Error::runtime("unexpected LFM3 feed-forward slice I/O");
+            let x: Vec<f32> = src.iter().zip(in_scale).map(|(&x, &s)| x * s).collect();
+            let (us, ()) = backend.session.run_group_with(
+                id,
+                |m, buf| {
+                    let t = m.inputs.first().ok_or_else(bad)?;
+                    if m.inputs.len() != 1 || t.dtype != DType::F32 || t.elements() != WIDTH {
+                        return Err(bad());
+                    }
+                    t.pack_f32(&x, buf).map_err(Error::from)
+                },
+                |models, buf, offsets| {
+                    out.fill(0.0);
+                    for (m, &base) in models.iter().zip(offsets) {
+                        let o = m.outputs.first().ok_or_else(bad)?;
+                        if m.outputs.len() != 1 || o.dtype != DType::F32 || o.rows != 1 || o.channels != WIDTH {
+                            return Err(bad());
+                        }
+                        let at = base + o.offset as usize;
+                        let y: &[f32] = bytemuck::try_cast_slice(buf.get(at..at + WIDTH * 4).ok_or_else(bad)?)
+                            .map_err(|_| bad())?;
+                        for (d, &v) in out.iter_mut().zip(y) {
+                            *d += v;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            time.device += us as f64 / 1000.0;
+            time.runtime += ms(start);
+            self.graph += slices;
+            self.scale += (WIDTH + 2 * FFN) + (FFN + WIDTH);
+            return Ok(());
+        }
         time.device += backend.run_with(
             self.graph,
             WIDTH,
@@ -1072,7 +1288,7 @@ impl Lfm3 {
     fn prefill_layer(&mut self, i: usize, first: usize, count: usize, time: &mut Timing) -> Result<()> {
         let fast = self.fast;
         let (norm, rows) = (self.layers[i].norms, operator_rows(i));
-        let (graph, scale) = (self.prefill.graph[i], self.prefill.scale[i]);
+        let (graph, scale, group) = (self.prefill.graph[i], self.prefill.scale[i], self.prefill.group[i]);
         let session = &mut self.backend.as_mut().expect("NPU backend").session;
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
@@ -1082,7 +1298,7 @@ impl Lfm3 {
             rms3(fast, &p.h[row.clone()], &host[norm..norm + WIDTH], &mut p.n[row]);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.a, ys: 3 * WIDTH, n: rows };
-        prefill_project(session, pool, graph[0], &self.scales[scale[0]..], &mut p.gain, io, count, time)?;
+        prefill_project(session, pool, graph[0], group[0], &self.scales[scale[0]..], &mut p.gain, io, count, time)?;
         for r in 0..count {
             let position = first + r;
             self.operator_in[..rows].copy_from_slice(&self.prefill.a[r * 3 * WIDTH..r * 3 * WIDTH + rows]);
@@ -1099,7 +1315,7 @@ impl Lfm3 {
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
         let io = Rows { x: &p.b, xs: WIDTH, k: WIDTH, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(session, pool, graph[1], &self.scales[scale[1]..], &mut p.gain, io, count, time)?;
+        prefill_project(session, pool, graph[1], group[1], &self.scales[scale[1]..], &mut p.gain, io, count, time)?;
         for r in 0..count {
             let row = r * WIDTH..(r + 1) * WIDTH;
             let projected = &mut p.p[row.clone()];
@@ -1110,14 +1326,14 @@ impl Lfm3 {
             rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
-        prefill_project(session, pool, graph[2], &self.scales[scale[2]..], &mut p.gain, io, count, time)?;
+        prefill_project(session, pool, graph[2], group[2], &self.scales[scale[2]..], &mut p.gain, io, count, time)?;
         let (scalar, gate_up) = (self.scalar_silu, &p.gu);
         each_row(pool, &mut p.pr, FFN, count, |r, product| {
             Self::swiglu(scalar, &gate_up[r * 2 * FFN..(r + 1) * 2 * FFN], product);
             Ok(())
         })?;
         let io = Rows { x: &p.pr, xs: FFN, k: FFN, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(session, pool, graph[3], &self.scales[scale[3]..], &mut p.gain, io, count, time)?;
+        prefill_project(session, pool, graph[3], group[3], &self.scales[scale[3]..], &mut p.gain, io, count, time)?;
         for r in 0..count {
             let row = r * WIDTH..(r + 1) * WIDTH;
             let projected = &mut p.p[row.clone()];
@@ -1304,5 +1520,22 @@ mod tests {
             serial.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             threaded.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod input_conversion_tests {
+    use super::device_input_q;
+
+    #[test]
+    fn matches_the_device_conversion() {
+        assert_eq!(f64::from(super::INPUT_INV), 127.498046875);
+        assert_eq!(f64::from(super::INPUT_OFF), -0.5019378662109375);
+        assert_eq!(device_input_q(1.0), 127);
+        assert_eq!(device_input_q(-1.0), -128);
+        assert_eq!(device_input_q(0.0), -1);
+        // FP32 x * INV + OFF is 2.500086 here and would round up; the device's FP24 steps give
+        // 2.5 and round to even (observed on silicon, layer 5 operator_out).
+        assert_eq!(device_input_q(2.354_564_7e-2), 2);
     }
 }
