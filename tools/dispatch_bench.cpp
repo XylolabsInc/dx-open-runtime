@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //
 // Per-call dispatch latency probe for the DX-M1 fast ABI. Loads graphs

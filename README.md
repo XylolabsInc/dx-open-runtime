@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT
+<!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
 <p align="center">
@@ -21,7 +21,7 @@
   <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&amp;logoColor=white">
   <img alt="Linux driver dxm1-open 3.1.0" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.1.0-FCC624?logo=linux&amp;logoColor=black">
   <img alt="Thunderbolt / USB4" src="https://img.shields.io/badge/Thunderbolt-USB4-555555">
-  <img alt="License: MIT + GPL-2.0 driver" src="https://img.shields.io/badge/license-MIT%20%2B%20GPL--2.0%20driver-555555">
+  <img alt="License: Apache-2.0 + GPL-2.0 driver" src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20GPL--2.0%20driver-555555">
 </p>
 
 Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.1.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
@@ -67,4 +67,4 @@ cmake --build /tmp/dx-build --parallel
 
 ## License
 
-Runtime, tools, and examples: [MIT](LICENSE). Kernel patches under `driver/`: `GPL-2.0-only`. See [NOTICE](NOTICE).
+Runtime, tools, and examples: [Apache-2.0](LICENSE). Kernel patches under `driver/`: `GPL-2.0-only`. See [NOTICE](NOTICE).

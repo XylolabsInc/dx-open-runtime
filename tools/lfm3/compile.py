@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compile the LFM3-1.7B projection pack to DXNN v9 with DX-COM 2.5.1."""
 

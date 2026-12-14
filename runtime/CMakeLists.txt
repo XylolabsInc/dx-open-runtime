@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 cmake_minimum_required(VERSION 3.20)
 project(dx_open_runtime VERSION 3.0.0 LANGUAGES CXX)

@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT
+<!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
 # DX-M1 over Thunderbolt 3/4 and USB4
@@ -34,4 +34,4 @@ Checks PCI binding, BAR0, MSI, power policy, device permissions, and (with `--wa
 
 ## License
 
-Kernel patch: `GPL-2.0-only`. Scripts and udev rule: `MIT`. See [NOTICE](../NOTICE).
+Kernel patch: `GPL-2.0-only`. Scripts and udev rule: `Apache-2.0`. See [NOTICE](../NOTICE).
