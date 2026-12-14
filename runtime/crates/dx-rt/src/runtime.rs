@@ -17,7 +17,7 @@ impl HostData {
     fn new(t: &Tensor) -> Self {
         match t.dtype {
             DType::F32 => HostData::F32(vec![0.0; t.elements()]),
-            DType::U8 => HostData::U8(vec![0; t.logical_bytes()]),
+            DType::U8 | DType::I8 => HostData::U8(vec![0; t.logical_bytes()]),
         }
     }
 

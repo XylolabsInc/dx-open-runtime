@@ -8,6 +8,10 @@
 //! With execution ABI 3, graphs whose input and output fit the 1 MiB coherent window are
 //! packed and unpacked in place there; larger graphs and legacy submission stage each
 //! transfer through registered host buffers. Both kinds share one file descriptor.
+//!
+//! Shared-input groups ([`Session::with_groups`]) run several graphs that read the same input
+//! (output-channel tiles of one projection) as one `EXEC_BATCH`, which the driver spreads over
+//! the three NPU channels.
 
 use crate::device::{Device, MapOutcome};
 use crate::{Error, Result};
@@ -107,6 +111,24 @@ pub struct Session {
     chain: Vec<usize>,
     /// Plan slots of [`Session::run_batch_raw_with`] batches, allocated from the top.
     raw_batches: BTreeMap<(usize, usize), u32>,
+    /// Shared-input groups `(first, count)` requested at construction.
+    group_specs: Vec<(usize, usize)>,
+    groups: Vec<Group>,
+}
+
+/// One installed shared-input group (see [`Session::with_groups`]).
+#[derive(Debug)]
+struct Group {
+    first: usize,
+    count: usize,
+    slot: u32,
+    input: Host,
+    output: Host,
+    input_bytes: usize,
+    /// Bytes the driver writes back: every output arena but the last, then its output.
+    extent: usize,
+    /// Start of each member's output area within the output region.
+    offsets: Vec<usize>,
 }
 
 /// Result of [`Session::run_chain`].
@@ -138,6 +160,31 @@ impl Session {
         submission: Submission,
         spin_us: u32,
         fast_graphs: usize,
+    ) -> Result<Self> {
+        Self::open(paths, submission, spin_us, fast_graphs, &[])
+    }
+
+    /// Like [`Session::new`], plus shared-input groups: each `(first, count)` runs graphs
+    /// `first..first + count`, which must have identical input tensors, as one `EXEC_BATCH`
+    /// ([`Session::run_group_with`]). A group uses the window when its input and outputs fit
+    /// there, otherwise one registered input buffer and one registered output span. Those
+    /// buffers are registered before the window is mapped, because the driver refuses
+    /// registration afterwards. Groups need execution ABI 3.
+    pub fn with_groups<P: AsRef<Path>>(
+        paths: &[P],
+        submission: Submission,
+        spin_us: u32,
+        groups: &[(usize, usize)],
+    ) -> Result<Self> {
+        Self::open(paths, submission, spin_us, 0, groups)
+    }
+
+    fn open<P: AsRef<Path>>(
+        paths: &[P],
+        submission: Submission,
+        spin_us: u32,
+        fast_graphs: usize,
+        groups: &[(usize, usize)],
     ) -> Result<Self> {
         if paths.is_empty() {
             return Err(Error::invalid("a session needs at least one graph"));
@@ -177,6 +224,8 @@ impl Session {
             coherent: Vec::new(),
             chain: Vec::new(),
             raw_batches: BTreeMap::new(),
+            group_specs: groups.to_vec(),
+            groups: Vec::new(),
         };
         s.load(&mut files, spin_us, fast_graphs)?;
         Ok(s)
@@ -236,6 +285,18 @@ impl Session {
             // Plans can only name registered buffers.
             fast &= pinned || coherent[..fast_end].iter().all(|&c| c);
         }
+        // Groups that will not run in the window get their buffers now (install_group reuses them).
+        let room = (top - PAGE).min(u64::from(caps.max_mapping).saturating_sub(PAGE));
+        for (first, count) in self.group_specs.clone() {
+            let (input, arena, extent) = self.group_extent(first, count)?;
+            let window = any_coherent && coherent[first..first + count].iter().all(|&c| c);
+            if fast && !(window && input + arena <= room && PAGE + extent <= u64::from(caps.max_mapping)) {
+                let extent = u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
+                self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
+                self.buffer(true, (PAGE + input) as u32, extent, Direction::CardToHost)?;
+                fast &= self.pinned == self.inputs.len() + self.outputs.len();
+            }
+        }
         let pid = std::process::id();
         for (g, file) in self.graphs.iter_mut().zip(files.iter_mut()) {
             g.request.proc_id = pid;
@@ -258,6 +319,9 @@ impl Session {
             self.prepare_buffers(|i| coherent[i])?;
             if self.submission == Submission::Fast {
                 return Err(Error::runtime("v3 DMA resources unavailable"));
+            }
+            if !self.group_specs.is_empty() {
+                return Err(Error::runtime("graph groups need execution ABI 3"));
             }
             return Ok(());
         }
@@ -296,7 +360,123 @@ impl Session {
                 self.device.install(&plan, Some((input, output)))?;
             }
         }
+        for (first, count) in self.group_specs.clone() {
+            self.install_group(first, count)?;
+        }
         Ok(())
+    }
+
+    /// Input bytes, output arena sum and written-back extent of graphs `first..first + count`,
+    /// after checking that they form a valid group.
+    fn group_extent(&self, first: usize, count: usize) -> Result<(u64, u64, u64)> {
+        if !(2..=dx_uapi::MAX_OPS).contains(&count) || first >= self.graphs.len() || count > self.graphs.len() - first {
+            return Err(Error::invalid("invalid graph group"));
+        }
+        let m0 = &self.graphs[first].model;
+        let (mut arena, mut extent) = (0u64, 0u64);
+        for (k, g) in self.graphs[first..first + count].iter().enumerate() {
+            let m = &g.model;
+            if m.input_bytes != m0.input_bytes || m.inputs != m0.inputs {
+                return Err(Error::invalid("graph group members need identical inputs"));
+            }
+            arena += u64::from(m.output_arena);
+            extent += u64::from(if k + 1 < count { m.output_arena } else { m.output_bytes });
+        }
+        Ok((u64::from(m0.input_bytes), arena, extent))
+    }
+
+    fn install_group(&mut self, first: usize, count: usize) -> Result<()> {
+        if self.device.info.num_dma_ch < 3 {
+            return Err(Error::runtime("graph groups need three DMA channels"));
+        }
+        let (input, arena, extent) = self.group_extent(first, count)?;
+        if input + arena > self.device_available {
+            return Err(Error::runtime("graph group exceeds the device activation space"));
+        }
+        let window = self.coherent[first..first + count].iter().all(|&c| c)
+            && input + arena <= self.available
+            && PAGE + extent <= self.device.os.window_len() as u64;
+        let slot = self.max_plans - 1 - self.raw_batches.len() - self.groups.len();
+        if slot < self.graphs.len() + 1 + self.chain.len() {
+            return Err(Error::runtime("no execution plan slot left"));
+        }
+        let mut plan = Plan {
+            slot: slot as u32,
+            count: count as u32,
+            spin_us: self.spin,
+            input_offset: PAGE as u32,
+            input_bytes: input as u32,
+            ..Plan::default()
+        };
+        for (p, graph) in plan.graph.iter_mut().zip(first..first + count) {
+            *p = self.descriptor(graph);
+        }
+        let (in_host, out_host) = if window {
+            self.device.install(&plan, None)?;
+            (Host::Window(PAGE as usize), Host::Window((PAGE + input) as usize))
+        } else {
+            let pinned = self.pinned;
+            let extent32 = u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
+            let i = self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
+            let o = self.buffer(true, (PAGE + input) as u32, extent32, Direction::CardToHost)?;
+            if self.pinned != pinned || self.pinned != self.inputs.len() + self.outputs.len() {
+                return Err(Error::runtime("graph group buffers were not registered before the window"));
+            }
+            let io = (Host::Buffer(i, 0), Host::Buffer(o, 0));
+            self.device.install(&plan, Some(io))?;
+            io
+        };
+        let mut offsets = Vec::with_capacity(count);
+        let mut at = 0usize;
+        for g in &self.graphs[first..first + count] {
+            offsets.push(at);
+            at += g.model.output_arena as usize;
+        }
+        self.groups.push(Group {
+            first,
+            count,
+            slot: slot as u32,
+            input: in_host,
+            output: out_host,
+            input_bytes: input as usize,
+            extent: extent as usize,
+            offsets,
+        });
+        Ok(())
+    }
+
+    /// The group whose first graph is `first`, if one was installed.
+    pub fn group_of(&self, first: usize) -> Option<usize> {
+        self.groups.iter().position(|g| g.first == first)
+    }
+
+    /// Run group `id` as one batch. `fill` writes the shared input area (encoded layout of the
+    /// first member); `read` gets the members' models, the output area (driver-written extent)
+    /// and each member's output offset in it. Returns the summed firmware microseconds (the
+    /// members overlap, so compare groups by wall time) and the result of `read`.
+    pub fn run_group_with<R>(
+        &mut self,
+        id: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&[&Model], &[u8], &[usize]) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let g = self.groups.get(id).ok_or_else(|| Error::range("graph group out of range"))?;
+        let (first, count, slot, input, output, input_bytes, extent) =
+            (g.first, g.count, g.slot, g.input, g.output, g.input_bytes, g.extent);
+        fill(&self.graphs[first].model, host_mut(&mut self.device.os, input, input_bytes))?;
+        self.pending = true;
+        self.device.execute(slot, true)?;
+        let mut us = 0u64;
+        for i in 0..count {
+            us += u64::from(self.device.result(i)?.inf_time);
+        }
+        self.pending = false;
+        let models: Vec<&Model> = self.graphs[first..first + count].iter().map(|g| &g.model).collect();
+        let r = read(&models, host(&self.device.os, output, extent), &self.groups[id].offsets)?;
+        Ok((us, r))
     }
 
     /// Map the execution window. Coherent DMA memory can be briefly unavailable when host
@@ -601,7 +781,7 @@ impl Session {
         let slot = match self.raw_batches.get(&(first, count)) {
             Some(&slot) => slot,
             None => {
-                let slot = (self.max_plans - 1 - self.raw_batches.len()) as u32;
+                let slot = (self.max_plans - 1 - self.raw_batches.len() - self.groups.len()) as u32;
                 if (slot as usize) < self.graphs.len() + 1 + self.chain.len() {
                     return Err(Error::runtime("no execution plan slot left"));
                 }
