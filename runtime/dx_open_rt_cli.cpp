@@ -112,7 +112,7 @@ void model_command(int argc, char** argv) {
 }
 
 constexpr auto usage = "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]\n"
-                       "           --inspect MODEL | --info | --caps | --dma-test | --recover\n"
+                       "           --inspect MODEL | --info | --caps | --dma-test | --recover [DEVICE] [--force]\n"
                        "           --run MODEL IN_DIR OUT_DIR FRAMES | --bench MODEL LOOPS [IN_DIR]\n";
 } // namespace
 
@@ -142,8 +142,16 @@ int main(int argc, char** argv) try {
                   << " base=0x" << std::hex << d.mem_addr << " size=0x" << d.mem_size << std::dec
                   << " dma_channels=" << d.num_dma_ch << " ddr_type=" << d.ddr_type
                   << " ddr_freq=" << d.ddr_freq << '\n';
-    } else if (mode == "--recover" && argc == 2) {
-        const auto d = dx::recover_device();
+    } else if (mode == "--recover" && argc <= 4) {
+        std::string device = "/dev/dxrt0";
+        bool force = false, named = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--force" && !force) force = true;
+            else if (!a.starts_with("--") && !named) device = a, named = true;
+            else throw std::invalid_argument(usage);
+        }
+        const auto d = dx::recover_device(device, force);
         std::cout << "recovered fw=" << d.fw_ver / 100 << '.' << d.fw_ver / 10 % 10 << '.'
                   << d.fw_ver % 10 << '\n';
     } else if (mode == "--dma-test" && argc == 2) {

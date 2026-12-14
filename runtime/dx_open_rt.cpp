@@ -9,6 +9,7 @@
 #include <iostream>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -34,9 +35,50 @@ struct Fd {
     int fd = ::open("/dev/dxrt0", O_RDWR | O_CLOEXEC);
     ~Fd() { if (fd >= 0) ::close(fd); }
     Fd() = default;
+    explicit Fd(const std::string& path) : fd(::open(path.c_str(), O_RDWR | O_CLOEXEC)) {}
     Fd(const Fd&) = delete;
     Fd& operator=(const Fd&) = delete;
 };
+
+// IDENTIFY writes a mailbox payload. DeviceInfo describes its stable prefix.
+abi::DeviceInfo identify(int fd) {
+    std::array<uint32_t, 1000> mailbox{};
+    abi::Message message{abi::identify, 0, mailbox.data(), 0};
+    if (ioctl(fd, abi::DXRT_IOCTL_MESSAGE, &message) < 0)
+        throw std::system_error(errno, std::generic_category(), "DXRT command 0");
+    abi::DeviceInfo info{};
+    std::memcpy(&info, mailbox.data(), sizeof info);
+    if (info.type || (info.variant != 202 && info.variant != 200) || !info.num_dma_ch ||
+        !info.mem_size || info.mem_size > (1ull << 32) || info.mem_size % device_page ||
+        info.mem_addr > UINT64_MAX - info.mem_size)
+        throw std::runtime_error("expected DX-M1 accelerator with 32-bit device offsets");
+    return info;
+}
+
+// Other processes with the device node open, among those this user may
+// inspect (run as root for a complete list).
+std::vector<pid_t> device_holders(const std::string& path) {
+    struct stat node{};
+    if (::stat(path.c_str(), &node) || !S_ISCHR(node.st_mode))
+        throw std::system_error(errno ? errno : ENODEV, std::generic_category(), path);
+    std::vector<pid_t> holders;
+    std::error_code ec;
+    for (const auto& proc : std::filesystem::directory_iterator("/proc", ec)) {
+        const auto name = proc.path().filename().string();
+        if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+        const pid_t pid = std::stoi(name);
+        if (pid == ::getpid()) continue;
+        std::error_code fd_ec;
+        for (const auto& fd : std::filesystem::directory_iterator(proc.path() / "fd", fd_ec)) {
+            struct stat st{};
+            if (!::stat(fd.path().c_str(), &st) && S_ISCHR(st.st_mode) && st.st_rdev == node.st_rdev) {
+                holders.push_back(pid);
+                break;
+            }
+        }
+    }
+    return holders;
+}
 
 struct Mapping {
     std::byte* data = nullptr;
@@ -132,14 +174,7 @@ public:
         if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "/dev/dxrt0");
         if (flock(handle.fd, LOCK_EX | LOCK_NB))
             throw std::system_error(errno, std::generic_category(), "lock /dev/dxrt0");
-        // IDENTIFY writes a mailbox payload. DeviceInfo describes its stable prefix.
-        std::array<uint32_t, 1000> mailbox{};
-        send(abi::identify, mailbox.data());
-        std::memcpy(&info, mailbox.data(), sizeof info);
-        if (info.type || (info.variant != 202 && info.variant != 200) || !info.num_dma_ch ||
-            !info.mem_size || info.mem_size > (1ull << 32) || info.mem_size % device_page ||
-            info.mem_addr > UINT64_MAX - info.mem_size)
-            throw std::runtime_error("expected DX-M1 accelerator with 32-bit device offsets");
+        info = identify(handle.fd);
     }
 
     void schedule() {
@@ -232,13 +267,21 @@ HostData host_data(const Tensor& t) {
 
 abi::DeviceInfo device_info() { return Device().info; }
 
-abi::DeviceInfo recover_device() {
+abi::DeviceInfo recover_device(const std::string& path, bool force) {
+    // The driver reboots the firmware under any client that has the node
+    // open, and flock() only binds cooperating clients.
+    if (const auto holders = device_holders(path); !holders.empty() && !force) {
+        std::string pids;
+        for (const auto pid : holders) pids += ' ' + std::to_string(pid);
+        throw std::runtime_error(path + " is open in process(es)" + pids +
+                                 "; close them first or pass --force");
+    }
     {
         // No IDENTIFY first: a fenced device refuses everything except recovery.
-        Fd handle;
-        if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "/dev/dxrt0");
+        Fd handle(path);
+        if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), path);
         if (flock(handle.fd, LOCK_EX | LOCK_NB))
-            throw std::system_error(errno, std::generic_category(), "lock /dev/dxrt0");
+            throw std::system_error(errno, std::generic_category(), "lock " + path);
         abi::Message message{abi::recovery, 0, nullptr, 0};
         if (ioctl(handle.fd, abi::DXRT_IOCTL_MESSAGE, &message) < 0)
             throw std::system_error(errno, std::generic_category(), "DXRT recovery");
@@ -247,7 +290,9 @@ abi::DeviceInfo recover_device() {
     // returns a full record. Retry for up to 5 s.
     for (int attempt = 0;; ++attempt) {
         try {
-            return Device().info;
+            Fd handle(path);
+            if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), path);
+            return identify(handle.fd);
         } catch (const std::exception&) {
             if (attempt >= 50) throw;
         }

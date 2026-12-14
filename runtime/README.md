@@ -22,7 +22,7 @@ Check device and driver ABI:
 /tmp/dx-build/dx_open_rt --dma-test
 ```
 
-If every call fails with `EIO` after a firmware timeout, the driver has fenced the device. Close all clients, then run `dx_open_rt --recover`. It sends `DXRT_CMD_RECOVERY`, which resets the DMA channels and reboots the device firmware, and prints the firmware version once the device answers again. Reloading `dxrt_driver` also clears the fence.
+If every call fails with `EIO` after a firmware timeout, the driver has fenced the device. Close all clients, then run `dx_open_rt --recover [DEVICE]` (default `/dev/dxrt0`). It sends `DXRT_CMD_RECOVERY`, which resets the DMA channels and reboots the device firmware, and prints the firmware version once the device answers again. It refuses while another process has the device open (among processes the caller may inspect; run it as root for a complete check) unless `--force` is given, because the reboot also hits those clients. Do not reload `dxrt_driver` instead: that clears the fence without the channel reset and firmware reboot.
 
 ## Vision and openpilot
 
