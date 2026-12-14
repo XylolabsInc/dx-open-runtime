@@ -2,7 +2,8 @@ dx-open-runtime
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 The userspace runtime, examples, userspace tools and udev rule are licensed
-under MIT. See LICENSE. Files under driver/ use GPL-2.0-only.
+under the Apache License, Version 2.0. See LICENSE. Files under driver/ use
+GPL-2.0-only.
 
 The patches under driver/patches/ are licensed under GNU GPL version 2
 only (SPDX-License-Identifier: GPL-2.0-only). They modify GPL-2.0 files

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 """Compare two DX-COM 2.5.1 builds with identical calibration responses."""
 
