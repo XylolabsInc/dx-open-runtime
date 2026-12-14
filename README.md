@@ -15,7 +15,7 @@
 
 Run DXNN v9 models on DEEPX DX-M1 through /dev/dxrt0. The C++20 runtime supports resident LLM decoding, vision inference, and openpilot model replay with zero libdxrt.so linkage.
 
-[Build and usage](runtime/README.md) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [dxm1-openpilot](https://github.com/XylolabsInc/dxm1-openpilot) · [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
+[Build and usage](runtime/README.md) · [LFM3-1.7B weights](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) · [openpilot weights](https://huggingface.co/Xylolabs/openpilot-DX-M1) · [dxm1-openpilot](https://github.com/XylolabsInc/dxm1-openpilot) · [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks)
 
 ## DX-M1 results
 
@@ -25,7 +25,7 @@ The [Linux driver patches](driver/README.md) add shared DMA buffers and batched 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | SmolLM2-135M-Instruct | 126 | 27.826 | 18.181 | 15.701 | 63.69 |
 | Qwen3-0.6B | 131 | 42.535 | 31.235 | 27.503 | 36.36 |
-| LiquidAI/LFM3-1.7B | 114 | 80.341 | 67.852 | 56.324 | 17.75 |
+| [LiquidAI/LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | 114 | 80.341 | 67.852 | 56.324 | 17.75 |
 
 Timing covers greedy decode after the first prediction, with 44 measured SmolLM2 steps, 36 Qwen3 steps, and 106 LFM3 steps across eight English, Korean, math, and code prompts. The three runtimes produced identical token IDs on all prompts. All 25,623,040 SmolLM2/Qwen3 logits and all 38,656,000 LFM3 teacher-forced logits matched byte for byte across stacks. On LFM3-1.7B the resident pack uses 1,739,259,904 bytes of device LPDDR5, reaches 0.996870 mean cosine similarity against PyTorch FP32 (278 of 302 top-1 matches), and reaches 0.997446 mean cosine at context length 1,075 with sliding-window attention and short-convolution state active. Qwen3 answered “대한민국의 수도는 서울입니다.” and LFM3 answered “대한민국의 수도는 **서울**입니다.” Both SmolLM2 and Qwen3 reached position 1,032 with a 2,048-token cache.
 
@@ -38,6 +38,21 @@ Timing covers greedy decode after the first prediction, with 44 measured SmolLM2
 | Super Leicht 2 driver monitoring | 12.571 | 10.311 | 10.157 | 98.46 | 30 |
 
 Vision timings include packing, transfers, execution and unpacking for one stream. Each run repeated frame zero 100 times after ten warmups. The DX-RT measurements include the Python binding. The open runtimes used C++. All 145 replay frames produced byte-identical FP32 outputs. The vendor runtime also reproduced the same outputs and LLM continuations with the patched modules.
+
+## LFM3-1.7B quickstart
+
+Download the compiled 114-graph DXNN v9 package from [Xylolabs/LFM3-1.7B-DX-M1](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1), build the runtime, and run decode:
+
+```sh
+huggingface-cli download Xylolabs/LFM3-1.7B-DX-M1 --local-dir lfm3-dxm1
+cmake -S runtime -B /tmp/dxm1-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
+cmake --build /tmp/dxm1-build --parallel
+/tmp/dxm1-build/dx_open_llm --lfm3 --plan --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs
+/tmp/dxm1-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
+  --ids prompt.ids --max-new 64 --ctx 1280 --output results
+```
+
+`lfm3-dxm1/pack/` bundles `tokenizer.json`, `chat_template.jinja`, and the host runtime files from `LiquidAI/LFM3-1.7B`. See [runtime/README.md](runtime/README.md#lfm3-17b-hybrid-decoder) for flag details and [tools/README.md](tools/README.md#lfm3-17b-preparation-and-compilation) to recompile from source weights.
 
 ## Weight packing
 
