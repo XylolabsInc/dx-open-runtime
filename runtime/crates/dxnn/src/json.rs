@@ -55,6 +55,14 @@ impl Json {
         }
     }
 
+    /// Any JSON number (tensor scales and biases).
+    pub fn f64(&self) -> Result<f64> {
+        match self {
+            Json::Number(n) => n.parse::<f64>().map_err(|_| Error::new("expected number")),
+            _ => Err(Error::new("expected number")),
+        }
+    }
+
     pub fn u32(&self) -> Result<u32> {
         match self {
             Json::Number(n) => n.parse::<u32>().map_err(|_| Error::new("expected uint32")),
@@ -204,5 +212,17 @@ mod tests {
         assert!(Json::parse(&deep).is_err());
         let ok = "[".repeat(48) + &"]".repeat(48);
         assert!(Json::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn reads_fractional_and_negative_numbers() {
+        let j = Json::parse(r#"{"scale": 0.9999847412109375, "bias": -128.0, "e": 1.5e-3}"#).unwrap();
+        assert_eq!(j.get("scale").unwrap().f64().unwrap(), 0.9999847412109375);
+        assert_eq!(j.get("bias").unwrap().f64().unwrap(), -128.0);
+        assert_eq!(j.get("e").unwrap().f64().unwrap(), 1.5e-3);
+        assert!(j.get("bias").unwrap().u32().is_err() && j.get("scale").unwrap().u32().is_err());
+        for bad in ["1.", ".5", "-", "1e", "01.5", "--1"] {
+            assert!(Json::parse(bad).is_err(), "{bad}");
+        }
     }
 }

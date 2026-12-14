@@ -7,6 +7,11 @@
 //! alignment. FP32 tensors are `ALIGNED`. RGB image inputs are UINT8: `PRE_IM2COL` pads each
 //! image row to the alignment, `PRE_FORMATTER` holds the packed `[H][W][3]` bytes unchanged
 //! (the stem's formatter does the rest on the device).
+//!
+//! An NPU input fed by a CPU `Cast` group (a uint8 model input) is `FORMATTED`: INT8 encoded
+//! with scale 1 and bias -128, so the host writes the device's own INT8 input values. Its bytes
+//! sit in blocks of 64 channels: byte `((c / 64) * rows + r) * 64 + c % 64` holds row `r`,
+//! channel `c` ([`Tensor::blocked`]).
 
 use crate::json::Json;
 use crate::{Error, Result, require};
@@ -15,6 +20,8 @@ use crate::{Error, Result, require};
 pub enum DType {
     F32,
     U8,
+    /// A `FORMATTED` INT8 input: the device's own quantized values, one byte each.
+    I8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +38,8 @@ pub struct Tensor {
     pub stride: usize,
     pub dtype: DType,
     pub transpose: bool,
+    /// `FORMATTED` layout: rows interleaved in blocks of 64 channels (see the module notes).
+    pub blocked: bool,
 }
 
 #[cfg(test)]
@@ -49,7 +58,7 @@ impl Tensor {
     pub fn element_bytes(&self) -> usize {
         match self.dtype {
             DType::F32 => 4,
-            DType::U8 => 1,
+            DType::U8 | DType::I8 => 1,
         }
     }
 
@@ -72,10 +81,28 @@ impl Tensor {
         (!self.transpose || self.rows == 1) && self.stride == self.width()
     }
 
+    /// Encoded byte index of logical element (`row`, `channel`) in a [`Tensor::blocked`] tensor.
+    pub fn blocked_index(&self, row: usize, channel: usize) -> usize {
+        ((channel / 64) * self.rows + row) * 64 + channel % 64
+    }
+
+    /// Logical byte index of (`row`, `channel`): channel-major when transposed.
+    fn logical_index(&self, row: usize, channel: usize) -> usize {
+        if self.transpose { channel * self.rows + row } else { row * self.channels + channel }
+    }
+
     /// Encode a logical tensor into `dma` at this tensor's offset.
     pub fn pack(&self, raw: &[u8], dma: &mut [u8]) -> Result<()> {
         self.check(raw.len(), dma.len())?;
         let region = &mut dma[self.offset as usize..self.offset as usize + self.bytes as usize];
+        if self.blocked {
+            for r in 0..self.rows {
+                for c in 0..self.channels {
+                    region[self.blocked_index(r, c)] = raw[self.logical_index(r, c)];
+                }
+            }
+            return Ok(());
+        }
         if self.plain() {
             region.copy_from_slice(raw);
             return Ok(());
@@ -113,6 +140,14 @@ impl Tensor {
     pub fn unpack(&self, dma: &[u8], raw: &mut [u8]) -> Result<()> {
         self.check(raw.len(), dma.len())?;
         let region = &dma[self.offset as usize..self.offset as usize + self.bytes as usize];
+        if self.blocked {
+            for r in 0..self.rows {
+                for c in 0..self.channels {
+                    raw[self.logical_index(r, c)] = region[self.blocked_index(r, c)];
+                }
+            }
+            return Ok(());
+        }
         if self.plain() {
             raw.copy_from_slice(region);
             return Ok(());
@@ -274,18 +309,24 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
     let image = region == "INPUT" && dtype == "UINT8" && layout == "PRE_IM2COL";
     let formatter = region == "INPUT" && dtype == "UINT8" && layout == "PRE_FORMATTER";
     let bytes_in = image || formatter;
+    let formatted = region == "INPUT"
+        && dtype == "FLOAT32"
+        && layout == "FORMATTED"
+        && j.get("dtype_encoded")?.str()? == "INT8"
+        && !j.get("scale")?.is_null()
+        && (j.get("scale")?.f64()? - 1.0).abs() < 1e-4
+        && j.get("bias")?.f64()? == -128.0;
     // `align_unit` counts elements: every encoded row holds the channels rounded up to it.
     let align_unit = j.get("align_unit")?.u32()?;
     require(
-        (bytes_in || (dtype == "FLOAT32" && layout == "ALIGNED"))
-            && dtype == j.get("dtype_encoded")?.str()?
+        (bytes_in || formatted || (dtype == "FLOAT32" && layout == "ALIGNED"))
+            && (formatted || dtype == j.get("dtype_encoded")?.str()?)
             && align_unit.is_power_of_two()
             && align_unit <= MAX_ALIGN_UNIT
-            && j.get("scale")?.is_null()
-            && j.get("bias")?.is_null(),
+            && (formatted || (j.get("scale")?.is_null() && j.get("bias")?.is_null())),
         &format!("encoding {name}"),
     )?;
-    let element = if bytes_in { 1 } else { 4 };
+    let element = if bytes_in || formatted { 1 } else { 4 };
     let align = |n: usize| n.div_ceil(align_unit as usize) * align_unit as usize;
     let mem = j.get("memory")?;
     let offset = mem.get("offset")?.u32()?;
@@ -332,7 +373,8 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
         rows = encoded[1] as usize;
     } else {
         channels = *encoded.last().expect("rank checked") as usize;
-        stride = align(channels) * 4;
+        require(!formatted || channels.is_multiple_of(64), &format!("blocked channels {name}"))?;
+        stride = align(channels) * element as usize;
         let mut r = 1usize;
         // Dimensions between batch and channels; none for rank 1 and 2 (rows = 1, as in 3.0).
         for &d in encoded.get(1..encoded.len() - 1).unwrap_or(&[]) {
@@ -354,8 +396,15 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
         rows,
         channels,
         stride,
-        dtype: if bytes_in { DType::U8 } else { DType::F32 },
+        dtype: if bytes_in {
+            DType::U8
+        } else if formatted {
+            DType::I8
+        } else {
+            DType::F32
+        },
         transpose,
+        blocked: formatted,
     })
 }
 
@@ -376,6 +425,7 @@ mod tests {
             stride,
             dtype: DType::F32,
             transpose,
+            blocked: false,
         }
     }
 
@@ -454,6 +504,27 @@ mod tests {
         // PRE_IM2COL keeps its 64-byte row padding (224 x 3 = 672 -> 704).
         let t = tensor(&rgb("PRE_IM2COL", 224, 224, 157_696), "INPUT", 157_696).unwrap();
         assert_eq!((t.rows, t.channels, t.stride), (224, 672, 704));
+    }
+
+    #[test]
+    fn formatted_int8_inputs_use_channel_blocks() {
+        let d = r#"{"name":"xf","dtype":"FLOAT32","dtype_encoded":"INT8","layout":"FORMATTED","align_unit":64,
+            "scale":0.9999847412109375,"bias":-128.0,"transpose":"CHANNEL_FIRST_TO_LAST",
+            "memory":{"name":"INPUT","type":"DRAM","offset":0,"size":16384},
+            "shape":[1,128,1,128],"shape_encoded":[1,1,128,128]}"#;
+        let t = tensor(&Json::parse(d).unwrap(), "INPUT", 16384).unwrap();
+        assert_eq!((t.dtype, t.blocked, t.rows, t.channels, t.stride), (DType::I8, true, 128, 128, 128));
+        let raw: Vec<u8> = (0..t.logical_bytes()).map(|i| (i * 7 % 251) as u8).collect();
+        let mut dma = vec![0u8; t.bytes as usize];
+        t.pack(&raw, &mut dma).unwrap();
+        // channel 70 of row 3: block 1, row 3, lane 6 (raw is channel-major: 70 * 128 + 3)
+        assert_eq!(dma[(128 + 3) * 64 + 6], raw[70 * 128 + 3]);
+        let mut back = vec![0u8; raw.len()];
+        t.unpack(&dma, &mut back).unwrap();
+        assert_eq!(back, raw);
+        for bad in [d.replace("-128.0", "-127.0"), d.replace("0.9999847412109375", "0.5")] {
+            assert!(tensor(&Json::parse(&bad).unwrap(), "INPUT", 16384).is_err());
+        }
     }
 
     #[test]
