@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-#include "dx_open_rt.hpp"
+#include "lfm3.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -19,6 +19,7 @@
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
+using dx::llm::Timing;
 
 double milliseconds(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -170,10 +171,6 @@ struct Cache {
     explicit Cache(size_t elements) : keys(elements), values(elements) {}
 };
 
-struct Timing {
-    double wall = 0, device = 0, runtime = 0, head_wall = 0, head_device = 0;
-};
-
 class Decoder {
     Embedding embedding;
     std::vector<float> norms, qkv_scales, scales, rotary;
@@ -297,6 +294,9 @@ public:
     const Dimensions& dimensions() const { return dims; }
     std::span<const float> output() const { return logits; }
     dx::Residency residency() const { return session.residency(); }
+    uint64_t kv_bytes() const { return uint64_t(dims.layers) * dims.context * dims.kv_width() * 2 * sizeof(float); }
+    int head_shards() const { return (dims.vocab + dims.shard - 1) / dims.shard; }
+    bool head_batched() const { return batch && session.residency().batch_capacity > 0; }
 
     Decoder(const fs::path& pack, const fs::path& graphs, int context, dx::Submission submission,
             uint32_t spin_us, bool use_batch)
@@ -315,7 +315,7 @@ public:
             if (batch && session.residency().batch_capacity) {
                 const auto count = (dims.vocab + dims.shard - 1) / dims.shard;
                 const auto us = session.run_shared_f32(graphs_per_layer * dims.layers, count,
-                                                      normalized, logits);
+                                                       normalized, logits);
                 timing.head_wall = milliseconds(start);
                 timing.head_device = us / 1000.0;
                 timing.runtime += timing.head_wall;
@@ -332,7 +332,6 @@ public:
     }
 
 private:
-    // The constructor argument has the validated shape during storage initialization.
     Dimensions dims;
     std::vector<float> logits;
 
@@ -365,12 +364,12 @@ private:
 };
 
 struct Options {
-    fs::path pack, graphs, output;
+    fs::path pack, graphs, fp32, output;
     std::vector<fs::path> ids;
     int context = 1024, max_new = 16;
     float temperature = 0;
     uint64_t seed = 0;
-    bool trace = false;
+    bool lfm3 = false, plan = false, trace = false, continuation_only = false;
     dx::Submission submission = dx::Submission::automatic;
     uint32_t spin_us = dx::default_spin_us;
     bool batch = true;
@@ -385,28 +384,29 @@ T number(std::string_view text) {
     return value;
 }
 
-const char* usage = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]\n"
-                    "            [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--split|--v2|--fast] [--spin-us N] [--no-batch]\n";
+const char* usage =
+    "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]\n"
+    "            [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]\n"
+    "            [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace]\n"
+    "            [--split|--v2|--fast] [--spin-us N] [--no-batch]\n";
 
 Options parse(int argc, char** argv) {
     Options options;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option = argv[i];
-        if (option == "--trace") {
-            options.trace = true;
-            continue;
-        }
+        if (option == "--lfm3") { options.lfm3 = true; continue; }
+        if (option == "--plan") { options.plan = true; continue; }
+        if (option == "--trace") { options.trace = true; continue; }
+        if (option == "--continuation-only") { options.continuation_only = true; continue; }
         if (option == "--fast") { options.submission = dx::Submission::fast; continue; }
         if (option == "--v2") { options.submission = dx::Submission::combined; continue; }
         if (option == "--no-batch") { options.batch = false; continue; }
-        if (option == "--split") {
-            options.submission = dx::Submission::split;
-            continue;
-        }
+        if (option == "--split") { options.submission = dx::Submission::split; continue; }
         if (++i == argc) throw std::invalid_argument("missing value for " + std::string(option));
         const char* value = argv[i];
         if (option == "--pack") options.pack = value;
         else if (option == "--graphs") options.graphs = value;
+        else if (option == "--fp32") options.fp32 = value;
         else if (option == "--output") options.output = value;
         else if (option == "--ids") options.ids.emplace_back(value);
         else if (option == "--ctx") options.context = number<int>(value);
@@ -416,8 +416,15 @@ Options parse(int argc, char** argv) {
         else if (option == "--seed") options.seed = number<uint64_t>(value);
         else throw std::invalid_argument("unknown option: " + std::string(option));
     }
-    if (options.pack.empty() || options.graphs.empty() || options.output.empty() || options.ids.empty() ||
-        options.max_new < 1 || options.context < 1 || !std::isfinite(options.temperature) || options.temperature < 0)
+    if (options.plan) {
+        if (!options.lfm3 || options.pack.empty() || options.graphs.empty())
+            throw std::invalid_argument(usage);
+        return options;
+    }
+    const bool has_model = !options.graphs.empty() != !options.fp32.empty();
+    if ((!options.lfm3 && !options.fp32.empty()) || options.pack.empty() || !has_model ||
+        options.output.empty() || options.ids.empty() || options.max_new < 1 || options.context < 1 ||
+        !std::isfinite(options.temperature) || options.temperature < 0)
         throw std::invalid_argument(usage);
     std::set<fs::path> stems;
     for (const auto& ids : options.ids)
@@ -450,7 +457,8 @@ std::ofstream output_file(const fs::path& path, std::ios::openmode mode = std::i
     return stream;
 }
 
-void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, std::mt19937_64& rng) {
+template<class Engine>
+void run_prompt(Engine& decoder, const Options& options, const fs::path& ids, std::mt19937_64& rng) {
     std::ifstream file(ids);
     std::string prompt_line, truth_line;
     if (!std::getline(file, prompt_line)) throw invalid(ids);
@@ -472,7 +480,8 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
     auto timings = output_file(stem + ".csv");
     std::ofstream trace;
     if (options.trace) trace = output_file(stem + ".logits.f32", std::ios::binary);
-    timings << "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms\n" << std::fixed << std::setprecision(7);
+    timings << "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms\n"
+            << std::fixed << std::setprecision(7);
     const auto step = [&](int token, int position, bool predict, const char* stage) {
         Timing timing;
         const auto start = Clock::now();
@@ -482,7 +491,7 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
         timings << position << ',' << stage << ',' << timing.wall << ',' << timing.device << ','
                 << timing.runtime << ',' << next << ',' << timing.head_wall << ','
                 << timing.head_device << '\n';
-        if (options.trace) {
+        if (options.trace && predict) {
             const auto logits = decoder.output();
             trace.write(reinterpret_cast<const char*>(logits.data()), logits.size_bytes());
         }
@@ -491,7 +500,8 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
     int next = -1;
     for (size_t i = 0; i < prompt.size(); ++i) {
         const char* stage = i + 1 < first_prediction ? "prefill" : i + 1 == first_prediction ? "first" : "decode";
-        next = step(prompt[i], int(i), options.trace || i + 1 >= first_prediction, stage);
+        const bool predict = (options.trace && !options.continuation_only) || i + 1 >= first_prediction;
+        next = step(prompt[i], int(i), predict, stage);
     }
     if (!options.trace) {
         for (int i = 0; i < options.max_new; ++i) {
@@ -505,6 +515,21 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
     timings.close();
     std::cout << "done=" << ids.stem().string() << " prompt_tokens=" << first_prediction << '\n';
 }
+
+template<class Engine>
+void run(Engine& decoder, const Options& options, Clock::time_point start) {
+    const auto resident = decoder.residency();
+    const auto& d = decoder.dimensions();
+    std::cout << std::fixed << std::setprecision(3) << "load_ms=" << milliseconds(start)
+              << " graphs=" << resident.graphs << " device_bytes=" << resident.device_bytes
+              << " pinned_buffers=" << resident.pinned_buffers << '/' << resident.dma_buffers
+              << " mapped_bytes=" << resident.mapped_bytes << " spin_us=" << resident.spin_us
+              << " head_shards=" << decoder.head_shards()
+              << " batch_capacity=" << (decoder.head_batched() ? resident.batch_capacity : 0)
+              << " ctx=" << d.context << " fp32_kv_bytes=" << decoder.kv_bytes() << std::endl;
+    std::mt19937_64 random(options.seed);
+    for (const auto& ids : options.ids) run_prompt(decoder, options, ids, random);
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -513,22 +538,23 @@ int main(int argc, char** argv) try {
         return 0;
     }
     const auto options = parse(argc, argv);
+    if (options.plan) {
+        const auto graphs = dx::llm::lfm3_graphs(options.pack, options.graphs);
+        const auto bytes = dx::llm::lfm3_resident_bytes(graphs);
+        std::cout << "graphs=" << graphs.size() << " device_bytes=" << bytes << '\n';
+        return 0;
+    }
     fs::create_directories(options.output);
     const auto start = Clock::now();
-    Decoder decoder(options.pack, options.graphs, options.context, options.submission,
-                    options.spin_us, options.batch);
-    const auto resident = decoder.residency();
-    const auto& d = decoder.dimensions();
-    std::cout << std::fixed << std::setprecision(3) << "load_ms=" << milliseconds(start)
-              << " graphs=" << resident.graphs << " device_bytes=" << resident.device_bytes
-              << " pinned_buffers=" << resident.pinned_buffers << '/' << resident.dma_buffers
-              << " mapped_bytes=" << resident.mapped_bytes << " spin_us=" << resident.spin_us
-              << " head_shards=" << (d.vocab + d.shard - 1) / d.shard
-              << " batch_capacity=" << (options.batch ? resident.batch_capacity : 0)
-              << " ctx=" << d.context << " fp32_kv_bytes="
-              << uint64_t(d.layers) * d.context * d.kv_width() * 2 * sizeof(float) << '\n';
-    std::mt19937_64 random(options.seed);
-    for (const auto& ids : options.ids) run_prompt(decoder, options, ids, random);
+    if (options.lfm3) {
+        dx::llm::Lfm3 decoder(options.pack, options.graphs, options.fp32, options.context,
+                              options.submission, options.spin_us, options.batch);
+        run(decoder, options, start);
+    } else {
+        Decoder decoder(options.pack, options.graphs, options.context, options.submission,
+                        options.spin_us, options.batch);
+        run(decoder, options, start);
+    }
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "dx_open_llm: " << e.what() << '\n';

@@ -9,15 +9,18 @@ all: dx_open_rt dx_open_llm
 dx_open_rt: dx_open_rt_cli.o libdx_open_rt.a
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-dx_open_llm: dx_open_llm.o libdx_open_rt.a
+dx_open_llm: dx_open_llm.o lfm3.o libdx_open_rt.a
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 libdx_open_rt.a: dx_open_rt.o
 	$(AR) rcs $@ $^
+
+lfm3.o: CXXFLAGS += -ffp-contract=off
+lfm3.o dx_open_llm.o: lfm3.hpp
 
 %.o: %.cpp $(HEADERS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 .PHONY: all clean
 clean:
-	$(RM) dx_open_rt dx_open_llm dx_open_rt.o dx_open_rt_cli.o dx_open_llm.o libdx_open_rt.a
+	$(RM) dx_open_rt dx_open_llm dx_open_rt.o dx_open_rt_cli.o dx_open_llm.o lfm3.o libdx_open_rt.a
