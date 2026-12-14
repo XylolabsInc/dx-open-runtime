@@ -11,6 +11,8 @@
 
 <h1>dx-open-runtime</h1>
 
+[License](NOTICE) · [C++20](runtime/README.md) · [dxm1-open 3.1.0](driver/README.md) · [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) · [Hugging Face](https://huggingface.co/Xylolabs)
+
 </div>
 
 Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.1.0`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
