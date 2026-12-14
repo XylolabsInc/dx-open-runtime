@@ -171,7 +171,7 @@ struct Cache {
 };
 
 struct Timing {
-    double wall = 0, device = 0, runtime = 0;
+    double wall = 0, device = 0, runtime = 0, head_wall = 0, head_device = 0;
 };
 
 class Decoder {
@@ -180,6 +180,7 @@ class Decoder {
     std::vector<Cache> cache;
     std::vector<float> hidden, normalized, qkv, attention, projected, probabilities, scaled_input, gate_up, product;
     dx::Session session;
+    bool batch;
 
     void rotate(float* vector, int position) const {
         const auto* cosine = rotary.data() + size_t(position) * dims.head_dim;
@@ -297,8 +298,9 @@ public:
     std::span<const float> output() const { return logits; }
     dx::Residency residency() const { return session.residency(); }
 
-    Decoder(const fs::path& pack, const fs::path& graphs, int context, dx::Submission submission)
-        : Decoder(pack, graphs, Dimensions(pack / "dims.txt", context), submission) {}
+    Decoder(const fs::path& pack, const fs::path& graphs, int context, dx::Submission submission,
+            uint32_t spin_us, bool use_batch)
+        : Decoder(pack, graphs, Dimensions(pack / "dims.txt", context), submission, spin_us, use_batch) {}
 
     void forward(int token, int position, bool predict, Timing& timing) {
         if (token < 0 || token >= dims.vocab || position < 0 || position >= dims.context)
@@ -308,10 +310,24 @@ public:
         if (predict) {
             rms(hidden.data(), norms.data() + dims.layers * dims.norms_per_layer(),
                 normalized.data(), dims.width, dims.epsilon);
+            const auto start = Clock::now();
+            const double body_device = timing.device;
+            if (batch && session.residency().batch_capacity) {
+                const auto count = (dims.vocab + dims.shard - 1) / dims.shard;
+                const auto us = session.run_shared_f32(graphs_per_layer * dims.layers, count,
+                                                      normalized, logits);
+                timing.head_wall = milliseconds(start);
+                timing.head_device = us / 1000.0;
+                timing.runtime += timing.head_wall;
+                timing.device += timing.head_device;
+                return;
+            }
             for (int start_id = 0; start_id < dims.vocab; start_id += dims.shard) {
                 auto shard = std::span(logits).subspan(start_id, std::min(dims.shard, dims.vocab - start_id));
                 project(graphs_per_layer * dims.layers + start_id / dims.shard, normalized, shard, timing);
             }
+            timing.head_wall = milliseconds(start);
+            timing.head_device = timing.device - body_device;
         }
     }
 
@@ -320,7 +336,8 @@ private:
     Dimensions dims;
     std::vector<float> logits;
 
-    Decoder(const fs::path& pack, const fs::path& graphs, Dimensions d, dx::Submission submission)
+    Decoder(const fs::path& pack, const fs::path& graphs, Dimensions d, dx::Submission submission,
+            uint32_t spin_us, bool use_batch)
         : embedding(pack / "embed_head.f16", size_t(d.vocab) * d.width),
           norms(read_floats(pack / "norms.f32", size_t(d.layers) * d.norms_per_layer() + d.width)),
           qkv_scales(read_floats(pack / "qkv_scales.f32", size_t(d.layers) * 3)),
@@ -328,7 +345,7 @@ private:
           rotary(rotary_table(pack, d)), hidden(d.width), normalized(d.width),
           qkv(d.qkv_width()), attention(d.query_width()), projected(d.width), probabilities(d.context),
           scaled_input(std::max({d.width, d.query_width(), d.ffn})), gate_up(2 * d.ffn), product(d.ffn),
-          session(graph_paths(graphs, d), submission), dims(std::move(d)), logits(dims.vocab) {
+          session(graph_paths(graphs, d), submission, spin_us), batch(use_batch), dims(std::move(d)), logits(dims.vocab) {
         if (std::any_of(qkv_scales.begin(), qkv_scales.end(), [](float scale) { return scale <= 0; }) ||
             std::any_of(scales.begin(), scales.end(), [](float scale) { return scale <= 0; }))
             throw invalid(pack / "scale tables");
@@ -354,7 +371,9 @@ struct Options {
     float temperature = 0;
     uint64_t seed = 0;
     bool trace = false;
-    dx::Submission submission = dx::Submission::combined;
+    dx::Submission submission = dx::Submission::automatic;
+    uint32_t spin_us = dx::default_spin_us;
+    bool batch = true;
 };
 
 template<class T>
@@ -367,7 +386,7 @@ T number(std::string_view text) {
 }
 
 const char* usage = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]\n"
-                    "            [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--split]\n";
+                    "            [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--split|--v2|--fast] [--spin-us N] [--no-batch]\n";
 
 Options parse(int argc, char** argv) {
     Options options;
@@ -377,6 +396,9 @@ Options parse(int argc, char** argv) {
             options.trace = true;
             continue;
         }
+        if (option == "--fast") { options.submission = dx::Submission::fast; continue; }
+        if (option == "--v2") { options.submission = dx::Submission::combined; continue; }
+        if (option == "--no-batch") { options.batch = false; continue; }
         if (option == "--split") {
             options.submission = dx::Submission::split;
             continue;
@@ -390,6 +412,7 @@ Options parse(int argc, char** argv) {
         else if (option == "--ctx") options.context = number<int>(value);
         else if (option == "--max-new") options.max_new = number<int>(value);
         else if (option == "--temperature") options.temperature = number<float>(value);
+        else if (option == "--spin-us") options.spin_us = number<uint32_t>(value);
         else if (option == "--seed") options.seed = number<uint64_t>(value);
         else throw std::invalid_argument("unknown option: " + std::string(option));
     }
@@ -449,7 +472,7 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
     auto timings = output_file(stem + ".csv");
     std::ofstream trace;
     if (options.trace) trace = output_file(stem + ".logits.f32", std::ios::binary);
-    timings << "pos,stage,wall_ms,npu_ms,runtime_ms,prediction\n" << std::fixed << std::setprecision(7);
+    timings << "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms\n" << std::fixed << std::setprecision(7);
     const auto step = [&](int token, int position, bool predict, const char* stage) {
         Timing timing;
         const auto start = Clock::now();
@@ -457,7 +480,8 @@ void run_prompt(Decoder& decoder, const Options& options, const fs::path& ids, s
         const int next = predict ? sample(decoder.output(), options.trace ? 0.f : options.temperature, rng) : -1;
         timing.wall = milliseconds(start);
         timings << position << ',' << stage << ',' << timing.wall << ',' << timing.device << ','
-                << timing.runtime << ',' << next << '\n';
+                << timing.runtime << ',' << next << ',' << timing.head_wall << ','
+                << timing.head_device << '\n';
         if (options.trace) {
             const auto logits = decoder.output();
             trace.write(reinterpret_cast<const char*>(logits.data()), logits.size_bytes());
@@ -491,12 +515,16 @@ int main(int argc, char** argv) try {
     const auto options = parse(argc, argv);
     fs::create_directories(options.output);
     const auto start = Clock::now();
-    Decoder decoder(options.pack, options.graphs, options.context, options.submission);
+    Decoder decoder(options.pack, options.graphs, options.context, options.submission,
+                    options.spin_us, options.batch);
     const auto resident = decoder.residency();
     const auto& d = decoder.dimensions();
     std::cout << std::fixed << std::setprecision(3) << "load_ms=" << milliseconds(start)
               << " graphs=" << resident.graphs << " device_bytes=" << resident.device_bytes
               << " pinned_buffers=" << resident.pinned_buffers << '/' << resident.dma_buffers
+              << " mapped_bytes=" << resident.mapped_bytes << " spin_us=" << resident.spin_us
+              << " head_shards=" << (d.vocab + d.shard - 1) / d.shard
+              << " batch_capacity=" << (options.batch ? resident.batch_capacity : 0)
               << " ctx=" << d.context << " fp32_kv_bytes="
               << uint64_t(d.layers) * d.context * d.kv_width() * 2 * sizeof(float) << '\n';
     std::mt19937_64 random(options.seed);

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# A unified diff prefixes context with a space, including empty and tabbed lines.
+# prepare.sh checks added source lines with git apply --whitespace=error-all.
+*.patch whitespace=-blank-at-eol,-space-before-tab

@@ -1,0 +1,1664 @@
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Date: 2026-12-14
+Subject: [PATCH 2/2] Add resident execution plans and shared-input batches
+
+diff --git a/modules/include/dx_fast.h b/modules/include/dx_fast.h
+new file mode 100644
+index 0000000..c275a83
+--- /dev/null
++++ b/modules/include/dx_fast.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++#ifndef DX_FAST_H
++#define DX_FAST_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define DX_FAST_VERSION 3U
++#define DX_FAST_OPS 32U
++#define DX_FAST_PLANS 1024U
++#define DX_FAST_MAP (1U << 20)
++#define DX_FAST_SPIN 2000U
++#define DX_FAST_SKIP_IN 1U
++#define DX_FAST_SKIP_OUT 2U
++
++struct dx_fast_caps {
++	__u32 version, max_ops, max_plans, max_mapping, max_spin_us, channels;
++};
++
++struct dx_fast_graph {
++	__u32 cmd_offset, commands, weight_offset, weight_bytes;
++	__u32 output_bytes, output_arena;
++};
++
++/* All device offsets are relative to the identified DRAM base.
++ * Zero host addresses select the coherent window after the results page.
++ * Nonzero addresses identify existing exact-length registrations on this fd.
++ */
++struct dx_fast_plan {
++	__u32 slot, count, flags, spin_us, input_offset, input_bytes;
++	__aligned_u64 input_va, output_va;
++	struct dx_fast_graph graph[DX_FAST_OPS];
++};
++
++#define DXRT_IOCTL_FAST_CAPS _IOR('D', 0x40, struct dx_fast_caps)
++#define DXRT_IOCTL_FAST_PLAN _IOW('D', 0x41, struct dx_fast_plan)
++/* EXEC takes an integer slot. The first mapped page returns one
++ * dxrt_response_t per graph in plan order, valid only on success.
++ */
++#define DXRT_IOCTL_EXEC_SYNC _IO('D', 0x42)
++#define DXRT_IOCTL_EXEC_BATCH _IO('D', 0x43)
++
++#endif
+diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
+index 5d8edf8..4184c5a 100644
+--- a/modules/include/dx_pcie_api.h
++++ b/modules/include/dx_pcie_api.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -57,6 +59,15 @@ void dx_pcie_put(struct dw_edma *dw);
+ bool dx_pcie_detached(struct dw_edma *dw);
+ bool dx_pcie_ready(struct dw_edma *dw);
+ 
++struct dx_fast_window;
++struct vm_area_struct;
++struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
++                                         struct vm_area_struct *vma, void **cpu);
++void dx_fast_window_free(struct dx_fast_window *w);
++void dx_fast_responses(struct dw_edma *dw, bool enabled);
++int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
++                     u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);
++
+ /* PCIe EXternal API */
+ int dx_sgdma_init(int dev_id);
+ void dx_sgdma_deinit(int dev_id);
+diff --git a/modules/include/dxrt_drv.h b/modules/include/dxrt_drv.h
+index 8737124..7f14302 100644
+--- a/modules/include/dxrt_drv.h
++++ b/modules/include/dxrt_drv.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver
+  *
+@@ -511,6 +513,7 @@ typedef struct dxrt_response_list
+ } dxrt_response_list_t;
+ 
+ struct dxdev {
++    atomic_t open_files; /* -1 while the coherent window has exclusive use */
+     int id;
+     struct cdev cdev;
+     struct platform_device *pdev;
+@@ -594,6 +597,9 @@ struct dxrt_driver {
+ };
+ 
+ struct dxrt_file_ctx {
++    struct rw_semaphore fast_gate;
++    struct dx_fast_state *fast;
++    dxrt_device_info_t fast_info;
+     struct dw_edma *binding;
+     struct dxdev *dx;
+     atomic_t terminating;
+@@ -608,6 +614,9 @@ int dxrt_is_request_list_empty(dxrt_request_list_t *requests, spinlock_t *lock);
+ int message_handler_general(struct dxdev *dx, dxrt_message_t *msg, struct dxrt_file_ctx *ctx);
+ void dxrt_device_init(struct dxdev* dev);
+ void dxrt_device_init_early(struct dxdev *dev);
++void dxrt_fast_release(struct dxrt_file_ctx *ctx);
++int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma);
++long dxrt_fast_ioctl(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg);
+ void dxrt_bind_pcie_resources(struct dxdev *dev, bool clear_queues);
+ void dxrt_clear_all_pending(struct dxdev *dev);
+ 
+diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
+index a653e8c..cbbc523 100644
+--- a/modules/pci_deepx/dw-edma-core.c
++++ b/modules/pci_deepx/dw-edma-core.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -2832,11 +2834,13 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+ #ifdef DMA_PERF_MEASURE
+ 	if (val && g_perf_enabled) {
+ 		for_each_set_bit(pos, &val, total) {
+-			info = dw_irq->data[pos][!write];
++			info = READ_ONCE(dw_irq->data[pos][!write]);
+ 			if (info) {
+-				dbg_irq("(pointer : %p, pos:%ld, write:%d, size :%lu)\n", info, pos, info->cb->write, info->cb->len);
+-				dx_pcie_end_profile(PCIE_DMA_XFER_T, info->cb->len, info->dev_n, pos, info->cb->write);
+-				dx_pcie_start_profile(PCIE_ISR_EXEC_T, info->cb->len, info->dev_n, pos, info->cb->write);
++				/* A late IRQ may outlive the stack-owned transfer. */
++				size_t len = READ_ONCE(info->profile_len);
++
++				dx_pcie_end_profile(PCIE_DMA_XFER_T, len, info->dev_n, pos, !write);
++				dx_pcie_start_profile(PCIE_ISR_EXEC_T, len, info->dev_n, pos, !write);
+ 			} else {
+ 				dbg_irq("Null pointer error!(pointer : %p, pos:%ld, write:%d)\n", info, pos, write);
+ 			}
+@@ -3013,16 +3017,22 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
+ 	if (write) {
+ 		i = 0;
+ 		cnt = dw->wr_ch_cnt;
+-		dma = &dw->wr_edma;
++		dma = &dw->engine;
+ 		alloc = wr_alloc;
+ 	} else {
+ 		i = dw->wr_ch_cnt;
+ 		cnt = dw->rd_ch_cnt;
+-		dma = &dw->rd_edma;
++		dma = &dw->engine;
+ 		alloc = rd_alloc;
+ 	}
+ 
+-	INIT_LIST_HEAD(&dma->channels);
++	/* One PCI function owns one DMAengine instance. Initialize both
++	 * channel groups before registration, with distinct channel objects.
++	 */
++	if (write)
++		INIT_LIST_HEAD(&dma->channels);
++	if (!cnt || (!alloc && dw->nr_irqs != 1))
++		return -ENODEV;
+ 	for (j = 0; (alloc || dw->nr_irqs == 1) && j < cnt; j++, i++) {
+ 		chan = &dw->chan[i];
+ 
+@@ -3110,17 +3120,20 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
+ 		dw_edma_v0_core_device_config(chan);
+ 	}
+ 
++	if (write)
++		return 0;
++
+ 	/* Set DMA channel capabilities */
+ 	dma_cap_zero(dma->cap_mask);
+ 	dma_cap_set(DMA_SLAVE, dma->cap_mask);
+ 	dma_cap_set(DMA_CYCLIC, dma->cap_mask);
+ 	dma_cap_set(DMA_PRIVATE, dma->cap_mask);
+ 	dma_cap_set(DMA_INTERLEAVE, dma->cap_mask);
+-	dma->directions = BIT(write ? DMA_DEV_TO_MEM : DMA_MEM_TO_DEV);
++	dma->directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
+ 	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+ 	dma->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+ 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
+-	dma->chancnt = cnt;
++	dma->chancnt = dw->wr_ch_cnt + dw->rd_ch_cnt;
+ 
+ 	/* Set DMA channel callbacks */
+ 	dma->dev = chip->dev;
+@@ -3141,21 +3154,11 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
+ 	/* Register DMA device */
+ 	err = dma_async_device_register(dma);
+ 
+-	/*
+-	 * vchan_init() set every chan->vc.chan.device to `dma`, so the
+-	 * registered device id is simply dma->dev_id.  Use it directly instead
+-	 * of dereferencing the loop variable `chan`, which the compiler cannot
+-	 * prove is initialized when the channel loop runs zero times.
+-	 */
+-	dbg_init("%s Channel ID ::: %d\n",
+-		write ? "DMA_READ" : "DMA_WRITE",
+-		dma->dev_id);
+-	if (write) {
++	if (!err) {
+ 		dw->rd_dma_id = dma->dev_id;
+-		memset(dw->rd_dma_chan, 0x00, sizeof(dw->rd_dma_chan));
+-	} else {
+ 		dw->wr_dma_id = dma->dev_id;
+-		memset(dw->wr_dma_chan, 0x00, sizeof(dw->wr_dma_chan));
++		memset(dw->rd_dma_chan, 0, sizeof(dw->rd_dma_chan));
++		memset(dw->wr_dma_chan, 0, sizeof(dw->wr_dma_chan));
+ 	}
+ 
+ 	return err;
+@@ -3321,8 +3324,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
+ 	struct dw_edma *dw;
+ 	u32 wr_alloc = 0;
+ 	u32 rd_alloc = 0;
+-	bool wr_registered = false;
+-	bool rd_registered = false;
+ 	int i, err;
+ 
+ 	if (!chip) {
+@@ -3436,13 +3437,11 @@ int dx_dma_probe(struct dw_edma_chip *chip)
+ 	err = dw_edma_channel_setup(chip, true, wr_alloc, rd_alloc);
+ 	if (err)
+ 		goto err_irq_free;
+-	wr_registered = true;
+ 
+ 	/* Setup read channels */
+ 	err = dw_edma_channel_setup(chip, false, wr_alloc, rd_alloc);
+ 	if (err)
+ 		goto err_irq_free;
+-	rd_registered = true;
+ 
+ 	/* Power management */
+ 	if (!pm_runtime_enabled(dev)) {
+@@ -3468,11 +3467,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
+ 	return 0;
+ 
+ err_irq_free:
+-	if (rd_registered)
+-		dw_edma_unregister_dma_device(&dw->rd_edma);
+-	if (wr_registered)
+-		dw_edma_unregister_dma_device(&dw->wr_edma);
+-
+ 	/* Free burst_batch and shadow_burst_batch allocated during channel_setup */
+ 	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
+ 		kvfree(dw->chan[i].burst_batch);
+@@ -3529,14 +3523,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
+ 	 * pattern as recovery: the first pass may only set EDMA_REQ_STOP for a BUSY
+ 	 * channel, while the second pass performs the forced drain/reset path.
+ 	 */
+-	list_for_each_entry_safe(chan, _chan, &dw->wr_edma.channels,
+-				 vc.chan.device_node) {
+-		dw_edma_device_terminate_all(&chan->vc.chan);
+-		dw_edma_device_terminate_all(&chan->vc.chan);
+-		tasklet_kill(&chan->vc.task);
+-	}
+-
+-	list_for_each_entry_safe(chan, _chan, &dw->rd_edma.channels,
++	list_for_each_entry_safe(chan, _chan, &dw->engine.channels,
+ 				 vc.chan.device_node) {
+ 		dw_edma_device_terminate_all(&chan->vc.chan);
+ 		dw_edma_device_terminate_all(&chan->vc.chan);
+@@ -3554,11 +3541,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
+ 	dw->nr_irqs = 0;
+ 
+ 	/* Drain any tasklet/work that raced with IRQ teardown. */
+-	list_for_each_entry_safe(chan, _chan, &dw->wr_edma.channels,
+-				 vc.chan.device_node)
+-		tasklet_kill(&chan->vc.task);
+-
+-	list_for_each_entry_safe(chan, _chan, &dw->rd_edma.channels,
++	list_for_each_entry_safe(chan, _chan, &dw->engine.channels,
+ 				 vc.chan.device_node)
+ 		tasklet_kill(&chan->vc.task);
+ 
+@@ -3566,8 +3549,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
+ 		flush_workqueue(dw->shadow_wq);
+ 
+ 	/* Unregister DMA devices before freeing channel buffers/workqueues. */
+-	dw_edma_unregister_dma_device(&dw->wr_edma);
+-	dw_edma_unregister_dma_device(&dw->rd_edma);
++	dw_edma_unregister_dma_device(&dw->engine);
+ 
+ 	if (dw->shadow_wq)
+ 		flush_workqueue(dw->shadow_wq);
+diff --git a/modules/pci_deepx/dw-edma-pcie.c b/modules/pci_deepx/dw-edma-pcie.c
+index a0c69e2..0faf563 100644
+--- a/modules/pci_deepx/dw-edma-pcie.c
++++ b/modules/pci_deepx/dw-edma-pcie.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+ * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+ * DeepX eDMA PCIe driver
+@@ -505,7 +507,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+ 
+ 	/* Set number of IRQS */
+ 	dw->dx_ver = pdata->version;
+-	pci_err(pdev, "dw->dx_ver: %d\n", dw->dx_ver);
++	pci_info(pdev, "dw->dx_ver: %d\n", dw->dx_ver);
+ 	set_user_irq_vec_table(dw);
+ 	total_irqs = vsec_data.dma_irqs + get_nr_user_irqs(dw);
+ 
+@@ -797,7 +799,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+ 	dx_dev_publish(dw);
+ 	dx_link_health_start(dw);
+ 
+-	pci_err(pdev, "[%s] Probe Done!!\n", __func__);
++	pci_info(pdev, "[%s] Probe Done!!\n", __func__);
+ 
+ 	return 0;
+ 
+diff --git a/modules/pci_deepx/dw-edma-thread.c b/modules/pci_deepx/dw-edma-thread.c
+index ef7a3cb..8b6648a 100644
+--- a/modules/pci_deepx/dw-edma-thread.c
++++ b/modules/pci_deepx/dw-edma-thread.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -19,6 +21,7 @@
+ #include "dw-edma-thread.h"
+ #include "dx_util.h"
+ #include "dx_sgdma_cdev.h"
++#include <linux/sched/signal.h>
+ #include "dx_lib.h"
+ #include "dx_message.h"
+ 
+@@ -313,6 +316,19 @@ static long dw_edma_wait_done(struct dw_edma_info *info,
+ 	if (!slice)
+ 		slice = 1;
+ 	deadline = jiffies + total;
++	if (interruptible && info->cb->fast && info->cb->spin_us) {
++		u64 end = ktime_get_ns() + (u64)info->cb->spin_us * NSEC_PER_USEC;
++
++		do {
++			if (smp_load_acquire(&done->done))
++				return 1;
++			if (need_resched() || fatal_signal_pending(current) ||
++			    READ_ONCE(dw_chan->hw_err) ||
++			    atomic_read(&dw->recovery_epoch) != start_epoch)
++				break;
++			cpu_relax();
++		} while (ktime_get_ns() < end);
++	}
+ 	last_done_isr = atomic64_read(&dw_chan->done_isr_cnt);
+ 	last_done_replay = atomic64_read(&dw_chan->done_replay_cnt);
+ 	last_status_seen = atomic64_read(&dw_chan->done_status_seen_cnt);
+@@ -365,11 +381,14 @@ static long dw_edma_wait_done(struct dw_edma_info *info,
+ static void dw_edma_callback(void *arg)
+ {
+ 	struct dw_edma_info *info = arg;
+-	dbg_tfr("[%s]\n", __func__);
+-	dx_pcie_end_profile(PCIE_ISR_EXEC_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+-
+-	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+-	WRITE_ONCE(info->dma_done.done, true);
++	size_t len = READ_ONCE(info->profile_len);
++	int npu = READ_ONCE(info->profile_npu);
++	bool write = READ_ONCE(info->profile_write);
++
++	/* The per-channel record outlives the submitting thread's stack. */
++	dx_pcie_end_profile(PCIE_ISR_EXEC_T, len, info->dev_n, npu, write);
++	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, len, info->dev_n, npu, write);
++	smp_store_release(&info->dma_done.done, true);
+ 	wake_up(info->dma_done.wait);
+ }
+ 
+@@ -649,7 +668,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ {
+ 	struct dma_async_tx_descriptor *txdesc;
+ 	struct dw_edma_done *done;
+-	struct dma_slave_config	sconf;
++	struct dma_slave_config sconf = {};
+ 	enum dma_status status;
+ 	struct scatterlist *sg;
+ 	struct sg_table	*sgt;
+@@ -696,8 +715,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 	}
+ 
+ 	info->done = false;
+-	info->dma_done.wait = &info->done_wait;
+-	init_waitqueue_head(&info->done_wait);
++
+ 
+ 	done = &info->dma_done;
+ 	dev = chan->device->dev;
+@@ -795,7 +813,11 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 
+ 	sconf.direction = DMA_TRANS_NONE; /* remote DMA (Device <-> Host Memory) */
+ 
+-	dmaengine_slave_config(chan, &sconf);
++	ret = dmaengine_slave_config(chan, &sconf);
++	if (ret) {
++		cb->result = -EIO;
++		goto err_stats;
++	}
+ 	dbg_tfr("%s: addr(physical) src=%pa, dst=%pa\n",
+ 		dma_chan_name(chan), &sconf.src_addr, &sconf.dst_addr);
+ 
+@@ -862,8 +884,9 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 
+ #ifdef DMA_PERF_MEASURE
+ 	/* send pointer to measure a performace */
+-	if (g_perf_enabled)
+-		dw_chan->chip->dw->irq[0].data[info->cb->npu_id][info->cb->write] = info;
++	if (g_perf_enabled) {
++		WRITE_ONCE(dw_chan->chip->dw->irq[0].data[cb->npu_id][cb->write], info);
++	}
+ #endif
+ 
+ 	/* Publish waitqueue so recovery (dx_pcie_reset_dma_channels) can
+@@ -887,7 +910,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ 
+ 	/* Thread waits here for transfer completion or exists by timeout */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+-	if (policy == SCHED_NORMAL)
++	if (!cb->fast && policy == SCHED_NORMAL)
+ 		sched_set_fifo(current);
+ #endif
+ 
+@@ -898,7 +921,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
+ 	/* Demote after the measurement: the rq lock and RT->CFS re-enqueue (and the
+ 	 * preemption it may trigger) is scheduler cost, not wakeup latency. */
+-	if (policy == SCHED_NORMAL)
++	if (!cb->fast && policy == SCHED_NORMAL)
+ 		sched_set_normal(current, nice);
+ #endif
+ 
+@@ -1083,7 +1106,7 @@ err_alloc_descs:
+ 	 * transfer. Note this must key off cb->registered and not cb->pre_mapped:
+ 	 * the kernel-buffer path also sets pre_mapped but allocates a fresh table
+ 	 * per call and relies on this free. */
+-	if (!cb->registered)
++	if (!cb->registered && !cb->fast)
+ 		sg_free_table(sgt);
+ 	dx_pcie_end_profile(PCIE_SG_FREE_T, cb->len, info->dev_n, cb->npu_id, cb->write);
+ 	info->done = true; 
+@@ -1092,87 +1115,27 @@ err_alloc_descs:
+ }
+ 
+ /* Optimized channel lookup with device ID pre-check */
+-static bool dw_edma_ch_filter_optimized(struct dma_chan *chan, void *filter_data)
++static bool dw_edma_match_chan(struct dma_chan *chan, void *target)
+ {
+-	struct {
+-		int expected_dev_id;
+-		int expected_npu_id;
+-		char expected_name[32];
+-	} *filter_info = filter_data;
+-	const char *name;
+-
+-	if (!chan || !filter_info || !chan->device || !chan->dev)
+-		return false;
+-
+-	/* Quick device ID check first */
+-	if (chan->device->dev_id != filter_info->expected_dev_id) {
+-		return false;
+-	}
+-
+-	name = dma_chan_name(chan);
+-	if (!name)
+-		return false;
+-
+-	/* Then name comparison */
+-	if (strcmp(name, filter_info->expected_name) == 0) {
+-		dbg_tfr("DMA channel match found: %s (dev_id: %d)\n", 
+-			name, chan->device->dev_id);
+-		return true;
+-	}
+-	return false;
++	return chan == target;
+ }
+ 
+-int dw_edma_dma_allocation(int dma_ch_id, int npu_id, struct dma_chan **_chan)
++int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected)
+ {
+ 	dma_cap_mask_t mask;
+-	struct {
+-		int expected_dev_id;
+-		int expected_npu_id;
+-		char expected_name[32];
+-	} filter_info;
+ 	int ret = 0;
+ 
+-#ifndef CONFIG_CMA_SIZE_MBYTES
+-	dbg_tfr("CMA not present/activated! Contiguous Memory may fail to be allocated\n");
+-#endif
+-	if (!_chan)
+-		return -EINVAL;
+-
+-	/* Validate NPU ID range - only 0~3 are supported */
+-	if (npu_id < 0 || npu_id >= 4 || dma_ch_id < 0) {
+-		pr_err("Invalid NPU ID: %d (only 0~3 supported)\n", npu_id);
++	if (!target || !target->device || !selected)
+ 		return -EINVAL;
+-	}
+-
+-	/* Protect concurrent allocation attempts with mutex */
+ 	mutex_lock(&dma_allocation_mutex);
+-
+-	/* Search dma channel */
+-	dbg_tfr("[DMA_ALLOC] dma%dchan%d allocation request\n", dma_ch_id, npu_id);
+-
+-	if (!(*_chan)) {
++	if (!*selected) {
+ 		dma_cap_zero(mask);
+-		dma_cap_set(DMA_SLAVE, mask);      /*Scatter Gather Mode*/
+-		dma_cap_set(DMA_CYCLIC, mask);     /*Cyclic Mode*/
++		dma_cap_set(DMA_SLAVE, mask);
+ 		dma_cap_set(DMA_PRIVATE, mask);
+-		dma_cap_set(DMA_INTERLEAVE, mask);
+-
+-		/* Try optimized filter first */
+-		filter_info.expected_dev_id = dma_ch_id;
+-		filter_info.expected_npu_id = npu_id;
+-		snprintf(filter_info.expected_name, sizeof(filter_info.expected_name),
+-			EDMA_CHANNEL_NAME, dma_ch_id, npu_id);
+-
+-		(*_chan) = dma_request_channel(mask, dw_edma_ch_filter_optimized,
+-					&filter_info);
+-		if (*_chan) {
+-			dbg_tfr("[DMA_ALLOC] SUCCESS: dma%dchan%d allocated\n", dma_ch_id, npu_id);
+-		} else {
+-			pr_err("[DMA_ALLOC] FAILED: dma%dchan%d not found\n", dma_ch_id, npu_id);
+-			ret = -ENODEV;
+-		}
++		*selected = dma_request_channel(mask, dw_edma_match_chan, target);
+ 	}
+-
++	if (*selected != target)
++		ret = -ENODEV;
+ 	mutex_unlock(&dma_allocation_mutex);
+ 	return ret;
+ }
+@@ -1195,6 +1158,9 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
+ 	struct dw_edma_info *info;
+ 	int ret = 0;
+ 
++	if (!cb || !dma_ch || (unsigned int)cb->npu_id >= EDMA_MAX_WR_CH ||
++	    (unsigned int)ch >= EDMA_CH_END)
++		return -EINVAL;
+ 	if (dev_n < 0 || dev_n >= MAX_DEV_NUM) {
+ 		pr_err("[ERR] dw_edma_run: dev_n %d out of range\n", dev_n);
+ 		return -EINVAL;
+@@ -1208,10 +1174,14 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
+ 		pr_err("DMA is running (BUSY:dev#%d, npu#%d, ch:%d) : %d\n", dev_n, cb->npu_id, ch, ret);
+ 	} else {
+ 		dbg_tfr("DMA is Ready to tranfser datas (dev#%d, npu#%d, ch:%d)\n", dev_n, cb->npu_id, ch);
++		WRITE_ONCE(info->profile_len, cb->len);
++		WRITE_ONCE(info->profile_npu, cb->npu_id);
++		WRITE_ONCE(info->profile_write, cb->write);
+ 		info->cb = cb;
+ 		dx_pcie_start_profile(PCIE_KERNEL_DMA_TOTAL_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+ 		ret = dw_edma_sg_process(info, dma_ch);
+-		dx_pcie_end_profile(PCIE_KERNEL_DMA_TOTAL_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
++		dx_pcie_end_profile(PCIE_KERNEL_DMA_TOTAL_T, cb->len, info->dev_n, cb->npu_id, cb->write);
++		info->cb = NULL;
+ 
+ 	}
+ 	mutex_unlock(&info->lock);
+@@ -1249,6 +1219,8 @@ void dw_edma_thread_probe(void)
+ 			for (k = 0; k < EDMA_CH_END; k++) {
+ 				INIT_LIST_HEAD(&test_info[i][j][k].channels);
+ 				mutex_init(&test_info[i][j][k].lock);
++				init_waitqueue_head(&test_info[i][j][k].done_wait);
++				test_info[i][j][k].dma_done.wait = &test_info[i][j][k].done_wait;
+ 			}
+ 		}
+ 	}
+diff --git a/modules/pci_deepx/dw-edma-v0-core.c b/modules/pci_deepx/dw-edma-v0-core.c
+index fae06dd..561c6e4 100644
+--- a/modules/pci_deepx/dw-edma-v0-core.c
++++ b/modules/pci_deepx/dw-edma-v0-core.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/pci_deepx/dw-edma-v0-debugfs.c b/modules/pci_deepx/dw-edma-v0-debugfs.c
+index a7f0449..f8623f9 100644
+--- a/modules/pci_deepx/dw-edma-v0-debugfs.c
++++ b/modules/pci_deepx/dw-edma-v0-debugfs.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/pci_deepx/dx_buf_registry.c b/modules/pci_deepx/dx_buf_registry.c
+index 8133415..ec8daaa 100644
+--- a/modules/pci_deepx/dx_buf_registry.c
++++ b/modules/pci_deepx/dx_buf_registry.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -402,6 +404,27 @@ void dx_buf_registry_del_device(int dev_id)
+ 		dx_reg_purge(NULL, dev_id);
+ }
+ 
++/* The address is a registration key, never dereferenced. DMA stays on
++ * the original pinned pages until the owner unregisters or closes.
++ */
++int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
++                        struct sg_table *table, struct dx_reg_buf **out)
++{
++	struct dx_reg_buf *reg;
++	int ret = -ENOENT;
++
++	spin_lock(&dx_reg_lock);
++	reg = dx_reg_find(current->mm, id, va, write);
++	if (reg && reg->owner == owner && reg->len == len) {
++		atomic_inc(&reg->inflight);
++		*table = reg->sgt;
++		*out = reg;
++		ret = 0;
++	}
++	spin_unlock(&dx_reg_lock);
++	return ret;
++}
++
+ int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
+ 			    bool write, struct sg_table *sgt_out,
+ 			    struct dx_reg_buf **reg_out)
+diff --git a/modules/pci_deepx/dx_cdev.c b/modules/pci_deepx/dx_cdev.c
+index 68fdb62..72d8611 100644
+--- a/modules/pci_deepx/dx_cdev.c
++++ b/modules/pci_deepx/dx_cdev.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/pci_deepx/dx_cdev_ctrl.c b/modules/pci_deepx/dx_cdev_ctrl.c
+index bf094eb..48fcef1 100644
+--- a/modules/pci_deepx/dx_cdev_ctrl.c
++++ b/modules/pci_deepx/dx_cdev_ctrl.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/pci_deepx/dx_dma_sysfs.c b/modules/pci_deepx/dx_dma_sysfs.c
+index e34337e..095b1e5 100644
+--- a/modules/pci_deepx/dx_dma_sysfs.c
++++ b/modules/pci_deepx/dx_dma_sysfs.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * DeepX DMA driver — sysfs attributes
+  *
+diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
+new file mode 100644
+index 0000000..8dc6e25
+--- /dev/null
++++ b/modules/pci_deepx/dx_fast_dma.inc
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++
++/* The RT file owns this window. File-backed VMAs retain the file reference.
++ * Never rediscover a device by minor when dropping a detached window.
++ */
++struct dx_fast_window {
++	struct device *dev;
++	void *cpu;
++	dma_addr_t dma;
++	size_t bytes;
++	struct scatterlist sg;
++};
++
++void dx_fast_window_free(struct dx_fast_window *w)
++{
++	if (!w)
++		return;
++	if (w->cpu)
++		dma_free_coherent(w->dev, w->bytes, w->cpu, w->dma);
++	put_device(w->dev);
++	kfree(w);
++}
++EXPORT_SYMBOL_GPL(dx_fast_window_free);
++
++struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
++					  struct vm_area_struct *vma, void **cpu)
++{
++	struct device *dev = dx_sgdma_dma_device(dw, true);
++	struct dx_fast_window *w;
++	size_t size = vma->vm_end - vma->vm_start;
++	int ret;
++
++	if (!dev || dev != dx_sgdma_dma_device(dw, false) || !dma_can_mmap(dev))
++		return ERR_PTR(-EOPNOTSUPP);
++	if (vma->vm_pgoff || !size || size > DX_FAST_MAP ||
++	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
++		return ERR_PTR(-EINVAL);
++	w = kzalloc(sizeof(*w), GFP_KERNEL);
++	if (!w)
++		return ERR_PTR(-ENOMEM);
++	w->dev = get_device(dev);
++	w->bytes = size;
++	w->cpu = dma_alloc_coherent(dev, size, &w->dma, GFP_KERNEL | __GFP_NOWARN);
++	if (!w->cpu) {
++		dx_fast_window_free(w);
++		return ERR_PTR(-ENOMEM);
++	}
++	memset(w->cpu, 0, size);
++	sg_init_table(&w->sg, 1);
++	vm_flags_clear(vma, VM_MAYEXEC);
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
++	ret = dma_mmap_coherent(dev, vma, w->cpu, w->dma, size);
++	if (ret) {
++		dx_fast_window_free(w);
++		return ERR_PTR(ret);
++	}
++	*cpu = w->cpu;
++	return w;
++}
++EXPORT_SYMBOL_GPL(dx_fast_window_map);
++
++/* Called synchronously under the per-file write lock and a live
++ * PCI binding. The eDMA engine consumes only sg_dma_address/sg_dma_len.
++ */
++int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
++		     u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us)
++{
++	struct dma_chan *chan = write ? dw->rd_dma_chan[0] : dw->wr_dma_chan[0];
++	struct dx_dma_io_cb cb = {
++		.len = len, .ep_addr = ep, .write = write, .is_llm = true,
++		.dma_ch_id = write ? dw->wr_dma_id : dw->rd_dma_id,
++		.pre_mapped = true, .fast = true, .spin_us = spin_us,
++	};
++	int ret;
++
++	if (!dx_pcie_ready(dw) || !chan || !chan->device ||
++	    chan->device->dev != w->dev || !len)
++		return -ENODEV;
++	if (va) {
++		ret = dx_buf_borrow_owned(dw->idx, va, len, write, owner,
++					  &cb.sgt, &cb.reg);
++		if (ret)
++			return ret;
++		cb.registered = true;
++	} else {
++		if (offset < PAGE_SIZE || offset > w->bytes || len > w->bytes - offset)
++			return -ERANGE;
++		sg_dma_address(&w->sg) = w->dma + offset;
++		sg_dma_len(&w->sg) = len;
++		cb.sgt.sgl = &w->sg;
++		cb.sgt.nents = cb.sgt.orig_nents = 1;
++	}
++	dma_wmb();
++	ret = dw_edma_run(&cb, chan, dw->idx, write ? 0 : 1);
++	dma_rmb();
++	if (cb.registered)
++		dx_buf_registry_release(cb.reg);
++	return ret < 0 ? ret : (ret || cb.result ? -EIO : 0);
++}
++EXPORT_SYMBOL_GPL(dx_fast_transfer);
+diff --git a/modules/pci_deepx/dx_link_health.c b/modules/pci_deepx/dx_link_health.c
+index bf6a9c3..0002700 100644
+--- a/modules/pci_deepx/dx_link_health.c
++++ b/modules/pci_deepx/dx_link_health.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2026 DeepX, Inc. and/or its affiliates.
+  * PCIe link health monitoring and auto-recovery.
+diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
+index e5f313a..774ef44 100644
+--- a/modules/pci_deepx/dx_message.c
++++ b/modules/pci_deepx/dx_message.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -200,6 +202,12 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
+ }
+ EXPORT_SYMBOL_GPL(dx_pcie_is_response_queue_empty);
+ 
++void dx_fast_responses(struct dw_edma *dw, bool enabled)
++{
++	WRITE_ONCE(dw->short_response, enabled);
++}
++EXPORT_SYMBOL_GPL(dx_fast_responses);
++
+ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+ {
+ 	unsigned long flags;
+@@ -230,7 +238,20 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+ 		list_del_init(&entry->list);
+ 	}
+ 
+-	dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch], sizeof(dx_pcie_response_t));
++	if (READ_ONCE(dw->short_response)) {
++		/* v3 owns its DMA addresses. Skip six echoed address/length
++		 * words while retaining status, identity and bandwidth data. */
++		const void __iomem *src = dx_msg->response[dma_ch];
++		size_t bw = offsetof(dx_pcie_response_t, ddr_rd_bw);
++
++		memset(&entry->response, 0, sizeof(entry->response));
++		dx_memcpy_fromio32(&entry->response, src, offsetof(dx_pcie_response_t, data));
++		dx_memcpy_fromio32(&entry->response.ddr_rd_bw, src + bw,
++				   sizeof(entry->response) - bw);
++	} else {
++		dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch],
++				   sizeof(entry->response));
++	}
+ 	proc_id = entry->response.proc_id;
+ 	list_add_tail(&entry->list, &dx_msg->responses[dma_ch].list);
+ 	dbg_msg("%s: dev_id %d, ch %d, req_id %d, proc_id %d, pool %d",
+diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
+index 60b0b5d..89d6baa 100644
+--- a/modules/pci_deepx/dx_sgdma.c
++++ b/modules/pci_deepx/dx_sgdma.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -32,6 +34,8 @@
+ #include "dx_buf_registry.h"
+ #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
+ #include "dx_pcie_api.h"
++#include "dx_fast.h"
++#include <linux/mm.h>
+ #endif
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(KVM_KERNEL_MAJ, KVM_KERNEL_MIN, KVM_KERNEL_PAT))
+@@ -472,6 +476,8 @@ static struct device *dx_sgdma_dma_device(struct dw_edma *dw, bool write)
+ 	return NULL;
+ }
+ 
++#include "dx_fast_dma.inc"
++
+ /**
+  * dx_sgdma_register_buffer - pin and DMA-map a user buffer once, for reuse
+  * @dev_id: Device id
+@@ -840,7 +846,7 @@ int dx_sgdma_init(int dev_id)
+ 	if (dw->ref_count == 0) {
+ 		for (i=0; i<dw->wr_ch_cnt; i++) {
+ 			was_empty = !dw->wr_dma_chan[i];
+-			ret = dw_edma_dma_allocation(dw->rd_dma_id, i, &dw->wr_dma_chan[i]);
++			ret = dw_edma_dma_allocation(&dw->chan[i].vc.chan, &dw->wr_dma_chan[i]);
+ 			if (ret || !dw->wr_dma_chan[i]) {
+ 				pr_err("[%s] dev %d: wr_dma_chan[%d] alloc FAILED (ret=%d)\n",
+ 					__func__, dev_id, i, ret);
+@@ -851,7 +857,7 @@ int dx_sgdma_init(int dev_id)
+ 		}
+ 		for (i=0; i<dw->rd_ch_cnt && i<DX_H2C_DATA_CH_CNT; i++) {
+ 			was_empty = !dw->rd_dma_chan[i];
+-			ret = dw_edma_dma_allocation(dw->wr_dma_id, i, &dw->rd_dma_chan[i]);
++			ret = dw_edma_dma_allocation(&dw->chan[dw->wr_ch_cnt + i].vc.chan, &dw->rd_dma_chan[i]);
+ 			if (ret || !dw->rd_dma_chan[i]) {
+ 				pr_err("[%s] dev %d: rd_dma_chan[%d] alloc FAILED (ret=%d)\n",
+ 					__func__, dev_id, i, ret);
+diff --git a/modules/pci_deepx/dx_sgdma_cdev.c b/modules/pci_deepx/dx_sgdma_cdev.c
+index edcabee..d32d6b1 100644
+--- a/modules/pci_deepx/dx_sgdma_cdev.c
++++ b/modules/pci_deepx/dx_sgdma_cdev.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -100,7 +102,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
+ 			ret = -ENODEV;
+ 			goto err_open;
+ 		}
+-		ret = dw_edma_dma_allocation(dw->rd_dma_id, xcdev->npu_id,
++		ret = dw_edma_dma_allocation(&dw->chan[xcdev->npu_id].vc.chan,
+ 					     &dw->wr_dma_chan[xcdev->npu_id]);
+ 	} else {
+ 		h2c_max = min_t(u16, dw->rd_ch_cnt, DX_H2C_DATA_CH_CNT);
+@@ -110,7 +112,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
+ 			ret = -ENODEV;
+ 			goto err_open;
+ 		}
+-		ret = dw_edma_dma_allocation(dw->wr_dma_id, xcdev->npu_id,
++		ret = dw_edma_dma_allocation(&dw->chan[dw->wr_ch_cnt + xcdev->npu_id].vc.chan,
+ 					     &dw->rd_dma_chan[xcdev->npu_id]);
+ 	}
+ 	if (ret)
+diff --git a/modules/pci_deepx/dx_util.c b/modules/pci_deepx/dx_util.c
+index 7bc0e66..1568322 100644
+--- a/modules/pci_deepx/dx_util.c
++++ b/modules/pci_deepx/dx_util.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/pci_deepx/include/dw-edma-core.h b/modules/pci_deepx/include/dw-edma-core.h
+index d8e487b..dcaa5ad 100644
+--- a/modules/pci_deepx/include/dw-edma-core.h
++++ b/modules/pci_deepx/include/dw-edma-core.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -420,10 +422,9 @@ struct dw_edma {
+ 	struct dx_dma_pci_dev	*xpdev;
+ 	u8						idx;
+ 
+-	struct dma_device		wr_edma;
++	struct dma_device		engine;
+ 	u16						wr_ch_cnt;
+ 
+-	struct dma_device		rd_edma;
+ 	u16						rd_ch_cnt;
+ 
+ 	struct dx_edma_region	rg_region;	/* Registers */
+@@ -450,6 +451,7 @@ struct dw_edma {
+ 	struct completion io_drained;
+ 	bool published;
+ 	bool shutting_down;
++	bool short_response;
+ 	bool resume_handshake;
+ 	bool restore_d3cold;
+ 	struct pci_saved_state *probe_state;
+diff --git a/modules/pci_deepx/include/dw-edma-thread.h b/modules/pci_deepx/include/dw-edma-thread.h
+index 62a23c8..967693d 100644
+--- a/modules/pci_deepx/include/dw-edma-thread.h
++++ b/modules/pci_deepx/include/dw-edma-thread.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -25,6 +27,9 @@ struct dw_edma_done {
+ };
+ 
+ struct dw_edma_info {
++	size_t profile_len;
++	int profile_npu;
++	bool profile_write;
+ 	struct list_head		channels;
+ 	struct mutex			lock;
+ 	bool					init;
+@@ -41,7 +46,7 @@ struct dw_edma_info {
+ };
+ 
+ extern int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, int ch);
+-extern int dw_edma_dma_allocation(int dma_ch_id, int npu_id, struct dma_chan **_chan);
++extern int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected);
+ extern void dw_edma_dma_deallocation(struct dma_chan **_chan);
+ 
+ extern int dw_edma_thread_init(int dev_n);
+diff --git a/modules/pci_deepx/include/dx_buf_registry.h b/modules/pci_deepx/include/dx_buf_registry.h
+index f384556..dd26531 100644
+--- a/modules/pci_deepx/include/dx_buf_registry.h
++++ b/modules/pci_deepx/include/dx_buf_registry.h
+@@ -1,4 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -68,6 +70,9 @@ int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
+ 			    bool write, struct sg_table *sgt_out,
+ 			    struct dx_reg_buf **reg_out);
+ 
++int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
++                        struct sg_table *table, struct dx_reg_buf **out);
++
+ void dx_buf_registry_release(struct dx_reg_buf *reg);
+ 
+ #endif /* DX_BUF_REGISTRY_H */
+diff --git a/modules/pci_deepx/include/dx_cdev.h b/modules/pci_deepx/include/dx_cdev.h
+index a0675f2..b1c9c6b 100644
+--- a/modules/pci_deepx/include/dx_cdev.h
++++ b/modules/pci_deepx/include/dx_cdev.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+@@ -40,6 +42,8 @@ struct dx_reg_buf;
+ 
+ 
+ struct dx_dma_io_cb {
++	bool fast;
++	u32 spin_us;
+ 	char __user *buf;
+ 	size_t len;
+ 	void *private;
+diff --git a/modules/pci_deepx/include/dx_link_health.h b/modules/pci_deepx/include/dx_link_health.h
+index 9491711..adc8738 100644
+--- a/modules/pci_deepx/include/dx_link_health.h
++++ b/modules/pci_deepx/include/dx_link_health.h
+@@ -1,4 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2026 DeepX, Inc. and/or its affiliates.
+  * PCIe link health monitoring and auto-recovery.
+diff --git a/modules/pci_deepx/include/dx_util.h b/modules/pci_deepx/include/dx_util.h
+index 28e4bd5..aa27740 100644
+--- a/modules/pci_deepx/include/dx_util.h
++++ b/modules/pci_deepx/include/dx_util.h
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
+  * DeepX eDMA PCIe driver
+diff --git a/modules/rt/dxrt_drv_cdev.c b/modules/rt/dxrt_drv_cdev.c
+index a8e8512..d4546b3 100644
+--- a/modules/rt/dxrt_drv_cdev.c
++++ b/modules/rt/dxrt_drv_cdev.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver
+  *
+@@ -30,6 +32,7 @@
+ #endif
+ 
+ #include "dxrt_drv.h"
++#include "dx_fast.h"
+ #include "dx_poll_compat.h"	//DEEPX MODIFIED: 4.4 __poll_t/EPOLL* compat
+ #if DEVICE_TYPE==0
+ #include "dx_pcie_api.h"
+@@ -59,6 +62,7 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
+     ctx->dx = dx;
+     atomic_set(&ctx->terminating, 0);
+     ctx->owner_tgid = current->tgid;
++    init_rwsem(&ctx->fast_gate);
+ 
+     if (dx->type == DX_ACC) {
+         struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(num, NULL);
+@@ -67,8 +71,13 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
+             kfree(ctx);
+             return -ENODEV;
+         }
++        if (!atomic_add_unless(&dx->open_files, 1, -1)) {
++            kfree(ctx);
++            return -EBUSY;
++        }
+         ret = dx_sgdma_init(num);
+         if (ret) {
++            atomic_dec(&dx->open_files);
+             pr_warn_ratelimited(MODULE_NAME "%d: %s: SGDMA init failed (%d)\n",
+                 num, __func__, ret);
+             kfree(ctx);
+@@ -154,6 +163,7 @@ static int dxrt_dev_release(struct inode *i, struct file *f)
+             dx_sgdma_unregister_owner(ctx);
+             dx_sgdma_deinit(num);
+         }
++        dxrt_fast_release(ctx);
+         dx_pcie_put(ctx->binding);
+     }
+ 
+@@ -233,10 +243,12 @@ static ssize_t dxrt_dev_write(struct file *f, const char __user *buf, size_t len
+             return -ENOMEM;
+         }    
+         if (len != sizeof(dxrt_request_t)) {
++            kfree(entry);
+             printk(KERN_ALERT "Invalid request size: %lu\n", len);
+             return -EINVAL;
+         }
+         if (copy_from_user(&(entry->request), buf, len)) {
++            kfree(entry);
+             printk(KERN_ALERT "Failed to copy request data from user space\n");
+             return -EFAULT;
+         }        
+@@ -266,6 +278,8 @@ static int dxrt_dev_mmap(struct file *f, struct vm_area_struct *vma)
+     if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
+         return -ENODEV;
+     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
++    if (dx->type == DX_ACC)
++        return dxrt_fast_mmap(ctx, vma);
+     if(dx->type==DX_STD)
+     {
+         struct dxnpu *npu = dx->npu;
+@@ -332,6 +346,9 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+     if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
+         return -ENODEV;
+     pr_debug( "%s: ioctl() cmd %d\n", f->f_path.dentry->d_iname, cmd);    
++    if (ctx->binding && (cmd == DXRT_IOCTL_FAST_CAPS || cmd == DXRT_IOCTL_FAST_PLAN ||
++                         cmd == DXRT_IOCTL_EXEC_SYNC || cmd == DXRT_IOCTL_EXEC_BATCH))
++        return dxrt_fast_ioctl(ctx, cmd, arg);
+     if (_IOC_TYPE(cmd) != DXRT_IOCTL_MAGIC || \
+         _IOC_NR(cmd) >= DXRT_IOCTL_MAX)
+     {
+@@ -351,15 +368,26 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
+                 struct dw_edma *dw __free(dx_pcie_io) =
+                     ctx->binding ? dx_pcie_io_begin(dx->id, ctx->binding) : NULL;
+ 
++                long rc;
++
+                 if (ctx->binding) {
+                     if (!dw)
+                         return -ENODEV;
+                     if (!dx_pcie_ready(dw))
+                         return -EAGAIN;
+-                    if (dx_pcie_test_and_clear_init_completed(dx->id))
++                }
++                if (!down_read_trylock(&ctx->fast_gate))
++                    return -EBUSY;
++                if (ctx->fast && !(msg.cmd == DXRT_CMD_SCHEDULE &&
++                                    msg.sub_cmd == DX_SCHED_DELETE))
++                    rc = -EBUSY;
++                else {
++                    if (ctx->binding && !ctx->fast && dx_pcie_test_and_clear_init_completed(dx->id))
+                         dxrt_device_init(dx);
++                    rc = message_handler_general(dx, &msg, ctx);
+                 }
+-                return message_handler_general(dx, &msg, ctx);
++                up_read(&ctx->fast_gate);
++                return rc;
+                 // return message_handler[msg.cmd](dx, msg.data);
+             }
+             else
+@@ -474,6 +502,7 @@ static void remove_dxrt_device(struct dxrt_driver *drv, struct dxdev* dxdev)
+     dxrt_sysfs_detach(dxdev);
+     dxrt_recovery_state_deinit(dxdev);
+ #endif
++    clear_queue_list(dxdev);
+     device_destroy(drv->dev_class, drv->dev_num + dxdev->id);
+     cdev_del(&dxdev->cdev);
+     kfree(dxdev);
+diff --git a/modules/rt/dxrt_drv_message.c b/modules/rt/dxrt_drv_message.c
+index 63af7dd..d0a16f7 100644
+--- a/modules/rt/dxrt_drv_message.c
++++ b/modules/rt/dxrt_drv_message.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver
+  *
+@@ -86,7 +88,7 @@ void dxrt_clear_all_pending(struct dxdev *dev)
+ 
+     for (i = 0; i <= MAX_PCIE_CH_NUM; i++) {
+         atomic_set(&dev->response_pending[i], 0);
+-        wake_up_interruptible(&dev->response_wq[i]);
++        wake_up(&dev->response_wq[i]);
+     }
+ }
+ 
+@@ -103,7 +105,10 @@ static void dxrt_response_notify(u32 dev_id, int dma_ch, uint32_t proc_id,
+     (void)proc_id;
+ 
+     atomic_inc(&dev->response_pending[dma_ch]);
+-    wake_up_interruptible(&dev->response_wq[dma_ch]);
++    wake_up(&dev->response_wq[dma_ch]);
++    /* A fast session waits on queue zero for any of the three replies. */
++    if (dma_ch && atomic_read(&dev->open_files) == -1)
++        wake_up(&dev->response_wq[0]);
+ }
+ 
+ /* Callback invoked by PCIe module when an event is enqueued */
+@@ -466,6 +471,19 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
+             {
+                 u32 dev_msg_size = dx_msg_read32(dev, size);
+                 if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t) && ret==0) {
++                    /* Snapshot the actual device reply under the mailbox lock.
++                     * The execution window never trusts a user copy of IDENTIFY. */
++                    if (ctx && msg->cmd == DXRT_CMD_IDENTIFY_DEVICE &&
++                        !msg->sub_cmd && dev_msg_size >= sizeof(dxrt_device_info_t)) {
++                        dxrt_device_info_t info;
++
++                        dx_memcpy_fromio32(&info, DXRT_MSG_DATA_ADDR(dev), sizeof(info));
++                        if (info.type == DX_ACC && (info.variant == 200 || info.variant == 202) &&
++                            info.mem_size && info.mem_size <= (1ULL << 32) &&
++                            info.mem_addr <= U64_MAX - info.mem_size &&
++                            info.num_dma_ch && info.num_dma_ch <= DX_PCIE_RESP_NUM)
++                            ctx->fast_info = info;
++                    }
+                     ret = dxrt_copy_to_user_io(num, (void __user*)(msg->data), DXRT_MSG_DATA_ADDR(dev), dev_msg_size);
+                 }
+             }
+@@ -825,6 +843,8 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
+ {
+     int ret = 0, num = dev->id;
+ 
++    if (!queue)
++        return -ENODEV;
+     /* Reject requests while recovery is in progress */
+     if (atomic_read(&dev->recovering))
+         return -EBUSY;
+@@ -854,6 +874,8 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
+     return ret;
+ }
+ 
++#include "dxrt_fast.inc"
++
+ static int dxrt_write_req_to_dev_acc(struct dxdev* dev, dxrt_request_acc_t *req,
+                                      dxrt_queue_t __iomem *queue,
+                                      struct mutex *lock, int q_num)
+diff --git a/modules/rt/dxrt_drv_queue.c b/modules/rt/dxrt_drv_queue.c
+index 94bed4d..e641911 100644
+--- a/modules/rt/dxrt_drv_queue.c
++++ b/modules/rt/dxrt_drv_queue.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver
+  *
+@@ -108,24 +110,18 @@ int dxrt_enqueue(dxrt_queue_t __iomem *q, void *elem)
+ {
+     int ret = 0;
+     u32 rear, count, acces_count;
+-    u32 elem_size;
++    u32 elem_size, capacity;
+ 
+     pr_debug( "%s: %d\n", __func__, ((dxrt_request_acc_t*)elem)->req_id);
+     if (readl(&q->enable) == 0) return -EINVAL;
+ 
+-    /*
+-     * The silent-link-down race (MMIO returns 0xFFFFFFFF) that an
+-     * earlier defensive snapshot tried to catch here is already
+-     * closed by the recovery FSM: callers gate on
+-     * atomic_read(&dev->recovering) before reaching this hot path
+-     * (see dxrt_npu_run_requset_acc), and the link-health worker
+-     * flips that flag well before any 0xFFFFFFFF read can corrupt
+-     * dx_memcpy_toio32's length argument.  Keeping this fast path
+-     * minimal — each extra readl on x86 is ~0.5-1us of round-trip.
+-     */
++    /* Check the device-provided geometry before doing MMIO arithmetic. */
+     elem_size = readl(&q->elem_size);
+-
++    capacity = readl(&q->max_count);
+     rear = readl(&q->rear);
++    if (elem_size != sizeof(dxrt_request_acc_t) || !capacity ||
++        capacity > sizeof(q->buffer) / sizeof(dxrt_request_acc_t) || rear >= capacity)
++        return -EIO;
+     dx_memcpy_toio32(
+         (u8 __iomem *)q + buffer_offset + (rear * elem_size),
+         elem,
+@@ -134,7 +130,7 @@ int dxrt_enqueue(dxrt_queue_t __iomem *q, void *elem)
+ 
+     wmb();
+ 
+-    rear = (rear + 1) % readl(&q->max_count);
++    rear = (rear + 1) % capacity;
+     writel(rear, &q->rear);
+ 
+     acces_count = readl(&q->acces_count);
+diff --git a/modules/rt/dxrt_drv_recovery.c b/modules/rt/dxrt_drv_recovery.c
+index 27cc126..f5d1387 100644
+--- a/modules/rt/dxrt_drv_recovery.c
++++ b/modules/rt/dxrt_drv_recovery.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver — Recovery state machine
+  *
+diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
+new file mode 100644
+index 0000000..9c6411a
+--- /dev/null
++++ b/modules/rt/dxrt_fast.inc
+@@ -0,0 +1,350 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
++
++#include <linux/sched/signal.h>
++#include "dx_fast.h"
++
++/* Only the first page of the mapping is used for results. The driver never
++ * reads that page. Plans and the engine's DMA addresses live in kernel RAM.
++ */
++struct dx_fast_state {
++	struct dx_fast_window *window;
++	dxrt_response_t *results;
++	size_t bytes;
++	u32 epoch, serial;
++	bool failed;
++	struct dx_fast_plan *plans[DX_FAST_PLANS];
++};
++
++void dxrt_fast_release(struct dxrt_file_ctx *ctx)
++{
++	struct dx_fast_state *s = ctx->fast;
++	unsigned int i;
++
++	if (!s) {
++		atomic_dec(&ctx->dx->open_files);
++		return;
++	}
++	for (i = 0; i < DX_FAST_PLANS; ++i)
++		kfree(s->plans[i]);
++	dx_fast_responses(ctx->binding, false);
++	dx_fast_window_free(s->window);
++	kvfree(s);
++	atomic_set(&ctx->dx->open_files, 0);
++}
++
++int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma)
++{
++	struct dxdev *dx = ctx->dx;
++	struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dx->id, ctx->binding);
++	struct dx_fast_state *s;
++	void *cpu;
++	int ret;
++
++	if (!dw || !dx_pcie_ready(dw))
++		return -ENODEV;
++	/* mmap holds the mm write lock. Never wait behind a faulting ioctl. */
++	if (!down_write_trylock(&ctx->fast_gate))
++		return -EBUSY;
++	ret = -EINVAL;
++	if ((vma->vm_flags & (VM_READ | VM_WRITE)) != (VM_READ | VM_WRITE) ||
++	    ctx->fast || ctx->owner_tgid != current->tgid ||
++	    atomic_read(&ctx->terminating) || !ctx->fast_info.mem_size)
++		goto out;
++	ret = -EBUSY;
++	if (atomic_cmpxchg(&dx->open_files, 1, -1) != 1)
++		goto out;
++	s = kvzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s) {
++		ret = -ENOMEM;
++		goto restore;
++	}
++	s->epoch = atomic_read(&dx->recovery_epoch);
++	s->bytes = vma->vm_end - vma->vm_start;
++	s->window = dx_fast_window_map(dw, vma, &cpu);
++	if (IS_ERR(s->window)) {
++		ret = PTR_ERR(s->window);
++		kvfree(s);
++		goto restore;
++	}
++	s->results = cpu;
++	ctx->fast = s;
++	dx_fast_responses(dw, true);
++	ret = 0;
++	goto out;
++restore:
++	atomic_set(&dx->open_files, 1);
++out:
++	up_write(&ctx->fast_gate);
++	return ret;
++}
++
++static u32 fast_read_bytes(const struct dx_fast_plan *p)
++{
++	u32 i, bytes = 0;
++
++	for (i = 0; i + 1 < p->count; i++)
++		bytes += p->graph[i].output_arena;
++	return bytes + p->graph[i].output_bytes;
++}
++
++static int fast_validate(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
++{
++	const u64 limit = ctx->fast_info.mem_size;
++	u64 end = (u64)p->input_offset + p->input_bytes;
++	u32 i;
++
++	if (p->slot >= DX_FAST_PLANS || !p->count || p->count > DX_FAST_OPS ||
++	    p->flags & ~(DX_FAST_SKIP_IN | DX_FAST_SKIP_OUT) ||
++	    p->spin_us > DX_FAST_SPIN || !p->input_bytes || !p->input_offset ||
++	    !IS_ALIGNED(p->input_offset | p->input_bytes, 64) ||
++	    !IS_ALIGNED(p->input_va | p->output_va, 64) ||
++	    !!p->input_va != !!p->output_va || end > limit ||
++	    (p->count > 1 && ctx->fast_info.num_dma_ch < DX_PCIE_RESP_NUM))
++		return -EINVAL;
++	for (i = 0; i < p->count; ++i) {
++		const struct dx_fast_graph *g = &p->graph[i];
++
++		end += g->output_arena;
++		if (!g->commands || !g->weight_bytes || !g->output_bytes ||
++		    g->output_bytes > g->output_arena || end > limit ||
++		    !IS_ALIGNED(g->cmd_offset | g->weight_offset | g->output_arena, 64) ||
++		    g->cmd_offset + 960ULL * g->commands > limit ||
++		    (u64)g->weight_offset + g->weight_bytes > limit)
++			return -ERANGE;
++	}
++	/* Keep all command and weight reads outside the writable arena. */
++	for (i = 0; i < p->count; ++i) {
++		const struct dx_fast_graph *g = &p->graph[i];
++
++		if ((g->cmd_offset < end &&
++		     g->cmd_offset + 960ULL * g->commands > p->input_offset) ||
++		    (g->weight_offset < end &&
++		     (u64)g->weight_offset + g->weight_bytes > p->input_offset))
++			return -ERANGE;
++	}
++	if (!p->input_va && PAGE_SIZE + (u64)p->input_bytes +
++	    fast_read_bytes(p) > ctx->fast->bytes)
++		return -ERANGE;
++	return 0;
++}
++
++static int fast_submit(struct dxrt_file_ctx *ctx, dxrt_request_acc_t *req)
++{
++	struct dxdev *d = ctx->dx;
++	int ret = get_queue_from_sched_op(d, N_BOUND_NORMAL, &req->queue);
++
++	if (ret)
++		return ret;
++	if (atomic_read(&d->recovering) || dxrt_dev_state_errno(d) ||
++	    !dx_pcie_ready(ctx->binding) ||
++	    atomic_read(&d->recovery_epoch) != ctx->fast->epoch)
++		return -EIO;
++	switch (req->queue) {
++	case DX_NORMAL_QUEUE0:
++		return dxrt_npu_run_requset_acc(d, req, d->request_queue,
++						&d->request_queue_mutex, req->queue);
++	case DX_NORMAL_QUEUE1:
++		return dxrt_npu_run_requset_acc(d, req, d->request_queue1,
++						&d->request_queue1_mutex, req->queue);
++	case DX_NORMAL_QUEUE2:
++		return dxrt_npu_run_requset_acc(d, req, d->request_queue2,
++						&d->request_queue2_mutex, req->queue);
++	default:
++		return -EINVAL;
++	}
++}
++
++/* Firmware assigns the response channel. Completion order can differ
++ * from submission order, even for requests using the same queue.
++ */
++static int fast_ready_channel(struct dxdev *d)
++{
++	int ch;
++
++	for (ch = 0; ch < DX_PCIE_RESP_NUM; ++ch)
++		if (atomic_read(&d->response_pending[ch]) > 0)
++			return ch;
++	return -1;
++}
++
++static bool fast_changed(struct dxrt_file_ctx *ctx)
++{
++	struct dxdev *d = ctx->dx;
++
++	return fast_ready_channel(d) >= 0 ||
++		atomic_read(&d->recovering) || dxrt_dev_state_errno(d) ||
++		atomic_read(&d->recovery_epoch) != ctx->fast->epoch ||
++		dx_pcie_detached(ctx->binding);
++}
++
++/* An accepted job must retire even when the caller is interrupted. Stop
++ * spinning on pressure or a fatal signal and use a bounded drain wait.
++ */
++static int fast_reap(struct dxrt_file_ctx *ctx, u32 *ids, u32 submitted, u32 spin_us)
++{
++	struct dxdev *d = ctx->dx;
++	dx_pcie_response_t r = {};
++	u32 index;
++	int ch;
++	u64 end;
++
++	if (spin_us) {
++		end = ktime_get_ns() + (u64)spin_us * NSEC_PER_USEC;
++		while (!fast_changed(ctx) && !need_resched() &&
++		       !fatal_signal_pending(current) && ktime_get_ns() < end)
++			cpu_relax();
++	}
++	if (!wait_event_timeout(d->response_wq[0], fast_changed(ctx),
++				msecs_to_jiffies(3000)))
++		return -ETIMEDOUT;
++	if (!dx_pcie_ready(ctx->binding) || atomic_read(&d->recovering) ||
++	    dxrt_dev_state_errno(d) || atomic_read(&d->recovery_epoch) != ctx->fast->epoch)
++		return -EIO;
++	ch = fast_ready_channel(d);
++	if (ch < 0 || dx_pcie_dequeue_response(d->id, ch, &r))
++		return -ENODATA;
++	atomic_dec_if_positive(&d->response_pending[ch]);
++	if (!r.req_id || r.proc_id != ctx->owner_tgid || r.dma_ch != ch ||
++	    r.status || r.model_type)
++		return -EPROTO;
++	for (index = 0; index < submitted; index++)
++		if (ids[index] == r.req_id)
++			break;
++	if (index == submitted)
++		return -EPROTO;
++	ids[index] = 0;
++	ctx->fast->results[index] = (dxrt_response_t) {
++		.req_id = r.req_id, .inf_time = r.inf_time, .argmax = r.argmax,
++		.model_type = r.model_type, .status = r.status,
++		.ppu_filter_num = r.ppu_filter_num, .proc_id = r.proc_id,
++		.queue = r.queue, .dma_ch = r.dma_ch,
++		.ddr_rd_bw = r.ddr_rd_bw, .ddr_wr_bw = r.ddr_wr_bw,
++	};
++	return 0;
++}
++
++static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
++{
++	struct dx_fast_state *s = ctx->fast;
++	u64 base = ctx->fast_info.mem_addr;
++	u32 start = p->input_offset + p->input_bytes;
++	u32 offset = start, submitted = 0, retired = 0, ids[DX_FAST_OPS];
++	int ret = 0;
++
++	if (!(p->flags & DX_FAST_SKIP_IN)) {
++		ret = dx_fast_transfer(ctx->binding, s->window, ctx,
++					base + p->input_offset, p->input_va, PAGE_SIZE,
++					p->input_bytes, true, p->spin_us);
++		if (ret)
++			return ret;
++	}
++	for (;;) {
++		while (!ret && submitted < p->count && submitted - retired < DX_PCIE_RESP_NUM) {
++			const struct dx_fast_graph *g = &p->graph[submitted];
++			int ch = submitted % DX_PCIE_RESP_NUM;
++			dxrt_request_acc_t req = {
++				.proc_id = ctx->owner_tgid, .dma_ch = ch,
++				/* On M1 the firmware also uses the input extent to locate
++				 * the output base. Include the gap before this arena. */
++				.input = { .base = base, .offset = p->input_offset,
++					   .size = offset - p->input_offset },
++				.output = { .base = base, .offset = offset,
++					    .size = g->output_bytes },
++				.model_cmds = g->commands, .cmd_offset = g->cmd_offset,
++				.weight_offset = g->weight_offset,
++			};
++
++			if (fatal_signal_pending(current) || atomic_read(&ctx->terminating)) {
++				ret = -EINTR;
++				break;
++			}
++			if (!++s->serial)
++				++s->serial;
++			req.req_id = s->serial;
++			ret = fast_submit(ctx, &req);
++			if (ret)
++				break;
++			ids[submitted] = req.req_id;
++			offset += g->output_arena;
++			submitted++;
++		}
++		if (retired == submitted)
++			break;
++		{
++			int err = fast_reap(ctx, ids, submitted,
++					    ret ? 0 : p->spin_us);
++			if (!ret)
++				ret = err;
++		}
++		retired++;
++	}
++	if (ret || (p->flags & DX_FAST_SKIP_OUT))
++		return ret;
++	if (atomic_read(&ctx->dx->recovery_epoch) != s->epoch ||
++	    atomic_read(&ctx->dx->recovering) || dxrt_dev_state_errno(ctx->dx))
++		return -EIO;
++	return dx_fast_transfer(ctx->binding, s->window, ctx, base + start,
++				p->output_va, PAGE_SIZE + p->input_bytes,
++				fast_read_bytes(p), false, p->spin_us);
++}
++
++static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg)
++{
++	struct dxdev *d = ctx->dx;
++	struct dx_fast_state *s = ctx->fast;
++	struct dx_fast_plan *p;
++	int ret;
++
++	static_assert(sizeof(struct dx_fast_caps) == 24);
++	static_assert(sizeof(struct dx_fast_plan) == 808);
++	static_assert(sizeof(dxrt_response_t) == 40);
++	static_assert(sizeof(dxrt_response_t) * DX_FAST_OPS <= PAGE_SIZE);
++	if (!current->mm || ctx->owner_tgid != current->tgid || atomic_read(&ctx->terminating))
++		return -ECANCELED;
++	if (cmd == DXRT_IOCTL_FAST_CAPS) {
++		struct dx_fast_caps caps = { DX_FAST_VERSION, DX_FAST_OPS, DX_FAST_PLANS,
++			DX_FAST_MAP, DX_FAST_SPIN, ctx->fast_info.num_dma_ch };
++
++		if (!ctx->fast_info.mem_size)
++			return -EOPNOTSUPP;
++		return copy_to_user((void __user *)arg, &caps, sizeof(caps)) ? -EFAULT : 0;
++	}
++	if (!s || s->failed || dxrt_dev_state_errno(d) || atomic_read(&d->recovering) ||
++	    s->epoch != atomic_read(&d->recovery_epoch))
++		return -EIO;
++	if (cmd == DXRT_IOCTL_FAST_PLAN) {
++		p = memdup_user((void __user *)arg, sizeof(*p));
++		if (IS_ERR(p))
++			return PTR_ERR(p);
++		ret = fast_validate(ctx, p);
++		if (ret) {
++			kfree(p);
++			return ret;
++		}
++		kfree(s->plans[p->slot]);
++		s->plans[p->slot] = p;
++		return 0;
++	}
++	if (arg >= DX_FAST_PLANS || !(p = s->plans[arg]) ||
++	    (cmd == DXRT_IOCTL_EXEC_BATCH) != (p->count > 1))
++		return -EINVAL;
++	ret = fast_execute(ctx, p);
++	if (ret)
++		s->failed = true;
++	return ret == -ERESTARTSYS ? -EINTR : ret;
++}
++
++long dxrt_fast_ioctl(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg)
++{
++	struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(ctx->dx->id, ctx->binding);
++	long ret;
++
++	if (!dw || !dx_pcie_ready(dw))
++		return -ENODEV;
++	if (!down_write_trylock(&ctx->fast_gate))
++		return -EBUSY;
++	ret = fast_command(ctx, cmd, arg);
++	up_write(&ctx->fast_gate);
++	return ret;
++}

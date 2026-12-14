@@ -83,4 +83,29 @@ static_assert(offsetof(Request, dma_ch) == 84 && offsetof(Request, proc_id) == 9
 static_assert(offsetof(Request, bound) == 112 && offsetof(Request, queue) == 116);
 static_assert(sizeof(Response) == 40 && offsetof(Response, status) == 12);
 static_assert(offsetof(Response, proc_id) == 20 && offsetof(Response, dma_ch) == 28);
+
+// Fixed-width mirror of driver/include/dx_fast.h in the patched kernel tree.
+inline constexpr uint32_t fast_version = 3, max_ops = 32;
+struct Capabilities {
+    uint32_t version, max_ops, max_plans, max_mapping, max_spin_us, channels;
+};
+struct FastGraph {
+    uint32_t cmd_offset, commands, weight_offset, weight_bytes;
+    uint32_t output_bytes, output_arena;
+};
+struct Plan {
+    uint32_t slot, count, flags, spin_us, input_offset, input_bytes;
+    uint64_t input_va, output_va;
+    FastGraph graph[max_ops];
+};
+inline constexpr uint32_t skip_in = 1, skip_out = 2;
+inline constexpr auto DXRT_IOCTL_FAST_CAPS = _IOR('D', 0x40, Capabilities);
+inline constexpr auto DXRT_IOCTL_FAST_PLAN = _IOW('D', 0x41, Plan);
+inline constexpr auto DXRT_IOCTL_EXEC_SYNC = _IO('D', 0x42);
+inline constexpr auto DXRT_IOCTL_EXEC_BATCH = _IO('D', 0x43);
+static_assert(sizeof(Capabilities) == 24 && sizeof(FastGraph) == 24);
+static_assert(sizeof(Plan) == 808 && offsetof(Plan, graph) == 40);
+static_assert(DXRT_IOCTL_FAST_CAPS == 0x80184440 && DXRT_IOCTL_FAST_PLAN == 0x43284441);
+static_assert(DXRT_IOCTL_EXEC_SYNC == 0x4442 && DXRT_IOCTL_EXEC_BATCH == 0x4443);
+
 } // namespace dx::abi
