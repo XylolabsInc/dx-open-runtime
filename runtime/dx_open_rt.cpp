@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <variant>
 
@@ -231,15 +232,27 @@ HostData host_data(const Tensor& t) {
 
 abi::DeviceInfo device_info() { return Device().info; }
 
-void recover_device() {
-    // No IDENTIFY first: a fenced device refuses everything except recovery.
-    Fd handle;
-    if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "/dev/dxrt0");
-    if (flock(handle.fd, LOCK_EX | LOCK_NB))
-        throw std::system_error(errno, std::generic_category(), "lock /dev/dxrt0");
-    abi::Message message{abi::recovery, 0, nullptr, 0};
-    if (ioctl(handle.fd, abi::DXRT_IOCTL_MESSAGE, &message) < 0)
-        throw std::system_error(errno, std::generic_category(), "DXRT recovery");
+abi::DeviceInfo recover_device() {
+    {
+        // No IDENTIFY first: a fenced device refuses everything except recovery.
+        Fd handle;
+        if (handle.fd < 0) throw std::system_error(errno, std::generic_category(), "/dev/dxrt0");
+        if (flock(handle.fd, LOCK_EX | LOCK_NB))
+            throw std::system_error(errno, std::generic_category(), "lock /dev/dxrt0");
+        abi::Message message{abi::recovery, 0, nullptr, 0};
+        if (ioctl(handle.fd, abi::DXRT_IOCTL_MESSAGE, &message) < 0)
+            throw std::system_error(errno, std::generic_category(), "DXRT recovery");
+    }
+    // The rebooted firmware answers the driver's ping before IDENTIFY
+    // returns a full record. Retry for up to 5 s.
+    for (int attempt = 0;; ++attempt) {
+        try {
+            return Device().info;
+        } catch (const std::exception&) {
+            if (attempt >= 50) throw;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
 }
 abi::Capabilities driver_capabilities() { return Device().capabilities(); }
 abi::CapabilitiesV2 driver_extensions() { return Device().extensions(); }

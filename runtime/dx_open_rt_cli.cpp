@@ -143,8 +143,7 @@ int main(int argc, char** argv) try {
                   << " dma_channels=" << d.num_dma_ch << " ddr_type=" << d.ddr_type
                   << " ddr_freq=" << d.ddr_freq << '\n';
     } else if (mode == "--recover" && argc == 2) {
-        dx::recover_device();
-        const auto d = dx::device_info();
+        const auto d = dx::recover_device();
         std::cout << "recovered fw=" << d.fw_ver / 100 << '.' << d.fw_ver / 10 % 10 << '.'
                   << d.fw_ver % 10 << '\n';
     } else if (mode == "--dma-test" && argc == 2) {

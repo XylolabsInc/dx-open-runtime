@@ -10,8 +10,9 @@ namespace dx {
 
 abi::DeviceInfo device_info();
 // Send DXRT_CMD_RECOVERY: reset the DMA channels and reboot the device
-// firmware. Clears a fenced device (EIO on every call). No client may be open.
-void recover_device();
+// firmware. Clears a fenced device (EIO on every call). No client may be
+// open. Returns the device record once IDENTIFY answers again.
+abi::DeviceInfo recover_device();
 Model inspect(const std::filesystem::path& model);
 
 struct DmaResult {
