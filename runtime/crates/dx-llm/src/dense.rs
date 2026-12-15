@@ -303,6 +303,39 @@ fn extension_frequencies(table: &[f32], d: &Dimensions) -> Vec<f32> {
     if follows { from_theta } else { from_table.iter().map(|&t| t as f32).collect() }
 }
 
+/// ShortConv filters from `short_conv.f32` order (per layer, `channel * filter + tap`) to tap-major
+/// order (`tap * width + channel`), so each tap is one contiguous row.
+fn tap_major(filters: &[f32], width: usize, filter: usize) -> Vec<f32> {
+    let n = width * filter;
+    filters.chunks_exact(n).flat_map(|block| (0..n).map(move |j| block[j % width * filter + j / width])).collect()
+}
+
+/// One position of a causal depthwise ShortConv. `input` is the `[B | C | x]` projection; B*x joins
+/// `history` (a ring of `filter` rows), and each channel sums `taps` (tap-major, the last tap for
+/// the current row) times its rows from the oldest to the current one, starting from zero, before
+/// the C gate.
+fn short_conv_row(history: &mut [f32], taps: &[f32], input: &[f32], out: &mut [f32], position: usize) {
+    let width = out.len();
+    let filter = taps.len() / width;
+    let (b, rest) = input.split_at(width);
+    let (c, x) = rest.split_at(width);
+    let slot = position % filter * width;
+    for ((h, &b), &x) in history[slot..slot + width].iter_mut().zip(b).zip(x) {
+        *h = b * x;
+    }
+    out.fill(0.0);
+    for t in (position + 1).saturating_sub(filter)..=position {
+        let row = &history[t % filter * width..][..width];
+        let tap = &taps[(t + filter - 1 - position) * width..][..width];
+        for ((o, &h), &k) in out.iter_mut().zip(row).zip(tap) {
+            *o += h * k;
+        }
+    }
+    for (o, &c) in out.iter_mut().zip(c) {
+        *o *= c;
+    }
+}
+
 /// Most outlier inputs per down projection.
 const MAX_OUTLIERS: usize = 16;
 
@@ -574,7 +607,7 @@ impl Decoder {
             Vec::new()
         };
         let conv_filters = if d.conv_layers() != 0 {
-            floats(&pack.join("short_conv.f32"), d.conv_layers() * d.width * d.filter)?
+            tap_major(&floats(&pack.join("short_conv.f32"), d.conv_layers() * d.width * d.filter)?, d.width, d.filter)
         } else {
             Vec::new()
         };
@@ -868,19 +901,8 @@ impl Decoder {
     fn short_conv(&mut self, index: usize, position: usize) {
         let (width, filter) = (self.dims.width, self.dims.filter);
         let layer = &mut self.layers[index];
-        let kernel = &self.conv_filters[layer.kernel.expect("convolution layer")..][..width * filter];
-        let slot = position % filter * width;
-        for i in 0..width {
-            layer.history[slot + i] = self.qkv[i] * self.qkv[2 * width + i];
-        }
-        let start = (position + 1).saturating_sub(filter);
-        for i in 0..width {
-            let mut sum = 0.0f32;
-            for t in start..=position {
-                sum += layer.history[t % filter * width + i] * kernel[i * filter + t + filter - 1 - position];
-            }
-            self.attention[i] = self.qkv[width + i] * sum;
-        }
+        let taps = &self.conv_filters[layer.kernel.expect("convolution layer")..][..width * filter];
+        short_conv_row(&mut layer.history, taps, &self.qkv[..3 * width], &mut self.attention[..width], position);
     }
 
     fn forward_layer(&mut self, index: usize, position: usize, timing: &mut Timing) -> Result<()> {
@@ -1363,6 +1385,34 @@ mod tests {
         // A table built from theta 1e6 keeps the exact theta frequencies.
         let theta: Vec<f32> = (0..32).map(|j| 1.0 / 1_000_000f32.powf((2 * j) as f32 / 64.0)).collect();
         assert_eq!(extension_frequencies(&rope_rows(&base(1_000_000.0), 256), &d), theta);
+    }
+
+    #[test]
+    fn shortconv_rows_match_the_channel_loop() {
+        let (width, filter) = (37, 3);
+        let value = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 97.0;
+        let filters: Vec<f32> = (0..2 * width * filter).map(|i| value(i + 5)).collect();
+        let taps = tap_major(&filters, width, filter);
+        assert_eq!(taps[(filter - 1) * width + 2], filters[2 * filter + filter - 1]);
+        let kernel = &filters[width * filter..];
+        let (mut ring, mut ring_ref) = (vec![0.0f32; width * filter], vec![0.0f32; width * filter]);
+        let mut out = vec![0.0f32; width];
+        for position in 0..7 {
+            let input: Vec<f32> = (0..3 * width).map(|i| value(i * 3 + position * 11)).collect();
+            short_conv_row(&mut ring, &taps[width * filter..], &input, &mut out, position);
+            // The per-channel loop of the original implementation.
+            let slot = position % filter * width;
+            for i in 0..width {
+                ring_ref[slot + i] = input[i] * input[2 * width + i];
+            }
+            for (i, &o) in out.iter().enumerate() {
+                let mut sum = 0.0f32;
+                for t in (position + 1).saturating_sub(filter)..=position {
+                    sum += ring_ref[t % filter * width + i] * kernel[i * filter + t + filter - 1 - position];
+                }
+                assert_eq!(o.to_bits(), (input[width + i] * sum).to_bits(), "position {position} channel {i}");
+            }
+        }
     }
 
     #[test]
