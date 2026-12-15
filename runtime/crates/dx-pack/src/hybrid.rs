@@ -140,9 +140,7 @@ impl GraphBackend for DxRtBackend {
         let raw_inputs: Vec<&[u8]> = inputs.iter().map(|t| bytemuck::cast_slice(&t.data)).collect();
         let mut out_vecs: Vec<Vec<f32>> = model.outputs.iter().map(|t| vec![0.0f32; t.elements()]).collect();
         let mut raw_outputs: Vec<&mut [u8]> = out_vecs.iter_mut().map(|v| bytemuck::cast_slice_mut(v)).collect();
-        self.session
-            .run(idx, &raw_inputs, &mut raw_outputs)
-            .map_err(|e| Error::runtime(e.to_string()))?;
+        self.session.run(idx, &raw_inputs, &mut raw_outputs).map_err(|e| Error::runtime(e.to_string()))?;
         model
             .outputs
             .iter()
@@ -256,7 +254,12 @@ impl HybridGraphExecutor {
         }
     }
 
-    fn eval_node(&self, backend: &mut dyn GraphBackend, op: &DagOp, inputs: &[&TensorValue]) -> Result<Vec<TensorValue>> {
+    fn eval_node(
+        &self,
+        backend: &mut dyn GraphBackend,
+        op: &DagOp,
+        inputs: &[&TensorValue],
+    ) -> Result<Vec<TensorValue>> {
         match op {
             DagOp::NpuGraph { graph_name } => backend.run_graph(graph_name, inputs),
             DagOp::RmsNorm { eps, weight_tensor } => {
@@ -286,10 +289,7 @@ impl HybridGraphExecutor {
                 let pairs = PrePostProcessor::top_k(&x.data, *k, *largest, *sorted);
                 let vals: Vec<f32> = pairs.iter().map(|&(_, v)| v).collect();
                 let idxs: Vec<f32> = pairs.iter().map(|&(i, _)| i as f32).collect();
-                Ok(vec![
-                    TensorValue::new(vec![vals.len()], vals)?,
-                    TensorValue::new(vec![idxs.len()], idxs)?,
-                ])
+                Ok(vec![TensorValue::new(vec![vals.len()], vals)?, TensorValue::new(vec![idxs.len()], idxs)?])
             }
             DagOp::ShortConv { kernel_size, channels, causal, weight_tensor, bias_tensor } => {
                 let x = one_input(inputs, "ShortConv")?;
@@ -333,7 +333,9 @@ impl HybridGraphExecutor {
                 let out = PrePostProcessor::rgb_normalize(&bytes, w, h, hint)?;
                 let shape = match hint.output_layout {
                     crate::schema::TensorLayout::Nchw => vec![1, 3, h as usize, w as usize],
-                    crate::schema::TensorLayout::Nhwc => vec![1, h as usize, w as usize, out.len() / ((h * w) as usize)],
+                    crate::schema::TensorLayout::Nhwc => {
+                        vec![1, h as usize, w as usize, out.len() / ((h * w) as usize)]
+                    }
                 };
                 Ok(vec![TensorValue::new(shape, out)?])
             }
@@ -554,9 +556,7 @@ fn erf_f32(x: f32) -> f32 {
     let sign = x.signum();
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = t
-        * (0.254_829_6
-            + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
+    let poly = t * (0.254_829_6 + t * (-0.284_496_72 + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
     sign * (1.0 - poly * (-ax * ax).exp())
 }
 

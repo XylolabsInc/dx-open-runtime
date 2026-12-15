@@ -67,11 +67,7 @@ impl MemoryPlan {
     /// Fraction of weight LPDDR5 saved by shared-weight aliasing (`0.0..1.0`).
     pub fn weight_savings_ratio(&self) -> f64 {
         let unshared_w = self.pool_lpddr5_bytes + self.dedicated_weight_bytes + self.lpddr5_saved_bytes;
-        if unshared_w == 0 {
-            0.0
-        } else {
-            self.lpddr5_saved_bytes as f64 / unshared_w as f64
-        }
+        if unshared_w == 0 { 0.0 } else { self.lpddr5_saved_bytes as f64 / unshared_w as f64 }
     }
 }
 

@@ -77,7 +77,13 @@ fn inspect_file(path: &Path) -> Result<()> {
     for p in &m.weight_pools {
         println!(
             "  pool[{}] name='{}' stored={} B logical={} B dedup_saved={} B direct_alias_saved={} B bits={:?}",
-            p.pool_id, p.name, p.total_bytes, p.logical_bytes, p.dedup_saved_bytes, p.direct_alias_saved_bytes, p.bitwidths
+            p.pool_id,
+            p.name,
+            p.total_bytes,
+            p.logical_bytes,
+            p.dedup_saved_bytes,
+            p.direct_alias_saved_bytes,
+            p.bitwidths
         );
     }
     for g in &m.graphs {
@@ -251,7 +257,8 @@ fn run_live_bundle(
         for spec in &dag.inputs {
             let n: usize = spec.shape.iter().product::<usize>().max(1);
             let data = if let Some(dir) = inputs_dir {
-                let raw = std::fs::read(dir.join(format!("{}_0.bin", spec.name))).map_err(|e| Error::io(e.to_string()))?;
+                let raw =
+                    std::fs::read(dir.join(format!("{}_0.bin", spec.name))).map_err(|e| Error::io(e.to_string()))?;
                 raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
             } else {
                 vec![0.0f32; n]
@@ -280,9 +287,10 @@ fn run_live_bundle(
 fn build_standalone_dxnn(meta: &serde_json::Value, rmap: &[u8], weight: &[u8]) -> Result<Vec<u8>> {
     let target = meta.get("target").and_then(|v| v.as_str()).unwrap_or("M1A_4K");
     let npu_name = meta.get("npu_graph_name").and_then(|v| v.as_str()).unwrap_or("npu_0");
-    let hw = meta.get("hw_config").cloned().unwrap_or_else(|| {
-        serde_json::json!({"chip_version": "M1A", "mac": 4, "is_unsigned": false})
-    });
+    let hw = meta
+        .get("hw_config")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"chip_version": "M1A", "mac": 4, "is_unsigned": false}));
     let graph_info = serde_json::to_vec(meta.get("graph_info").ok_or_else(|| Error::format("missing graph_info"))?)
         .map_err(|e| Error::format(e.to_string()))?;
     let rmap_info = serde_json::to_vec(meta.get("rmap_info").ok_or_else(|| Error::format("missing rmap_info"))?)
@@ -417,15 +425,13 @@ fn dispatch(args: &[String]) -> Result<bool> {
                     }
                     "--inputs" => {
                         i += 1;
-                        inputs = Some(PathBuf::from(
-                            args.get(i).ok_or_else(|| Error::invalid("missing --inputs value"))?,
-                        ));
+                        inputs =
+                            Some(PathBuf::from(args.get(i).ok_or_else(|| Error::invalid("missing --inputs value"))?));
                     }
                     "--outputs" => {
                         i += 1;
-                        outputs = Some(PathBuf::from(
-                            args.get(i).ok_or_else(|| Error::invalid("missing --outputs value"))?,
-                        ));
+                        outputs =
+                            Some(PathBuf::from(args.get(i).ok_or_else(|| Error::invalid("missing --outputs value"))?));
                     }
                     "--spin-us" => {
                         i += 1;

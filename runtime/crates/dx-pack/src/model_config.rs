@@ -136,10 +136,7 @@ impl DeclarativeModelConfig {
             (a, s, l)
         };
         let is_hybrid_mixer = (attention_layers > 0 && (short_conv_layers > 0 || linear_or_ssm_layers > 0))
-            || matches!(
-                arch.family,
-                ArchFamily::Lfm2_5 | ArchFamily::Lfm3 | ArchFamily::Qwen3_5 | ArchFamily::Qwen4
-            );
+            || matches!(arch.family, ArchFamily::Lfm2_5 | ArchFamily::Lfm3 | ArchFamily::Qwen3_5 | ArchFamily::Qwen4);
 
         // 2 tensors (K + V) * attention_layers * kv_heads * head_dim * 4 bytes (FP32 KV cache).
         let kv_cache_bytes_per_token_fp32 =

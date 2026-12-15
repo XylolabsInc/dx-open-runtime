@@ -280,9 +280,9 @@ impl PrePostProcessor {
             if kept.len() >= hint.max_detections {
                 break;
             }
-            let suppressed = kept.iter().any(|k| {
-                (hint.class_agnostic || k.class_id == det.class_id) && box_iou(k, &det) > hint.iou_threshold
-            });
+            let suppressed = kept
+                .iter()
+                .any(|k| (hint.class_agnostic || k.class_id == det.class_id) && box_iou(k, &det) > hint.iou_threshold);
             if !suppressed {
                 kept.push(det);
             }
@@ -403,9 +403,8 @@ fn build_mel_filterbank(sr: f32, n_fft: usize, n_mels: usize, f_min: f32, f_max:
     let n_bins = n_fft / 2 + 1;
     let m_min = hz_to_mel(f_min);
     let m_max = hz_to_mel(f_max);
-    let pts: Vec<f32> = (0..n_mels + 2)
-        .map(|i| mel_to_hz(m_min + (m_max - m_min) * (i as f32 / (n_mels + 1) as f32)))
-        .collect();
+    let pts: Vec<f32> =
+        (0..n_mels + 2).map(|i| mel_to_hz(m_min + (m_max - m_min) * (i as f32 / (n_mels + 1) as f32))).collect();
     let bin_freqs: Vec<f32> = (0..n_bins).map(|k| (k as f32) * sr / (n_fft as f32)).collect();
     let mut fb = vec![0.0f32; n_mels * n_bins];
     for m in 0..n_mels {

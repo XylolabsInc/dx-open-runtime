@@ -242,9 +242,7 @@ pub fn decompress_bytes(stored: &[u8], codec: Compression, uncompressed_size: us
             let mut decoder = ruzstd::decoding::StreamingDecoder::new(stored)
                 .map_err(|e| Error::format(format!("zstd header: {e}")))?;
             let mut out = Vec::with_capacity(uncompressed_size);
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| Error::format(format!("zstd decompress: {e}")))?;
+            decoder.read_to_end(&mut out).map_err(|e| Error::format(format!("zstd decompress: {e}")))?;
             if out.len() != uncompressed_size {
                 return Err(Error::format(format!("zstd size mismatch: {} vs {uncompressed_size}", out.len())));
             }

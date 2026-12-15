@@ -27,14 +27,7 @@ fn encode_dxpk(manifest: &DxPackManifest, sections: &[(SectionKind, Compression,
         if actual_codec != Compression::None {
             any_comp = true;
         }
-        stored_list.push((
-            *kind,
-            actual_codec,
-            stored,
-            raw.len() as u64,
-            crc32fast::hash(raw),
-            sha256_bytes(raw),
-        ));
+        stored_list.push((*kind, actual_codec, stored, raw.len() as u64, crc32fast::hash(raw), sha256_bytes(raw)));
     }
 
     let toc_offset = HEADER_SIZE as u64;
@@ -124,9 +117,7 @@ fn sample_arch(family: ArchFamily) -> ArchSpec {
         tie_embeddings: false,
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
-        layer_kinds: (0..24)
-            .map(|i| if i % 4 == 2 { LayerKind::Attention } else { LayerKind::ShortConv })
-            .collect(),
+        layer_kinds: (0..24).map(|i| if i % 4 == 2 { LayerKind::Attention } else { LayerKind::ShortConv }).collect(),
         short_conv_kernel: Some(7),
         qk_norm: true,
         sliding_window: Some(256),
@@ -136,7 +127,14 @@ fn sample_arch(family: ArchFamily) -> ArchSpec {
     }
 }
 
-fn make_graph(name: &str, role: GraphRole, rmap_sec: u32, weight_bytes: u32, pool_off: u64, direct: bool) -> BundledGraphDesc {
+fn make_graph(
+    name: &str,
+    role: GraphRole,
+    rmap_sec: u32,
+    weight_bytes: u32,
+    pool_off: u64,
+    direct: bool,
+) -> BundledGraphDesc {
     BundledGraphDesc {
         name: name.into(),
         role,
@@ -252,7 +250,8 @@ fn dxnn_v9_with_xylo_ext_reads_cleanly_in_both_dxnn_and_dx_pack() {
     // Construct a minimal spec-valid DXNN v9 file WITH an attached xylo_ext "str" section.
     let rmap = vec![0u8; 960];
     let weight = vec![1u8; 64];
-    let graph_info = br#"{"inputs":["x"],"outputs":["y"],"toposort_order":["npu_0"],"graphs":[{"name":"npu_0","device":"NPU"}]}"#;
+    let graph_info =
+        br#"{"inputs":["x"],"outputs":["y"],"toposort_order":["npu_0"],"graphs":[{"name":"npu_0","device":"NPU"}]}"#;
     let rmap_info = br#"{"name":"npu_0","version":{"npu":"M1A_4K"},"counts":{"cmd":1},"memory":[{"name":"RMAP","type":"DRAM","offset":0,"size":960},{"name":"WEIGHT","type":"DRAM","offset":0,"size":64},{"name":"INPUT","type":"DRAM","offset":0,"size":256},{"name":"OUTPUT","type":"DRAM","offset":0,"size":64},{"name":"TEMP","type":"DRAM","offset":0,"size":0}],"inputs":[{"name":"x","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":64,"scale":null,"bias":null,"transpose":null,"shape":[1,16],"shape_encoded":[1,16],"memory":{"name":"INPUT","type":"DRAM","offset":0,"size":256}}],"outputs":[{"name":"y","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":null,"shape":[1,16],"shape_encoded":[1,16],"memory":{"name":"OUTPUT","type":"DRAM","offset":0,"size":64}}]}"#;
 
     let ext = XyloExt {
@@ -465,11 +464,7 @@ fn prepost_rgb_letterbox_softmax_yolo_and_mel() {
     assert!((nchw[2] - (-1.0)).abs() < 1e-5);
     assert!((nchw[3] - 1.0).abs() < 1e-5);
 
-    let nhwc_hint = RgbNormalizeHint {
-        output_layout: TensorLayout::Nhwc,
-        nhwc_stride_bytes: Some(64),
-        ..norm_hint
-    };
+    let nhwc_hint = RgbNormalizeHint { output_layout: TensorLayout::Nhwc, nhwc_stride_bytes: Some(64), ..norm_hint };
     let nhwc = PrePostProcessor::rgb_normalize(&[255, 0, 0, 0, 255, 0], 2, 1, &nhwc_hint).unwrap();
     assert_eq!(nhwc.len(), 16); // 64 bytes / 4 bytes per f32
     assert!((nhwc[0] - 1.0).abs() < 1e-5);
@@ -510,9 +505,7 @@ fn prepost_rgb_letterbox_softmax_yolo_and_mel() {
     assert_eq!(dets[1].class_id, 1);
 
     // 5. Audio Mel spectrogram on 440 Hz sine wave.
-    let pcm: Vec<f32> = (0..1600)
-        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
-        .collect();
+    let pcm: Vec<f32> = (0..1600).map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin()).collect();
     let mel = PrePostProcessor::audio_mel_spectrogram(
         &pcm,
         &AudioMelHint {
@@ -626,10 +619,7 @@ fn hybrid_dag_executor_runs_all_host_ops_and_mock_npu_graphs() {
     });
 
     let mut inputs = BTreeMap::new();
-    inputs.insert(
-        "x".into(),
-        TensorValue::new(vec![2, 4], vec![1.0, -2.0, 3.0, 0.5, -1.0, 2.0, -0.5, 4.0]).unwrap(),
-    );
+    inputs.insert("x".into(), TensorValue::new(vec![2, 4], vec![1.0, -2.0, 3.0, 0.5, -1.0, 2.0, -0.5, 4.0]).unwrap());
     let outputs = exec.run(&mut mock, inputs).unwrap();
     assert_eq!(mock.call_count("npu_0"), 1);
 
