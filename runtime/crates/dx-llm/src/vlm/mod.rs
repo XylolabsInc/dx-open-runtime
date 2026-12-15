@@ -19,8 +19,9 @@
 //! `raw.txt` (one graph name per line, `#` starts a comment) lists graphs of `graphs.txt` that
 //! quantise their own input, such as a two-plane `gate_up`: they take the layer's normed state
 //! as raw f32 (the input scale is folded into the norm weight) and return their real outputs,
-//! with no per-token gain, output scale or outlier split. Such a pack has no prefill path for
-//! those graphs.
+//! with no per-token gain, output scale or outlier split. Their prefill copies (`NAME_pS` in
+//! `prefill.txt`) stay ordinary scaled graphs and receive the same folded norm output, so the
+//! pack divides their `scales_prefill.f32` input blocks by the folded input scale.
 //!
 //! Two environment variables tune the projections for calibration work: `ZOO_ZERO=1`
 //! subtracts each graph's output for an all-zero input, and `ZOO_SHIFT=c` with
@@ -382,9 +383,6 @@ impl Projector {
                     *p.index.get(name).ok_or_else(|| Error::runtime(format!("raw.txt names unknown graph {name}")))?;
                 if p.graphs[g].head || p.graphs[g].seq != 1 || p.outlier_k[g] > 0 {
                     return Err(Error::runtime(format!("raw.txt graph {name} must be a body graph without outliers")));
-                }
-                if o.prefill && p.index.contains_key(&format!("{name}_p{}", prefill_seq_hint(pack))) {
-                    return Err(Error::runtime(format!("raw graph {name} has a prefill copy; run without --prefill")));
                 }
                 p.graphs[g].raw = true;
             }
