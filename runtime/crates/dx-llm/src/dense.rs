@@ -9,10 +9,11 @@
 //! RoPE, attention over an FP32 KV cache, ShortConv, SwiGLU and the per-token input
 //! normalisation of every projection run on the host.
 //!
-//! A graph folder with `lXX_ffn` graphs runs each layer's feed-forward block (gate/up, SiLU
-//! times up, down) in one call instead of `mlp_in`, SwiGLU and `mlp_out` (`DENSE_NO_FUSED=1`
-//! ignores them). A fused graph takes the normalized state times the `mlp_in` input scales and
-//! returns the block output.
+//! A layer with an `lXX_ffn` graph in the graph folder runs its feed-forward block (gate/up,
+//! SiLU times up, down) in one call instead of `mlp_in`, SwiGLU and `mlp_out`; a layer without
+//! one keeps its two projections, so a folder may fuse only some layers (`DENSE_NO_FUSED=1`
+//! ignores every `lXX_ffn`). A fused graph takes the normalized state times the `mlp_in` input
+//! scales and returns the block output.
 //!
 //! With `head_scale.f32` in a Llama-style pack, the LM-head input gets the same per-token
 //! normalisation as the projections (zoo packs always have it).
@@ -218,17 +219,24 @@ const KINDS: [&str; GRAPHS_PER_LAYER] = ["qkv", "o", "mlp_in", "mlp_out"];
 /// Device bytes up to which the decode and prefill graphs stay resident together (about 3.82 GiB).
 const CO_RESIDENT_LIMIT: u64 = 4_100_000_000;
 
-/// Whether `folder` holds fused feed-forward graphs that the decoder will use.
-pub fn fused_ffn(folder: &Path) -> bool {
-    folder.join("l00_ffn.dxnn").exists() && std::env::var_os("DENSE_NO_FUSED").is_none()
+/// Whether `folder` holds fused feed-forward graphs that the decoder will use (for any layer).
+pub fn fused_ffn(folder: &Path, d: &Dimensions) -> bool {
+    fused_layers(folder, d).iter().any(|&f| f)
 }
 
-/// Graph files in session order: four per layer (three with fused feed-forward graphs), then
-/// the LM-head shards.
-pub fn graph_paths(folder: &Path, d: &Dimensions, fused: bool) -> Vec<PathBuf> {
-    let kinds: &[&str] = if fused { &["qkv", "o", "ffn"] } else { &KINDS };
+/// Per layer, whether its feed-forward block runs as one fused graph: `lXX_ffn.dxnn` is in
+/// `folder` and `DENSE_NO_FUSED` is not set.
+pub fn fused_layers(folder: &Path, d: &Dimensions) -> Vec<bool> {
+    let enabled = std::env::var_os("DENSE_NO_FUSED").is_none();
+    (0..d.layers).map(|layer| enabled && folder.join(format!("l{layer:02}_ffn.dxnn")).exists()).collect()
+}
+
+/// Graph files in session order: per layer `qkv`, `o`, then `ffn` (fused) or `mlp_in` and
+/// `mlp_out`, then the LM-head shards.
+pub fn graph_paths(folder: &Path, d: &Dimensions, fused: &[bool]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for layer in 0..d.layers {
+    for (layer, &f) in fused.iter().enumerate().take(d.layers) {
+        let kinds: &[&str] = if f { &["qkv", "o", "ffn"] } else { &KINDS };
         for kind in kinds {
             paths.push(folder.join(format!("l{layer:02}_{kind}.dxnn")));
         }
@@ -458,10 +466,10 @@ pub struct Decoder {
     submission: Submission,
     spin_us: u32,
     batch: bool,
-    /// Each layer's feed-forward block is one fused graph.
-    fused: bool,
-    /// Graphs per layer in the session (3 with fused feed-forward graphs, else 4).
-    per_layer: usize,
+    /// Per layer, whether its feed-forward block is one fused graph.
+    fused: Vec<bool>,
+    /// Session index of each layer's first decode graph (3 graphs for a fused layer, else 4).
+    first_graph: Vec<usize>,
     /// Reordered sums and a polynomial `exp` (not bit-identical; see [`Numerics::Fast`]).
     fast: bool,
     pool: Option<rayon::ThreadPool>,
@@ -593,7 +601,7 @@ impl Decoder {
         let qkv_scales = if d.zoo { Vec::new() } else { floats(&pack.join("qkv_scales.f32"), d.layers * 3)? };
         let scales = floats(&pack.join("balanced.f32"), d.scale_count())?;
         let rotary = rotary_table(pack, &d)?;
-        let fused = fused_ffn(graphs);
+        let fused = fused_layers(graphs, &d);
         if qkv_scales.iter().chain(&scales).any(|&s| s <= 0.0) {
             return Err(invalid(&pack.join("scale tables")));
         }
@@ -615,9 +623,16 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
-        let per_layer = if fused { GRAPHS_PER_LAYER - 1 } else { GRAPHS_PER_LAYER };
-        let decode_paths = graph_paths(graphs, &d, fused);
-        let decode_head = per_layer * d.layers;
+        let first_graph: Vec<usize> = fused
+            .iter()
+            .scan(0, |at, &f| {
+                let first = *at;
+                *at += if f { GRAPHS_PER_LAYER - 1 } else { GRAPHS_PER_LAYER };
+                Some(first)
+            })
+            .collect();
+        let decode_paths = graph_paths(graphs, &d, &fused);
+        let decode_head = decode_paths.len() - d.head_shards();
         let (session, head, prefill) = match prefill {
             None => (Session::new(&decode_paths, submission, spin_us)?, decode_head, None),
             Some(folder) => {
@@ -671,7 +686,7 @@ impl Decoder {
             spin_us,
             batch,
             fused,
-            per_layer,
+            first_graph,
             fast: false,
             pool: None,
             dims: d,
@@ -700,10 +715,10 @@ impl Decoder {
     fn check_session(&self) -> Result<()> {
         let d = &self.dims;
         for i in (0..d.layers).filter(|_| self.decode_resident) {
-            let graph = i * self.per_layer;
+            let graph = self.first_graph[i];
             self.check_io(graph, d.width, d.operator_in(i))?;
             self.check_io(graph + 1, d.operator_out(i), d.width)?;
-            if self.fused {
+            if self.fused[i] {
                 self.check_io(graph + 2, d.width, d.width)?;
             } else {
                 self.check_io(graph + 2, d.width, 2 * d.ffn)?;
@@ -727,7 +742,7 @@ impl Decoder {
         // Free the device memory of one bank before loading the other.
         self.session = None;
         let (paths, head) = if decode {
-            (&self.decode_paths, self.per_layer * self.dims.layers)
+            (&self.decode_paths, self.decode_paths.len() - self.dims.head_shards())
         } else {
             (&p.bank, p.bank.len() - self.dims.head_shards())
         };
@@ -907,7 +922,7 @@ impl Decoder {
 
     fn forward_layer(&mut self, index: usize, position: usize, timing: &mut Timing) -> Result<()> {
         let (w, eps) = (self.dims.width, self.dims.epsilon);
-        let graph = index * self.per_layer;
+        let graph = self.first_graph[index];
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
         rms_mode(self.fast, &self.hidden, &self.norms[norm..norm + w], &mut self.normalized, eps);
         let op_in = self.dims.operator_in(index);
@@ -923,7 +938,7 @@ impl Decoder {
             *h += p;
         }
         rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
-        if self.fused {
+        if self.fused[index] {
             self.fused_ffn(graph + 2, scale, timing)?;
         } else {
             self.linear(graph + 2, In::Normalized, Out::GateUp, &mut scale, timing)?;
@@ -1305,9 +1320,18 @@ mod tests {
         let err = prefill_models(&prefill_paths(&p.0, &d), &d).unwrap_err();
         assert!(err.to_string().contains("p00_o.dxnn"), "{err}");
         // Decode graphs (four per layer, then the head shards) are unchanged.
-        let decode = graph_paths(&p.0, &d, false);
+        let decode = graph_paths(&p.0, &d, &[false, false]);
         assert_eq!(decode.len(), 2 * GRAPHS_PER_LAYER + 2);
         assert!(decode[2 * GRAPHS_PER_LAYER].ends_with("head00.dxnn"));
+        // A fused layer has one feed-forward graph; the others keep both projections.
+        assert!(!fused_ffn(&p.0, &d));
+        p.write("l01_ffn.dxnn", []);
+        assert_eq!(fused_layers(&p.0, &d), [false, true]);
+        let mixed = graph_paths(&p.0, &d, &fused_layers(&p.0, &d));
+        let names: Vec<String> = mixed.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let expected =
+            ["l00_qkv", "l00_o", "l00_mlp_in", "l00_mlp_out", "l01_qkv", "l01_o", "l01_ffn", "head00", "head01"];
+        assert_eq!(names, expected.map(|n| format!("{n}.dxnn")));
     }
 
     #[test]
