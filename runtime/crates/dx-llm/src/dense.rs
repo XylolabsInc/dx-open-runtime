@@ -90,7 +90,7 @@ impl Dimensions {
         if (!zoo && !is_smol && shape != QWEN) || !(1..=8).contains(&n_eos) || !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(bad());
         }
-        // Positions past a zoo pack's RoPE table are computed from `theta` (see `rotary_table`).
+        // Positions past a zoo pack's RoPE table continue its frequencies (see `rotary_table`).
         let max_context = if zoo {
             rotary_rows.max(ZOO_CONTEXT)
         } else if is_smol {
@@ -261,13 +261,14 @@ fn resident_bytes(models: &[Model]) -> u64 {
     weights + arena
 }
 
-/// RoPE cosine/sine rows; positions past the pack's table use `theta`.
+/// RoPE cosine/sine rows; positions past the pack's table continue its frequencies (see
+/// [`extension_frequencies`]).
 fn rotary_table(pack: &Path, d: &Dimensions) -> Result<Vec<f32>> {
     let mut table = floats(&pack.join("rotary.f32"), d.rotary_rows * d.head_dim)?;
+    let inverse = extension_frequencies(&table, d);
     table.resize(d.context * d.head_dim, 0.0);
     let half = d.head_dim / 2;
-    for j in 0..half {
-        let inverse = 1.0 / d.theta.powf((2 * j) as f32 / d.head_dim as f32);
+    for (j, &inverse) in inverse.iter().enumerate() {
         for position in d.rotary_rows..d.context {
             let (sine, cosine) = dx_uapi::sincosf(position as f32 * inverse);
             let index = position * d.head_dim + j;
@@ -276,6 +277,30 @@ fn rotary_table(pack: &Path, d: &Dimensions) -> Result<Vec<f32>> {
         }
     }
     Ok(table)
+}
+
+/// Inverse frequencies of the RoPE pairs for positions past a table of rows `[cos | sin]`:
+/// `theta`'s (1e6, or 1e5 for SmolLM2) when the table follows them to 0.1 %, else the table's
+/// own, read from the angles of row 1 and of the last row. Packs with another base (MiniCPM5)
+/// or scaled frequencies (Llama-3.2) take the second path.
+fn extension_frequencies(table: &[f32], d: &Dimensions) -> Vec<f32> {
+    let (hd, half) = (d.head_dim, d.head_dim / 2);
+    let from_theta: Vec<f32> = (0..half).map(|j| 1.0 / d.theta.powf((2 * j) as f32 / hd as f32)).collect();
+    let last = d.rotary_rows - 1;
+    if last == 0 {
+        return from_theta;
+    }
+    let angle = |row: usize, j: usize| f64::from(table[row * hd + half + j]).atan2(f64::from(table[row * hd + j]));
+    let from_table: Vec<f64> = (0..half)
+        .map(|j| {
+            // Row 1 gives the frequency within half a turn; the last row refines it.
+            let end = angle(last, j);
+            let turns = ((last as f64 * angle(1, j) - end) / std::f64::consts::TAU).round();
+            (end + std::f64::consts::TAU * turns) / last as f64
+        })
+        .collect();
+    let follows = from_table.iter().zip(&from_theta).all(|(&t, &f)| (t - f64::from(f)).abs() <= 1e-3 * f64::from(f));
+    if follows { from_theta } else { from_table.iter().map(|&t| t as f32).collect() }
 }
 
 /// Most outlier inputs per down projection.
@@ -1293,6 +1318,51 @@ mod tests {
         let arena = PAGE + ((3u64 << 20) + 1).div_ceil(PAGE) * PAGE;
         assert_eq!(resident_bytes(&models), 4096 + 4096 + 8192 + 4096 + arena);
         assert_eq!(resident_bytes(&models[..1]), 2 * 4096 + (1 << 20));
+    }
+
+    /// A `[cos | sin]` table of `rows` rows for inverse frequencies `inverse` (computed in f64).
+    fn rope_rows(inverse: &[f64], rows: usize) -> Vec<f32> {
+        let mut table = Vec::new();
+        for position in 0..rows {
+            let angles = inverse.iter().map(|&f| position as f64 * f);
+            table.extend(angles.clone().map(|a| a.cos() as f32));
+            table.extend(angles.map(|a| a.sin() as f32));
+        }
+        table
+    }
+
+    #[test]
+    fn rope_extension_follows_the_table() {
+        let p = TestPack::new("rope");
+        p.write("dims.txt", "2 128 128 2 1 64 1000 512 256 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 512).unwrap();
+        let base = |theta: f64| -> Vec<f64> { (0..32).map(|j| theta.powf(-(2 * j) as f64 / 64.0)).collect() };
+        // Llama-3 scaling (factor 32, low 1, high 4, original context 8192) on base 5e5.
+        let llama: Vec<f64> = base(500_000.0)
+            .into_iter()
+            .map(|f| {
+                let wavelength = std::f64::consts::TAU / f;
+                let (low, high) = (8192.0 / 1.0, 8192.0 / 4.0);
+                if wavelength < high {
+                    f
+                } else if wavelength > low {
+                    f / 32.0
+                } else {
+                    let smooth = (8192.0 / wavelength - 1.0) / (4.0 - 1.0);
+                    (1.0 - smooth) * f / 32.0 + smooth * f
+                }
+            })
+            .collect();
+        for inverse in [llama, base(5_000_000.0)] {
+            let found = extension_frequencies(&rope_rows(&inverse, 256), &d);
+            for (&f, &want) in found.iter().zip(&inverse) {
+                assert!((f64::from(f) - want).abs() <= 1e-6 * want, "{f} vs {want}");
+            }
+        }
+        // A table built from theta 1e6 keeps the exact theta frequencies.
+        let theta: Vec<f32> = (0..32).map(|j| 1.0 / 1_000_000f32.powf((2 * j) as f32 / 64.0)).collect();
+        assert_eq!(extension_frequencies(&rope_rows(&base(1_000_000.0), 256), &d), theta);
     }
 
     #[test]
