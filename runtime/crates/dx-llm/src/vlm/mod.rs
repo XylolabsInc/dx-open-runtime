@@ -16,6 +16,11 @@
 //! `down` graphs, which then stay out of the session (their prefill copies stay).
 //! `graph_map.txt` (lines `NAME FILE [BITS]`, `#` starts a comment) loads `FILE`, relative
 //! to the graph folder unless absolute, for graph `NAME` with the same I/O.
+//! `raw.txt` (one graph name per line, `#` starts a comment) lists graphs of `graphs.txt` that
+//! quantise their own input, such as a two-plane `gate_up`: they take the layer's normed state
+//! as raw f32 (the input scale is folded into the norm weight) and return their real outputs,
+//! with no per-token gain, output scale or outlier split. Such a pack has no prefill path for
+//! those graphs.
 //!
 //! Two environment variables tune the projections for calibration work: `ZOO_ZERO=1`
 //! subtracts each graph's output for an all-zero input, and `ZOO_SHIFT=c` with
@@ -128,6 +133,8 @@ pub struct Graph {
     pub fused: bool,
     /// Replaced by a fused graph and left out of the session.
     pub skip: bool,
+    /// Listed in `raw.txt`: raw f32 in and out, like a fused graph, at its `graphs.txt` place.
+    pub raw: bool,
 }
 
 /// The pack's projections: resident INT8 graphs with per-token input normalisation, or
@@ -223,7 +230,17 @@ impl Projector {
             let head = r[0].starts_with("head");
             p.index.insert(r[0].clone(), p.graphs.len());
             let padded = align(output as u64, 64) as usize;
-            p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head, seq: 1, fused: false, skip: false });
+            p.graphs.push(Graph {
+                name: r[0].clone(),
+                input,
+                output,
+                padded,
+                head,
+                seq: 1,
+                fused: false,
+                skip: false,
+                raw: false,
+            });
             p.dense_off.push(off);
             p.head_row.push(head_rows);
             if head {
@@ -289,6 +306,7 @@ impl Projector {
                     seq,
                     fused: false,
                     skip: false,
+                    raw: false,
                 });
                 p.scale_off.push(so);
                 so += input + output;
@@ -349,12 +367,28 @@ impl Projector {
                     seq: 1,
                     fused: true,
                     skip: false,
+                    raw: false,
                 });
                 p.scale_off.push(0);
                 p.outlier_k.push(0);
                 p.outlier_wt.push(None);
                 p.ffn_graphs += 1;
             }
+        }
+        if let Ok(text) = std::fs::read_to_string(pack.join("raw.txt")) {
+            let names = parse_raw(&text);
+            for name in &names {
+                let g =
+                    *p.index.get(name).ok_or_else(|| Error::runtime(format!("raw.txt names unknown graph {name}")))?;
+                if p.graphs[g].head || p.graphs[g].seq != 1 || p.outlier_k[g] > 0 {
+                    return Err(Error::runtime(format!("raw.txt graph {name} must be a body graph without outliers")));
+                }
+                if o.prefill && p.index.contains_key(&format!("{name}_p{}", prefill_seq_hint(pack))) {
+                    return Err(Error::runtime(format!("raw graph {name} has a prefill copy; run without --prefill")));
+                }
+                p.graphs[g].raw = true;
+            }
+            eprintln!("raw graphs={}", names.len());
         }
         let remap = match std::fs::read_to_string(pack.join("graph_map.txt")) {
             Ok(text) => {
@@ -451,7 +485,7 @@ impl Projector {
         self.zero = vec![Vec::new(); self.graphs.len()];
         let (mut worst, mut worst_name) = (0.0f64, String::new());
         for g in 0..self.graphs.len() {
-            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused) else { continue };
+            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused && !self.graphs[g].raw) else { continue };
             let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
             let mut out = vec![0.0f32; padded * s];
             self.session().run_f32(sg, &vec![0.0; input * s], &mut out)?;
@@ -477,7 +511,7 @@ impl Projector {
             if self.graphs[g].head || !matches(&self.graphs[g].name, on) {
                 continue;
             }
-            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused) else { continue };
+            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused && !self.graphs[g].raw) else { continue };
             let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
             let mut out = vec![0.0f32; padded * s];
             self.session().run_f32(sg, &vec![c / (1.0 + c); input * s], &mut out)?;
@@ -594,11 +628,14 @@ impl Projector {
         Ok(())
     }
 
-    /// One token through graph `g`.
+    /// One token through graph `g` (a `raw.txt` graph goes through [`Self::run_raw`]).
     pub fn run(&mut self, g: usize, x: &[f32], y: &mut [f32], t: &mut Timing) -> Result<()> {
         let (input, output, padded) = (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded);
         if x.len() != input || y.len() != output {
             return Err(Error::runtime(format!("projection shape {}", self.graphs[g].name)));
+        }
+        if self.graphs[g].raw && self.dense.is_none() {
+            return self.run_raw(g, x, y, t);
         }
         if let Some(dense) = &self.dense {
             use rayon::prelude::*;
@@ -651,8 +688,8 @@ impl Projector {
         Ok(())
     }
 
-    /// A fused graph: raw f32 in (no input scale, gain or outlier split) and the first
-    /// `y.len()` output values out.
+    /// A fused or `raw.txt` graph: raw f32 in (no input scale, gain or outlier split) and the
+    /// first `y.len()` output values out.
     pub fn run_raw(&mut self, g: usize, x: &[f32], y: &mut [f32], t: &mut Timing) -> Result<()> {
         let (input, padded) = (self.graphs[g].input, self.graphs[g].padded);
         if x.len() != input || y.len() > padded {
@@ -774,6 +811,15 @@ fn parse_ffn(records: &[Vec<String>]) -> Vec<(String, usize)> {
             Some((r[0].clone(), d))
         })
         .filter(|(name, _)| name.len() > 4)
+        .collect()
+}
+
+/// `raw.txt`: the first word of each line that does not start with `#`.
+fn parse_raw(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.starts_with('#'))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -1037,6 +1083,15 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map["l00_ffn"], PathBuf::from("packed/l00_ffn_w6.dxnn"));
         assert!(map["head00"].is_absolute());
+    }
+
+    #[test]
+    fn raw_manifest() {
+        let names =
+            parse_raw("# two-plane gate_up graphs\nl00_gate_up\n\n  l01_gate_up  6\n#l02_gate_up\nl03_gate_up\n");
+        assert_eq!(names, ["l00_gate_up", "l01_gate_up", "l03_gate_up"]);
+        assert!(parse_raw("").is_empty());
+        assert!(parse_raw("# only a comment\n\n").is_empty());
     }
 
     #[test]
