@@ -1342,6 +1342,113 @@ impl Lfm3 {
         );
     }
 
+    /// The token mixers of `count` prefill rows (ShortConv or attention, from `prefill.a` into
+    /// `prefill.b`) with the rows spread over the pool. Each row does the arithmetic of
+    /// `short_conv` / `attention` in the same order, so the results are those of the row-by-row
+    /// loop. Returns false (nothing done) without a pool, or when a sliding-window ring would wrap
+    /// inside the batch (a later row's key/value would overwrite a slot an earlier row still reads).
+    fn prefill_mixer_rows(&mut self, i: usize, first: usize, count: usize) -> bool {
+        let Some(pool) = self.pool.as_ref() else { return false };
+        let (fast, double) = (self.fast, self.double_attention);
+        let layer = &mut self.layers[i];
+        let (a, b) = (&mut self.prefill.a, &mut self.prefill.b);
+        match layer.kind {
+            Kind::Convolution => {
+                // B*x of every row first; a row's sum reads the batch's own rows and, for positions
+                // before `first`, the ring, which this batch only updates afterwards.
+                let mut bx = vec![0.0f32; count * WIDTH];
+                pool.install(|| {
+                    bx.par_chunks_mut(WIDTH).enumerate().for_each(|(r, d)| {
+                        let row = &a[r * 3 * WIDTH..r * 3 * WIDTH + 3 * WIDTH];
+                        for ((d, &b), &x) in d.iter_mut().zip(&row[..WIDTH]).zip(&row[2 * WIDTH..]) {
+                            *d = b * x;
+                        }
+                    });
+                    let (ring, kernel) = (&layer.conv, &layer.kernel_t);
+                    b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
+                        let position = first + r;
+                        let mut sum = vec![0.0f32; WIDTH];
+                        for t in (position + 1).saturating_sub(FILTER)..=position {
+                            let state = if t >= first {
+                                &bx[(t - first) * WIDTH..(t - first + 1) * WIDTH]
+                            } else {
+                                &ring[t % FILTER * WIDTH..(t % FILTER + 1) * WIDTH]
+                            };
+                            let tap = t + FILTER - 1 - position;
+                            for ((s, &x), &k) in sum.iter_mut().zip(state).zip(&kernel[tap * WIDTH..(tap + 1) * WIDTH])
+                            {
+                                *s += x * k;
+                            }
+                        }
+                        let gate = &a[r * 3 * WIDTH + WIDTH..r * 3 * WIDTH + 2 * WIDTH];
+                        for ((o, &g), &s) in out.iter_mut().zip(gate).zip(&sum) {
+                            *o = g * s;
+                        }
+                    });
+                });
+                for (r, row) in bx.as_chunks::<WIDTH>().0.iter().enumerate() {
+                    let slot = (first + r) % FILTER * WIDTH;
+                    layer.conv[slot..slot + WIDTH].copy_from_slice(row);
+                }
+                true
+            }
+            kind => {
+                if first + count > layer.slots {
+                    return false;
+                }
+                let base = if kind == Kind::Full { self.inv_freq } else { self.inv_freq + HEAD_DIM / 2 };
+                let inverse = &self.host[base..base + HEAD_DIM / 2];
+                let norm = &self.host[layer.norms + 4 * WIDTH..layer.norms + 4 * WIDTH + 2 * HEAD_DIM];
+                let rows = operator_rows(i);
+                pool.install(|| {
+                    a.par_chunks_mut(3 * WIDTH).take(count).enumerate().for_each(|(r, row)| {
+                        let rotary = Rotary::new(inverse, first + r);
+                        let (query, rest) = row[..rows].split_at_mut(WIDTH);
+                        for q in query.as_chunks_mut::<HEAD_DIM>().0 {
+                            rms3_in_place(fast, q, &norm[..HEAD_DIM]);
+                            rotary.apply(q);
+                        }
+                        for k in rest[..KV_WIDTH].as_chunks_mut::<HEAD_DIM>().0 {
+                            rms3_in_place(fast, k, &norm[HEAD_DIM..]);
+                            rotary.apply(k);
+                        }
+                    })
+                });
+                for r in 0..count {
+                    let position = first + r;
+                    let row = &a[r * 3 * WIDTH + WIDTH..r * 3 * WIDTH + WIDTH + 2 * KV_WIDTH];
+                    let (key, value) = row.split_at(KV_WIDTH);
+                    for (h, (k, v)) in
+                        key.as_chunks::<HEAD_DIM>().0.iter().zip(value.as_chunks::<HEAD_DIM>().0).enumerate()
+                    {
+                        let at = (h * layer.slots + position % layer.slots) * HEAD_DIM;
+                        layer.keys[at..at + HEAD_DIM].copy_from_slice(k);
+                        layer.values[at..at + HEAD_DIM].copy_from_slice(v);
+                    }
+                }
+                let (keys, values, slots) = (&layer.keys, &layer.values, layer.slots);
+                let a = &*a;
+                pool.install(|| {
+                    b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
+                        let position = first + r;
+                        let row = &a[r * 3 * WIDTH..r * 3 * WIDTH + rows];
+                        let (query, gates) = (&row[..WIDTH], &row[WIDTH + 2 * KV_WIDTH..WIDTH + 2 * KV_WIDTH + HEADS]);
+                        let live = (position + 1).min(slots);
+                        let start = position + 1 - live;
+                        if double {
+                            let mut probs = vec![0.0f32; live];
+                            attend_lfm3(query, keys, values, gates, &mut probs, out, KV_HEADS, slots, start);
+                        } else {
+                            let mut probs = vec![0.0f32; live * GROUP];
+                            attend_lfm3_f32(query, keys, values, gates, &mut probs, out, KV_HEADS, slots, start);
+                        }
+                    })
+                });
+                true
+            }
+        }
+    }
+
     fn swiglu(scalar: bool, gate_up: &[f32], product: &mut [f32]) {
         let (gate, up) = gate_up.split_at(FFN);
         if scalar {
@@ -1420,17 +1527,19 @@ impl Lfm3 {
             count,
             time,
         )?;
-        for r in 0..count {
-            let position = first + r;
-            self.operator_in[..rows].copy_from_slice(&self.prefill.a[r * 3 * WIDTH..r * 3 * WIDTH + rows]);
-            match self.layers[i].kind {
-                Kind::Convolution => self.short_conv(i, position),
-                kind => {
-                    let rotary = self.rotary(kind, position);
-                    self.attention(i, position, &rotary);
+        if !self.prefill_mixer_rows(i, first, count) {
+            for r in 0..count {
+                let position = first + r;
+                self.operator_in[..rows].copy_from_slice(&self.prefill.a[r * 3 * WIDTH..r * 3 * WIDTH + rows]);
+                match self.layers[i].kind {
+                    Kind::Convolution => self.short_conv(i, position),
+                    kind => {
+                        let rotary = self.rotary(kind, position);
+                        self.attention(i, position, &rotary);
+                    }
                 }
+                self.prefill.b[r * WIDTH..(r + 1) * WIDTH].copy_from_slice(&self.operator_out);
             }
-            self.prefill.b[r * WIDTH..(r + 1) * WIDTH].copy_from_slice(&self.operator_out);
         }
         let session = &mut self.backend.as_mut().expect("NPU backend").session;
         let pool = self.pool.as_ref();
