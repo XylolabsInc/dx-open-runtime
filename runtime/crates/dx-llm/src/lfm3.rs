@@ -297,8 +297,23 @@ fn fp24_round(v: f32) -> f32 {
     f32::from_bits(u.wrapping_add(0x7f + ((u >> 8) & 1)) & !0xff)
 }
 
+/// The device's FP24 product: the exact product of two FP24 values (16 significant bits each, so
+/// exact in f64) rounded once to FP24, ties to even. Rounding the f32 product again would round
+/// twice and miss by one FP24 step where the f32 result lands on a tie.
+fn fp24_mul(a: f32, b: f32) -> f32 {
+    let u = (f64::from(a) * f64::from(b)).to_bits();
+    let (drop, half) = (1u64 << 37, 1u64 << 36);
+    let rest = u & (drop - 1);
+    let mut r = u - rest;
+    if rest > half || (rest == half && r & drop != 0) {
+        r += drop;
+    }
+    f64::from_bits(r) as f32
+}
+
 fn device_input_q(v: f32) -> i8 {
-    fp24_round(fp24_round(fp24_trunc(v) * INPUT_INV) + INPUT_OFF).round_ties_even().clamp(-128.0, 127.0) as i8
+    // The sum is exact in f32 (both terms fit in 24 bits), so it is rounded once as well.
+    fp24_round(fp24_mul(fp24_trunc(v), INPUT_INV) + INPUT_OFF).round_ties_even().clamp(-128.0, 127.0) as i8
 }
 
 /// Decode tiles for a projection kind (`ffn` for fused feed-forward slices): `LFM3_TILE_SPEC`
@@ -1483,7 +1498,7 @@ impl Lfm3 {
 /// hi = rint(xs), lo = rint(r15(k * r15(xs - hi))), both clamped to INT8 after (the compiler
 /// lane contract), so the device sees hi + lo / k.
 fn two_plane(v: f32, inv_x: f32, k: f32) -> (i8, i8) {
-    let xs = fp24_round(fp24_trunc(v) * inv_x);
+    let xs = fp24_mul(fp24_trunc(v), inv_x);
     let hi = xs.round_ties_even();
     let lo = fp24_round(k * fp24_round(xs - hi)).round_ties_even();
     (hi.clamp(-128.0, 127.0) as i8, lo.clamp(-128.0, 127.0) as i8)
@@ -1714,6 +1729,23 @@ impl Engine for Lfm3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp24_products_round_once() {
+        let mut twice = 0;
+        for i in 1..200_000u32 {
+            let a = fp24_trunc(i as f32 * 0.000_731);
+            let b = 13.990_478_f32;
+            let exact = f64::from(a) * f64::from(b);
+            let got = fp24_mul(a, b);
+            // within half an FP24 step of the exact product, and on the FP24 grid
+            let step = f64::from(f32::from_bits(got.to_bits() & 0xff80_0000)) * 2f64.powi(-15);
+            assert!((f64::from(got) - exact).abs() <= step / 2.0, "{a} * {b}");
+            assert_eq!(got.to_bits() & 0xff, 0);
+            twice += usize::from(fp24_round(a * b) != got);
+        }
+        assert!(twice > 0, "the f32 product never rounded twice: the test proves nothing");
+    }
 
     #[test]
     fn two_plane_codes_reconstruct_the_input() {
