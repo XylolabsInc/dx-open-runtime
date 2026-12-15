@@ -783,7 +783,12 @@ impl Lfm3 {
                 }
                 // Prefill graphs also load next to fused decode graphs: the prompt runs batched, then
                 // decoding continues on the fused graphs from the same KV caches and B*x rings.
-                if prefill_graphs && graph_dir.join("p00_operator_in.dxnn").exists() && !env_set("LFM3_NO_PREFILL") {
+                // A folder with prefill graphs has p00_operator_in whole or as its first output tile.
+                let operator_in_tiles = prefill_tiles("operator_in");
+                let has_prefill = graph_dir.join("p00_operator_in.dxnn").exists()
+                    || (operator_in_tiles > 1
+                        && graph_dir.join(format!("p00_operator_in_t{operator_in_tiles}_0.dxnn")).exists());
+                if prefill_graphs && has_prefill && !env_set("LFM3_NO_PREFILL") {
                     if plan.mlp_shards != 1 {
                         return Err(Error::runtime("batched prefill needs one gate_up graph per layer"));
                     }
