@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[package]
+name = "dx-uapi"
+description = "DX-M1 driver UAPI mirror and the /dev/dxrt0 ioctl, mmap and DMA-buffer wrappers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

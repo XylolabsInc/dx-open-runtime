@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "dx-open"
+description = "Python bindings for the DEEPX DX-M1 open runtime"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dynamic = ["version"]
+classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Rust"]
+
+[tool.maturin]
+module-name = "dx_open"
+profile = "release-unwind"

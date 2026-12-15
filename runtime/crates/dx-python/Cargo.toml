@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[package]
+name = "dx-python"
+description = "Python bindings (module dx_open) for the DX-M1 open runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "dx_open"
+crate-type = ["cdylib"]
+
+[dependencies]
+dx-rt.workspace = true
+dx-llm.workspace = true
+bytemuck.workspace = true
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+
+[lints]
+workspace = true

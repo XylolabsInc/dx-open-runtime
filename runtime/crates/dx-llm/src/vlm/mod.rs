@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Text decoders of the VLM packs: Qwen3 (Qwen3-VL text), Qwen3.5 (Gated DeltaNet plus gated
+//! attention) and Gemma-4 (per-layer embeddings, sliding and global attention, KV sharing).
+//!
+//! Every linear projection and the vocabulary head run as INT8 graphs on DX-M1 through a
+//! [`Projector`]; embeddings, norms, RoPE, attention, the DeltaNet state, activations and
+//! argmax run on the host in the order of [`math`]. A pack folder holds `dims.txt` (`kind`
+//! names the decoder), `graphs.txt`, `scales.f32`, `embed.bf16`, `host.f32` and optionally
+//! `prefill.txt`/`scales_prefill.f32` (static S-token prefill copies of the body graphs) and
+//! `outliers.txt`/`outliers_wt.bf16` (per-token outlier inputs applied on the host).
+//!
+//! Two environment variables tune the projections for calibration work: `ZOO_ZERO=1`
+//! subtracts each graph's output for an all-zero input, and `ZOO_SHIFT=c` with
+//! `ZOO_SHIFT_ON=PATTERN` (default `_down`) feeds `(x + c) / (1 + c)` to the matching graphs.
+
+mod gemma4;
+pub mod math;
+mod qwen3;
+mod qwen35;
+
+use crate::pack::Table16;
+use crate::{Error, Result, Timing, ms};
+use dx_rt::{Residency, Session, Submission};
+use math::nth_element;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const PAGE: u64 = 4096;
+/// Device bytes above which a graph set is refused (3.5 GiB).
+const RESIDENT_LIMIT: u64 = 7 << 29;
+
+fn align(v: u64, m: u64) -> u64 {
+    v.div_ceil(m) * m
+}
+
+/// The whole file as little-endian f32 values, all finite.
+fn read_floats(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+    let values: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(Error::runtime(format!("non-finite in {}", path.display())));
+    }
+    Ok(values)
+}
+
+/// Whitespace-separated records of `width` fields, up to the first malformed one.
+fn records(path: &Path, width: usize) -> Result<Vec<Vec<String>>> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    Ok(words.chunks_exact(width).map(|r| r.iter().map(|w| (*w).to_owned()).collect()).collect())
+}
+
+fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T> {
+    text.parse().map_err(|_| Error::runtime(format!("invalid {what}: {text}")))
+}
+
+/// `dims.txt`: one key per line followed by its values.
+#[derive(Debug)]
+pub struct Dims {
+    kv: HashMap<String, Vec<String>>,
+}
+
+impl Dims {
+    pub fn open(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+        let mut kv: HashMap<String, Vec<String>> = HashMap::new();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            if let Some(key) = words.next() {
+                let values: Vec<String> = words.map(str::to_owned).collect();
+                if !values.is_empty() {
+                    kv.entry(key.to_owned()).or_default().extend(values);
+                }
+            }
+        }
+        if kv.is_empty() {
+            return Err(Error::runtime(format!("empty dims {}", path.display())));
+        }
+        Ok(Self { kv })
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.kv.contains_key(key)
+    }
+
+    fn at(&self, key: &str) -> Result<&[String]> {
+        self.kv.get(key).map(Vec::as_slice).ok_or_else(|| Error::runtime(format!("missing dims key {key}")))
+    }
+
+    pub fn usize(&self, key: &str) -> Result<usize> {
+        number(&self.at(key)?[0], key)
+    }
+
+    pub fn f32(&self, key: &str) -> Result<f32> {
+        number(&self.at(key)?[0], key)
+    }
+
+    pub fn text(&self, key: &str) -> Result<String> {
+        Ok(self.at(key)?[0].clone())
+    }
+
+    /// The values after the leading count.
+    pub fn list(&self, key: &str) -> Result<Vec<i64>> {
+        self.at(key)?[1..].iter().map(|v| number(v, key)).collect()
+    }
+}
+
+/// One projection graph: `input` values in, `output` rows out (`padded` on the device),
+/// `seq` tokens per call for static prefill graphs.
+#[derive(Clone, Debug)]
+pub struct Graph {
+    pub name: String,
+    pub input: usize,
+    pub output: usize,
+    pub padded: usize,
+    pub head: bool,
+    pub seq: usize,
+}
+
+/// The pack's projections: resident INT8 graphs with per-token input normalisation, or
+/// (with a `dense.bf16` file) the same matrices in bfloat16 on the host for checking.
+pub struct Projector {
+    pub graphs: Vec<Graph>,
+    index: HashMap<String, usize>,
+    scales: Vec<f32>,
+    scale_off: Vec<usize>,
+    session: Option<Session>,
+    dense: Option<Table16>,
+    embed: Option<Table16>,
+    dense_off: Vec<usize>,
+    head_row: Vec<usize>,
+    scaled: Vec<f32>,
+    padded: Vec<f32>,
+    head_padded: Vec<f32>,
+    head_first: usize,
+    head_count: usize,
+    pub batch_head: bool,
+    width: usize,
+    zero: Vec<Vec<f32>>,
+    shift: Vec<f32>,
+    batch_in: Vec<f32>,
+    batch_out: Vec<f32>,
+    gains: Vec<f32>,
+    pub prefill_seq: usize,
+    outlier_k: Vec<usize>,
+    outlier_wt: Vec<Option<usize>>,
+    outlier_map: Option<Table16>,
+    pub outlier_graphs: usize,
+    order: Vec<usize>,
+}
+
+/// How a [`Projector`] runs its graphs.
+#[derive(Clone, Debug)]
+pub struct ProjectorOptions {
+    /// Graph folder (`NAME.dxnn`); `None` with `dense` set.
+    pub graphs: Option<PathBuf>,
+    /// bfloat16 matrices of the body projections, run on the host.
+    pub dense: Option<PathBuf>,
+    pub submission: Submission,
+    pub spin_us: u32,
+    /// Run the head shards as shared-input batches when they fit.
+    pub batch: bool,
+    /// Load the static prefill graphs.
+    pub prefill: bool,
+    /// Apply `outliers.txt`.
+    pub outliers: bool,
+}
+
+impl Projector {
+    pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
+        let mut p = Self {
+            graphs: Vec::new(),
+            index: HashMap::new(),
+            scales: Vec::new(),
+            scale_off: Vec::new(),
+            session: None,
+            dense: None,
+            embed: None,
+            dense_off: Vec::new(),
+            head_row: Vec::new(),
+            scaled: Vec::new(),
+            padded: Vec::new(),
+            head_padded: Vec::new(),
+            head_first: 0,
+            head_count: 0,
+            batch_head: false,
+            width,
+            zero: Vec::new(),
+            shift: Vec::new(),
+            batch_in: Vec::new(),
+            batch_out: Vec::new(),
+            gains: Vec::new(),
+            prefill_seq: 0,
+            outlier_k: Vec::new(),
+            outlier_wt: Vec::new(),
+            outlier_map: None,
+            outlier_graphs: 0,
+            order: Vec::new(),
+        };
+        let (mut max_in, mut max_pad, mut head_rows, mut off) = (0, 0, 0, 0);
+        for r in records(&pack.join("graphs.txt"), 3)? {
+            let (Ok(input), Ok(output)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else { break };
+            let head = r[0].starts_with("head");
+            p.index.insert(r[0].clone(), p.graphs.len());
+            let padded = align(output as u64, 64) as usize;
+            p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head, seq: 1 });
+            p.dense_off.push(off);
+            p.head_row.push(head_rows);
+            if head {
+                head_rows += output;
+            } else {
+                off += input * output;
+            }
+            max_in = max_in.max(input);
+            max_pad = max_pad.max(padded);
+        }
+        if p.graphs.is_empty() {
+            return Err(Error::runtime("no graphs"));
+        }
+        for (g, graph) in p.graphs.iter().enumerate() {
+            if graph.head {
+                if p.head_count == 0 {
+                    p.head_first = g;
+                }
+                p.head_count += 1;
+            }
+        }
+        p.scaled.resize(max_in, 0.0);
+        p.padded.resize(max_pad, 0.0);
+        if let Some(dense) = &o.dense {
+            p.dense = Some(Table16::open(dense, 1, off)?);
+            p.embed = Some(Table16::open(&pack.join("embed.bf16"), vocab, width)?);
+            if o.prefill {
+                // Host check of the prefill path: `<name>_p16` runs the dense projection row by row.
+                p.prefill_seq = 16;
+                for g in 0..p.graphs.len() {
+                    if !p.graphs[g].head {
+                        let name = format!("{}_p16", p.graphs[g].name);
+                        p.index.insert(name, g);
+                    }
+                }
+            }
+            return Ok(p);
+        }
+        let graph_dir = o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs or --fp32 required"))?;
+        p.scales = read_floats(&pack.join("scales.f32"))?;
+        let mut so = 0;
+        for g in &p.graphs {
+            p.scale_off.push(so);
+            so += g.input + g.output;
+        }
+        if so != p.scales.len() {
+            return Err(Error::runtime("scales.f32 size mismatch"));
+        }
+        if o.prefill && pack.join("prefill.txt").exists() {
+            // Static S-token prefill copies of the body projections, with their own scale tables.
+            for r in records(&pack.join("prefill.txt"), 4)? {
+                let (Ok(input), Ok(output), Ok(seq)) = (r[1].parse(), r[2].parse(), r[3].parse::<usize>()) else {
+                    break;
+                };
+                p.index.insert(r[0].clone(), p.graphs.len());
+                let padded = align(output as u64, 64) as usize;
+                p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head: false, seq });
+                p.scale_off.push(so);
+                so += input + output;
+            }
+            p.scales.extend(read_floats(&pack.join("scales_prefill.f32"))?);
+            if so != p.scales.len() {
+                return Err(Error::runtime("scales_prefill.f32 size mismatch"));
+            }
+        }
+        if p.scales.iter().any(|&s| s <= 0.0) {
+            return Err(Error::runtime("non-positive scale"));
+        }
+        p.outlier_k = vec![0; p.graphs.len()];
+        p.outlier_wt = vec![None; p.graphs.len()];
+        if o.outliers && pack.join("outliers.txt").exists() {
+            // Per-token outlier split: the k largest |x * scale| inputs of these graphs are
+            // applied on the host from bfloat16 W^T; the NPU sees the remaining inputs.
+            let mut listed = Vec::new();
+            let mut total = 0;
+            for r in records(&pack.join("outliers.txt"), 2)? {
+                let Ok(k) = r[1].parse::<usize>() else { break };
+                let g = p.id(&r[0])?;
+                listed.push((g, k));
+                total += p.graphs[g].input * p.graphs[g].output;
+            }
+            if total > 0 {
+                p.outlier_map = Some(Table16::open(&pack.join("outliers_wt.bf16"), 1, total)?);
+                let twin_seq = prefill_seq_hint(pack);
+                let mut at = 0;
+                for &(g, k) in &listed {
+                    p.outlier_k[g] = k;
+                    p.outlier_wt[g] = Some(at);
+                    at += p.graphs[g].input * p.graphs[g].output;
+                    if let Some(&twin) = p.index.get(&format!("{}_p{twin_seq}", p.graphs[g].name)) {
+                        p.outlier_k[twin] = k;
+                        p.outlier_wt[twin] = p.outlier_wt[g];
+                    }
+                }
+                p.outlier_graphs = listed.len();
+            }
+        }
+        let mut paths = Vec::new();
+        let (mut weights, mut arena) = (0u64, 0u64);
+        for g in &mut p.graphs {
+            let path = graph_dir.join(format!("{}.dxnn", g.name));
+            let m = dx_rt::inspect(&path)?;
+            let s = g.seq;
+            let ok = m.inputs.len() == 1
+                && m.inputs[0].dtype == dx_rt::DType::F32
+                && m.inputs[0].elements() == g.input * s
+                && m.outputs.len() == 1
+                && m.outputs[0].dtype == dx_rt::DType::F32
+                && m.outputs[0].elements() >= g.output * s
+                && m.outputs[0].elements() <= (g.output + 128) * s
+                && m.outputs[0].elements() % s == 0;
+            if !ok {
+                return Err(Error::runtime(format!("unexpected DXNN I/O in {}", path.display())));
+            }
+            g.padded = m.outputs[0].elements() / s;
+            if s == 1 && g.padded > p.padded.len() {
+                p.padded.resize(g.padded, 0.0);
+            }
+            if s > 1 {
+                p.batch_in.resize(p.batch_in.len().max(g.input * s), 0.0);
+                p.batch_out.resize(p.batch_out.len().max(g.padded * s), 0.0);
+                p.prefill_seq = s;
+            }
+            weights += align(u64::from(m.weight.size), PAGE) + align(u64::from(m.rmap.size), PAGE);
+            arena = arena.max(u64::from(m.input_bytes) + u64::from(m.output_arena));
+            paths.push(path);
+        }
+        let resident = PAGE + align(arena, PAGE) + weights;
+        eprintln!("planned_device_bytes={resident}");
+        if resident >= RESIDENT_LIMIT {
+            return Err(Error::runtime("graph set exceeds the 3.5 GiB residency limit"));
+        }
+        p.session = Some(Session::new(&paths, o.submission, o.spin_us)?);
+        if std::env::var_os("ZOO_ZERO").is_some() {
+            p.zero_offsets()?;
+        }
+        if let Ok(c) = std::env::var("ZOO_SHIFT") {
+            let on = std::env::var("ZOO_SHIFT_ON").unwrap_or_else(|_| "_down".to_owned());
+            p.shift_offsets(number(&c, "ZOO_SHIFT")?, &on)?;
+        }
+        if o.batch && p.head_count > 1 && p.batch_limit(p.head_first, p.head_count)? > 1 {
+            let first = &p.scales[p.scale_off[p.head_first]..][..width];
+            let shared = (p.head_first + 1..p.head_first + p.head_count).all(|g| {
+                p.scales[p.scale_off[g]..][..width].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if shared {
+                p.batch_head = true;
+                let total = p.graphs[p.head_first..p.head_first + p.head_count].iter().map(|g| g.padded).sum();
+                p.head_padded.resize(total, 0.0);
+            }
+        }
+        Ok(p)
+    }
+
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("device projector")
+    }
+
+    pub fn residency(&self) -> Residency {
+        self.session.as_ref().map(Session::residency).unwrap_or_default()
+    }
+
+    pub fn id(&self, name: &str) -> Result<usize> {
+        self.index.get(name).copied().ok_or_else(|| Error::runtime(format!("missing graph {name}")))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    /// `ZOO_ZERO`: each graph's output for an all-zero input, subtracted from later outputs.
+    fn zero_offsets(&mut self) -> Result<()> {
+        self.zero = vec![Vec::new(); self.graphs.len()];
+        let (mut worst, mut worst_name) = (0.0f64, String::new());
+        for g in 0..self.graphs.len() {
+            let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
+            let mut out = vec![0.0f32; padded * s];
+            self.session().run_f32(g, &vec![0.0; input * s], &mut out)?;
+            self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
+            let n2: f64 = self.zero[g].iter().fold(0.0, |a, &v| a + f64::from(v) * f64::from(v));
+            if n2.sqrt() > worst {
+                worst = n2.sqrt();
+                worst_name = self.graphs[g].name.clone();
+            }
+        }
+        eprintln!("zero_offsets graphs={} largest_norm={} ({worst_name})", self.graphs.len(), fmt_g(worst, 6));
+        Ok(())
+    }
+
+    /// `ZOO_SHIFT=c` on the graphs `on` names (a substring, or `PREFIX*SUFFIX`): feed
+    /// `(x + c) / (1 + c)`, so inputs near 0 no longer take INT8 code 0, and recover
+    /// `x W = (1 + c) (out - r)` with `r` the graph's output for the input `c / (1 + c)`.
+    fn shift_offsets(&mut self, c: f32, on: &str) -> Result<()> {
+        self.shift = vec![0.0; self.graphs.len()];
+        self.zero.resize(self.graphs.len(), Vec::new());
+        let mut count = 0;
+        for g in 0..self.graphs.len() {
+            if self.graphs[g].head || !matches(&self.graphs[g].name, on) {
+                continue;
+            }
+            let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
+            let mut out = vec![0.0f32; padded * s];
+            self.session().run_f32(g, &vec![c / (1.0 + c); input * s], &mut out)?;
+            self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
+            self.shift[g] = c;
+            count += 1;
+        }
+        eprintln!("shift_offsets c={} graphs={count}", fmt_g(f64::from(c), 6));
+        Ok(())
+    }
+
+    fn z(&self, g: usize, o: usize) -> f32 {
+        self.zero.get(g).and_then(|z| z.get(o)).copied().unwrap_or(0.0)
+    }
+
+    fn sh(&self, g: usize) -> f32 {
+        self.shift.get(g).copied().unwrap_or(0.0)
+    }
+
+    /// Head shards from `first` that fit one shared-input batch in the mapped window (a
+    /// multiple of 3 when the rest needs another batch).
+    fn batch_limit(&self, first: usize, count: usize) -> Result<usize> {
+        let session = self.session.as_ref().expect("device projector");
+        let mem = session.residency();
+        if count <= 1 || mem.batch_capacity <= 1 || mem.mapped_bytes as u64 <= PAGE {
+            return Ok(1);
+        }
+        let cap = count.min(mem.batch_capacity as usize);
+        let mut bytes = PAGE + u64::from(session.model(first)?.input_bytes);
+        let mut fit = 0;
+        while fit < cap {
+            let arena = u64::from(session.model(first + fit)?.output_arena);
+            if bytes + arena > mem.mapped_bytes as u64 {
+                break;
+            }
+            bytes += arena;
+            fit += 1;
+        }
+        if fit < count && fit >= 3 {
+            fit -= fit % 3;
+        }
+        Ok(fit.max(1))
+    }
+
+    fn add_outliers(&self, g: usize, x: &[f32], y: &mut [f32], k: usize) {
+        let (Some(map), Some(at)) = (&self.outlier_map, self.outlier_wt[g]) else { return };
+        let out = self.graphs[g].output;
+        let wt = &map.all()[at..];
+        for &c in &self.order[..k] {
+            let xc = x[c];
+            for (y, &w) in y[..out].iter_mut().zip(&wt[c * out..(c + 1) * out]) {
+                *y = xc.mul_add(math_bf16(w), *y);
+            }
+        }
+    }
+
+    /// Run `n <= seq` rows (row-major `n x input`) through a static prefill graph laid out
+    /// `[1, C, 1, S]`.
+    pub fn run_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (input, output, padded, s) =
+            (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded, self.graphs[g].seq);
+        if self.dense.is_some() {
+            for r in 0..n {
+                self.run(g, &x[r * input..(r + 1) * input], &mut y[r * output..(r + 1) * output], t)?;
+            }
+            return Ok(());
+        }
+        if n < 1 || n > s {
+            return Err(Error::runtime(format!("prefill rows exceed graph seq {}", self.graphs[g].name)));
+        }
+        let so = self.scale_off[g];
+        self.batch_in[..input * s].fill(0.0);
+        self.gains.resize(n, 0.0);
+        let k = self.outlier_k[g];
+        let mut picked = vec![Vec::new(); if k > 0 { n } else { 0 }];
+        let shift = self.sh(g);
+        for r in 0..n {
+            let row = &x[r * input..(r + 1) * input];
+            for ((d, &v), &sc) in self.scaled[..input].iter_mut().zip(row).zip(&self.scales[so..so + input]) {
+                *d = v * sc;
+            }
+            if k > 0 {
+                split_outliers(&mut self.order, &mut self.scaled[..input], k);
+                picked[r] = self.order[..k].to_vec();
+            }
+            let gain = absmax(&self.scaled[..input]);
+            let inv = 1.0 / gain;
+            let sa = 1.0 / (1.0 + shift);
+            let sb = shift * sa;
+            for (i, &v) in self.scaled[..input].iter().enumerate() {
+                self.batch_in[i * s + r] = (v * inv).mul_add(sa, sb);
+            }
+            self.gains[r] = gain;
+        }
+        let start = Instant::now();
+        let session = self.session.as_mut().expect("device projector");
+        let r = session.run_f32(g, &self.batch_in[..input * s], &mut self.batch_out[..padded * s])?;
+        t.device += f64::from(r.inf_time) / 1000.0;
+        t.runtime += ms(start);
+        let m = 1.0 + shift;
+        for r in 0..n {
+            let row = &mut y[r * output..(r + 1) * output];
+            for (o, v) in row.iter_mut().enumerate() {
+                *v = (m * (self.batch_out[o * s + r] - self.z(g, o))) * (self.scales[so + input + o] * self.gains[r]);
+            }
+            if k > 0 {
+                self.order[..k].copy_from_slice(&picked[r]);
+                self.add_outliers(g, &x[r * input..(r + 1) * input], row, k);
+            }
+        }
+        Ok(())
+    }
+
+    /// One token through graph `g`.
+    pub fn run(&mut self, g: usize, x: &[f32], y: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (input, output, padded) = (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded);
+        if x.len() != input || y.len() != output {
+            return Err(Error::runtime(format!("projection shape {}", self.graphs[g].name)));
+        }
+        if let Some(dense) = &self.dense {
+            use rayon::prelude::*;
+            let w = if self.graphs[g].head {
+                &self.embed.as_ref().expect("dense embed").all()[self.head_row[g] * self.width..]
+            } else {
+                &dense.all()[self.dense_off[g]..]
+            };
+            y.par_iter_mut().enumerate().for_each(|(r, v)| *v = math::dot_bf(x, &w[r * input..(r + 1) * input]));
+            return Ok(());
+        }
+        let so = self.scale_off[g];
+        let k = self.outlier_k[g];
+        let gain = if k > 0 {
+            for ((d, &v), &sc) in self.scaled[..input].iter_mut().zip(x).zip(&self.scales[so..so + input]) {
+                *d = v * sc;
+            }
+            split_outliers(&mut self.order, &mut self.scaled[..input], k);
+            let gain = absmax(&self.scaled[..input]);
+            let inv = 1.0 / gain;
+            for v in &mut self.scaled[..input] {
+                *v *= inv;
+            }
+            gain
+        } else {
+            crate::kernels::normalize(x, &self.scales[so..so + input], &mut self.scaled[..input])
+        };
+        let c = self.sh(g);
+        if c != 0.0 {
+            let sa = 1.0 / (1.0 + c);
+            let sb = c * sa;
+            for v in &mut self.scaled[..input] {
+                *v = v.mul_add(sa, sb);
+            }
+        }
+        let start = Instant::now();
+        let session = self.session.as_mut().expect("device projector");
+        let r = session.run_f32(g, &self.scaled[..input], &mut self.padded[..padded])?;
+        t.device += f64::from(r.inf_time) / 1000.0;
+        t.runtime += ms(start);
+        let m = 1.0 + c;
+        for (i, v) in y.iter_mut().enumerate() {
+            *v = (m * (self.padded[i] - self.z(g, i))) * (self.scales[so + input + i] * gain);
+        }
+        if k > 0 {
+            self.add_outliers(g, x, y, k);
+        }
+        Ok(())
+    }
+
+    /// The vocabulary head: every `head*` shard on `x`, concatenated into `logits`.
+    pub fn head(&mut self, x: &[f32], logits: &mut [f32], t: &mut Timing) -> Result<()> {
+        let start = Instant::now();
+        let (first, count) = (self.head_first, self.head_count);
+        if self.dense.is_some() || !self.batch_head {
+            let device = t.device;
+            let mut off = 0;
+            for g in first..first + count {
+                let out = self.graphs[g].output;
+                self.run(g, x, &mut logits[off..off + out], t)?;
+                off += out;
+            }
+            t.head_wall = ms(start);
+            t.head_device = t.device - device;
+            return Ok(());
+        }
+        let width = self.width;
+        let so = self.scale_off[first];
+        let gain = crate::kernels::normalize(&x[..width], &self.scales[so..so + width], &mut self.scaled[..width]);
+        let mut fw = 0.0;
+        let (mut done, mut poff) = (0, 0);
+        while done < count {
+            let chunk = self.batch_limit(first + done, count - done)?;
+            let elems: usize = self.graphs[first + done..first + done + chunk].iter().map(|g| g.padded).sum();
+            let session = self.session.as_mut().expect("device projector");
+            let input = &self.scaled[..width];
+            let out = &mut self.head_padded[poff..poff + elems];
+            fw += if chunk > 1 {
+                session.run_shared_f32(first + done, chunk, input, out)? as f64 / 1000.0
+            } else {
+                f64::from(session.run_f32(first + done, input, out)?.inf_time) / 1000.0
+            };
+            done += chunk;
+            poff += elems;
+        }
+        t.head_wall = ms(start);
+        t.head_device = fw;
+        t.runtime += t.head_wall;
+        t.device += fw;
+        let (mut off, mut poff) = (0, 0);
+        for g in first..first + count {
+            let so = self.scale_off[g] + self.graphs[g].input;
+            for i in 0..self.graphs[g].output {
+                logits[off + i] = (self.head_padded[poff + i] - self.z(g, i)) * (self.scales[so + i] * gain);
+            }
+            off += self.graphs[g].output;
+            poff += self.graphs[g].padded;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for Projector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Projector")
+            .field("graphs", &self.graphs.len())
+            .field("device", &self.session.is_some())
+            .field("batch_head", &self.batch_head)
+            .field("prefill_seq", &self.prefill_seq)
+            .field("outlier_graphs", &self.outlier_graphs)
+            .finish_non_exhaustive()
+    }
+}
+
+fn math_bf16(bits: u16) -> f32 {
+    crate::kernels::bf16(bits)
+}
+
+/// `max(1e-8, max |v|)`.
+fn absmax(v: &[f32]) -> f32 {
+    v.iter().fold(1.0e-8f32, |g, &x| if g < x.abs() { x.abs() } else { g })
+}
+
+/// Zero the `k` largest `|scaled|` inputs and leave their indices first in `order`, in
+/// the order libstdc++'s `nth_element` leaves them.
+fn split_outliers(order: &mut Vec<usize>, scaled: &mut [f32], k: usize) {
+    order.clear();
+    order.extend(0..scaled.len());
+    {
+        let s = &*scaled;
+        nth_element(order, k, &|a, b| s[a].abs() > s[b].abs());
+    }
+    for &i in &order[..k] {
+        scaled[i] = 0.0;
+    }
+}
+
+/// `name` contains `on`, or matches `PREFIX*SUFFIX`.
+fn matches(name: &str, on: &str) -> bool {
+    match on.split_once('*') {
+        None => name.contains(on),
+        Some((prefix, suffix)) => name.len() + 1 >= on.len() && name.starts_with(prefix) && name.ends_with(suffix),
+    }
+}
+
+/// The `seq` of the first `prefill.txt` record (0 without one).
+fn prefill_seq_hint(pack: &Path) -> usize {
+    records(&pack.join("prefill.txt"), 4).ok().and_then(|r| r.first().and_then(|r| r[3].parse().ok())).unwrap_or(0)
+}
+
+/// `printf("%.*g")`: `precision` significant digits, trailing zeros removed.
+pub fn fmt_g(v: f64, precision: usize) -> String {
+    if !v.is_finite() {
+        return if v.is_nan() {
+            if v.is_sign_negative() { "-nan" } else { "nan" }.to_owned()
+        } else if v < 0.0 {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() { "-0" } else { "0" }.to_owned();
+    }
+    let p = precision.max(1);
+    let sci = format!("{:.*e}", p - 1, v);
+    let (mantissa, exp) = sci.split_once('e').expect("exponent");
+    let exp: i32 = exp.parse().expect("exponent");
+    let trim = |s: &str| -> String {
+        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_owned() } else { s.to_owned() }
+    };
+    if exp < -4 || exp >= p as i32 {
+        format!("{}e{}{:02}", trim(mantissa), if exp < 0 { '-' } else { '+' }, exp.abs())
+    } else {
+        trim(&format!("{:.*}", (p as i32 - 1 - exp) as usize, v))
+    }
+}
+
+/// Pack values shared by every decoder: dims, the bfloat16 embedding and `host.f32`, read
+/// in order.
+struct Common {
+    dims: Dims,
+    embed: Table16,
+    host: Vec<f32>,
+    cursor: usize,
+}
+
+impl Common {
+    fn open(pack: &Path) -> Result<Self> {
+        let dims = Dims::open(&pack.join("dims.txt"))?;
+        let embed = Table16::open(&pack.join("embed.bf16"), dims.usize("vocab")?, dims.usize("width")?)?;
+        let host = read_floats(&pack.join("host.f32"))?;
+        if host.len() != dims.usize("host_floats")? {
+            return Err(Error::runtime("host.f32 size mismatch"));
+        }
+        Ok(Self { dims, embed, host, cursor: 0 })
+    }
+
+    fn take(&mut self, n: usize) -> Result<Vec<f32>> {
+        let v = self.host.get(self.cursor..self.cursor + n).ok_or_else(|| Error::runtime("host.f32 too small"))?;
+        self.cursor += n;
+        Ok(v.to_vec())
+    }
+
+    fn finish(&self) -> Result<()> {
+        if self.cursor != self.host.len() {
+            return Err(Error::runtime("host.f32 layout mismatch"));
+        }
+        Ok(())
+    }
+
+    /// `out = bf16(embed[id]) * scale`.
+    fn lookup(&self, id: usize, out: &mut [f32], scale: f32) -> Result<()> {
+        if id >= self.embed.rows() {
+            return Err(Error::invalid(format!("token id {id} out of range")));
+        }
+        for (o, &b) in out.iter_mut().zip(self.embed.row(id)) {
+            *o = math_bf16(b) * scale;
+        }
+        Ok(())
+    }
+}
+
+/// Run `f(head, out, probs)` for every `hd`-wide head of `out`, on `pool` when given;
+/// each head has its own `probs` row of `positions`.
+fn for_heads<F>(pool: Option<&rayon::ThreadPool>, out: &mut [f32], hd: usize, probs: &mut [f32], positions: usize, f: F)
+where
+    F: Fn(usize, &mut [f32], &mut [f32]) + Sync + Send,
+{
+    let heads = out.len() / hd;
+    let probs = &mut probs[..heads * positions];
+    match pool {
+        Some(pool) => {
+            use rayon::prelude::*;
+            pool.install(|| {
+                out.par_chunks_mut(hd)
+                    .zip(probs.par_chunks_mut(positions))
+                    .enumerate()
+                    .for_each(|(i, (o, p))| f(i, o, p));
+            });
+        }
+        None => {
+            for (i, (o, p)) in out.chunks_mut(hd).zip(probs.chunks_mut(positions)).enumerate() {
+                f(i, o, p);
+            }
+        }
+    }
+}
+
+enum Kind {
+    Qwen3(Box<qwen3::Qwen3>),
+    Qwen35(Box<qwen35::Qwen35>),
+    Gemma4(Box<gemma4::Gemma4>),
+}
+
+/// A VLM text decoder with its projector.
+pub struct Vlm {
+    pub kind: String,
+    pub logits: Vec<f32>,
+    pub eos: Vec<i64>,
+    pub vocab: usize,
+    pub context: usize,
+    /// Final logit softcap (Gemma-4), applied by the scorer only.
+    pub softcap: f32,
+    /// Host bytes of KV caches and recurrent state.
+    pub state_bytes: u64,
+    pub proj: Projector,
+    model: Kind,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl std::fmt::Debug for Vlm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vlm")
+            .field("kind", &self.kind)
+            .field("vocab", &self.vocab)
+            .field("context", &self.context)
+            .field("proj", &self.proj)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Vlm {
+    /// Open the decoder `dims.txt` names; `threads` workers split prefill heads.
+    pub fn open(pack: &Path, mut proj: Projector, context: usize, threads: usize) -> Result<Self> {
+        let dims = Dims::open(&pack.join("dims.txt"))?;
+        let kind = dims.text("kind")?;
+        let (model, eos, vocab, state_bytes) = match kind.as_str() {
+            "qwen3" => {
+                let m = qwen3::Qwen3::open(pack, &mut proj, context)?;
+                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
+                (Kind::Qwen3(Box::new(m)), e, v, s)
+            }
+            "qwen35" => {
+                let m = qwen35::Qwen35::open(pack, &mut proj, context)?;
+                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
+                (Kind::Qwen35(Box::new(m)), e, v, s)
+            }
+            "gemma4" => {
+                let m = gemma4::Gemma4::open(pack, &mut proj, context)?;
+                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
+                (Kind::Gemma4(Box::new(m)), e, v, s)
+            }
+            _ => return Err(Error::runtime(format!("unknown model kind {kind}"))),
+        };
+        let softcap = if dims.has("softcap") { dims.f32("softcap")? } else { 0.0 };
+        Ok(Self {
+            kind,
+            logits: vec![0.0; vocab],
+            eos,
+            vocab,
+            context,
+            softcap,
+            state_bytes,
+            proj,
+            model,
+            pool: crate::pool(threads)?,
+        })
+    }
+
+    pub fn stop(&self, id: i64) -> bool {
+        self.eos.contains(&id)
+    }
+
+    /// One token at `pos`; with `predict`, logits for the next.
+    pub fn forward(&mut self, token: i64, pos: usize, predict: bool, t: &mut Timing) -> Result<()> {
+        if pos >= self.context {
+            return Err(Error::invalid("context"));
+        }
+        let token = usize::try_from(token).map_err(|_| Error::invalid(format!("token id {token} out of range")))?;
+        let (proj, logits) = (&mut self.proj, &mut self.logits);
+        match &mut self.model {
+            Kind::Qwen3(m) => m.forward(proj, logits, token, pos, predict, t),
+            Kind::Qwen35(m) => m.forward(proj, logits, token, pos, predict, t),
+            Kind::Gemma4(m) => m.forward(proj, logits, token, pos, predict, t),
+        }
+    }
+
+    /// Batched prompt prefill from position 0 through the static prefill graphs, with
+    /// logits for the last token; `false` when the pack has none.
+    pub fn prefill(&mut self, tokens: &[i64], t: &mut Timing) -> Result<bool> {
+        let ids: Vec<usize> = tokens
+            .iter()
+            .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
+            .collect::<Result<_>>()?;
+        let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
+        match &mut self.model {
+            Kind::Qwen3(m) => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Qwen35(m) => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Gemma4(m) => m.prefill(proj, logits, pool, &ids, t),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printf_g() {
+        assert_eq!(fmt_g(0.5, 6), "0.5");
+        assert_eq!(fmt_g(1234567.0, 6), "1.23457e+06");
+        assert_eq!(fmt_g(0.000012345, 6), "1.2345e-05");
+        assert_eq!(fmt_g(100.0, 12), "100");
+        assert_eq!(fmt_g(1.234_567_890_123_45, 12), "1.23456789012");
+        assert_eq!(fmt_g(-2.5e-310, 3), "-2.5e-310");
+    }
+
+    #[test]
+    fn shift_patterns() {
+        assert!(matches("l03_down", "_down") && !matches("l03_up", "_down"));
+        assert!(matches("l03_down_p16", "l*_p16") && !matches("head00", "l*_p16"));
+        assert!(!matches("l", "l*l"));
+    }
+}

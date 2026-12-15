@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Gemma-4 text decoder: per-layer embeddings (PLE), sliding and global attention, KV
+//! sharing between layers, GeGLU.
+
+use super::math::{Rope, attend, gelu_tanh, rms, rms_in_place};
+use super::{Common, Projector, for_heads};
+use crate::pack::Table16;
+use crate::{Error, Result, Timing};
+use rayon::ThreadPool;
+use std::path::Path;
+
+struct Layer {
+    full: bool,
+    shared: bool,
+    hd: usize,
+    kvh: usize,
+    slots: usize,
+    src: usize,
+    in_norm: Vec<f32>,
+    post_attn: Vec<f32>,
+    pre_ffn: Vec<f32>,
+    post_ffn: Vec<f32>,
+    post_ple: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    scalar: f32,
+    g_qkv: usize,
+    g_o: usize,
+    g_gu: usize,
+    g_down: usize,
+    g_pg: usize,
+    g_pu: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+pub struct Gemma4 {
+    c: Common,
+    ple: Table16,
+    l: usize,
+    d: usize,
+    h: usize,
+    hd: usize,
+    ghd: usize,
+    p: usize,
+    w: usize,
+    eps: f32,
+    embed_scale: f32,
+    ple_scale: f32,
+    context: usize,
+    pub vocab: usize,
+    pub eos: Vec<i64>,
+    pub state_bytes: u64,
+    layers: Vec<Layer>,
+    ple_norm: Vec<f32>,
+    final_norm: Vec<f32>,
+    inv_s: Vec<f32>,
+    inv_f: Vec<f32>,
+    g_ple: usize,
+    hidden: Vec<f32>,
+    x: Vec<f32>,
+    emb: Vec<f32>,
+    ple_ctx: Vec<f32>,
+    ple_in: Vec<f32>,
+    qkv: Vec<f32>,
+    att: Vec<f32>,
+    o: Vec<f32>,
+    gu: Vec<f32>,
+    prod: Vec<f32>,
+    probs: Vec<f32>,
+    pg: Vec<f32>,
+    pu: Vec<f32>,
+    rope_s: Rope,
+    rope_f: Rope,
+}
+
+impl Gemma4 {
+    pub fn open(pack: &Path, proj: &mut Projector, context: usize) -> Result<Self> {
+        let mut c = Common::open(pack)?;
+        let d = &c.dims;
+        d.usize("ffn")?;
+        let (l, dm, h, kv, hd) =
+            (d.usize("layers")?, d.usize("width")?, d.usize("heads")?, d.usize("kv_heads")?, d.usize("head_dim")?);
+        let (ghd, gkv, p, w) =
+            (d.usize("global_head_dim")?, d.usize("global_kv_heads")?, d.usize("ple_dim")?, d.usize("window")?);
+        let (eps, vocab, eos) = (d.f32("eps")?, d.usize("vocab")?, d.list("eos")?);
+        let (embed_scale, ple_scale) = (d.f32("embed_scale")?, d.f32("ple_embed_scale")?);
+        let (types, source) = (d.text("layer_types")?, d.list("kv_source")?);
+        let ple = Table16::open(&pack.join("ple.bf16"), vocab, l * p)?;
+        let ple_norm = c.take(p)?;
+        let g_ple = proj.id("ple_proj")?;
+        let (mut qkv_max, mut gu_max, mut state_bytes) = (0, 0, 0u64);
+        let mut layers = Vec::with_capacity(l);
+        for i in 0..l {
+            let full = *types.as_bytes().get(i).ok_or_else(|| Error::runtime("layer_types too short"))? == b'F';
+            let src = *source.get(i).ok_or_else(|| Error::runtime("kv_source too short"))?;
+            let src = usize::try_from(src).ok().filter(|&s| s < l).ok_or_else(|| Error::runtime("bad kv_source"))?;
+            let shared = src != i;
+            let (lhd, kvh) = if full { (ghd, gkv) } else { (hd, kv) };
+            let slots = if full { context } else { context.min(w) };
+            let (in_norm, post_attn, pre_ffn, post_ffn, post_ple) =
+                (c.take(dm)?, c.take(dm)?, c.take(dm)?, c.take(dm)?, c.take(dm)?);
+            let q_norm = c.take(lhd)?;
+            let (k_norm, cache) = if shared { (Vec::new(), 0) } else { (c.take(lhd)?, slots * kvh * lhd) };
+            state_bytes += 2 * cache as u64 * 4;
+            let scalar = c.take(1)?[0];
+            let b = format!("l{i:02}");
+            let id = |s: &str| proj.id(&format!("{b}_{s}"));
+            let y = Layer {
+                full,
+                shared,
+                hd: lhd,
+                kvh,
+                slots,
+                src,
+                in_norm,
+                post_attn,
+                pre_ffn,
+                post_ffn,
+                post_ple,
+                q_norm,
+                k_norm,
+                scalar,
+                g_qkv: id("qkv")?,
+                g_o: id("o")?,
+                g_gu: id("gate_up")?,
+                g_down: id("down")?,
+                g_pg: id("ple_gate")?,
+                g_pu: id("ple_up")?,
+                k: vec![0.0; cache],
+                v: vec![0.0; cache],
+            };
+            qkv_max = qkv_max.max(proj.graphs[y.g_qkv].output);
+            gu_max = gu_max.max(proj.graphs[y.g_gu].output);
+            layers.push(y);
+        }
+        if layers.iter().any(|y| layers[y.src].shared) {
+            return Err(Error::runtime("kv_source names a shared layer"));
+        }
+        let (final_norm, inv_s, inv_f) = (c.take(dm)?, c.take(hd / 2)?, c.take(ghd / 2)?);
+        c.finish()?;
+        Ok(Self {
+            c,
+            ple,
+            l,
+            d: dm,
+            h,
+            hd,
+            ghd,
+            p,
+            w,
+            eps,
+            embed_scale,
+            ple_scale,
+            context,
+            vocab,
+            eos,
+            state_bytes,
+            layers,
+            ple_norm,
+            final_norm,
+            inv_s,
+            inv_f,
+            g_ple,
+            hidden: vec![0.0; dm],
+            x: vec![0.0; dm],
+            emb: vec![0.0; dm],
+            ple_ctx: vec![0.0; l * p],
+            ple_in: vec![0.0; l * p],
+            qkv: vec![0.0; qkv_max],
+            att: vec![0.0; h * ghd],
+            o: vec![0.0; dm],
+            gu: vec![0.0; gu_max],
+            prod: vec![0.0; gu_max / 2],
+            probs: vec![0.0; h * context],
+            pg: vec![0.0; p],
+            pu: vec![0.0; dm],
+            rope_s: Rope::default(),
+            rope_f: Rope::default(),
+        })
+    }
+
+    fn set_ropes(&mut self, pos: usize) {
+        self.rope_s.set(&self.inv_s[..self.hd / 2], pos);
+        self.rope_f.set(&self.inv_f[..self.ghd / 2], pos);
+    }
+
+    /// PLE inputs of one token: `ctx` (`per_layer_model_projection` of its embedding, `L x P`)
+    /// is scaled and normed in place; `out` receives the combined per-layer inputs.
+    fn ple_combine(&self, token: usize, ctx: &mut [f32], out: &mut [f32]) {
+        let pscale = 1.0 / (self.d as f32).sqrt();
+        let prow = self.ple.row(token);
+        let p = self.p;
+        for l in 0..self.l {
+            let pc = &mut ctx[l * p..(l + 1) * p];
+            for v in pc.iter_mut() {
+                *v *= pscale;
+            }
+            rms_in_place(pc, Some(&self.ple_norm), self.eps);
+            for ((o, &c), &b) in out[l * p..(l + 1) * p].iter_mut().zip(pc.iter()).zip(&prow[l * p..(l + 1) * p]) {
+                *o = crate::kernels::bf16(b).mul_add(self.ple_scale, c) * std::f32::consts::FRAC_1_SQRT_2;
+            }
+        }
+    }
+
+    fn decode_layer(&mut self, proj: &mut Projector, l: usize, pos: usize, t: &mut Timing) -> Result<()> {
+        let eps = self.eps;
+        let rows = proj.graphs[self.layers[l].g_qkv].output;
+        rms(&self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
+        proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
+        let (h, hd) = (self.h, self.layers[l].hd);
+        let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
+        qkv_post(&mut self.layers[l], &mut self.qkv, h, rope, pos, eps);
+        attention(
+            &self.layers,
+            l,
+            &self.qkv,
+            pos,
+            self.context,
+            self.w,
+            &mut self.att[..h * hd],
+            &mut self.probs,
+            None,
+        );
+        let y = &self.layers[l];
+        proj.run(y.g_o, &self.att[..h * hd], &mut self.o, t)?;
+        rms_in_place(&mut self.o, Some(&y.post_attn), eps);
+        for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
+            *v += o;
+        }
+        rms(&self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
+        let ff = proj.graphs[y.g_gu].output / 2;
+        proj.run(y.g_gu, &self.x, &mut self.gu[..2 * ff], t)?;
+        for i in 0..ff {
+            self.prod[i] = gelu_tanh(self.gu[i]) * self.gu[ff + i];
+        }
+        proj.run(y.g_down, &self.prod[..ff], &mut self.o, t)?;
+        rms_in_place(&mut self.o, Some(&y.post_ffn), eps);
+        for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
+            *v += o;
+        }
+        proj.run(y.g_pg, &self.hidden, &mut self.pg, t)?;
+        let p = self.p;
+        for (g, &i) in self.pg.iter_mut().zip(&self.ple_in[l * p..(l + 1) * p]) {
+            *g = gelu_tanh(*g) * i;
+        }
+        proj.run(y.g_pu, &self.pg, &mut self.pu, t)?;
+        rms_in_place(&mut self.pu, Some(&y.post_ple), eps);
+        for (v, &u) in self.hidden.iter_mut().zip(&self.pu) {
+            *v = (*v + u) * y.scalar;
+        }
+        Ok(())
+    }
+
+    pub fn forward(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        token: usize,
+        pos: usize,
+        predict: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        self.c.lookup(token, &mut self.emb, self.embed_scale)?;
+        proj.run(self.g_ple, &self.emb, &mut self.ple_ctx, t)?;
+        let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
+        self.ple_combine(token, &mut ctx, &mut pin);
+        (self.ple_ctx, self.ple_in) = (ctx, pin);
+        self.hidden.copy_from_slice(&self.emb);
+        self.set_ropes(pos);
+        for l in 0..self.l {
+            self.decode_layer(proj, l, pos, t)?;
+        }
+        if predict {
+            // The final softcap is monotonic; the scorer applies it, argmax does not need it.
+            rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            proj.head(&self.x, logits, t)?;
+        }
+        Ok(())
+    }
+
+    /// Layers before the first KV-shared one; only they fill KV caches.
+    fn split(&self) -> usize {
+        self.layers.iter().position(|y| y.shared).unwrap_or(self.l)
+    }
+
+    /// Batched prefill of the layers before KV sharing (they fill the caches); the shared
+    /// layers matter only for the last prompt token and run once with the decode graphs.
+    fn prefill_chunk(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        p0: usize,
+        t: &mut Timing,
+    ) -> Result<()> {
+        let n = tokens.len();
+        let sfx = format!("_p{}", proj.prefill_seq);
+        let split = self.split();
+        let qkv_max = self.layers[..split].iter().map(|y| proj.graphs[y.g_qkv].output).max().unwrap_or(0);
+        let (d, p, h, eps) = (self.d, self.p, self.h, self.eps);
+        let lp = self.l * p;
+        let mut hs = vec![0.0f32; n * d];
+        let mut pc = vec![0.0f32; n * lp];
+        let mut pi = vec![0.0f32; n * lp];
+        let mut xs = vec![0.0f32; n * d];
+        let mut q = vec![0.0f32; n * qkv_max];
+        let mut a = vec![0.0f32; n * h * self.ghd];
+        let mut o = vec![0.0f32; n * d];
+        let mut gu = vec![0.0f32; n * self.gu.len()];
+        let mut pr = vec![0.0f32; n * self.prod.len()];
+        let mut pg = vec![0.0f32; n * p];
+        let mut pu = vec![0.0f32; n * d];
+        for (r, &tok) in tokens.iter().enumerate() {
+            self.c.lookup(tok, &mut hs[r * d..(r + 1) * d], self.embed_scale)?;
+        }
+        proj.run_batch(proj.id(&format!("ple_proj{sfx}"))?, &hs, n, &mut pc, t)?;
+        for (r, &tok) in tokens.iter().enumerate() {
+            self.ple_combine(tok, &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp]);
+        }
+        for l in 0..split {
+            let b = format!("l{l:02}");
+            let (gq, gg) = (proj.id(&format!("{b}_qkv{sfx}"))?, proj.id(&format!("{b}_gate_up{sfx}"))?);
+            let (qw, ff) = (proj.graphs[gq].output, proj.graphs[gg].output / 2);
+            let aw = h * self.layers[l].hd;
+            for r in 0..n {
+                rms(&hs[r * d..(r + 1) * d], Some(&self.layers[l].in_norm), &mut xs[r * d..(r + 1) * d], eps);
+            }
+            proj.run_batch(gq, &xs, n, &mut q, t)?;
+            for pos in 0..n {
+                self.set_ropes(p0 + pos);
+                let row = &mut q[pos * qw..(pos + 1) * qw];
+                let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
+                qkv_post(&mut self.layers[l], row, h, rope, p0 + pos, eps);
+                let out = &mut a[pos * aw..(pos + 1) * aw];
+                attention(&self.layers, l, row, p0 + pos, self.context, self.w, out, &mut self.probs, pool);
+            }
+            let y = &self.layers[l];
+            proj.run_batch(proj.id(&format!("{b}_o{sfx}"))?, &a, n, &mut o, t)?;
+            for r in 0..n {
+                let o_r = &mut o[r * d..(r + 1) * d];
+                rms_in_place(o_r, Some(&y.post_attn), eps);
+                for (v, &x) in hs[r * d..(r + 1) * d].iter_mut().zip(o_r.iter()) {
+                    *v += x;
+                }
+                rms(&hs[r * d..(r + 1) * d], Some(&y.pre_ffn), &mut xs[r * d..(r + 1) * d], eps);
+            }
+            proj.run_batch(gg, &xs, n, &mut gu, t)?;
+            for r in 0..n {
+                for i in 0..ff {
+                    pr[r * ff + i] = gelu_tanh(gu[r * 2 * ff + i]) * gu[r * 2 * ff + ff + i];
+                }
+            }
+            proj.run_batch(proj.id(&format!("{b}_down{sfx}"))?, &pr, n, &mut o, t)?;
+            for r in 0..n {
+                let o_r = &mut o[r * d..(r + 1) * d];
+                rms_in_place(o_r, Some(&y.post_ffn), eps);
+                for (v, &x) in hs[r * d..(r + 1) * d].iter_mut().zip(o_r.iter()) {
+                    *v += x;
+                }
+            }
+            proj.run_batch(proj.id(&format!("{b}_ple_gate{sfx}"))?, &hs, n, &mut pg, t)?;
+            for r in 0..n {
+                let pin = &pi[r * lp + l * p..r * lp + (l + 1) * p];
+                for (g, &i) in pg[r * p..(r + 1) * p].iter_mut().zip(pin) {
+                    *g = gelu_tanh(*g) * i;
+                }
+            }
+            proj.run_batch(proj.id(&format!("{b}_ple_up{sfx}"))?, &pg, n, &mut pu, t)?;
+            for r in 0..n {
+                let pu_r = &mut pu[r * d..(r + 1) * d];
+                rms_in_place(pu_r, Some(&y.post_ple), eps);
+                for (v, &u) in hs[r * d..(r + 1) * d].iter_mut().zip(pu_r.iter()) {
+                    *v = (*v + u) * y.scalar;
+                }
+            }
+        }
+        self.hidden.copy_from_slice(&hs[(n - 1) * d..n * d]);
+        self.ple_in.copy_from_slice(&pi[(n - 1) * lp..n * lp]);
+        Ok(())
+    }
+
+    pub fn prefill(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        t: &mut Timing,
+    ) -> Result<bool> {
+        let sq = proj.prefill_seq;
+        if sq == 0 || !proj.has(&format!("ple_proj_p{sq}")) {
+            return Ok(false);
+        }
+        for (i, chunk) in tokens.chunks(sq).enumerate() {
+            self.prefill_chunk(proj, pool, chunk, i * sq, t)?;
+        }
+        let last = tokens.len() - 1;
+        self.set_ropes(last);
+        for l in self.split()..self.l {
+            self.decode_layer(proj, l, last, t)?;
+        }
+        rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        proj.head(&self.x, logits, t)?;
+        Ok(true)
+    }
+}
+
+/// q norm and RoPE in place for one `qkv` row; for a layer with its own cache, k norm and
+/// RoPE, an unweighted v norm, and both stored in the ring slot of `pos`.
+fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usize, eps: f32) {
+    let hd = y.hd;
+    let (q, rest) = qkv.split_at_mut(heads * hd);
+    for qi in q.chunks_exact_mut(hd) {
+        rms_in_place(qi, Some(&y.q_norm), eps);
+        rope.apply(qi);
+    }
+    if y.shared {
+        return;
+    }
+    let row = y.kvh * hd;
+    let (k, v) = rest.split_at_mut(row);
+    for ki in k.chunks_exact_mut(hd) {
+        rms_in_place(ki, Some(&y.k_norm), eps);
+        rope.apply(ki);
+    }
+    for vi in v[..row].chunks_exact_mut(hd) {
+        rms_in_place(vi, None, eps);
+    }
+    let slot = pos % y.slots * row;
+    y.k[slot..slot + row].copy_from_slice(k);
+    y.v[slot..slot + row].copy_from_slice(&v[..row]);
+}
+
+/// Attention of layer `l`'s query heads over the cache of its KV source layer: the whole
+/// context for global layers, the last `window` positions for sliding ones, unscaled scores.
+#[allow(clippy::too_many_arguments)]
+fn attention(
+    layers: &[Layer],
+    l: usize,
+    q: &[f32],
+    pos: usize,
+    context: usize,
+    window: usize,
+    out: &mut [f32],
+    probs: &mut [f32],
+    pool: Option<&ThreadPool>,
+) {
+    let y = &layers[l];
+    let kvl = &layers[y.src];
+    let (hd, kvh) = (y.hd, y.kvh);
+    let window = if y.full { context } else { window };
+    let heads = out.len() / hd;
+    for_heads(pool, out, hd, probs, context, |i, o, p| {
+        let g = i / (heads / kvh) * hd;
+        attend(&q[i * hd..(i + 1) * hd], &kvl.k[g..], &kvl.v[g..], kvh * hd, kvl.slots, pos, window, 1.0, p, o);
+    });
+}
