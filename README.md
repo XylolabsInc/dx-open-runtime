@@ -69,3 +69,7 @@ cmake --build /tmp/dx-build --parallel
 ## License
 
 [Apache-2.0](LICENSE). See [NOTICE](NOTICE).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by DEEPX Co., Ltd. DEEPX and DX-M1 are trademarks or registered trademarks of DEEPX Co., Ltd.
