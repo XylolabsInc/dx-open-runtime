@@ -6,6 +6,7 @@ members = [
     "crates/dx-uapi",
     "crates/dxnn",
     "crates/dx-rt",
+    "crates/dx-pack",
     "crates/dx-llm",
     "crates/dx-cli",
     "crates/dx-capi",
@@ -16,6 +17,7 @@ default-members = [
     "crates/dx-uapi",
     "crates/dxnn",
     "crates/dx-rt",
+    "crates/dx-pack",
     "crates/dx-llm",
     "crates/dx-cli",
     "crates/dx-capi",
@@ -33,10 +35,17 @@ repository = "https://github.com/XylolabsInc/dx-open-runtime"
 dx-uapi = { path = "crates/dx-uapi", version = "3.1.0" }
 dxnn = { path = "crates/dxnn", version = "3.1.0" }
 dx-rt = { path = "crates/dx-rt", version = "3.1.0" }
+dx-pack = { path = "crates/dx-pack", version = "3.1.0" }
 dx-llm = { path = "crates/dx-llm", version = "3.1.0" }
 libc = "0.2"
 bytemuck = "1.25"
 rayon = "1.12"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+crc32fast = "1.5.6"
+sha2 = "0.11.3"
+lz4_flex = "0.14.2"
+ruzstd = "0.9.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
