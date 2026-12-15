@@ -3,7 +3,7 @@
 //! Qwen3 dense decoder (the Qwen3-VL-2B text model).
 
 use super::math::{Rope, attend, rms, rms_in_place, silu};
-use super::prefill::{Attention, Prefill, prefault};
+use super::prefill::{self, Attention, PrefillSets, prefault};
 use super::{Common, Projector, for_heads};
 use crate::{Result, Timing};
 use rayon::ThreadPool;
@@ -91,7 +91,7 @@ pub struct Qwen3 {
     prod: Vec<f32>,
     probs: Vec<f32>,
     rope: Rope,
-    prefill: Option<Prefill>,
+    prefill: PrefillSets,
 }
 
 impl Qwen3 {
@@ -130,7 +130,8 @@ impl Qwen3 {
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(hd / 2)?);
         c.finish()?;
-        let prefill = Prefill::open(proj, layers.iter().map(|y| (y.g_qkv, y.g_o)), dm, f, inv.len(), context, workers)?;
+        let prefill =
+            PrefillSets::open(proj, layers.iter().map(|y| (y.g_qkv, y.g_o)), dm, f, inv.len(), context, workers)?;
         Ok(Self {
             c,
             d: dm,
@@ -214,15 +215,17 @@ impl Qwen3 {
         proj: &mut Projector,
         logits: &mut [f32],
         pool: Option<&ThreadPool>,
-        reference: bool,
+        options: prefill::Options,
         tokens: &[usize],
         t: &mut Timing,
     ) -> Result<bool> {
         let s = self.shape();
-        let Some(p) = &mut self.prefill else { return Ok(false) };
+        if self.prefill.max_rows() == 0 {
+            return Ok(false);
+        }
         let (d, f, qkv_w, att_w) = (self.d, self.f, self.qkv.len(), self.att.len());
-        for (i, chunk) in tokens.chunks(p.rows).enumerate() {
-            let (p0, n) = (i * p.rows, chunk.len());
+        self.prefill.for_chunks(tokens, options, |p, chunk, p0| {
+            let n = chunk.len();
             p.embed(&self.c, chunk, d, &self.inv, p0)?;
             for (l, y) in self.layers.iter_mut().enumerate() {
                 let graphs = p.layers[l];
@@ -230,7 +233,7 @@ impl Qwen3 {
                 let qkv = &mut p.input[..n * qkv_w];
                 let mixed = &mut p.mixed[..n * att_w];
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, qkv, pool, t)?;
-                if reference {
+                if options.reference {
                     for (r, (q, out)) in qkv.chunks_exact_mut(qkv_w).zip(mixed.chunks_exact_mut(att_w)).enumerate() {
                         attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, pool);
                     }
@@ -253,7 +256,8 @@ impl Qwen3 {
                 p.residual(n * d);
             }
             self.hidden.copy_from_slice(&p.hidden[(n - 1) * d..n * d]);
-        }
+            Ok(())
+        })?;
         rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head(&self.x, logits, t)?;
         Ok(true)

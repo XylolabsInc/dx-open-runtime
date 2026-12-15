@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 use super::math::{Rope, attend, rms, rms_in_place, sigmoid};
+use super::project;
 use super::{Common, Projector};
 use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
@@ -49,6 +50,61 @@ pub(super) enum Ffn {
     Fused(usize),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Options {
+    pub start: usize,
+    pub split_rows: usize,
+    pub reference: bool,
+}
+
+pub(super) struct PrefillSets {
+    legacy: Option<Prefill>,
+    packed: Option<Prefill>,
+}
+
+impl PrefillSets {
+    pub fn open(
+        proj: &Projector,
+        body: impl Iterator<Item = (usize, usize)> + Clone,
+        d: usize,
+        f: usize,
+        rot: usize,
+        context: usize,
+        workers: usize,
+    ) -> Result<Self> {
+        let open = |rows, fused| Prefill::open(proj, body.clone(), d, f, rot, context, workers, rows, fused);
+        let legacy = open(proj.legacy_prefill_rows(), false)?;
+        let packed = if proj.pack128.is_some() { open(project::ROWS, true)? } else { None };
+        Ok(Self { legacy, packed })
+    }
+
+    pub fn max_rows(&self) -> usize {
+        self.packed.iter().chain(&self.legacy).map(|p| p.rows).max().unwrap_or(0)
+    }
+
+    pub fn for_chunks(
+        &mut self,
+        mut tokens: &[usize],
+        options: Options,
+        mut run: impl FnMut(&mut Prefill, &[usize], usize) -> Result<()>,
+    ) -> Result<()> {
+        let mut pos = options.start;
+        while !tokens.is_empty() {
+            let p = match (&mut self.legacy, &mut self.packed) {
+                (Some(legacy), Some(packed)) if tokens.len().min(packed.rows) < options.split_rows => legacy,
+                (_, Some(packed)) => packed,
+                (Some(legacy), None) => legacy,
+                (None, None) => unreachable!("prefill enabled"),
+            };
+            let (chunk, tail) = tokens.split_at(tokens.len().min(p.rows));
+            run(p, chunk, pos)?;
+            pos += chunk.len();
+            tokens = tail;
+        }
+        Ok(())
+    }
+}
+
 /// One chunk's scratch, reused across layers, prompts and calls.
 pub(super) struct Prefill {
     pub rows: usize,
@@ -66,7 +122,7 @@ pub(super) struct Prefill {
 
 impl Prefill {
     #[allow(clippy::too_many_arguments)]
-    pub fn open(
+    fn open(
         proj: &Projector,
         mut body: impl Iterator<Item = (usize, usize)>,
         d: usize,
@@ -74,8 +130,9 @@ impl Prefill {
         rot: usize,
         context: usize,
         workers: usize,
+        rows: usize,
+        fused: bool,
     ) -> Result<Option<Self>> {
-        let rows = proj.prefill_seq;
         let chunk = |g: usize| format!("{}_p{rows}", proj.graphs[g].name);
         let Some(first) = body.next().filter(|&(g, _)| rows > 0 && proj.has(&chunk(g))) else {
             return Ok(None);
@@ -92,7 +149,7 @@ impl Prefill {
                 Ok(id)
             };
             let (input, output) = (twin(input)?, twin(output)?);
-            let ffn = if proj.fused_prefill() {
+            let ffn = if fused {
                 let id = proj.id(&format!("l{l:02}_ffn_p{rows}"))?;
                 if !proj.graphs[id].fused || proj.graphs[id].input != d || proj.graphs[id].output != d {
                     return Err(Error::runtime(format!("prefill FFN shape at layer {l}")));
@@ -107,7 +164,7 @@ impl Prefill {
             layers.push(LayerGraphs { input, output, ffn });
         }
         let rows_in_context = rows.min(context);
-        let ffn_rows = if proj.fused_prefill() { 0 } else { rows_in_context };
+        let ffn_rows = if fused { 0 } else { rows_in_context };
         Ok(Some(Self {
             rows,
             layers,

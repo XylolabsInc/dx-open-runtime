@@ -4,7 +4,7 @@
 //! attention) and Gemma-4 text packs. Projections and the vocabulary head run on DX-M1;
 //! embeddings, norms, RoPE, attention, DeltaNet state, activations and argmax on the host.
 
-use dx_llm::vlm::{Projector, ProjectorOptions, Vlm, fmt_g, math};
+use dx_llm::vlm::{DEFAULT_PREFILL_SPLIT_ROWS, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, fmt_g, math};
 use dx_llm::{Error, Result, Submission, Timing};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -15,7 +15,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
-        [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]";
+        [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]";
 
 struct Options {
     pack: PathBuf,
@@ -36,6 +36,7 @@ struct Options {
     prefill: bool,
     prefill_reference: bool,
     prefill_chunked: bool,
+    prefill_split_rows: usize,
     outliers: bool,
     fused_ffn: bool,
     submission: Submission,
@@ -62,6 +63,7 @@ fn parse() -> Result<Options> {
         prefill: false,
         prefill_reference: false,
         prefill_chunked: false,
+        prefill_split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
         outliers: false,
         fused_ffn: true,
         submission: Submission::Automatic,
@@ -96,6 +98,15 @@ fn parse() -> Result<Options> {
                     "--max-new" => o.max_new = number(&v)?,
                     "--repeat" => o.repeat = number(&v)?,
                     "--threads" => o.threads = number(&v)?,
+                    "--prefill-split-rows" => {
+                        let rows = number(&v)?;
+                        if rows > MAX_PREFILL_SPLIT_ROWS {
+                            return Err(Error::invalid(format!(
+                                "--prefill-split-rows requires a value from 0 to {MAX_PREFILL_SPLIT_ROWS}"
+                            )));
+                        }
+                        o.prefill_split_rows = rows;
+                    }
                     "--ref" => o.reference = Some(v.into()),
                     "--stop" => {
                         o.stop = v.split(',').map(|t| t.trim().parse().map_err(|_| usage())).collect::<Result<_>>()?;
@@ -338,6 +349,7 @@ fn run() -> Result<()> {
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
     m.set_prefill_reference(o.prefill_reference);
     m.set_prefill_chunked(o.prefill_chunked);
+    m.set_prefill_split_rows(o.prefill_split_rows);
     if !o.stop.is_empty() {
         m.eos = o.stop.clone();
     }
@@ -357,7 +369,7 @@ fn run() -> Result<()> {
         m.state_bytes,
         m.proj.outlier_graphs,
         m.proj.ffn_graphs,
-        m.proj.prefill_seq
+        m.proj.prefill_rows()
     );
     for rep in 0..o.repeat {
         for ids in &o.ids {
