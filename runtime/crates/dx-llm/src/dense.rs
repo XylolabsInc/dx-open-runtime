@@ -52,6 +52,8 @@ pub struct Dimensions {
 
 const SMOL: [i64; 9] = [30, 576, 1536, 9, 3, 64, 49152, 8192, 0];
 const QWEN: [i64; 9] = [28, 1024, 3072, 16, 8, 128, 151936, 8192, 1];
+/// Longest context of a zoo pack whose RoPE table is shorter.
+const ZOO_CONTEXT: i64 = 4096;
 
 impl Dimensions {
     pub fn load(pack: &Path, context: usize) -> Result<Self> {
@@ -70,8 +72,9 @@ impl Dimensions {
         if (!zoo && !is_smol && shape != QWEN) || !(1..=8).contains(&n_eos) || !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(bad());
         }
+        // Positions past a zoo pack's RoPE table are computed from `theta` (see `rotary_table`).
         let max_context = if zoo {
-            rotary_rows
+            rotary_rows.max(ZOO_CONTEXT)
         } else if is_smol {
             8192
         } else {
@@ -702,5 +705,55 @@ impl Engine for Decoder {
             self.predict_next(timing)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch pack folder, removed on drop.
+    struct TestPack(PathBuf);
+
+    impl TestPack {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("dx-dense-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, file: &str, data: impl AsRef<[u8]>) {
+            std::fs::write(self.0.join(file), data).unwrap();
+        }
+    }
+
+    impl Drop for TestPack {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Qwen3-1.7B's zoo dims: a 256-row RoPE table.
+    fn zoo_pack(name: &str) -> TestPack {
+        let p = TestPack::new(name);
+        p.write("dims.txt", "28 2048 6144 16 8 128 151936 8192 256 1 1e-06 2 151645 151643");
+        p.write("zoo.txt", format!("0{}", " 0".repeat(28)));
+        p
+    }
+
+    #[test]
+    fn zoo_context_may_pass_the_rope_table() {
+        let p = zoo_pack("context");
+        for (context, ok) in [(256, true), (512, true), (4096, true), (4097, false), (0, false)] {
+            assert_eq!(Dimensions::load(&p.0, context).is_ok(), ok, "context {context}");
+        }
+        let d = Dimensions::load(&p.0, 512).unwrap();
+        assert_eq!((d.rotary_rows, d.context, d.head_shards(), d.scale_count()), (256, 512, 19, 28 * 32768));
+        // Llama-style packs keep their fixed limits.
+        let q = TestPack::new("qwen");
+        q.write("dims.txt", "28 1024 3072 16 8 128 151936 8192 40960 1 1e-06 2 151645 151643");
+        assert!(Dimensions::load(&q.0, 40960).is_ok());
+        assert!(Dimensions::load(&q.0, 40961).is_err());
     }
 }
