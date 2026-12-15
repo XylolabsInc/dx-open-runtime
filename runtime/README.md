@@ -86,6 +86,11 @@ All projections and LM-head shards stay resident in DX-M1 LPDDR5 (`NPU 1 / CPU 0
 /tmp/dx-build/release/dx_open_llm --pack model/runtime --graphs model/build/baseline \
   --ids prompt.ids --max-new 32 --ctx 2048 --output results
 
+# zoo.txt pack with 16-row prefill graphs (Qwen3, Qwen2.5, Llama-3.2, MiniCPM5, LFM2.5)
+/tmp/dx-build/release/dx_open_llm --pack model/pack --graphs model/graphs \
+  --prefill --prefill-dir model/prefill_s16 --ids prompt.ids --ctx 512 --max-new 128 \
+  --fast --fast-math --threads 6 --output results
+
 # Text prompt through the Python module
 python3 examples/generate.py model/runtime model/build/baseline --prompt 'The capital of France is'
 ```
@@ -99,7 +104,8 @@ Common flags:
 - `--no-batch`: run LM-head shards serially instead of 3-core `EXEC_BATCH`.
 - `--plan`: print graph count and LPDDR5 footprint without opening `/dev/dxrt0` (`--lfm3`).
 - `--trace` / `--continuation-only`: teacher-forced logit dump; the second ids line is the reference continuation.
-- `--prefill`: load the `pXX_*` prefill graphs (32 or 128 rows) when the graph directory has them and run the prompt through them (`--lfm3`); the CSV then has one `first` row for the whole prompt. Without `--prefill` they are not loaded. With `--trace --continuation-only` only the prompt is prefilled and the continuation is teacher-forced through the decode graphs.
+- `--prefill`: load the `pXX_*` prefill graphs (LFM3: 32 or 128 rows; dense packs: `pXX_{qkv,o,mlp_in,mlp_out}`, any row count above 1) when the graph directory has them and run the prompt through them; the CSV then has one `first` row for the whole prompt. Without `--prefill` they are not loaded. With `--trace --continuation-only` only the prompt is prefilled and the continuation is teacher-forced through the decode graphs.
+- `--prefill-dir DIR`: dense packs only; read the `pXX` graphs from `DIR` instead of the graph directory (implies `--prefill`). If the decode and prefill graphs need more than about 3.82 GiB together, the prefill graphs and the LM head load as a separate bank, and the decode graphs load again after the prompt.
 - `--ignore-eos` (or `--fixed-length`): keep decoding through end-of-sequence tokens.
 - `--ref-topk DIR` with `--trace`: score each row against `DIR/<stem>.lp16` (the FP32 reference log-softmax as halves) and `DIR/<stem>.arg` (its argmax as i32) and write `<stem>.stats` (rows, KL sum, top-1 matches, NLL sum) instead of logits.
 - `--fp32 layers.f32`: host FP32 reference instead of NPU graphs (`--lfm3`).
@@ -114,7 +120,8 @@ Common flags:
 | --- | --- |
 | LFM3 (`--lfm3`) | `layout.txt`, `embed.bf16`, `host.f32`, `scales.f32`, `tokenizer.json`, `chat_template.jinja`, `graphs/*.dxnn` (18 shared-input LM-head shards). Graph directories may also hold `lXX_down` graphs split over inputs `x0` and `x1`, `lXX_downA`/`lXX_downB` pairs summed on the host, `pXX_{operator_in,operator_out,gate_up,down}` prefill graphs, `lXX_ffn` graphs that run a layer's gate/up, SiLU and down projection in one call (they replace that layer's `gate_up` and `down` graphs), and `lXX_conv` graphs that run a convolution layer's whole ShortConv operator in one call (they replace its `operator_in` and `operator_out`; the host keeps the six previous B*x rows). Fused graphs turn off pairs; with `--prefill` the prompt still runs through the `pXX` graphs and decoding continues on the fused graphs. A prefill projection may also come as output tiles `pXX_KIND_tT_J` (J = 0..T-1, same input), which run as one batch over the three NPU cores, and its graphs may take INT8 `FORMATTED` input behind a CPU `Cast` (the host quantizes the rows). `pXX_ffn_tT_J` slices with `pffn_manifest.json` (per-layer `inv_x` and `k`) run a layer's whole prefill feed-forward from two INT8 input planes and replace its `gate_up` and `down` prefill graphs. Prefill graphs built for another pack read their scales from `prefill_scales.f32`. |
 | SmolLM2 / Qwen3 | `dims.txt`, `embed_head.f16`, `norms.f32`, `qkv_scales.f32`, `balanced.f32`, `rotary.f32`, `tokenizer.json`, `lNN_{qkv,o,mlp_in,mlp_out}.dxnn`, `headNN.dxnn`. A graph folder with `lNN_ffn.dxnn` runs each feed-forward block in one call instead of `mlp_in`, SwiGLU and `mlp_out` (`DENSE_NO_FUSED=1` ignores them). |
-| `zoo.txt` packs | as above without `qkv_scales.f32`, plus `zoo.txt` (ShortConv width and per-layer kind) and `head_scale.f32`; `qkv_bias.f32` for Qwen2.5, `short_conv.f32` for LFM2.5. Llama-3.2 and MiniCPM5 RoPE comes from `rotary.f32`. |
+| `zoo.txt` packs | as above without `qkv_scales.f32`, plus `zoo.txt` (ShortConv width and per-layer kind) and `head_scale.f32`; `qkv_bias.f32` for Qwen2.5, `short_conv.f32` for LFM2.5. Llama-3.2 and MiniCPM5 RoPE comes from `rotary.f32`; positions past that table (up to `--ctx 4096`) use RoPE base 1e6. |
+| Dense extras | `outlier_k.txt` (`k`, at most 16) and `down_wt.bf16` (the down projection as BF16 rows, one per layer and input channel): the `k` inputs of each `mlp_out` call with the largest scaled magnitude are zeroed in the graph input and added on the host through their BF16 rows, in decode and prefill (not inside fused `lNN_ffn` graphs). `balanced_prefill.f32` (laid out like `balanced.f32`): scales for the `pXX` graphs, so prefill graphs quantized for one pack can run beside decode graphs quantized differently; without it they use `balanced.f32`. The prefill's last row always goes through the decode LM head and `head_scale.f32`. |
 
 ### Host math
 
