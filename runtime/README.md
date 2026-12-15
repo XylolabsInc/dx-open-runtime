@@ -182,16 +182,17 @@ let r = s.run_f32(0, &input, &mut output)?;
   --prefill --threads 4 --max-new 128 --output results
 ```
 
-- `--prefill` runs the prompt through the static body graphs from `prefill.txt`. Qwen packs can supply `prefill128.txt` with 128-row projections and a fused feed-forward graph per layer. `--threads N` sets the number of prefill workers.
+- `--prefill` loads the static body graphs from `prefill.txt`. Qwen packs can also supply `prefill128.txt` with 128-row projections and a fused feed-forward graph per layer. Both sets share one session when present. `--threads N` sets the number of prefill workers.
+- `--prefill-split-rows T` controls dual-set Qwen packs. Full 128-token chunks use the 128-row graphs and a tail shorter than `T` uses the 16-row graphs. The default is 64. `0` uses only the 128-row graphs and `129` uses only the 16-row graphs. Single-set packs always use their loaded set.
 - `--prefill-reference` selects token-by-token Qwen prompt mixers for the selected prefill graphs. Use it on the Rust side for byte comparisons against the C++ Qwen3.5 runner with the legacy graphs.
-- `--prefill-chunked` runs the Qwen3.5 Gated DeltaNet layers of the prompt in 16-row chunks instead of token by token (faster prompt pass). It is off by default because its last-bit differences change greedy answers on near-tied items on silicon; Qwen3 always uses the exact batched attention.
+- `--prefill-chunked` enables the 16-row Gated DeltaNet mixer tiles within either graph set for Qwen3.5. It is off by default because its last-bit differences can change greedy answers on near-tied items. Qwen3 uses exact batched attention by default.
 - `--outliers` applies `outliers.txt`: the largest inputs of the listed graphs per token are taken out and applied on the host from `outliers_wt.bf16`.
 - `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward graphs. Each listed layer decodes its feed-forward block in one call to `lLL_ffn`, which takes the normed state as raw f32 (the input scale is folded into the norm weight), and its decode `gate_up` and `down` graphs are not loaded. `--no-fused-ffn` ignores the file. `graph_map.txt` (lines `NAME FILE [BITS]`) loads another file with the same I/O for a graph.
 - `--trace [--continuation-only]` writes the logits of every predicting row; with `--ref DIR` they are scored against `NAME.lp16` and `NAME.arg` instead (KL, top-1 and NLL in `NAME.stats`).
 - `--fp32 dense.bf16` replaces `--graphs` and runs the projections in bfloat16 on the host, as a check of the host math.
 - `ZOO_ZERO=1` and `ZOO_SHIFT=c` (with `ZOO_SHIFT_ON=PATTERN`) apply the calibration offsets of the C++ runner.
 
-At `17cf5df` on DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. Qwen3.5 defaults to the token-by-token prompt mixer. Qwen3 batched attention retains the token-by-token reduction order.
+At `17cf5df` on DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. Qwen3.5 defaults to the token-by-token prompt mixer. Qwen attention retains the token-by-token reduction order.
 
 The driver probes `chain_test`, `map_probe` and `dispatch_bench` are examples of the `dx-rt` crate (see [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)). They drive the dxm1-open 3.2 calls (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) through `dx_uapi::Device`. Sessions run graphs synchronously and map at most `FAST_CAPS.max_mapping`; the 3.2.2 C++ library's asynchronous session calls and larger ABI 4 windows were not carried over.
 

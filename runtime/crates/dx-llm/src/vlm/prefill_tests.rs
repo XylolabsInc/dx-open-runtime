@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
-use super::{Projector, ProjectorOptions, Vlm, project};
+use super::{DEFAULT_PREFILL_SPLIT_ROWS, Graph, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, project};
+use crate::pack::Table16;
 use crate::quant::device_input_q;
 use crate::{Result, Submission, Timing};
 use dx_rt::{DType, Model, Tensor};
@@ -20,7 +21,7 @@ const IDS: &[i64] = &[3, 15, 26, 5, 31, 11, 21, 8, 26, 2, 17, 2, 0, 16, 10, 5, 2
 const CONTINUATION: &[i64] = &[9, 22, 3];
 
 pub(super) struct MockDevice {
-    models: Vec<Option<Model>>,
+    models: Vec<Model>,
     calls: Vec<(usize, usize)>,
 }
 
@@ -33,7 +34,7 @@ impl MockDevice {
         read: impl FnOnce(&Model, &[u8]) -> Result<()>,
     ) -> Result<()> {
         self.calls.push((g, n));
-        let m = self.models[g].as_ref().unwrap();
+        let m = &self.models[g];
         let mut input = vec![0x55u32; m.input_bytes as usize / 4];
         fill(m, bytemuck::cast_slice_mut(&mut input))?;
         let (i, o) = (&m.inputs[0], &m.outputs[0]);
@@ -74,14 +75,25 @@ impl MockDevice {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Sets {
+    Dense,
+    Legacy,
+    Packed,
+    Both,
+}
+
 struct Fixture {
     dir: PathBuf,
     hybrid: bool,
-    order: Vec<String>,
+    sets: Sets,
+    matrix_len: usize,
+    legacy_order: Vec<String>,
+    packed_order: Vec<String>,
 }
 
 impl Fixture {
-    fn new(hybrid: bool) -> Self {
+    fn new(hybrid: bool, sets: Sets) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "vlm-prefill-{}-{}",
@@ -95,8 +107,10 @@ impl Fixture {
              vocab {VOCAB}\neps 0.000001\neos 1 1\nrotary_dim 4\nlin_k_heads 2\nlin_v_heads 4\nlin_k_dim 8\n\
              lin_v_dim 8\nconv_kernel 4\nlayer_types LFL\n"
         );
-        let (mut body, mut manifest, mut order) = (String::new(), String::new(), Vec::new());
-        let (mut host, mut matrix_len, mut scales_len) = (Vec::new(), 0, 0);
+        let (mut body, mut legacy, mut packed) = (String::new(), String::new(), String::new());
+        let (mut legacy_order, mut packed_order) = (Vec::new(), Vec::new());
+        let (mut host, mut legacy_scales) = (Vec::new(), Vec::new());
+        let (mut matrix_len, mut base_scales, mut packed_scales) = (0, WIDTH + VOCAB, 0);
         for l in 0..LAYERS {
             host.extend([1.0; 2 * WIDTH]);
             let in_w = if hybrid && l != 1 {
@@ -113,13 +127,18 @@ impl Fixture {
             {
                 writeln!(body, "l{l:02}_{name} {input} {output}").unwrap();
                 matrix_len += input * output;
+                base_scales += input + output;
+                let graph = format!("l{l:02}_{name}_p16");
+                writeln!(legacy, "{graph} {input} {output} 16").unwrap();
+                legacy_scales.extend((0..input + output).map(|c| 0.5 + ((l + c) % 17) as f32 / 16.0));
+                legacy_order.push(graph);
             }
             for (name, input, output) in [(i, WIDTH, in_w), (o, 32, WIDTH), ("ffn", WIDTH, WIDTH)] {
                 let graph = format!("l{l:02}_{name}_p128");
                 let constants = if name == "ffn" { " 32 256" } else { "" };
-                writeln!(manifest, "{graph} {input} {output}{constants}").unwrap();
-                scales_len += input + if name == "ffn" { 0 } else { output };
-                order.push(graph);
+                writeln!(packed, "{graph} {input} {output}{constants}").unwrap();
+                packed_scales += input + if name == "ffn" { 0 } else { output };
+                packed_order.push(graph);
             }
         }
         host.extend([1.0; WIDTH]);
@@ -140,78 +159,96 @@ impl Fixture {
         };
         fs::write(dir.join("dims.txt"), format!("{dims}host_floats {}\n", host.len())).unwrap();
         fs::write(dir.join("graphs.txt"), body).unwrap();
-        fs::write(dir.join("prefill128.txt"), manifest).unwrap();
+        if matches!(sets, Sets::Legacy | Sets::Both) {
+            fs::write(dir.join("prefill.txt"), legacy).unwrap();
+            f32_file("scales_prefill.f32", &legacy_scales);
+        }
+        if matches!(sets, Sets::Packed | Sets::Both) {
+            fs::write(dir.join("prefill128.txt"), packed).unwrap();
+            f32_file("scales_prefill128.f32", &vec![1.0; packed_scales]);
+        }
+        fs::write(dir.join("outliers.txt"), format!("l00_{i} 2\n")).unwrap();
         f32_file("host.f32", &host);
-        f32_file("scales_prefill128.f32", &vec![1.0; scales_len]);
+        f32_file("scales.f32", &vec![2.0; base_scales]);
         random_bf16("embed.bf16", WIDTH * VOCAB, 13, 0.3);
         random_bf16("dense.bf16", matrix_len, 37, 0.09);
-        Self { dir, hybrid, order }
+        random_bf16("outliers_wt.bf16", WIDTH * if hybrid { 104 } else { 64 }, 71, 0.03);
+        Self { dir, hybrid, sets, matrix_len, legacy_order, packed_order }
     }
 
-    fn open(&self, workers: usize, mocked: bool) -> Vlm {
-        let mut proj = Projector::open(
-            &self.dir,
-            VOCAB,
-            WIDTH,
-            &ProjectorOptions {
-                graphs: None,
-                dense: Some(self.dir.join("dense.bf16")),
-                submission: Submission::Automatic,
-                spin_us: 0,
-                batch: false,
-                prefill: !mocked,
-                outliers: false,
-                fused_ffn: false,
-            },
-        )
-        .unwrap();
-        if mocked {
-            proj.scale_off.resize(proj.graphs.len(), 0);
-            proj.pack128 = project::Pack::load(&mut proj, &self.dir).unwrap();
-            proj.prefill_seq = project::ROWS;
-            proj.outlier_k.resize(proj.graphs.len(), 0);
-            proj.outlier_wt.resize(proj.graphs.len(), None);
-            proj.row_io.resize(proj.graphs.len(), None);
-            proj.sid = (0..proj.graphs.len()).map(Some).collect();
-            let pack = proj.pack128.as_ref().unwrap();
-            let mut models = vec![None; proj.graphs.len()];
-            for g in pack.graphs.clone() {
-                let graph = &proj.graphs[g];
-                let s = graph.seq;
-                let input_kind = if graph.input.is_multiple_of(64) { DType::I8 } else { DType::F32 };
-                let tensor = |dtype, rows, channels: usize, offset| {
-                    let stride = if dtype == DType::I8 { channels } else { channels.div_ceil(16) * 64 };
-                    Tensor {
-                        name: String::new(),
-                        shape: vec![],
-                        offset,
-                        bytes: (stride * rows) as u32,
-                        batch: 1,
-                        rows,
-                        channels,
-                        stride,
-                        dtype,
-                        transpose: false,
-                        blocked: dtype == DType::I8,
-                    }
-                };
-                let input = tensor(input_kind, s * if graph.fused { 2 } else { 1 }, graph.input, 64);
-                let output = tensor(DType::F32, s, graph.output, 0);
-                let m = Model {
-                    input_bytes: input.offset + input.bytes,
-                    output_bytes: output.bytes,
-                    output_arena: output.bytes + 4096,
-                    inputs: vec![input],
-                    outputs: vec![output],
-                    ..Model::default()
-                };
-                proj.row_io[g] = Some(project::row_layout(graph, &m, Some(pack), g).unwrap());
-                models[g] = Some(m);
-            }
-            proj.row_scratch = project::RowScratch::new(&proj);
-            proj.mock = Some(MockDevice { models, calls: vec![] });
+    fn options(&self) -> ProjectorOptions {
+        let dense = matches!(self.sets, Sets::Dense);
+        ProjectorOptions {
+            graphs: (!dense).then(|| self.dir.clone()),
+            dense: dense.then(|| self.dir.join("dense.bf16")),
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            outliers: !dense,
+            fused_ffn: false,
         }
+    }
+
+    fn open(&self, workers: usize) -> Vlm {
+        let options = self.options();
+        let proj = if matches!(self.sets, Sets::Dense) {
+            Projector::open(&self.dir, VOCAB, WIDTH, &options).unwrap()
+        } else {
+            let mut models = Vec::new();
+            let (mut proj, _) = Projector::plan(&self.dir, VOCAB, WIDTH, &options, |_, graph| {
+                let model = mock_model(graph);
+                models.push(model.clone());
+                Ok(model)
+            })
+            .unwrap();
+            // The mock submits prefill graphs. Decode and the LM head use the same dense weights in every set.
+            proj.dense = Some(Table16::open(&self.dir.join("dense.bf16"), 1, self.matrix_len).unwrap());
+            proj.embed = Some(Table16::open(&self.dir.join("embed.bf16"), VOCAB, WIDTH).unwrap());
+            proj.mock = Some(MockDevice { models, calls: vec![] });
+            proj
+        };
         Vlm::open(&self.dir, proj, CONTEXT, workers).unwrap()
+    }
+
+    fn calls(&self, model: &mut Vlm, chunks: &[(usize, usize)]) {
+        let mut expected = Vec::new();
+        for &(rows, active) in chunks {
+            let order = if rows == project::ROWS { &self.packed_order } else { &self.legacy_order };
+            expected.extend(order.iter().map(|name| (model.proj.sid[model.proj.id(name).unwrap()].unwrap(), active)));
+        }
+        assert_eq!(std::mem::take(&mut model.proj.mock.as_mut().unwrap().calls), expected, "chunks={chunks:?}");
+    }
+}
+
+fn mock_model(graph: &Graph) -> Model {
+    let s = graph.seq;
+    let input_kind = if s > 1 && graph.input.is_multiple_of(64) { DType::I8 } else { DType::F32 };
+    let tensor = |dtype, rows, channels: usize, offset| {
+        let stride = if dtype == DType::I8 { channels } else { channels.div_ceil(16) * 64 };
+        Tensor {
+            name: String::new(),
+            shape: vec![],
+            offset,
+            bytes: (stride * rows) as u32,
+            batch: 1,
+            rows,
+            channels,
+            stride,
+            dtype,
+            transpose: s > 1 && s != project::ROWS,
+            blocked: dtype == DType::I8,
+        }
+    };
+    let input = tensor(input_kind, s * if graph.fused { 2 } else { 1 }, graph.input, 64);
+    let output = tensor(DType::F32, s, graph.output, 0);
+    Model {
+        input_bytes: input.offset + input.bytes,
+        output_bytes: output.bytes,
+        output_arena: output.bytes + 4096,
+        inputs: vec![input],
+        outputs: vec![output],
+        ..Model::default()
     }
 }
 
@@ -225,9 +262,13 @@ fn logits(model: &mut Vlm, prompt: &[i64], reference: bool) -> Vec<f32> {
     model.set_prefill_reference(reference);
     model.set_prefill_chunked(!reference);
     assert!(model.prefill(prompt, &mut Timing::default()).unwrap());
+    continuation_logits(model, prompt.len(), CONTINUATION)
+}
+
+fn continuation_logits(model: &mut Vlm, start: usize, tokens: &[i64]) -> Vec<f32> {
     let mut result = model.logits.clone();
-    for (r, &token) in CONTINUATION.iter().enumerate() {
-        model.forward(token, prompt.len() + r, true, &mut Timing::default()).unwrap();
+    for (r, &token) in tokens.iter().enumerate() {
+        model.forward(token, start + r, true, &mut Timing::default()).unwrap();
         result.extend_from_slice(&model.logits);
     }
     assert!(result.iter().all(|v| v.is_finite()));
@@ -246,9 +287,9 @@ fn same(a: &[f32], b: &[f32]) -> bool {
 #[test]
 fn recorded_prompt_and_continuation_logits() {
     for hybrid in [false, true] {
-        let f = Fixture::new(hybrid);
-        let mut serial = f.open(1, false);
-        let mut threaded = f.open(3, false);
+        let f = Fixture::new(hybrid, Sets::Dense);
+        let mut serial = f.open(1);
+        let mut threaded = f.open(3);
         let baseline = logits(&mut serial, IDS, true);
         let fast = logits(&mut serial, IDS, false);
         assert!(same(&fast, &logits(&mut threaded, IDS, false)));
@@ -273,26 +314,23 @@ fn recorded_prompt_and_continuation_logits() {
 #[test]
 fn mock_128_chunks_pad_and_submit_in_layer_order() {
     for hybrid in [false, true] {
-        let f = Fixture::new(hybrid);
-        let mut decoder = f.open(3, true);
-        let mut serial = f.open(1, true);
+        let f = Fixture::new(hybrid, Sets::Packed);
+        let mut decoder = f.open(3);
+        let mut serial = f.open(1);
         let mut max = 0.0f32;
         for n in [1, 127, 128, 129, 257] {
             let tokens: Vec<_> = IDS.iter().copied().cycle().take(n).collect();
-            let mut expected = Vec::new();
-            for chunk in tokens.chunks(project::ROWS) {
-                expected.extend(f.order.iter().map(|name| (decoder.proj.id(name).unwrap(), chunk.len())));
-            }
+            let expected: Vec<_> = tokens.chunks(project::ROWS).map(|chunk| (project::ROWS, chunk.len())).collect();
             let fast = logits(&mut decoder, &tokens, false);
-            assert_eq!(std::mem::take(&mut decoder.proj.mock.as_mut().unwrap().calls), expected);
+            f.calls(&mut decoder, &expected);
             let repeated = logits(&mut decoder, &tokens, false);
             assert!(same(&fast, &repeated));
             if n == 129 {
                 assert!(same(&fast, &logits(&mut serial, &tokens, false)));
             }
-            assert_eq!(std::mem::take(&mut decoder.proj.mock.as_mut().unwrap().calls), expected);
+            f.calls(&mut decoder, &expected);
             let reference = logits(&mut decoder, &tokens, true);
-            assert_eq!(std::mem::take(&mut decoder.proj.mock.as_mut().unwrap().calls), expected);
+            f.calls(&mut decoder, &expected);
             max = max.max(diff(&reference, &fast));
             if !hybrid {
                 assert!(same(&reference, &fast));
@@ -300,5 +338,167 @@ fn mock_128_chunks_pad_and_submit_in_layer_order() {
         }
         eprintln!("kind={} mock=rows128 max_abs_logit_diff={max:e}", decoder.kind);
         assert!(max < 0.01);
+    }
+}
+
+#[test]
+fn dual_prefill_loads_both_sets_and_pins_the_128_row_range() {
+    for hybrid in [false, true] {
+        let f = Fixture::new(hybrid, Sets::Both);
+        let model = f.open(1);
+        let proj = &model.proj;
+        assert_eq!(proj.prefill_rows(), "16+128");
+        assert_eq!(proj.graphs.len(), LAYERS * (4 + 4 + 3) + 1);
+        let pinned = proj.pinned_graphs().unwrap();
+        assert_eq!(pinned.len(), f.packed_order.len());
+        for name in &f.legacy_order {
+            let g = proj.id(name).unwrap();
+            assert_eq!(proj.graphs[g].seq, 16);
+            assert!(!pinned.contains(&proj.sid[g].unwrap()));
+        }
+        for (slot, name) in pinned.zip(&f.packed_order) {
+            let g = proj.id(name).unwrap();
+            assert_eq!(proj.graphs[g].seq, project::ROWS);
+            assert_eq!(proj.sid[g], Some(slot));
+        }
+        let input = if hybrid { "l00_in" } else { "l00_qkv" };
+        for rows in [16, 128] {
+            let twin = proj.id(&format!("{input}_p{rows}")).unwrap();
+            assert_eq!(proj.outlier_k[twin], 2);
+            assert_eq!(proj.outlier_wt[twin], Some(0));
+        }
+    }
+}
+
+#[test]
+fn residency_limit_counts_both_prefill_sets() {
+    for sets in [Sets::Legacy, Sets::Packed, Sets::Both] {
+        let f = Fixture::new(false, sets);
+        let planned = Projector::plan(&f.dir, VOCAB, WIDTH, &f.options(), |_, graph| {
+            let mut model = mock_model(graph);
+            if graph.seq > 1 {
+                model.weight.size = 192 << 20;
+            }
+            Ok(model)
+        });
+        if matches!(sets, Sets::Both) {
+            assert!(planned.unwrap_err().to_string().contains("3.5 GiB residency limit"));
+        } else {
+            assert!(planned.is_ok());
+        }
+    }
+}
+
+#[test]
+fn dual_prefill_split_boundaries() {
+    let t = DEFAULT_PREFILL_SPLIT_ROWS;
+    let short_tail = [(16, 16), (16, 16), (16, 16), (16, 15)];
+    let cases: [(usize, &[(usize, usize)]); 8] = [
+        (0, &[]),
+        (t - 1, &short_tail),
+        (t, &[(128, 64)]),
+        (127, &[(128, 127)]),
+        (128, &[(128, 128)]),
+        (129, &[(128, 128), (16, 1)]),
+        (128 + t - 1, &[(128, 128), (16, 16), (16, 16), (16, 16), (16, 15)]),
+        (128 + t, &[(128, 128), (128, 64)]),
+    ];
+    for hybrid in [false, true] {
+        let f = Fixture::new(hybrid, Sets::Both);
+        let mut model = f.open(3);
+        for (n, expected) in cases {
+            let tokens: Vec<_> = IDS.iter().copied().cycle().take(n).collect();
+            assert_eq!(model.prefill(&tokens, &mut Timing::default()).unwrap(), n != 0);
+            f.calls(&mut model, expected);
+        }
+    }
+}
+
+#[test]
+fn forced_prefill_matches_single_set_logits() {
+    for hybrid in [false, true] {
+        let f = Fixture::new(hybrid, Sets::Both);
+        let mut both = f.open(3);
+        for (sets, rows, threshold) in [(Sets::Legacy, 16, MAX_PREFILL_SPLIT_ROWS), (Sets::Packed, 128, 0)] {
+            let single_fixture = Fixture::new(hybrid, sets);
+            let mut single = single_fixture.open(3);
+            assert_eq!(single.proj.prefill_rows(), rows.to_string());
+            // Each single-set pack also works with the threshold that would force the other set.
+            single.set_prefill_split_rows(MAX_PREFILL_SPLIT_ROWS - threshold);
+            both.set_prefill_split_rows(threshold);
+            for n in [25, 64, 128, 130, 200] {
+                let tokens: Vec<_> = IDS.iter().copied().cycle().take(n).collect();
+                let expected: Vec<_> = tokens.chunks(rows).map(|chunk| (rows, chunk.len())).collect();
+                for reference in [true, false] {
+                    let want = logits(&mut single, &tokens, reference);
+                    let got = logits(&mut both, &tokens, reference);
+                    assert!(same(&want, &got), "kind={} n={n} rows={rows} reference={reference}", both.kind);
+                    f.calls(&mut both, &expected);
+                    single_fixture.calls(&mut single, &expected);
+                }
+            }
+        }
+    }
+}
+
+fn mixed_prefill_matches_staged(model: &mut Vlm, prompt: &[i64], continuation: &[i64], reference: bool) {
+    model.set_prefill_reference(reference);
+    model.set_prefill_chunked(!reference);
+    model.set_prefill_split_rows(DEFAULT_PREFILL_SPLIT_ROWS);
+    let mut time = Timing::default();
+    assert!(model.prefill(prompt, &mut time).unwrap());
+    let mixed = continuation_logits(model, prompt.len(), continuation);
+
+    let (prefix, tail) = prompt.split_at(project::ROWS);
+    model.set_prefill_split_rows(0);
+    assert!(model.prefill(prefix, &mut time).unwrap());
+    model.set_prefill_split_rows(MAX_PREFILL_SPLIT_ROWS);
+    assert!(model.prefill_at(tail, prefix.len(), &mut time).unwrap());
+    let staged = continuation_logits(model, prompt.len(), continuation);
+    assert!(same(&mixed, &staged), "kind={} n={} reference={reference}", model.kind, prompt.len());
+}
+
+#[test]
+fn mixed_prefill_preserves_state_across_the_switch() {
+    for hybrid in [false, true] {
+        let f = Fixture::new(hybrid, Sets::Both);
+        let mut model = f.open(3);
+        for n in [129, 130, 128 + DEFAULT_PREFILL_SPLIT_ROWS - 1] {
+            let prompt: Vec<_> = IDS.iter().copied().cycle().take(n).collect();
+            for reference in [true, false] {
+                mixed_prefill_matches_staged(&mut model, &prompt, CONTINUATION, reference);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a DX-M1, a dual prefill pack, and a 130-token prompt"]
+fn device_mixed_prefill_parity() {
+    let path = |name| PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")));
+    let pack = path("DX_PREFILL_PACK");
+    let dims = super::Dims::open(&pack.join("dims.txt")).unwrap();
+    let options = ProjectorOptions {
+        graphs: Some(path("DX_PREFILL_GRAPHS")),
+        dense: None,
+        submission: Submission::Automatic,
+        spin_us: dx_rt::DEFAULT_SPIN_US,
+        batch: true,
+        prefill: true,
+        outliers: std::env::var("DX_PREFILL_OUTLIERS").as_deref() == Ok("1"),
+        fused_ffn: true,
+    };
+    let proj = Projector::open(&pack, dims.usize("vocab").unwrap(), dims.usize("width").unwrap(), &options).unwrap();
+    assert_eq!(proj.prefill_rows(), "16+128");
+    let mut model = Vlm::open(&pack, proj, 384, 4).unwrap();
+    let text = fs::read_to_string(path("DX_PREFILL_IDS")).unwrap();
+    let ids = |line: &str| line.split_whitespace().map(|s| s.parse::<i64>().unwrap()).collect::<Vec<_>>();
+    let mut lines = text.lines();
+    let prompt = ids(lines.next().unwrap());
+    let truth = ids(lines.next().unwrap());
+    assert_eq!(prompt.len(), 130);
+    assert!(truth.len() >= 2);
+    for reference in [true, false] {
+        mixed_prefill_matches_staged(&mut model, &prompt, &truth[..truth.len() - 1], reference);
     }
 }

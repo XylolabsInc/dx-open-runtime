@@ -10,7 +10,7 @@
 //! `prefill.txt`/`scales_prefill.f32` (static S-token prefill copies of the body graphs) and
 //! `outliers.txt`/`outliers_wt.bf16` (per-token outlier inputs applied on the host).
 //! Qwen packs can supply `prefill128.txt`/`scales_prefill128.f32` to use 128-row
-//! projections and a two-plane fused FFN in place of the split prefill graphs.
+//! projections and a two-plane fused FFN alongside the split prefill graphs.
 //!
 //! Two more manifests are optional. `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward
 //! graphs: each takes a layer's normed state as raw f32 (the input scale is folded into the
@@ -49,6 +49,9 @@ use std::time::Instant;
 const PAGE: u64 = 4096;
 /// Device bytes above which a graph set is refused (3.5 GiB).
 const RESIDENT_LIMIT: u64 = 7 << 29;
+
+pub const DEFAULT_PREFILL_SPLIT_ROWS: usize = 64;
+pub const MAX_PREFILL_SPLIT_ROWS: usize = project::ROWS + 1;
 
 fn align(v: u64, m: u64) -> u64 {
     v.div_ceil(m) * m
@@ -205,6 +208,44 @@ pub struct ProjectorOptions {
 
 impl Projector {
     pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
+        let (mut p, paths) = Self::plan(pack, vocab, width, o, |path, _| dx_rt::inspect(path))?;
+        if p.dense.is_some() {
+            return Ok(p);
+        }
+        p.session = Some(if let Some(range) = p.pinned_graphs() {
+            Session::with_pinned_io(&paths, o.submission, o.spin_us, range, project::DMA_BUDGET)?
+        } else {
+            Session::new(&paths, o.submission, o.spin_us)?
+        });
+        if std::env::var_os("ZOO_ZERO").is_some() {
+            p.zero_offsets()?;
+        }
+        if let Ok(c) = std::env::var("ZOO_SHIFT") {
+            let on = std::env::var("ZOO_SHIFT_ON").unwrap_or_else(|_| "_down".to_owned());
+            p.shift_offsets(number(&c, "ZOO_SHIFT")?, &on)?;
+        }
+        if o.batch && p.head_count > 1 && p.batch_limit(p.head_first, p.head_count)? > 1 {
+            let first = &p.scales[p.scale_off[p.head_first]..][..width];
+            let shared = (p.head_first + 1..p.head_first + p.head_count).all(|g| {
+                p.scales[p.scale_off[g]..][..width].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if shared {
+                p.batch_head = true;
+                let total = p.graphs[p.head_first..p.head_first + p.head_count].iter().map(|g| g.padded).sum();
+                p.head_padded = prefill::prefault(total, 0.0);
+            }
+        }
+        Ok(p)
+    }
+
+    /// Resolve manifests and check the full session's residency before opening the device.
+    fn plan(
+        pack: &Path,
+        vocab: usize,
+        width: usize,
+        o: &ProjectorOptions,
+        mut inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
+    ) -> Result<(Self, Vec<PathBuf>)> {
         let mut p = Self {
             graphs: Vec::new(),
             index: HashMap::new(),
@@ -294,7 +335,7 @@ impl Projector {
                     }
                 }
             }
-            return Ok(p);
+            return Ok((p, Vec::new()));
         }
         let graph_dir = o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs or --fp32 required"))?;
         p.scales = read_floats(&pack.join("scales.f32"))?;
@@ -306,15 +347,14 @@ impl Projector {
         if so != p.scales.len() {
             return Err(Error::runtime("scales.f32 size mismatch"));
         }
-        if o.prefill {
-            p.pack128 = project::Pack::load(&mut p, pack)?;
-        }
-        if o.prefill && p.pack128.is_none() && pack.join("prefill.txt").exists() {
+        let mut legacy_rows_hint = None;
+        if o.prefill && pack.join("prefill.txt").exists() {
             // Static S-token prefill copies of the body projections, with their own scale tables.
             for r in records(&pack.join("prefill.txt"), 4)? {
                 let (Ok(input), Ok(output), Ok(seq)) = (r[1].parse(), r[2].parse(), r[3].parse::<usize>()) else {
                     break;
                 };
+                legacy_rows_hint.get_or_insert(seq);
                 p.index.insert(r[0].clone(), p.graphs.len());
                 let padded = align(output as u64, 64) as usize;
                 p.graphs.push(Graph {
@@ -335,6 +375,9 @@ impl Projector {
             if so != p.scales.len() {
                 return Err(Error::runtime("scales_prefill.f32 size mismatch"));
             }
+        }
+        if o.prefill {
+            p.pack128 = project::Pack::load(&mut p, pack)?;
         }
         if p.scales.iter().any(|&s| s <= 0.0) {
             return Err(Error::runtime("non-positive scale"));
@@ -357,15 +400,17 @@ impl Projector {
             }
             if total > 0 {
                 p.outlier_map = Some(Table16::open(&pack.join("outliers_wt.bf16"), 1, total)?);
-                let twin_seq = if p.fused_prefill() { project::ROWS } else { prefill_seq_hint(pack) };
+                let twin_rows = [legacy_rows_hint, p.pack128.as_ref().map(|_| project::ROWS)];
                 let mut at = 0;
                 for &(g, k) in &listed {
                     p.outlier_k[g] = k;
                     p.outlier_wt[g] = Some(at);
                     at += p.graphs[g].input * p.graphs[g].output;
-                    if let Some(&twin) = p.index.get(&format!("{}_p{twin_seq}", p.graphs[g].name)) {
-                        p.outlier_k[twin] = k;
-                        p.outlier_wt[twin] = p.outlier_wt[g];
+                    for rows in twin_rows.into_iter().flatten() {
+                        if let Some(&twin) = p.index.get(&format!("{}_p{rows}", p.graphs[g].name)) {
+                            p.outlier_k[twin] = k;
+                            p.outlier_wt[twin] = p.outlier_wt[g];
+                        }
                     }
                 }
                 p.outlier_graphs = listed.len();
@@ -433,7 +478,7 @@ impl Projector {
                 Some(file) => graph_dir.join(file),
                 None => graph_dir.join(format!("{}.dxnn", g.name)),
             };
-            let m = dx_rt::inspect(&path)?;
+            let m = inspect(&path, g)?;
             let s = g.seq;
             let rows128 = p.pack128.as_ref().is_some_and(|pack| pack.graphs.contains(&idx));
             let row_io = project::row_layout(g, &m, p.pack128.as_ref(), idx);
@@ -475,41 +520,30 @@ impl Projector {
         p.batch_out = prefill::prefault(batch_out, 0.0);
         p.gains = prefill::prefault(p.prefill_seq, 0.0);
         p.row_scratch = project::RowScratch::new(&p);
-        p.session = Some(if let Some(pack) = &p.pack128 {
-            let first = p.sid[pack.graphs.start].expect("first prefill graph is resident");
-            Session::with_pinned_io(
-                &paths,
-                o.submission,
-                o.spin_us,
-                first..first + pack.graphs.len(),
-                project::DMA_BUDGET,
-            )?
-        } else {
-            Session::new(&paths, o.submission, o.spin_us)?
-        });
-        if std::env::var_os("ZOO_ZERO").is_some() {
-            p.zero_offsets()?;
-        }
-        if let Ok(c) = std::env::var("ZOO_SHIFT") {
-            let on = std::env::var("ZOO_SHIFT_ON").unwrap_or_else(|_| "_down".to_owned());
-            p.shift_offsets(number(&c, "ZOO_SHIFT")?, &on)?;
-        }
-        if o.batch && p.head_count > 1 && p.batch_limit(p.head_first, p.head_count)? > 1 {
-            let first = &p.scales[p.scale_off[p.head_first]..][..width];
-            let shared = (p.head_first + 1..p.head_first + p.head_count).all(|g| {
-                p.scales[p.scale_off[g]..][..width].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits())
-            });
-            if shared {
-                p.batch_head = true;
-                let total = p.graphs[p.head_first..p.head_first + p.head_count].iter().map(|g| g.padded).sum();
-                p.head_padded = prefill::prefault(total, 0.0);
-            }
-        }
-        Ok(p)
+        Ok((p, paths))
     }
 
-    fn fused_prefill(&self) -> bool {
-        self.pack128.is_some()
+    fn pinned_graphs(&self) -> Option<std::ops::Range<usize>> {
+        let pack = self.pack128.as_ref()?;
+        let first = self.sid[pack.graphs.start].expect("first prefill graph is resident");
+        Some(first..first + pack.graphs.len())
+    }
+
+    fn legacy_prefill_rows(&self) -> usize {
+        match &self.pack128 {
+            Some(pack) => self.graphs[..pack.graphs.start].iter().rev().find(|g| g.seq > 1).map_or(0, |g| g.seq),
+            None => self.prefill_seq,
+        }
+    }
+
+    /// Loaded prefill widths for the load report.
+    pub fn prefill_rows(&self) -> String {
+        let legacy = self.legacy_prefill_rows();
+        if self.pack128.is_some() && legacy > 0 {
+            format!("{legacy}+{}", project::ROWS)
+        } else {
+            self.prefill_seq.to_string()
+        }
     }
 
     pub fn residency(&self) -> Residency {
@@ -908,11 +942,6 @@ fn matches(name: &str, on: &str) -> bool {
     }
 }
 
-/// The `seq` of the first `prefill.txt` record (0 without one).
-fn prefill_seq_hint(pack: &Path) -> usize {
-    records(&pack.join("prefill.txt"), 4).ok().and_then(|r| r.first().and_then(|r| r[3].parse().ok())).unwrap_or(0)
-}
-
 /// `printf("%.*g")`: `precision` significant digits, trailing zeros removed.
 pub fn fmt_g(v: f64, precision: usize) -> String {
     if !v.is_finite() {
@@ -1034,6 +1063,7 @@ pub struct Vlm {
     pool: Option<rayon::ThreadPool>,
     prefill_reference: bool,
     prefill_chunked: bool,
+    prefill_split_rows: usize,
 }
 
 impl std::fmt::Debug for Vlm {
@@ -1084,6 +1114,7 @@ impl Vlm {
             pool: crate::pool(threads)?,
             prefill_reference: false,
             prefill_chunked: false,
+            prefill_split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
         })
     }
 
@@ -1097,6 +1128,12 @@ impl Vlm {
     /// on silicon, greedy answers on near-tied items. Qwen3's batched attention is exact and always on.
     pub fn set_prefill_chunked(&mut self, enabled: bool) {
         self.prefill_chunked = enabled;
+    }
+
+    /// With both graph sets loaded, use the split graphs if the next chunk has fewer than
+    /// `rows` active tokens. Zero always picks the 128-row pack, and 129 always picks the split graphs.
+    pub fn set_prefill_split_rows(&mut self, rows: usize) {
+        self.prefill_split_rows = rows;
     }
 
     pub fn stop(&self, id: i64) -> bool {
@@ -1123,10 +1160,14 @@ impl Vlm {
     /// Batched prompt prefill from position 0 through the static prefill graphs, with
     /// logits for the last token; `false` when the pack has none.
     pub fn prefill(&mut self, tokens: &[i64], t: &mut Timing) -> Result<bool> {
+        self.prefill_at(tokens, 0, t)
+    }
+
+    fn prefill_at(&mut self, tokens: &[i64], start: usize, t: &mut Timing) -> Result<bool> {
         if tokens.is_empty() {
             return Ok(false);
         }
-        if tokens.len() > self.context {
+        if tokens.len() > self.context.saturating_sub(start) {
             return Err(Error::invalid("prompt exceeds context"));
         }
         let ids: Vec<usize> = tokens
@@ -1134,13 +1175,16 @@ impl Vlm {
             .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
             .collect::<Result<_>>()?;
         let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
+        let options =
+            prefill::Options { start, split_rows: self.prefill_split_rows, reference: self.prefill_reference };
         match &mut self.model {
-            Kind::Qwen3(m) => m.prefill(proj, logits, pool, self.prefill_reference, &ids, t),
+            Kind::Qwen3(m) => m.prefill(proj, logits, pool, options, &ids, t),
             Kind::Qwen35(m) => {
-                let reference = self.prefill_reference || !self.prefill_chunked;
-                m.prefill(proj, logits, pool, reference, &ids, t)
+                let options = prefill::Options { reference: options.reference || !self.prefill_chunked, ..options };
+                m.prefill(proj, logits, pool, options, &ids, t)
             }
-            Kind::Gemma4(m) => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Gemma4(m) if start == 0 => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Gemma4(_) => Err(Error::invalid("Gemma-4 prefill starts at position 0")),
         }
     }
 }
