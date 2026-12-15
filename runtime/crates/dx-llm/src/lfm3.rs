@@ -28,6 +28,7 @@ use crate::kernels::{
 };
 use crate::pack::{MappedFloats, Table16, floats, positive};
 use crate::prefill::{Rows, each_row};
+use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use rayon::prelude::*;
@@ -282,41 +283,6 @@ impl Backend {
     }
 }
 
-/// The device's own FP32 -> INT8 input conversion, matched bit for bit on silicon: `x` truncated
-/// to FP24, times INV rounded to FP24, plus OFF rounded to FP24, then rounded to nearest even.
-/// INV and OFF are the [-1, 1] input constants of the deployed projections. INT8-input
-/// ("FORMATTED") prefill graphs take these values directly, a quarter of the FP32 bytes.
-const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
-const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
-
-fn fp24_trunc(v: f32) -> f32 {
-    f32::from_bits(v.to_bits() & !0xff)
-}
-
-fn fp24_round(v: f32) -> f32 {
-    let u = v.to_bits();
-    f32::from_bits(u.wrapping_add(0x7f + ((u >> 8) & 1)) & !0xff)
-}
-
-/// The device's FP24 product: the exact product of two FP24 values (16 significant bits each, so
-/// exact in f64) rounded once to FP24, ties to even. Rounding the f32 product again would round
-/// twice and miss by one FP24 step where the f32 result lands on a tie.
-fn fp24_mul(a: f32, b: f32) -> f32 {
-    let u = (f64::from(a) * f64::from(b)).to_bits();
-    let (drop, half) = (1u64 << 37, 1u64 << 36);
-    let rest = u & (drop - 1);
-    let mut r = u - rest;
-    if rest > half || (rest == half && r & drop != 0) {
-        r += drop;
-    }
-    f64::from_bits(r) as f32
-}
-
-fn device_input_q(v: f32) -> i8 {
-    // The sum is exact in f32 (both terms fit in 24 bits), so it is rounded once as well.
-    fp24_round(fp24_mul(fp24_trunc(v), INPUT_INV) + INPUT_OFF).round_ties_even().clamp(-128.0, 127.0) as i8
-}
-
 /// Decode tiles for a projection kind (`ffn` for fused feed-forward slices): `LFM3_TILE_SPEC`
 /// ("ffn:2"), off by default. `LFM3_NO_TILES=1` turns tiles off.
 fn decode_tiles(kind: &str) -> usize {
@@ -345,18 +311,6 @@ fn prefill_tiles(kind: &str) -> usize {
         .find(|(k, _)| *k == kind)
         .and_then(|(_, t)| t.parse().ok())
         .unwrap_or(0)
-}
-
-/// Fill a `FORMATTED` INT8 region one 64-channel block at a time (`block` bytes each: every row's
-/// 64 bytes of that block), across the pool's threads when there is one.
-fn fill_blocks<F>(pool: Option<&rayon::ThreadPool>, region: &mut [u8], block: usize, f: F)
-where
-    F: Fn(usize, &mut [u8]) + Sync,
-{
-    match pool {
-        Some(pool) => pool.install(|| region.par_chunks_mut(block).enumerate().for_each(|(b, chunk)| f(b, chunk))),
-        None => region.chunks_mut(block).enumerate().for_each(|(b, chunk)| f(b, chunk)),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,7 +361,7 @@ fn prefill_project(
             if region.len() != part * rows {
                 return Err(bad());
             }
-            let zero = device_input_q(0.0) as u8;
+            let zero = device_input_q(0.0);
             fill_blocks(pool, region, rows * 64, |b, block| {
                 let c0 = b * 64;
                 for (row, dst) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
@@ -417,9 +371,9 @@ fn prefill_project(
                     }
                     let inv = 1.0 / gain[row];
                     let src = &x[row * xs + c0..row * xs + c0 + 64];
-                    for ((d, &v), &s) in dst.iter_mut().zip(src).zip(&in_s[c0..c0 + 64]) {
-                        *d = device_input_q((v * s) * inv) as u8;
-                    }
+                    let scale = &in_s[c0..c0 + 64];
+                    let normalized = std::array::from_fn(|i| (src[i] * scale[i]) * inv);
+                    device_input_block(&normalized, dst);
                 }
             });
             return Ok(());
@@ -1593,16 +1547,6 @@ impl Lfm3 {
     }
 }
 
-/// Two-plane INT8 code of one input value on a static grid: xs = r15(t15(v) * inv_x),
-/// hi = rint(xs), lo = rint(r15(k * r15(xs - hi))), both clamped to INT8 after (the compiler
-/// lane contract), so the device sees hi + lo / k.
-fn two_plane(v: f32, inv_x: f32, k: f32) -> (i8, i8) {
-    let xs = fp24_mul(fp24_trunc(v), inv_x);
-    let hi = xs.round_ties_even();
-    let lo = fp24_round(k * fp24_round(xs - hi)).round_ties_even();
-    (hi.clamp(-128.0, 127.0) as i8, lo.clamp(-128.0, 127.0) as i8)
-}
-
 /// One layer's feed-forward block for `count` prefill rows on the two-plane fused slices: the
 /// host builds both INT8 planes on the slices' static grid, the slices run as one group (or one
 /// by one with LFM3_PF_FFN_SERIAL=1) and their partial outputs are summed in order into `y`.
@@ -1629,6 +1573,7 @@ fn prefill_ffn_fused(
             return Err(bad());
         }
         // Each 64-channel block holds the high plane's rows, then the low plane's.
+        let grid = TwoPlane { inv_x: f.inv_x, low_scale: f.k };
         fill_blocks(pool, region, 2 * rows * 64, |b, block| {
             let c0 = b * 64;
             let (high, low) = block.split_at_mut(rows * 64);
@@ -1641,10 +1586,8 @@ fn prefill_ffn_fused(
                     continue;
                 }
                 let src = &x[r * WIDTH + c0..r * WIDTH + c0 + 64];
-                for (((h, l), &v), &s) in hi.iter_mut().zip(lo.iter_mut()).zip(src).zip(&in_s[c0..c0 + 64]) {
-                    let (qh, ql) = two_plane(v * s, f.inv_x, f.k);
-                    (*h, *l) = (qh as u8, ql as u8);
-                }
+                let scale = &in_s[c0..c0 + 64];
+                grid.encode_block(src.try_into().unwrap(), scale.try_into().unwrap(), hi, lo);
             }
         });
         Ok(())
@@ -1859,36 +1802,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fp24_products_round_once() {
-        let mut twice = 0;
-        for i in 1..200_000u32 {
-            let a = fp24_trunc(i as f32 * 0.000_731);
-            let b = 13.990_478_f32;
-            let exact = f64::from(a) * f64::from(b);
-            let got = fp24_mul(a, b);
-            // within half an FP24 step of the exact product, and on the FP24 grid
-            let step = f64::from(f32::from_bits(got.to_bits() & 0xff80_0000)) * 2f64.powi(-15);
-            assert!((f64::from(got) - exact).abs() <= step / 2.0, "{a} * {b}");
-            assert_eq!(got.to_bits() & 0xff, 0);
-            twice += usize::from(fp24_round(a * b) != got);
-        }
-        assert!(twice > 0, "the f32 product never rounded twice: the test proves nothing");
-    }
-
-    #[test]
-    fn two_plane_codes_reconstruct_the_input() {
-        let (inv_x, k) = (7.088_501_f32, 256.0_f32);
-        for i in -2000..=2000 {
-            let v = i as f32 * 0.00873;
-            let (hi, lo) = two_plane(v, inv_x, k);
-            let back = (f32::from(hi) + f32::from(lo) / k) / inv_x;
-            assert!((back - v).abs() <= 1.5 / (k * inv_x) + v.abs() * 2e-5, "{v} -> {hi} {lo}");
-        }
-        assert_eq!(two_plane(1.0e6, inv_x, k).0, 127);
-        assert_eq!(two_plane(-1.0e6, inv_x, k).0, -128);
-    }
-
-    #[test]
     fn threaded_rows_match_serial() {
         let gate_up: Vec<f32> = (0..5 * 2 * FFN).map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 97.0).collect();
         let run = |pool: Option<&rayon::ThreadPool>| {
@@ -1907,22 +1820,5 @@ mod tests {
             serial.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             threaded.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
-    }
-}
-
-#[cfg(test)]
-mod input_conversion_tests {
-    use super::device_input_q;
-
-    #[test]
-    fn matches_the_device_conversion() {
-        assert_eq!(f64::from(super::INPUT_INV), 127.498046875);
-        assert_eq!(f64::from(super::INPUT_OFF), -0.5019378662109375);
-        assert_eq!(device_input_q(1.0), 127);
-        assert_eq!(device_input_q(-1.0), -128);
-        assert_eq!(device_input_q(0.0), -1);
-        // FP32 x * INV + OFF is 2.500086 here and would round up; the device's FP24 steps give
-        // 2.5 and round to even (observed on silicon, layer 5 operator_out).
-        assert_eq!(device_input_q(2.354_564_7e-2), 2);
     }
 }

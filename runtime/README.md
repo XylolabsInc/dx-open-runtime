@@ -182,14 +182,15 @@ let r = s.run_f32(0, &input, &mut output)?;
   --prefill --threads 4 --max-new 128 --output results
 ```
 
-- `--prefill` loads `prefill.txt` (static S-token copies of the body graphs) and runs the prompt through them; `--threads N` splits prefill attention heads.
+- `--prefill` runs the prompt through the static body graphs from `prefill.txt`. Qwen packs can supply `prefill128.txt` with 128-row projections and a fused feed-forward graph per layer. `--threads N` sets the number of prefill workers.
+- `--prefill-reference` selects token-by-token Qwen prompt mixers for the selected prefill graphs. Use it on the Rust side for byte comparisons against the C++ Qwen3.5 runner with the legacy graphs.
 - `--outliers` applies `outliers.txt`: the largest inputs of the listed graphs per token are taken out and applied on the host from `outliers_wt.bf16`.
 - `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward graphs. Each listed layer decodes its feed-forward block in one call to `lLL_ffn`, which takes the normed state as raw f32 (the input scale is folded into the norm weight), and its decode `gate_up` and `down` graphs are not loaded. `--no-fused-ffn` ignores the file. `graph_map.txt` (lines `NAME FILE [BITS]`) loads another file with the same I/O for a graph.
 - `--trace [--continuation-only]` writes the logits of every predicting row; with `--ref DIR` they are scored against `NAME.lp16` and `NAME.arg` instead (KL, top-1 and NLL in `NAME.stats`).
 - `--fp32 dense.bf16` replaces `--graphs` and runs the projections in bfloat16 on the host, as a check of the host math.
 - `ZOO_ZERO=1` and `ZOO_SHIFT=c` (with `ZOO_SHIFT_ON=PATTERN`) apply the calibration offsets of the C++ runner.
 
-On DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens are byte-identical to the C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. Host-only `--fp32` runs of synthetic Qwen3, Qwen3.5 and Gemma-4 packs match too, with `--prefill` at one and four threads.
+At `17cf5df` on DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. The default Qwen3.5 prefill now uses a chunkwise DeltaNet evaluation order. Qwen attention retains the token-by-token reduction order.
 
 The driver probes `chain_test`, `map_probe` and `dispatch_bench` are examples of the `dx-rt` crate (see [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)). They drive the dxm1-open 3.2 calls (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) through `dx_uapi::Device`. Sessions run graphs synchronously and map at most `FAST_CAPS.max_mapping`; the 3.2.2 C++ library's asynchronous session calls and larger ABI 4 windows were not carried over.
 

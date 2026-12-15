@@ -3,7 +3,10 @@
 //! Qwen3.5 hybrid decoder: Gated DeltaNet (linear attention) layers and gated full
 //! attention layers.
 
+mod delta;
+
 use super::math::{Rope, attend, dot, rms, rms_in_place, sigmoid, silu, softplus};
+use super::prefill::{Attention, Prefill, prefault};
 use super::{Common, Projector, for_heads};
 use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
@@ -14,6 +17,7 @@ struct Layer {
     in_norm: Vec<f32>,
     post_norm: Vec<f32>,
     conv_w: Vec<f32>,
+    conv_taps: Vec<f32>,
     dt_bias: Vec<f32>,
     neg_a: Vec<f32>,
     gnorm: Vec<f32>,
@@ -71,10 +75,12 @@ pub struct Qwen35 {
     prod: Vec<f32>,
     probs: Vec<f32>,
     rope: Rope,
+    prefill: Option<Prefill>,
+    delta: delta::Scratch,
 }
 
 impl Qwen35 {
-    pub fn open(pack: &Path, proj: &mut Projector, context: usize) -> Result<Self> {
+    pub fn open(pack: &Path, proj: &Projector, context: usize, workers: usize) -> Result<Self> {
         let mut c = Common::open(pack)?;
         let d = &c.dims;
         let (l, dm, f, h, kv, hd) = (
@@ -97,6 +103,10 @@ impl Qwen35 {
         if dv > 512 || hd > 512 {
             return Err(Error::runtime("qwen35 head dimension above 512"));
         }
+        let linear = types.as_bytes().iter().take(l).any(|&t| t != b'F');
+        if linear && (k == 0 || dk == 0 || dv == 0 || hv == 0 || hk == 0 || !hv.is_multiple_of(hk)) {
+            return Err(Error::runtime("invalid qwen35 DeltaNet dimensions"));
+        }
         let (key_dim, value_dim) = (hk * dk, hv * dv);
         let conv_dim = 2 * key_dim + value_dim;
         let s = Shape { h, kv, hd, hk, hv, dk, dv, k, conv_dim, key_dim, value_dim, eps, context };
@@ -110,6 +120,7 @@ impl Qwen35 {
                 in_norm,
                 post_norm,
                 conv_w: Vec::new(),
+                conv_taps: Vec::new(),
                 dt_bias: Vec::new(),
                 neg_a: Vec::new(),
                 gnorm: Vec::new(),
@@ -127,14 +138,17 @@ impl Qwen35 {
             };
             if full {
                 (y.q_norm, y.k_norm) = (c.take(hd)?, c.take(hd)?);
-                y.k = vec![0.0; context * kv * hd];
-                y.v = vec![0.0; y.k.len()];
+                y.k = prefault(context * kv * hd, 0.0);
+                y.v = prefault(y.k.len(), 0.0);
                 state_bytes += 2 * y.k.len() as u64 * 4;
             } else {
                 (y.conv_w, y.dt_bias, y.neg_a, y.gnorm) =
                     (c.take(conv_dim * k)?, c.take(hv)?, c.take(hv)?, c.take(dv)?);
-                y.state = vec![0.0; hv * dk * dv];
-                y.hist = vec![0.0; k * conv_dim];
+                y.state = prefault(hv * dk * dv, 0.0);
+                y.hist = prefault(k * conv_dim, 0.0);
+                if proj.prefill_seq > 0 {
+                    y.conv_taps = delta::transpose_taps(&y.conv_w, k);
+                }
                 state_bytes += (y.state.len() + y.hist.len()) as u64 * 4;
             }
             let b = format!("l{i:02}");
@@ -153,6 +167,10 @@ impl Qwen35 {
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(rot / 2)?);
         c.finish()?;
+        let prefill =
+            Prefill::open(proj, layers.iter().map(|y| (y.g_in, y.g_out)), dm, f, inv.len(), context, workers)?;
+        let rows = if linear { prefill.as_ref().map_or(0, |p| p.rows.min(context)) } else { 0 };
+        let delta = delta::Scratch::new(s, rows);
         Ok(Self {
             c,
             s,
@@ -173,8 +191,10 @@ impl Qwen35 {
             o: vec![0.0; dm],
             gu: vec![0.0; 2 * f],
             prod: vec![0.0; f],
-            probs: vec![0.0; h * context],
+            probs: prefault(h * context, 0.0),
             rope: Rope::default(),
+            prefill,
+            delta,
         })
     }
 
@@ -254,93 +274,81 @@ impl Qwen35 {
         Ok(())
     }
 
-    fn prefill_chunk(
-        &mut self,
-        proj: &mut Projector,
-        pool: Option<&ThreadPool>,
-        tokens: &[usize],
-        p0: usize,
-        t: &mut Timing,
-    ) -> Result<()> {
-        let n = tokens.len();
-        let sfx = format!("_p{}", proj.prefill_seq);
-        let (d, f, s) = (self.d, self.f, self.s);
-        let (in_w, core_w) = (self.input.len(), self.core.len());
-        let mut hs = vec![0.0f32; n * d];
-        let mut xs = vec![0.0f32; n * d];
-        let mut inputs = vec![0.0f32; n * in_w];
-        let mut cores = vec![0.0f32; n * core_w];
-        let mut o = vec![0.0f32; n * d];
-        let mut gu = vec![0.0f32; n * 2 * f];
-        let mut p = vec![0.0f32; n * f];
-        for (r, &tok) in tokens.iter().enumerate() {
-            self.c.lookup(tok, &mut hs[r * d..(r + 1) * d], 1.0)?;
-        }
-        for (l, y) in self.layers.iter_mut().enumerate() {
-            let b = format!("l{l:02}");
-            let (gi, go) = (proj.id(&format!("{b}_in{sfx}"))?, proj.id(&format!("{b}_out{sfx}"))?);
-            let (in_rows, core_rows) = (proj.graphs[gi].output, proj.graphs[go].input);
-            for r in 0..n {
-                rms(&hs[r * d..(r + 1) * d], Some(&y.in_norm), &mut xs[r * d..(r + 1) * d], s.eps);
-            }
-            proj.run_batch(gi, &xs, n, &mut inputs, t)?;
-            for pos in 0..n {
-                self.input[..in_rows].copy_from_slice(&inputs[pos * in_rows..(pos + 1) * in_rows]);
-                self.rope.set(&self.inv[..self.rot / 2], p0 + pos);
-                Self::mix(
-                    s,
-                    y,
-                    &self.input,
-                    &mut self.conv,
-                    &mut self.core,
-                    &self.rope,
-                    &mut self.probs,
-                    p0 + pos,
-                    pool,
-                );
-                cores[pos * core_rows..(pos + 1) * core_rows].copy_from_slice(&self.core[..core_rows]);
-            }
-            proj.run_batch(go, &cores, n, &mut o, t)?;
-            for (h, &v) in hs.iter_mut().zip(&o) {
-                *h += v;
-            }
-            for r in 0..n {
-                rms(&hs[r * d..(r + 1) * d], Some(&y.post_norm), &mut xs[r * d..(r + 1) * d], s.eps);
-            }
-            proj.run_batch(proj.id(&format!("{b}_gate_up{sfx}"))?, &xs, n, &mut gu, t)?;
-            for r in 0..n {
-                for i in 0..f {
-                    p[r * f + i] = silu(gu[r * 2 * f + i]) * gu[r * 2 * f + f + i];
-                }
-            }
-            proj.run_batch(proj.id(&format!("{b}_down{sfx}"))?, &p, n, &mut o, t)?;
-            for (h, &v) in hs.iter_mut().zip(&o) {
-                *h += v;
-            }
-        }
-        self.hidden.copy_from_slice(&hs[(n - 1) * d..n * d]);
-        Ok(())
-    }
-
     pub fn prefill(
         &mut self,
         proj: &mut Projector,
         logits: &mut [f32],
         pool: Option<&ThreadPool>,
+        reference: bool,
         tokens: &[usize],
         t: &mut Timing,
     ) -> Result<bool> {
-        let sq = proj.prefill_seq;
-        if sq == 0 || !proj.has(&format!("l00_in_p{sq}")) {
+        if self.prefill.is_none() {
             return Ok(false);
         }
         self.reset();
-        for (i, chunk) in tokens.chunks(sq).enumerate() {
-            self.prefill_chunk(proj, pool, chunk, i * sq, t)?;
+        let p = self.prefill.as_mut().expect("prefill enabled");
+        let (d, f, s) = (self.d, self.f, self.s);
+        for (i, chunk) in tokens.chunks(p.rows).enumerate() {
+            let (p0, n) = (i * p.rows, chunk.len());
+            p.embed(&self.c, chunk, d, &self.inv, p0)?;
+            for (l, y) in self.layers.iter_mut().enumerate() {
+                let graphs = p.layers[l];
+                let (in_width, mix_width) = (proj.graphs[graphs.input].output, proj.graphs[graphs.output].input);
+                p.normalize(n, &y.in_norm, s.eps, pool);
+                let input = &mut p.input[..n * in_width];
+                let mixed = &mut p.mixed[..n * mix_width];
+                proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, input, pool, t)?;
+                if reference {
+                    for (r, (x, m)) in input.chunks_exact(in_width).zip(mixed.chunks_exact_mut(mix_width)).enumerate() {
+                        Self::mix(s, y, x, &mut self.conv, m, &p.ropes[r], &mut self.probs, p0 + r, pool);
+                    }
+                } else if y.full {
+                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: true }.run(
+                        input,
+                        (&y.q_norm, &y.k_norm),
+                        (&mut y.k, &mut y.v),
+                        mixed,
+                        &mut p.probs,
+                        &p.ropes[..n],
+                        p0,
+                        pool,
+                    );
+                } else {
+                    self.delta.run(s, y, input, mixed, p0, pool);
+                }
+                proj.run_qwen_batch(graphs.output, mixed, n, &mut p.out[..n * d], pool, t)?;
+                p.residual(n * d);
+                p.normalize(n, &y.post_norm, s.eps, pool);
+                p.ffn(proj, pool, graphs.ffn, d, f, n, t)?;
+                p.residual(n * d);
+            }
+            self.hidden.copy_from_slice(&p.hidden[(n - 1) * d..n * d]);
         }
         rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
         proj.head(&self.x, logits, t)?;
         Ok(true)
+    }
+}
+
+fn normalize_qk(q: &mut [f32], k: &mut [f32], dk: usize) {
+    for (qi, ki) in q.chunks_exact_mut(dk).zip(k.chunks_exact_mut(dk)) {
+        let qn = 1.0 / (dot(qi, qi) + 1e-6).sqrt();
+        let kn = 1.0 / (dot(ki, ki) + 1e-6).sqrt();
+        let qs = qn / (dk as f32).sqrt();
+        for v in qi.iter_mut() {
+            *v *= qs;
+        }
+        for v in ki.iter_mut() {
+            *v *= kn;
+        }
+    }
+}
+
+fn delta_gate(out: &mut [f32], norm: &[f32], z: &[f32], eps: f32) {
+    rms_in_place(out, Some(norm), eps);
+    for (o, &z) in out.iter_mut().zip(z) {
+        *o *= silu(z);
     }
 }
 
@@ -380,17 +388,7 @@ fn linear_attn(
     let z = &input[cd..cd + s.value_dim];
     let b = &input[cd + s.value_dim..cd + s.value_dim + s.hv];
     let a = &input[cd + s.value_dim + s.hv..cd + s.value_dim + 2 * s.hv];
-    for (qi, ki) in q.chunks_exact_mut(s.dk).zip(kk.chunks_exact_mut(s.dk)) {
-        let qn = 1.0 / (dot(qi, qi) + 1e-6).sqrt();
-        let kn = 1.0 / (dot(ki, ki) + 1e-6).sqrt();
-        let qs = qn / (s.dk as f32).sqrt();
-        for v in qi.iter_mut() {
-            *v *= qs;
-        }
-        for v in ki.iter_mut() {
-            *v *= kn;
-        }
-    }
+    normalize_qk(q, kk, s.dk);
     let rep = s.hv / s.hk;
     let (q, kk, v) = (&*q, &*kk, &*v);
     let (neg_a, dt_bias, gnorm) = (&y.neg_a, &y.dt_bias, &y.gnorm);
@@ -419,10 +417,7 @@ fn linear_attn(
                 *o = r.mul_add(qr, *o);
             }
         }
-        rms_in_place(out, Some(gnorm), s.eps);
-        for (o, &zj) in out.iter_mut().zip(&z[hv * dv..(hv + 1) * dv]) {
-            *o *= silu(zj);
-        }
+        delta_gate(out, gnorm, &z[hv * dv..(hv + 1) * dv], s.eps);
     };
     let width = s.dk * s.dv;
     match pool {

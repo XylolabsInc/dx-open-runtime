@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Host encoders for the NPU's FORMATTED INT8 inputs.
+
+use rayon::ThreadPool;
+use rayon::prelude::*;
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[path = "quant/neon.rs"]
+mod block;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[path = "quant/avx2.rs"]
+mod block;
+
+const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
+const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
+const FP24_F64_SHIFT: i32 = 37;
+const FP24_F64_MASK: u64 = (1u64 << FP24_F64_SHIFT) - 1;
+
+fn fp24_trunc(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() & !0xff)
+}
+
+fn fp24_round(v: f32) -> f32 {
+    let bits = v.to_bits();
+    f32::from_bits(bits.wrapping_add(0x7f + ((bits >> 8) & 1)) & !0xff)
+}
+
+/// Exact product of two FP24 values, rounded once. A rounded f32 product can land
+/// on an FP24 tie and round in the wrong direction.
+fn fp24_mul(a: f32, b: f32) -> f32 {
+    let bits = (f64::from(a) * f64::from(b)).to_bits();
+    let bias = (FP24_F64_MASK >> 1) + ((bits >> FP24_F64_SHIFT) & 1);
+    f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32
+}
+
+fn encode_byte(value: f32) -> u8 {
+    value.round_ties_even().clamp(-128.0, 127.0) as i8 as u8
+}
+
+/// The device's fixed [-1, 1] input grid, including the offset at zero.
+pub(crate) fn device_input_q(v: f32) -> u8 {
+    encode_byte(fp24_round(fp24_mul(fp24_trunc(v), INPUT_INV) + INPUT_OFF))
+}
+
+pub(crate) use block::single as device_input_block;
+
+/// Static two-plane grid. The high plane is the integer part, and the low plane
+/// represents its residual multiplied by `low_scale`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TwoPlane {
+    pub inv_x: f32,
+    pub low_scale: f32,
+}
+
+impl TwoPlane {
+    pub(crate) fn encode_block(self, x: &[f32; 64], scale: &[f32; 64], hi: &mut [u8; 64], lo: &mut [u8; 64]) {
+        block::two_plane(self, x, scale, hi, lo);
+    }
+}
+
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "avx2")
+)))]
+mod block {
+    use super::*;
+
+    pub(crate) fn single(x: &[f32; 64], dst: &mut [u8; 64]) {
+        for (d, &v) in dst.iter_mut().zip(x) {
+            *d = device_input_q(v);
+        }
+    }
+
+    pub(super) fn two_plane(grid: TwoPlane, x: &[f32; 64], scale: &[f32; 64], hi: &mut [u8; 64], lo: &mut [u8; 64]) {
+        for (((h, l), &v), &s) in hi.iter_mut().zip(lo).zip(x).zip(scale) {
+            let xs = fp24_mul(fp24_trunc(v * s), grid.inv_x);
+            let high = xs.round_ties_even();
+            let low = fp24_round(grid.low_scale * fp24_round(xs - high));
+            (*h, *l) = (encode_byte(high), encode_byte(low));
+        }
+    }
+}
+
+/// The transfer area is block-major. Workers write disjoint 64-channel blocks
+/// containing all token rows (and both planes, for a two-plane graph).
+pub(crate) fn fill_blocks<F>(pool: Option<&ThreadPool>, region: &mut [u8], block: usize, f: F)
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    match pool {
+        Some(pool) => pool.install(|| region.par_chunks_exact_mut(block).enumerate().for_each(|(b, c)| f(b, c))),
+        None => region.chunks_exact_mut(block).enumerate().for_each(|(b, c)| f(b, c)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The scalar FP24 multiplication and float-to-INT8 conversion used before block encoding.
+    fn old_product(a: f32, b: f32) -> f32 {
+        let bits = (f64::from(a) * f64::from(b)).to_bits();
+        let (drop, half) = (1u64 << 37, 1u64 << 36);
+        let rest = bits & (drop - 1);
+        let mut rounded = bits - rest;
+        if rest > half || (rest == half && rounded & drop != 0) {
+            rounded += drop;
+        }
+        f64::from_bits(rounded) as f32
+    }
+
+    fn old_byte(v: f32) -> u8 {
+        v.round_ties_even().clamp(-128.0, 127.0) as i8 as u8
+    }
+
+    #[test]
+    fn fp24_products_round_once() {
+        let mut twice = 0;
+        for i in 1..200_000u32 {
+            let a = fp24_trunc(i as f32 * 0.000_731);
+            let b = 13.990_478_f32;
+            let exact = f64::from(a) * f64::from(b);
+            let got = fp24_mul(a, b);
+            // within half an FP24 step of the exact product, and on the FP24 grid
+            let step = f64::from(f32::from_bits(got.to_bits() & 0xff80_0000)) * 2f64.powi(-15);
+            assert!((f64::from(got) - exact).abs() <= step / 2.0, "{a} * {b}");
+            assert_eq!(got.to_bits() & 0xff, 0);
+            twice += usize::from(fp24_round(a * b) != got);
+        }
+        assert!(twice > 0, "the f32 product never rounded twice: the test proves nothing");
+    }
+
+    #[test]
+    fn two_plane_codes_reconstruct_the_input() {
+        let (inv_x, k) = (7.088_501_f32, 256.0_f32);
+        let grid = TwoPlane { inv_x, low_scale: k };
+        let codes = |v| {
+            let (mut hi, mut lo) = ([0; 64], [0; 64]);
+            grid.encode_block(&[v; 64], &[1.0; 64], &mut hi, &mut lo);
+            (hi[0] as i8, lo[0] as i8)
+        };
+        for i in -2000..=2000 {
+            let v = i as f32 * 0.00873;
+            let (hi, lo) = codes(v);
+            let back = (f32::from(hi) + f32::from(lo) / k) / inv_x;
+            assert!((back - v).abs() <= 1.5 / (k * inv_x) + v.abs() * 2e-5, "{v} -> {hi} {lo}");
+        }
+        assert_eq!(codes(1.0e6).0, 127);
+        assert_eq!(codes(-1.0e6).0, -128);
+    }
+
+    #[test]
+    fn matches_the_device_conversion() {
+        assert_eq!(f64::from(INPUT_INV), 127.498046875);
+        assert_eq!(f64::from(INPUT_OFF), -0.5019378662109375);
+        assert_eq!(device_input_q(1.0), 127);
+        assert_eq!(device_input_q(-1.0) as i8, -128);
+        assert_eq!(device_input_q(0.0) as i8, -1);
+        // FP32 x * INV + OFF is 2.500086 here and would round up; the device's FP24 steps give
+        // 2.5 and round to even (observed on silicon, layer 5 operator_out).
+        assert_eq!(device_input_q(2.354_564_7e-2), 2);
+    }
+
+    #[test]
+    fn int8_blocks_equal_scalar_codes() {
+        let grid = TwoPlane { inv_x: 117.125, low_scale: 201.3 };
+        let mut state = 3u32;
+        let mut x = [0.0; 64];
+        let special = [0.0, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX];
+        // Every FP24 input in [0.5, 1), both signs, plus arbitrary floats, half steps and neighbors.
+        for block in 0..3072 {
+            for (i, v) in x.iter_mut().enumerate() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let j = block * 64 + i;
+                *v = match block {
+                    0 if i < special.len() => special[i],
+                    0..=1023 => {
+                        f32::from_bits(0x3f00_0000 + ((j as u32 & 32767) << 8)) * if j < 32768 { 1.0 } else { -1.0 }
+                    }
+                    1024..=1087 => {
+                        let tie = ((j % 256) as f32 - 127.5 - INPUT_OFF) / INPUT_INV;
+                        f32::from_bits(tie.to_bits().wrapping_add((j / 256 % 16) as u32).wrapping_sub(8))
+                    }
+                    _ => f32::from_bits(state),
+                };
+            }
+            let scale = std::array::from_fn(|i| if i < 32 { 1.0 } else { 0.6 });
+            let (mut single, mut hi, mut lo) = ([0; 64], [0; 64], [0; 64]);
+            device_input_block(&x, &mut single);
+            grid.encode_block(&x, &scale, &mut hi, &mut lo);
+            for (i, &v) in x.iter().enumerate() {
+                assert_eq!(single[i], old_byte(fp24_round(old_product(fp24_trunc(v), INPUT_INV) + INPUT_OFF)));
+                let xs = old_product(fp24_trunc(v * scale[i]), grid.inv_x);
+                let h = xs.round_ties_even();
+                let l = fp24_round(grid.low_scale * fp24_round(xs - h));
+                assert_eq!((hi[i], lo[i]), (old_byte(h), old_byte(l)));
+            }
+        }
+    }
+}

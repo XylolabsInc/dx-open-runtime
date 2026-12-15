@@ -342,13 +342,11 @@ fn run() -> Result<()> {
             _ => paths.push(a),
         }
     }
-    if paths.is_empty()
-        || (opt.window4 && opt.sg)
-        || (opt.host_us > 0 && !opt.is_async)
-        || iters <= 0
-        || warm < 0
-        || cpu.is_some_and(|c| c >= libc::CPU_SETSIZE as usize)
-    {
+    if paths.is_empty() || (opt.window4 && opt.sg) || (opt.host_us > 0 && !opt.is_async) || iters <= 0 || warm < 0 {
+        return Err(USAGE.into());
+    }
+    #[cfg(target_os = "linux")]
+    if cpu.is_some_and(|c| c >= libc::CPU_SETSIZE as usize) {
         return Err(USAGE.into());
     }
     if opt.is_async && opt.host_us == 0 {
