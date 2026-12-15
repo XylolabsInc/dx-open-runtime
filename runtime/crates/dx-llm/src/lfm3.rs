@@ -372,6 +372,18 @@ where
     }
 }
 
+/// Fill a `FORMATTED` INT8 region one 64-channel block at a time (`block` bytes each: every row's
+/// 64 bytes of that block), across the pool's threads when there is one.
+fn fill_blocks<F>(pool: Option<&rayon::ThreadPool>, region: &mut [u8], block: usize, f: F)
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    match pool {
+        Some(pool) => pool.install(|| region.par_chunks_mut(block).enumerate().for_each(|(b, chunk)| f(b, chunk))),
+        None => region.chunks_mut(block).enumerate().for_each(|(b, chunk)| f(b, chunk)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prefill_project(
     session: &mut Session,
@@ -417,21 +429,24 @@ fn prefill_project(
         if t.dtype == DType::I8 {
             // Blocks of 64 channels: byte ((c / 64) * rows + r) * 64 + c % 64.
             let region = buf.get_mut(t.offset as usize..(t.offset + t.bytes) as usize).ok_or_else(bad)?;
-            for row in 0..rows {
-                let inv = if row < count { 1.0 / gain[row] } else { 0.0 };
-                for c0 in (0..part).step_by(64) {
-                    let at = t.blocked_index(row, c0);
-                    let dst = &mut region[at..at + 64];
+            if region.len() != part * rows {
+                return Err(bad());
+            }
+            let zero = device_input_q(0.0) as u8;
+            fill_blocks(pool, region, rows * 64, |b, block| {
+                let c0 = b * 64;
+                for (row, dst) in block.as_chunks_mut::<64>().0.iter_mut().enumerate() {
                     if row >= count {
-                        dst.fill(device_input_q(0.0) as u8);
+                        dst.fill(zero);
                         continue;
                     }
+                    let inv = 1.0 / gain[row];
                     let src = &x[row * xs + c0..row * xs + c0 + 64];
                     for ((d, &v), &s) in dst.iter_mut().zip(src).zip(&in_s[c0..c0 + 64]) {
                         *d = device_input_q((v * s) * inv) as u8;
                     }
                 }
-            }
+            });
             return Ok(());
         }
         for (j, &i) in order.iter().enumerate() {
@@ -1443,7 +1458,7 @@ impl Lfm3 {
         }
         if let Some(f) = p.ffn[i] {
             let in_s = &self.scales[scale[2]..scale[2] + WIDTH];
-            prefill_ffn_fused(session, f, in_s, &p.n, count, &mut p.p, time)?;
+            prefill_ffn_fused(session, pool, f, in_s, &p.n, count, &mut p.p, time)?;
             return self.prefill_ffn_residual(i, norm, count);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
@@ -1507,8 +1522,10 @@ fn two_plane(v: f32, inv_x: f32, k: f32) -> (i8, i8) {
 /// One layer's feed-forward block for `count` prefill rows on the two-plane fused slices: the
 /// host builds both INT8 planes on the slices' static grid, the slices run as one group (or one
 /// by one with LFM3_PF_FFN_SERIAL=1) and their partial outputs are summed in order into `y`.
+#[allow(clippy::too_many_arguments)]
 fn prefill_ffn_fused(
     session: &mut Session,
+    pool: Option<&rayon::ThreadPool>,
     f: FusedPrefillFfn,
     in_s: &[f32],
     x: &[f32],
@@ -1524,17 +1541,28 @@ fn prefill_ffn_fused(
         }
         let rows = t.rows / 2;
         let region = buf.get_mut(t.offset as usize..(t.offset + t.bytes) as usize).ok_or_else(bad)?;
-        for r in 0..rows {
-            for c0 in (0..WIDTH).step_by(64) {
-                let (hi_at, lo_at) = (t.blocked_index(r, c0), t.blocked_index(rows + r, c0));
-                for c in 0..64 {
-                    let (hi, lo) =
-                        if r < count { two_plane(x[r * WIDTH + c0 + c] * in_s[c0 + c], f.inv_x, f.k) } else { (0, 0) };
-                    region[hi_at + c] = hi as u8;
-                    region[lo_at + c] = lo as u8;
+        if region.len() != WIDTH * 2 * rows {
+            return Err(bad());
+        }
+        // Each 64-channel block holds the high plane's rows, then the low plane's.
+        fill_blocks(pool, region, 2 * rows * 64, |b, block| {
+            let c0 = b * 64;
+            let (high, low) = block.split_at_mut(rows * 64);
+            for (r, (hi, lo)) in
+                high.as_chunks_mut::<64>().0.iter_mut().zip(low.as_chunks_mut::<64>().0.iter_mut()).enumerate()
+            {
+                if r >= count {
+                    hi.fill(0);
+                    lo.fill(0);
+                    continue;
+                }
+                let src = &x[r * WIDTH + c0..r * WIDTH + c0 + 64];
+                for (((h, l), &v), &s) in hi.iter_mut().zip(lo.iter_mut()).zip(src).zip(&in_s[c0..c0 + 64]) {
+                    let (qh, ql) = two_plane(v * s, f.inv_x, f.k);
+                    (*h, *l) = (qh as u8, ql as u8);
                 }
             }
-        }
+        });
         Ok(())
     };
     let add = |m: &Model, buf: &[u8], base: usize, y: &mut [f32]| -> Result<()> {
@@ -1557,10 +1585,26 @@ fn prefill_ffn_fused(
     match f.group.filter(|_| !env_set("LFM3_PF_FFN_SERIAL")) {
         Some(id) => {
             let (us, ()) = session.run_group_with(id, fill, |models, buf, offsets| {
+                // Row r of y = slice 0 + slice 1 + ... in slice order, rows split over the pool.
+                let mut parts = Vec::with_capacity(models.len());
                 for (m, &base) in models.iter().zip(offsets) {
-                    add(m, buf, base, y)?;
+                    let o = m.outputs.first().ok_or_else(bad)?;
+                    if m.outputs.len() != 1 || o.dtype != DType::F32 || o.channels != WIDTH || o.rows < count {
+                        return Err(bad());
+                    }
+                    parts.push((base + o.offset as usize, o.stride));
                 }
-                Ok(())
+                each_row(pool, y, WIDTH, count, |r, dst| {
+                    for &(base, stride) in &parts {
+                        let at = base + r * stride;
+                        let src: &[f32] = bytemuck::try_cast_slice(buf.get(at..at + WIDTH * 4).ok_or_else(bad)?)
+                            .map_err(|_| bad())?;
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d += v;
+                        }
+                    }
+                    Ok(())
+                })
             })?;
             time.device += us as f64 / 1000.0;
         }
