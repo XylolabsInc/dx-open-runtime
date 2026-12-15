@@ -13,7 +13,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
-            [--ignore-eos] [--prefill] [--compat-3.0 | --fast-math] [--threads N]
+            [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
 ";
 
@@ -21,6 +21,7 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
 struct Options {
     pack: Option<PathBuf>,
     graphs: Option<PathBuf>,
+    prefill_dir: Option<PathBuf>,
     fp32: Option<PathBuf>,
     output: Option<PathBuf>,
     ids: Vec<PathBuf>,
@@ -46,6 +47,7 @@ fn parse(args: &[String]) -> Result<Options> {
     let mut o = Options {
         pack: None,
         graphs: None,
+        prefill_dir: None,
         fp32: None,
         output: None,
         ids: Vec::new(),
@@ -88,6 +90,10 @@ fn parse(args: &[String]) -> Result<Options> {
                 match option {
                     "--pack" => o.pack = Some(value.into()),
                     "--graphs" => o.graphs = Some(value.into()),
+                    "--prefill-dir" => {
+                        o.prefill_dir = Some(value.into());
+                        o.prefill = true;
+                    }
                     "--fp32" => o.fp32 = Some(value.into()),
                     "--output" => o.output = Some(value.into()),
                     "--ids" => o.ids.push(value.into()),
@@ -112,6 +118,7 @@ fn parse(args: &[String]) -> Result<Options> {
     }
     let has_model = o.graphs.is_some() != o.fp32.is_some();
     if (!o.lfm3 && o.fp32.is_some())
+        || (o.lfm3 && o.prefill_dir.is_some())
         || o.pack.is_none()
         || !has_model
         || o.output.is_none()
@@ -197,7 +204,13 @@ fn run(args: &[String]) -> Result<()> {
         run_all(&mut engine, &o, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
-        let mut engine = dense::Decoder::new(&pack, &graphs, context, o.submission, o.spin_us, o.batch)?;
+        // --prefill-dir names the pXX folder; plain --prefill uses pXX graphs beside the decode ones.
+        let prefill = match &o.prefill_dir {
+            Some(dir) => Some(dir.as_path()),
+            None => (o.prefill && dense::has_prefill(&graphs)).then_some(graphs.as_path()),
+        };
+        let mut engine =
+            dense::Decoder::with_prefill(&pack, &graphs, prefill, context, o.submission, o.spin_us, o.batch)?;
         run_all(&mut engine, &o, start)
     }
 }

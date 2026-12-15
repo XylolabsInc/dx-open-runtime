@@ -9,6 +9,7 @@ pub mod driver;
 pub mod kernels;
 pub mod lfm3;
 mod pack;
+mod prefill;
 pub mod sample;
 pub mod vlm;
 
@@ -113,5 +114,10 @@ pub trait Engine {
         _on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
         Err(Error::runtime("batched prefill unavailable"))
+    }
+    /// Called between a batched prefill and the decode steps that follow it, so a decoder that
+    /// keeps its prefill and decode graphs in separate device banks swaps outside both timings.
+    fn after_prefill(&mut self) -> Result<()> {
+        Ok(())
     }
 }

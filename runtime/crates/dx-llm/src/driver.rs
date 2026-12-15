@@ -242,6 +242,10 @@ pub fn run_prompt<E: Engine + ?Sized>(
             t.head_device
         )
         .map_err(write_err(&csv_path))?;
+        // Decode steps follow: the continuation of a split trace, or generated tokens.
+        if split || (!options.trace && options.max_new > 1) {
+            engine.after_prefill()?;
+        }
     }
     let mut step = |engine: &mut E, token: i64, position: usize, predict: bool, stage: &str| -> Result<i64> {
         let mut t = Timing::default();

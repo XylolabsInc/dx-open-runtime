@@ -27,6 +27,7 @@ use crate::kernels::{
     rms_fast, rms_in_place_fast, scaled_absmax, swiglu_lfm3,
 };
 use crate::pack::{MappedFloats, Table16, floats, positive};
+use crate::prefill::{Rows, each_row};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use rayon::prelude::*;
@@ -344,32 +345,6 @@ fn prefill_tiles(kind: &str) -> usize {
         .find(|(k, _)| *k == kind)
         .and_then(|(_, t)| t.parse().ok())
         .unwrap_or(0)
-}
-
-/// One batched prefill projection: `rows` token rows of `k` inputs (row stride `xs`) to `n`
-/// outputs (row stride `ys`). Every row gets the deployed input scale and its own gain;
-/// rows past `count` are zero.
-struct Rows<'a> {
-    x: &'a [f32],
-    xs: usize,
-    k: usize,
-    y: &'a mut [f32],
-    ys: usize,
-    n: usize,
-}
-
-/// Run `f(row, y_row)` over the first `count` rows of `y`, on `pool` when given. Rows are
-/// independent, so the result does not depend on the thread count.
-fn each_row<F>(pool: Option<&rayon::ThreadPool>, y: &mut [f32], stride: usize, count: usize, f: F) -> Result<()>
-where
-    F: Fn(usize, &mut [f32]) -> Result<()> + Sync,
-{
-    match pool {
-        Some(pool) if count > 1 => {
-            pool.install(|| y.par_chunks_mut(stride).take(count).enumerate().try_for_each(|(r, row)| f(r, row)))
-        }
-        _ => y.chunks_mut(stride).take(count).enumerate().try_for_each(|(r, row)| f(r, row)),
-    }
 }
 
 /// Fill a `FORMATTED` INT8 region one 64-channel block at a time (`block` bytes each: every row's
