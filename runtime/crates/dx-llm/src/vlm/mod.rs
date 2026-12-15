@@ -1033,6 +1033,7 @@ pub struct Vlm {
     model: Kind,
     pool: Option<rayon::ThreadPool>,
     prefill_reference: bool,
+    prefill_chunked: bool,
 }
 
 impl std::fmt::Debug for Vlm {
@@ -1082,12 +1083,20 @@ impl Vlm {
             model,
             pool: crate::pool(threads)?,
             prefill_reference: false,
+            prefill_chunked: false,
         })
     }
 
     /// Use the token-by-token Qwen prompt mixers with the selected prefill graphs.
     pub fn set_prefill_reference(&mut self, enabled: bool) {
         self.prefill_reference = enabled;
+    }
+
+    /// Use the chunked Gated DeltaNet prompt mixer for Qwen3.5. It is off by default: its results
+    /// differ from the token-by-token mixer in the last bits, which changes INT8 input codes and,
+    /// on silicon, greedy answers on near-tied items. Qwen3's batched attention is exact and always on.
+    pub fn set_prefill_chunked(&mut self, enabled: bool) {
+        self.prefill_chunked = enabled;
     }
 
     pub fn stop(&self, id: i64) -> bool {
@@ -1127,7 +1136,10 @@ impl Vlm {
         let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
         match &mut self.model {
             Kind::Qwen3(m) => m.prefill(proj, logits, pool, self.prefill_reference, &ids, t),
-            Kind::Qwen35(m) => m.prefill(proj, logits, pool, self.prefill_reference, &ids, t),
+            Kind::Qwen35(m) => {
+                let reference = self.prefill_reference || !self.prefill_chunked;
+                m.prefill(proj, logits, pool, reference, &ids, t)
+            }
             Kind::Gemma4(m) => m.prefill(proj, logits, pool, &ids, t),
         }
     }

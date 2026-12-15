@@ -15,7 +15,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
-        [--prefill-reference] [--threads N] [--ref DIR] [--stop ID,ID]";
+        [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]";
 
 struct Options {
     pack: PathBuf,
@@ -35,6 +35,7 @@ struct Options {
     batch: bool,
     prefill: bool,
     prefill_reference: bool,
+    prefill_chunked: bool,
     outliers: bool,
     fused_ffn: bool,
     submission: Submission,
@@ -60,6 +61,7 @@ fn parse() -> Result<Options> {
         batch: true,
         prefill: false,
         prefill_reference: false,
+        prefill_chunked: false,
         outliers: false,
         fused_ffn: true,
         submission: Submission::Automatic,
@@ -76,6 +78,7 @@ fn parse() -> Result<Options> {
             "--no-batch" => o.batch = false,
             "--prefill" => o.prefill = true,
             "--prefill-reference" => o.prefill_reference = true,
+            "--prefill-chunked" => o.prefill_chunked = true,
             "--outliers" => o.outliers = true,
             "--no-fused-ffn" => o.fused_ffn = false,
             "--fast" => o.submission = Submission::Fast,
@@ -334,6 +337,7 @@ fn run() -> Result<()> {
     let proj = Projector::open(&o.pack, dims.usize("vocab")?, dims.usize("width")?, &options)?;
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
     m.set_prefill_reference(o.prefill_reference);
+    m.set_prefill_chunked(o.prefill_chunked);
     if !o.stop.is_empty() {
         m.eos = o.stop.clone();
     }

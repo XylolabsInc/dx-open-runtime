@@ -184,6 +184,7 @@ let r = s.run_f32(0, &input, &mut output)?;
 
 - `--prefill` runs the prompt through the static body graphs from `prefill.txt`. Qwen packs can supply `prefill128.txt` with 128-row projections and a fused feed-forward graph per layer. `--threads N` sets the number of prefill workers.
 - `--prefill-reference` selects token-by-token Qwen prompt mixers for the selected prefill graphs. Use it on the Rust side for byte comparisons against the C++ Qwen3.5 runner with the legacy graphs.
+- `--prefill-chunked` runs the Qwen3.5 Gated DeltaNet layers of the prompt in 16-row chunks instead of token by token (faster prompt pass). It is off by default because its last-bit differences change greedy answers on near-tied items on silicon; Qwen3 always uses the exact batched attention.
 - `--outliers` applies `outliers.txt`: the largest inputs of the listed graphs per token are taken out and applied on the host from `outliers_wt.bf16`.
 - `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward graphs. Each listed layer decodes its feed-forward block in one call to `lLL_ffn`, which takes the normed state as raw f32 (the input scale is folded into the norm weight), and its decode `gate_up` and `down` graphs are not loaded. `--no-fused-ffn` ignores the file. `graph_map.txt` (lines `NAME FILE [BITS]`) loads another file with the same I/O for a graph.
 - `--trace [--continuation-only]` writes the logits of every predicting row; with `--ref DIR` they are scored against `NAME.lp16` and `NAME.arg` instead (KL, top-1 and NLL in `NAME.stats`).
