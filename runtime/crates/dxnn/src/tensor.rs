@@ -4,7 +4,9 @@
 //!
 //! Logical (raw) tensors use the shape from the model. Encoded tensors put channels last
 //! when the model asks for a transpose and pad each channel row to the 64-byte device
-//! alignment. FP32 tensors are `ALIGNED`; RGB inputs may use `PRE_IM2COL` bytes.
+//! alignment. FP32 tensors are `ALIGNED`. RGB image inputs are UINT8: `PRE_IM2COL` pads each
+//! image row to the alignment, `PRE_FORMATTER` holds the packed `[H][W][3]` bytes unchanged
+//! (the stem's formatter does the rest on the device).
 
 use crate::json::Json;
 use crate::{Error, Result, require};
@@ -270,10 +272,12 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
     let dtype = j.get("dtype")?.str()?;
     let layout = j.get("layout")?.str()?;
     let image = region == "INPUT" && dtype == "UINT8" && layout == "PRE_IM2COL";
+    let formatter = region == "INPUT" && dtype == "UINT8" && layout == "PRE_FORMATTER";
+    let bytes_in = image || formatter;
     // `align_unit` counts elements: every encoded row holds the channels rounded up to it.
     let align_unit = j.get("align_unit")?.u32()?;
     require(
-        (image || (dtype == "FLOAT32" && layout == "ALIGNED"))
+        (bytes_in || (dtype == "FLOAT32" && layout == "ALIGNED"))
             && dtype == j.get("dtype_encoded")?.str()?
             && align_unit.is_power_of_two()
             && align_unit <= MAX_ALIGN_UNIT
@@ -281,7 +285,7 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
             && j.get("bias")?.is_null(),
         &format!("encoding {name}"),
     )?;
-    let element = if image { 1 } else { 4 };
+    let element = if bytes_in { 1 } else { 4 };
     let align = |n: usize| n.div_ceil(align_unit as usize) * align_unit as usize;
     let mem = j.get("memory")?;
     let offset = mem.get("offset")?.u32()?;
@@ -305,7 +309,7 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
     if transpose {
         let transform = j.get("transpose")?.str()?;
         require(
-            !image
+            !bytes_in
                 && (transform == "CHANNEL_FIRST_TO_LAST"
                     || (region == "OUTPUT" && transform == "CHANNEL_LAST_TO_FIRST"))
                 && encoded.len() >= 3,
@@ -320,10 +324,10 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
     }
     let batch = if encoded.len() > 1 { encoded[0] as usize } else { 1 };
     let (rows, channels, stride);
-    if image {
+    if bytes_in {
         require(encoded.len() == 4 && encoded[3] == 3, "expected a packed RGB image")?;
         channels = encoded[2] as usize * encoded[3] as usize;
-        stride = align(channels);
+        stride = if image { align(channels) } else { channels };
         require(stride <= bytes as usize / encoded[1] as usize / batch, "oversize image")?;
         rows = encoded[1] as usize;
     } else {
@@ -350,7 +354,7 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
         rows,
         channels,
         stride,
-        dtype: if image { DType::U8 } else { DType::F32 },
+        dtype: if bytes_in { DType::U8 } else { DType::F32 },
         transpose,
     })
 }
@@ -423,6 +427,33 @@ mod tests {
         assert!(tensor(&description(48, 16, 192, 0), "OUTPUT", 576).is_err());
         assert!(tensor(&description(128, 16, 512, 0), "OUTPUT", 576).is_err());
         assert!(tensor(&description(16, 16, 64, 32), "OUTPUT", 576).is_err());
+    }
+
+    fn rgb(layout: &str, h: u32, w: u32, size: u32) -> Json {
+        Json::parse(&format!(
+            r#"{{"name":"x","dtype":"UINT8","dtype_encoded":"UINT8","layout":"{layout}","align_unit":64,
+               "scale":null,"bias":null,"transpose":null,
+               "memory":{{"name":"INPUT","type":"DRAM","offset":0,"size":{size}}},
+               "shape":[1,{h},{w},3],"shape_encoded":[1,{h},{w},3]}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn pre_formatter_images_are_copied_unchanged() {
+        // DX-COM 2.5.1 stems and the dx-open-compiler `cnn --rgb` stems: 32 x 32 x 3 in 3072 bytes.
+        let t = tensor(&rgb("PRE_FORMATTER", 32, 32, 3072), "INPUT", 3072).unwrap();
+        assert_eq!((t.dtype, t.rows, t.channels, t.stride, t.logical_bytes()), (DType::U8, 32, 96, 96, 3072));
+        let raw: Vec<u8> = (0..3072).map(|i| (i * 7 % 251) as u8).collect();
+        let mut dma = vec![0xffu8; 3072];
+        t.pack(&raw, &mut dma).unwrap();
+        assert_eq!(dma, raw);
+        // A padded size is not a packed image, and outputs never take this layout.
+        assert!(tensor(&rgb("PRE_FORMATTER", 32, 32, 4096), "INPUT", 4096).is_err());
+        assert!(tensor(&rgb("PRE_FORMATTER", 32, 32, 3072), "OUTPUT", 3072).is_err());
+        // PRE_IM2COL keeps its 64-byte row padding (224 x 3 = 672 -> 704).
+        let t = tensor(&rgb("PRE_IM2COL", 224, 224, 157_696), "INPUT", 157_696).unwrap();
+        assert_eq!((t.rows, t.channels, t.stride), (224, 672, 704));
     }
 
     #[test]
