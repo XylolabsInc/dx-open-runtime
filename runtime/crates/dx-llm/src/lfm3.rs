@@ -316,13 +316,14 @@ fn decode_tiles(kind: &str) -> usize {
 }
 
 /// Prefill output-channel tiles for a projection kind (`operator_in`, ...): `LFM3_PF_TILE_SPEC`
-/// ("operator_in:2,gate_up:3,down:2", the default; kinds not listed stay whole) when the
+/// ("operator_in:2,gate_up:3,down:2,ffn:3", the default; kinds not listed stay whole; `ffn` is the
+/// two-plane fused feed-forward prefill, `pXX_ffn_tT_J` with `pffn_manifest.json`) when the
 /// `pXX_<kind>_tT_J` graphs exist. `LFM3_NO_TILES=1` turns tiles off.
 fn prefill_tiles(kind: &str) -> usize {
     if env_set("LFM3_NO_TILES") {
         return 0;
     }
-    let spec = std::env::var("LFM3_PF_TILE_SPEC").unwrap_or_else(|_| "operator_in:2,gate_up:3,down:2".into());
+    let spec = std::env::var("LFM3_PF_TILE_SPEC").unwrap_or_else(|_| "operator_in:2,gate_up:3,down:2,ffn:3".into());
     spec.split(',')
         .filter_map(|item| item.split_once(':'))
         .find(|(k, _)| *k == kind)
@@ -500,6 +501,20 @@ fn prefill_project(
     Ok(())
 }
 
+/// A layer's 128-row two-plane fused feed-forward slices (compiler lane contract): INT8 FORMATTED
+/// input [1, WIDTH, 2, rows], plane 0 of token t at row t and plane 1 at row rows + t, built from
+/// x = normalized row times the decode pack's gate/up input scales: xs = r15(t15(x) * inv_x),
+/// hi = rint(xs), lo = rint(r15(k * r15(xs - hi))), both clamped to INT8. Each slice returns a
+/// partial block output [1, WIDTH, 1, rows] (down bias on slice 0); the host sums them in order.
+#[derive(Clone, Copy, Debug)]
+struct FusedPrefillFfn {
+    first: usize,
+    slices: usize,
+    group: Option<usize>,
+    inv_x: f32,
+    k: f32,
+}
+
 /// Host buffers of batched prefill, `rows` tokens each.
 #[derive(Debug, Default)]
 struct Prefill {
@@ -511,6 +526,9 @@ struct Prefill {
     specs: Vec<(usize, usize)>,
     /// Scales of the prefill graphs when they differ from the decode pack's (LFM3_PREFILL_SCALES).
     scales: Option<Vec<f32>>,
+    /// Per layer: the feed-forward block as two-plane fused slices (`pXX_ffn_tT_J`), replacing the
+    /// gate/up and down prefill graphs.
+    ffn: Vec<Option<FusedPrefillFfn>>,
     scale: Vec<[usize; 4]>,
     h: Vec<f32>,
     n: Vec<f32>,
@@ -766,13 +784,51 @@ impl Lfm3 {
                     }
                     let decode = graphs(pack, graph_dir)?;
                     let mut offset = 0;
+                    // Two-plane fused feed-forward prefill slices and their per-layer grid constants.
+                    let ffn_t = prefill_tiles("ffn");
+                    let manifest = graph_dir.join("pffn_manifest.json");
+                    let fused_ffn_prefill = ffn_t > 1 && graph_dir.join(format!("p00_ffn_t{ffn_t}_0.dxnn")).exists();
+                    let manifest = if fused_ffn_prefill {
+                        let text = std::fs::read_to_string(&manifest).map_err(|_| bad_file(&manifest))?;
+                        Some(dx_rt::Json::parse(&text).map_err(|_| bad_file(&manifest))?)
+                    } else {
+                        None
+                    };
                     for i in 0..LAYERS {
                         let mut graph_ids = [0; 4];
                         let mut scale_ids = [0; 4];
+                        let mut fused = None;
+                        if let Some(m) = &manifest {
+                            let l = m.get(&format!("l{i:02}")).map_err(|_| bad_file(graph_dir))?;
+                            let (inv_x, k) = (l.get("inv_x").and_then(|v| v.f64()), l.get("k").and_then(|v| v.f64()));
+                            let (Ok(inv_x), Ok(k)) = (inv_x, k) else {
+                                return Err(Error::runtime(format!(
+                                    "feed-forward prefill constants missing for layer {i}"
+                                )));
+                            };
+                            let first = graphs_list.len();
+                            for j in 0..ffn_t {
+                                let path = graph_dir.join(format!("p{i:02}_ffn_t{ffn_t}_{j}.dxnn"));
+                                graphs_list.push(Projection { path, input: 0, output: 0, padded: 0 });
+                            }
+                            prefill.specs.push((first, ffn_t));
+                            fused = Some(FusedPrefillFfn {
+                                first,
+                                slices: ffn_t,
+                                group: None,
+                                inv_x: inv_x as f32,
+                                k: k as f32,
+                            });
+                        }
+                        prefill.ffn.push(fused);
                         for (k, kind) in PREFILL_KINDS.iter().enumerate() {
                             let g = &decode[i * 4 + k];
                             scale_ids[k] = offset;
                             offset += g.input + g.output;
+                            if fused.is_some() && k >= 2 {
+                                graph_ids[k] = usize::MAX; // gate/up and down run in the fused slices
+                                continue;
+                            }
                             graph_ids[k] = graphs_list.len();
                             let stem = format!("p{i:02}{kind}");
                             let tiles = prefill_tiles(&kind[1..]);
@@ -888,9 +944,16 @@ impl Lfm3 {
             for &(first, t) in &ffn_specs {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
             }
-            let groups: Vec<[Option<usize>; 4]> =
-                model.prefill.graph.iter().map(|ids| ids.map(|first| backend.session.group_of(first))).collect();
+            let groups: Vec<[Option<usize>; 4]> = model
+                .prefill
+                .graph
+                .iter()
+                .map(|ids| ids.map(|first| if first == usize::MAX { None } else { backend.session.group_of(first) }))
+                .collect();
             model.prefill.group = groups;
+            for f in model.prefill.ffn.iter_mut().flatten() {
+                f.group = backend.session.group_of(f.first);
+            }
             if let Some(first) = model.prefill.graph.first() {
                 let rows = backend.session.model(first[0])?.inputs.first().map_or(0, |t| t.rows);
                 if rows == 0 {
@@ -1353,6 +1416,11 @@ impl Lfm3 {
             }
             rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
         }
+        if let Some(f) = p.ffn[i] {
+            let in_s = &self.scales[scale[2]..scale[2] + WIDTH];
+            prefill_ffn_fused(session, f, in_s, &p.n, count, &mut p.p, time)?;
+            return self.prefill_ffn_residual(i, norm, count);
+        }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
         prefill_project(
             session,
@@ -1382,6 +1450,13 @@ impl Lfm3 {
             count,
             time,
         )?;
+        self.prefill_ffn_residual(i, norm, count)
+    }
+
+    /// Post-FFN norm of the block outputs in `prefill.p`, added to the residual rows.
+    fn prefill_ffn_residual(&mut self, _layer: usize, norm: usize, count: usize) -> Result<()> {
+        let fast = self.fast;
+        let p = &mut self.prefill;
         for r in 0..count {
             let row = r * WIDTH..(r + 1) * WIDTH;
             let projected = &mut p.p[row.clone()];
@@ -1392,6 +1467,87 @@ impl Lfm3 {
         }
         Ok(())
     }
+}
+
+/// Two-plane INT8 code of one input value on a static grid: xs = r15(t15(v) * inv_x),
+/// hi = rint(xs), lo = rint(r15(k * r15(xs - hi))), both clamped to INT8 after (the compiler
+/// lane contract), so the device sees hi + lo / k.
+fn two_plane(v: f32, inv_x: f32, k: f32) -> (i8, i8) {
+    let xs = fp24_round(fp24_trunc(v) * inv_x);
+    let hi = xs.round_ties_even();
+    let lo = fp24_round(k * fp24_round(xs - hi)).round_ties_even();
+    (hi.clamp(-128.0, 127.0) as i8, lo.clamp(-128.0, 127.0) as i8)
+}
+
+/// One layer's feed-forward block for `count` prefill rows on the two-plane fused slices: the
+/// host builds both INT8 planes on the slices' static grid, the slices run as one group (or one
+/// by one with LFM3_PF_FFN_SERIAL=1) and their partial outputs are summed in order into `y`.
+fn prefill_ffn_fused(
+    session: &mut Session,
+    f: FusedPrefillFfn,
+    in_s: &[f32],
+    x: &[f32],
+    count: usize,
+    y: &mut [f32],
+    time: &mut Timing,
+) -> Result<()> {
+    let bad = || Error::runtime("unexpected LFM3 feed-forward prefill slice I/O");
+    let fill = |m: &Model, buf: &mut [u8]| -> Result<()> {
+        let t = m.inputs.first().ok_or_else(bad)?;
+        if m.inputs.len() != 1 || t.dtype != DType::I8 || !t.blocked || t.channels != WIDTH || t.rows % 2 != 0 {
+            return Err(bad());
+        }
+        let rows = t.rows / 2;
+        let region = buf.get_mut(t.offset as usize..(t.offset + t.bytes) as usize).ok_or_else(bad)?;
+        for r in 0..rows {
+            for c0 in (0..WIDTH).step_by(64) {
+                let (hi_at, lo_at) = (t.blocked_index(r, c0), t.blocked_index(rows + r, c0));
+                for c in 0..64 {
+                    let (hi, lo) =
+                        if r < count { two_plane(x[r * WIDTH + c0 + c] * in_s[c0 + c], f.inv_x, f.k) } else { (0, 0) };
+                    region[hi_at + c] = hi as u8;
+                    region[lo_at + c] = lo as u8;
+                }
+            }
+        }
+        Ok(())
+    };
+    let add = |m: &Model, buf: &[u8], base: usize, y: &mut [f32]| -> Result<()> {
+        let o = m.outputs.first().ok_or_else(bad)?;
+        if m.outputs.len() != 1 || o.dtype != DType::F32 || o.channels != WIDTH || o.rows < count {
+            return Err(bad());
+        }
+        for r in 0..count {
+            let at = base + o.offset as usize + r * o.stride;
+            let src: &[f32] =
+                bytemuck::try_cast_slice(buf.get(at..at + WIDTH * 4).ok_or_else(bad)?).map_err(|_| bad())?;
+            for (d, &v) in y[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(src) {
+                *d += v;
+            }
+        }
+        Ok(())
+    };
+    y[..count * WIDTH].fill(0.0);
+    let start = Instant::now();
+    match f.group.filter(|_| !env_set("LFM3_PF_FFN_SERIAL")) {
+        Some(id) => {
+            let (us, ()) = session.run_group_with(id, fill, |models, buf, offsets| {
+                for (m, &base) in models.iter().zip(offsets) {
+                    add(m, buf, base, y)?;
+                }
+                Ok(())
+            })?;
+            time.device += us as f64 / 1000.0;
+        }
+        None => {
+            for j in 0..f.slices {
+                let (r, ()) = session.run_raw_with(f.first + j, fill, |m, buf| add(m, buf, 0, y))?;
+                time.device += f64::from(r.inf_time) / 1000.0;
+            }
+        }
+    }
+    time.runtime += ms(start);
+    Ok(())
 }
 
 impl Engine for Lfm3 {
@@ -1548,6 +1704,19 @@ impl Engine for Lfm3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_plane_codes_reconstruct_the_input() {
+        let (inv_x, k) = (7.088_501_f32, 256.0_f32);
+        for i in -2000..=2000 {
+            let v = i as f32 * 0.00873;
+            let (hi, lo) = two_plane(v, inv_x, k);
+            let back = (f32::from(hi) + f32::from(lo) / k) / inv_x;
+            assert!((back - v).abs() <= 1.5 / (k * inv_x) + v.abs() * 2e-5, "{v} -> {hi} {lo}");
+        }
+        assert_eq!(two_plane(1.0e6, inv_x, k).0, 127);
+        assert_eq!(two_plane(-1.0e6, inv_x, k).0, -128);
+    }
 
     #[test]
     fn threaded_rows_match_serial() {

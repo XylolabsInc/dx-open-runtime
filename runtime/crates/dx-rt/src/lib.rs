@@ -11,7 +11,7 @@ mod runtime;
 mod session;
 
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
-pub use dxnn::{DType, Model, Tensor};
+pub use dxnn::{DType, Json, Model, Tensor};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
 pub use session::{ChainResult, DEFAULT_SPIN_US, Residency, Session, Submission};
