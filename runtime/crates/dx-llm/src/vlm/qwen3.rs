@@ -179,6 +179,8 @@ impl Qwen3 {
             if let Some(g) = y.g_ffn {
                 proj.run_raw(g, &self.x, &mut self.o, t)?;
             } else {
+                // A two-plane `gate_up` listed in raw.txt returns real gate and up values from the
+                // raw normed state (Projector::run sends it through run_raw).
                 proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
                 let f = self.f;
                 for i in 0..f {
