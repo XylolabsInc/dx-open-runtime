@@ -106,7 +106,7 @@ Common flags:
 - `--temperature T --seed S`: sampling (`0` = greedy); seeded runs reproduce the 3.0 C++ runtime.
 - `--compat-3.0`: LFM3 host arithmetic of the 3.0 C++ runtime (f64 attention, C library `exp` in SwiGLU) instead of the deployed S2 runtime's; dense decoders are unaffected. C: `dx_llm_set_numerics`; Python: `Llm(..., numerics="compat-3.0")`.
 - `--fast-math`: host sums with fused tree-reduced lanes and a polynomial `exp` in softmax and SwiGLU (LFM3: f32 norms). Faster, but logits differ from the default build by rounding.
-- `--threads N`: spread attention heads over `N` worker threads once 64 positions are live (LFM3: 4), and split the per-row output scaling and SwiGLU of `--prefill` batches across them; results do not change.
+- `--threads N`: spread attention heads over `N` worker threads once 64 positions are live (LFM3: 4), and split the per-row output scaling, SwiGLU, INT8 input quantization, feed-forward slice sums and LFM3 token mixers (ShortConv and attention rows) of `--prefill` batches across them; results do not change.
 
 ### Pack layouts
 
