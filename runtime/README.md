@@ -3,7 +3,7 @@
 
 # Runtime
 
-C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.2.2`](../driver/README.md) (3.0.0 and 3.1.0 support synchronous execution) and DX-M1 firmware 2.7.6.
+C++20 runtime (`dx_open_rt`, `dx_open_llm`, `libdx_open_rt.a`) targeting `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 support synchronous execution) and DX-M1 firmware 2.7.6.
 
 ## Build
 
@@ -120,5 +120,5 @@ and `wait_shared_f32_async(output)`. The first three graphs can overlap host
 work. Waiting submits the remaining graphs as slots free up.
 
 `driver_capabilities()` reads the original ABI 3 reply.
-`driver_extensions()` reads the [ABI 4 extension](../driver/README.md#execution-abi-4-extensions)
+`driver_extensions()` reads the [ABI 4 extension](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#execution-abi-4-extensions)
 and returns zero fields when the driver lacks it.

@@ -19,12 +19,12 @@
   <br>
   <img alt="DEEPX DX-M1" src="https://img.shields.io/badge/DEEPX-DX--M1-0B4F9C">
   <img alt="C++20" src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&amp;logoColor=white">
-  <img alt="Linux driver dxm1-open 3.2.2" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.2.2-FCC624?logo=linux&amp;logoColor=black">
-  <img alt="Thunderbolt / USB4" src="https://img.shields.io/badge/Thunderbolt-USB4-555555">
-  <img alt="License: Apache-2.0 + GPL-2.0 driver" src="https://img.shields.io/badge/license-Apache--2.0%20%2B%20GPL--2.0%20driver-555555">
+  <a href="https://github.com/XylolabsInc/dx-open-driver"><img alt="Linux driver dxm1-open 3.2.2" src="https://img.shields.io/badge/Linux%20driver-dxm1--open%203.2.2-FCC624?logo=linux&amp;logoColor=black"></a>
+  <a href="https://github.com/XylolabsInc/dx-open-driver/tree/main/thunderbolt-linux"><img alt="Thunderbolt / USB4" src="https://img.shields.io/badge/Thunderbolt-USB4-555555"></a>
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
 </p>
 
-Open-source C++20 runtime and Linux DKMS driver (`dxm1-open 3.2.2`) for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1.
+Open-source C++20 runtime for running DXNN v9 models on DEEPX NPUs over `/dev/dxrt0`, with no `libdxrt.so` dependency. Today it runs on DEEPX DX-M1 with the `dxm1-open 3.2.2` Linux driver from [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver).
 
 ## Performance
 
@@ -48,10 +48,11 @@ Full receipts and FP32 accuracy (`LFM3-1.7B`: `0.9969` cosine, `92.05%` top-1) a
 
 ## Quickstart
 
-Install the DKMS driver (`dxm1-open 3.2.2`, see [driver/README.md](driver/README.md)):
+Install the DKMS driver (`dxm1-open 3.2.2`) from [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver):
 
 ```sh
-sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
+git clone https://github.com/XylolabsInc/dx-open-driver.git
+sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash dx-open-driver/driver/install.sh
 ```
 
 Build the runtime and run [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1):
@@ -67,4 +68,4 @@ cmake --build /tmp/dx-build --parallel
 
 ## License
 
-Runtime, tools, and examples: [Apache-2.0](LICENSE). Kernel patches under `driver/`: `GPL-2.0-only`. See [NOTICE](NOTICE).
+[Apache-2.0](LICENSE). See [NOTICE](NOTICE).
