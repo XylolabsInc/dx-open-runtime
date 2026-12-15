@@ -1,0 +1,903 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! A session owns the device, keeps every graph's commands and weights resident in
+//! device memory and runs graphs synchronously over one shared activation arena.
+//!
+//! Device memory map: page 0 is unused, the activation arena (largest input plus output
+//! arena) follows, and command and weight blobs are packed downwards from the top.
+//! With execution ABI 3, graphs whose input and output fit the 1 MiB coherent window are
+//! packed and unpacked in place there; larger graphs and legacy submission stage each
+//! transfer through registered host buffers. Both kinds share one file descriptor.
+
+use crate::device::{Device, MapOutcome};
+use crate::{Error, Result};
+use dx_uapi::{BufferId, Command, Direction, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
+use dxnn::{Container, DType, Model};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// How graphs are submitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Submission {
+    /// Legacy: one ioctl transfers the input and submits, a second waits.
+    Combined,
+    /// Legacy: separate input transfer, submit and wait.
+    Split,
+    /// Execution ABI 3 when the driver offers it, else [`Submission::Combined`].
+    #[default]
+    Automatic,
+    /// Require execution ABI 3.
+    Fast,
+}
+
+/// Default completion spin budget in microseconds.
+pub const DEFAULT_SPIN_US: u32 = 250;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Residency {
+    pub graphs: usize,
+    pub device_bytes: u64,
+    pub dma_buffers: usize,
+    pub pinned_buffers: usize,
+    pub mapped_bytes: usize,
+    pub spin_us: u32,
+    pub batch_capacity: u32,
+}
+
+#[derive(Debug)]
+struct ResidentGraph {
+    model: Model,
+    request: Request,
+    input: Host,
+    output: Host,
+    /// FP32 projection I/O, when the model has FP32 inputs and one FP32 output.
+    vector: Option<VectorIo>,
+}
+
+/// Where an FP32 projection's logical vectors sit in its transfer areas.
+#[derive(Debug)]
+struct VectorIo {
+    /// Input tensors in offset order; their concatenation is the logical input.
+    order: Vec<usize>,
+    elements: usize,
+    /// Byte ranges of the logical input and output when both can be used in place.
+    direct: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
+impl VectorIo {
+    fn new(m: &Model) -> Option<Self> {
+        let (order, contiguous) = vector_inputs(m).ok()?;
+        let to = &m.outputs[0];
+        let elements = m.inputs.iter().map(|t| t.elements()).sum();
+        let ia = m.inputs[order[0]].offset as usize;
+        let (input, output) = (ia..ia + 4 * elements, to.offset as usize..(to.offset + to.bytes) as usize);
+        let fits = input.end <= m.input_bytes as usize && output.end <= m.output_bytes as usize;
+        Some(Self { order, elements, direct: (contiguous && dense(to) && fits).then_some((input, output)) })
+    }
+}
+
+fn align_page(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE) * PAGE
+}
+
+#[derive(Debug)]
+pub struct Session {
+    device: Device,
+    graphs: Vec<ResidentGraph>,
+    inputs: BTreeMap<u32, BufferId>,
+    outputs: BTreeMap<u32, BufferId>,
+    submission: Submission,
+    used: u64,
+    pinned: usize,
+    serial: u32,
+    pending: bool,
+    spin: u32,
+    batch_capacity: u32,
+    fast_count: usize,
+    batch: Option<(usize, usize)>,
+    available: u64,
+    /// Device bytes between the arena start and the first command blob.
+    device_available: u64,
+    /// End of the activation arena accounted in `used`.
+    arena_end: u64,
+    max_plans: usize,
+    /// Per graph: its plan uses the coherent window (otherwise registered buffers).
+    coherent: Vec<bool>,
+    chain: Vec<usize>,
+    /// Plan slots of [`Session::run_batch_raw_with`] batches, allocated from the top.
+    raw_batches: BTreeMap<(usize, usize), u32>,
+}
+
+/// Result of [`Session::run_chain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChainResult {
+    pub firmware_us: u64,
+    /// Intermediates stayed in device memory.
+    pub device_resident: bool,
+}
+
+/// One FP32 tensor whose encoding equals its logical layout.
+fn dense(t: &dxnn::Tensor) -> bool {
+    t.dtype == DType::F32
+        && (!t.transpose || t.rows == 1)
+        && t.stride == t.channels * 4
+        && t.bytes as usize == t.logical_bytes()
+}
+
+impl Session {
+    /// Load `graphs` resident on the device.
+    pub fn new<P: AsRef<Path>>(graphs: &[P], submission: Submission, spin_us: u32) -> Result<Self> {
+        Self::with_fast_graphs(graphs, submission, spin_us, 0)
+    }
+
+    /// Like [`Session::new`], but only the first `fast_graphs` graphs (all when zero) get
+    /// execution-ABI-3 plans; the rest use registered buffers and legacy submission.
+    pub fn with_fast_graphs<P: AsRef<Path>>(
+        paths: &[P],
+        submission: Submission,
+        spin_us: u32,
+        fast_graphs: usize,
+    ) -> Result<Self> {
+        if paths.is_empty() {
+            return Err(Error::invalid("a session needs at least one graph"));
+        }
+        let mut files = paths.iter().map(|p| Container::open(p.as_ref())).collect::<dxnn::Result<Vec<_>>>()?;
+        let mut graphs = Vec::with_capacity(files.len());
+        for file in &mut files {
+            let model = dxnn::parse(file)?;
+            let vector = VectorIo::new(&model);
+            graphs.push(ResidentGraph {
+                model,
+                request: Request::default(),
+                input: Host::Window(0),
+                output: Host::Window(0),
+                vector,
+            });
+        }
+        let device = Device::open()?;
+        let mut s = Session {
+            device,
+            graphs,
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            submission,
+            used: 0,
+            pinned: 0,
+            serial: 0,
+            pending: false,
+            spin: 0,
+            batch_capacity: 0,
+            fast_count: 0,
+            batch: None,
+            available: 0,
+            device_available: 0,
+            arena_end: 0,
+            max_plans: 0,
+            coherent: Vec::new(),
+            chain: Vec::new(),
+            raw_batches: BTreeMap::new(),
+        };
+        s.load(&mut files, spin_us, fast_graphs)?;
+        Ok(s)
+    }
+
+    fn load(&mut self, files: &mut [Container], spin_us: u32, fast_graphs: usize) -> Result<()> {
+        if fast_graphs > self.graphs.len() {
+            return Err(Error::invalid("invalid fast graph count"));
+        }
+        let fast_end = if fast_graphs == 0 { self.graphs.len() } else { fast_graphs };
+        let caps = match self.submission {
+            Submission::Combined | Submission::Split => Default::default(),
+            _ => self.device.capabilities()?,
+        };
+        let mut fast = caps.version != 0 && fast_end <= caps.max_plans as usize;
+        if fast && spin_us > caps.max_spin_us {
+            return Err(Error::invalid("spin budget too large"));
+        }
+        let mut arena = 0u64;
+        for g in &self.graphs {
+            arena = arena.max(u64::from(g.model.input_bytes) + u64::from(g.model.output_arena));
+        }
+        let activation_end = PAGE + align_page(arena);
+        let mem_size = self.device.info.mem_size;
+        let mut top = mem_size;
+        for g in &mut self.graphs {
+            let weights = align_page(u64::from(g.model.weight.size));
+            let commands = align_page(u64::from(g.model.rmap.size));
+            if top < activation_end + weights + commands {
+                return Err(Error::runtime("resident graphs exceed device memory"));
+            }
+            top -= weights;
+            g.request.weight_offset = top as u32;
+            top -= commands;
+            g.request.cmd_offset = top as u32;
+        }
+        self.available = top - PAGE;
+        self.device_available = self.available;
+        self.arena_end = activation_end;
+        self.used = activation_end + mem_size - top;
+        if self.submission == Submission::Fast && !fast {
+            return Err(Error::runtime("v3 driver required"));
+        }
+        // Graphs whose I/O fits the window use it; the rest stage through registered buffers.
+        let mut coherent = vec![false; self.graphs.len()];
+        let mut payload = 0u64;
+        for (i, g) in self.graphs.iter().enumerate().take(fast_end) {
+            let io = u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes);
+            if fast && io + PAGE <= u64::from(caps.max_mapping) {
+                coherent[i] = true;
+                payload = payload.max(io);
+            }
+        }
+        let any_coherent = coherent.iter().any(|&c| c);
+        if coherent.iter().any(|&c| !c) {
+            let pinned = self.prepare_buffers(|i| !coherent[i])?;
+            // Plans can only name registered buffers.
+            fast &= pinned || coherent[..fast_end].iter().all(|&c| c);
+        }
+        let pid = std::process::id();
+        for (g, file) in self.graphs.iter_mut().zip(files.iter_mut()) {
+            g.request.proc_id = pid;
+            g.request.model_cmds = g.model.commands;
+            self.device.upload(file, g.model.rmap, g.request.cmd_offset)?;
+            self.device.upload(file, g.model.weight, g.request.weight_offset)?;
+        }
+        self.device.schedule()?;
+        if fast {
+            let bytes = if !any_coherent {
+                PAGE
+            } else if self.graphs.len() > 1 {
+                u64::from(caps.max_mapping)
+            } else {
+                align_page(PAGE + payload)
+            };
+            fast = self.map_window(bytes as usize)?;
+        }
+        if !fast {
+            self.prepare_buffers(|i| coherent[i])?;
+            if self.submission == Submission::Fast {
+                return Err(Error::runtime("v3 DMA resources unavailable"));
+            }
+            return Ok(());
+        }
+        self.spin = spin_us;
+        self.fast_count = fast_end;
+        self.max_plans = caps.max_plans as usize;
+        self.coherent = coherent;
+        let window = self.device.os.window_len() as u64;
+        if any_coherent && fast_end < caps.max_plans as usize && caps.channels == 3 && fast_end > 1 {
+            self.batch_capacity = caps.max_ops;
+            // Batched outputs follow the input in the mapping, below the first command blob.
+            self.available = self.available.min(window - PAGE);
+            self.used += activation_end.max(PAGE + self.available) - activation_end;
+            self.arena_end = activation_end.max(PAGE + self.available);
+        }
+        let base = self.device.info.mem_addr;
+        for i in 0..fast_end {
+            let mut plan =
+                Plan { slot: i as u32, count: 1, spin_us: self.spin, input_offset: PAGE as u32, ..Plan::default() };
+            plan.input_bytes = self.graphs[i].model.input_bytes;
+            plan.graph[0] = self.descriptor(i);
+            if self.coherent[i] {
+                let m = &self.graphs[i].model;
+                let (input_bytes, output_bytes) = (m.input_bytes, m.output_bytes);
+                self.device.check_range(PAGE as u32, input_bytes)?;
+                self.device.check_range(PAGE as u32 + input_bytes, output_bytes)?;
+                let g = &mut self.graphs[i];
+                g.input = Host::Window(PAGE as usize);
+                g.output = Host::Window(PAGE as usize + input_bytes as usize);
+                g.request.input = dx_uapi::Memory { data: 0, base, offset: PAGE as u32, size: input_bytes };
+                g.request.output =
+                    dx_uapi::Memory { data: 0, base, offset: PAGE as u32 + input_bytes, size: output_bytes };
+                self.device.install(&plan, None)?;
+            } else {
+                let (input, output) = (self.graphs[i].input, self.graphs[i].output);
+                self.device.install(&plan, Some((input, output)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Map the execution window. Coherent DMA memory can be briefly unavailable when host
+    /// memory is fragmented, so allocation failures are retried a few times.
+    fn map_window(&mut self, bytes: usize) -> Result<bool> {
+        for wait_ms in [200u64, 500, 1000, 2000, 0] {
+            match self.device.map(bytes)? {
+                MapOutcome::Mapped => return Ok(true),
+                MapOutcome::Unsupported => return Ok(false),
+                MapOutcome::NoMemory if wait_ms > 0 => std::thread::sleep(Duration::from_millis(wait_ms)),
+                MapOutcome::NoMemory => {}
+            }
+        }
+        Ok(false)
+    }
+
+    fn descriptor(&self, index: usize) -> FastGraph {
+        let g = &self.graphs[index];
+        FastGraph {
+            cmd_offset: g.request.cmd_offset,
+            commands: g.model.commands,
+            weight_offset: g.request.weight_offset,
+            weight_bytes: g.model.weight.size,
+            output_bytes: g.model.output_bytes,
+            output_arena: g.model.output_arena,
+        }
+    }
+
+    /// Registered buffers for the graphs `select` picks. Returns whether every buffer is pinned.
+    fn prepare_buffers(&mut self, select: impl Fn(usize) -> bool) -> Result<bool> {
+        let base = self.device.info.mem_addr;
+        for i in (0..self.graphs.len()).filter(|&i| select(i)) {
+            let (input_bytes, output_bytes) = (self.graphs[i].model.input_bytes, self.graphs[i].model.output_bytes);
+            let input = self.buffer(false, PAGE as u32, input_bytes, Direction::HostToCard)?;
+            let output = self.buffer(true, PAGE as u32 + input_bytes, output_bytes, Direction::CardToHost)?;
+            let g = &mut self.graphs[i];
+            g.input = Host::Buffer(input, 0);
+            g.output = Host::Buffer(output, 0);
+            g.request.input = dx_uapi::Memory { data: 0, base, offset: PAGE as u32, size: input_bytes };
+            g.request.output = dx_uapi::Memory { data: 0, base, offset: PAGE as u32 + input_bytes, size: output_bytes };
+        }
+        Ok(self.pinned == self.inputs.len() + self.outputs.len())
+    }
+
+    /// Share one registered buffer per size and direction.
+    fn buffer(&mut self, output: bool, offset: u32, bytes: u32, dir: Direction) -> Result<BufferId> {
+        self.device.check_range(offset, bytes)?;
+        let pool = if output { &self.outputs } else { &self.inputs };
+        if let Some(&id) = pool.get(&bytes) {
+            return Ok(id);
+        }
+        let id = self.device.os.alloc(bytes as usize).map_err(|e| Error::system("DMA allocation", &e))?;
+        self.pinned += usize::from(self.device.pin(id, bytes, dir)?);
+        if output { &mut self.outputs } else { &mut self.inputs }.insert(bytes, id);
+        Ok(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.graphs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.graphs.is_empty()
+    }
+
+    pub fn model(&self, graph: usize) -> Result<&Model> {
+        self.graphs.get(graph).map(|g| &g.model).ok_or_else(|| Error::range("graph index out of range"))
+    }
+
+    /// Phase stamps of the last execution-ABI-3 call when the driver records them
+    /// (`fast_trace=1` on dxm1-open 3.1), indexed as [`dx_uapi::FAST_TRACE_NAMES`].
+    pub fn fast_trace(&self) -> Option<[u64; dx_uapi::FAST_TRACE_SLOTS]> {
+        let at = dx_uapi::FAST_TRACE_OFFSET;
+        let bytes = self.device.os.window().get(at..at + 8 * dx_uapi::FAST_TRACE_SLOTS)?;
+        let slots: [u64; dx_uapi::FAST_TRACE_SLOTS] =
+            std::array::from_fn(|i| u64::from_ne_bytes(bytes[8 * i..8 * i + 8].try_into().expect("8 bytes")));
+        (slots[0] == dx_uapi::FAST_TRACE_MAGIC).then_some(slots)
+    }
+
+    pub fn residency(&self) -> Residency {
+        Residency {
+            graphs: self.graphs.len(),
+            device_bytes: self.used,
+            dma_buffers: self.inputs.len() + self.outputs.len(),
+            pinned_buffers: self.pinned,
+            mapped_bytes: self.device.os.window_len(),
+            spin_us: self.spin,
+            batch_capacity: self.batch_capacity,
+        }
+    }
+
+    /// Run one graph with logical inputs and outputs in model order.
+    pub fn run(&mut self, graph: usize, inputs: &[&[u8]], outputs: &mut [&mut [u8]]) -> Result<Response> {
+        self.run_layout(graph, inputs, outputs, false)
+    }
+
+    fn run_layout(
+        &mut self,
+        index: usize,
+        inputs: &[&[u8]],
+        outputs: &mut [&mut [u8]],
+        rows: bool,
+    ) -> Result<Response> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let g = self.graphs.get(index).ok_or_else(|| Error::range("graph index out of range"))?;
+        if g.model.inputs.len() != inputs.len() || g.model.outputs.len() != outputs.len() {
+            return Err(Error::invalid("graph input or output count mismatch"));
+        }
+        for (t, out) in g.model.outputs.iter().zip(outputs.iter()) {
+            if out.len() != t.logical_bytes() {
+                return Err(Error::invalid(format!("output size mismatch: {}", t.name)));
+            }
+        }
+        let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
+        let (out_host, out_bytes) = (g.output, g.request.output.size as usize);
+        let dma = host_mut(&mut self.device.os, in_host, in_bytes);
+        for (t, raw) in self.graphs[index].model.inputs.iter().zip(inputs) {
+            if rows { pack_rows(t, raw, dma)? } else { t.pack(raw, dma)? }
+        }
+        let response = self.submit(index)?;
+        let dma = host(&self.device.os, out_host, out_bytes);
+        let g = &self.graphs[index];
+        for (t, raw) in g.model.outputs.iter().zip(outputs.iter_mut()) {
+            if rows { unpack_rows(t, dma, raw)? } else { t.unpack(dma, raw)? }
+        }
+        Ok(response)
+    }
+
+    /// Execute graph `index` on its packed input; its output is then in its host range.
+    fn submit(&mut self, index: usize) -> Result<Response> {
+        let (in_host, out_host) = (self.graphs[index].input, self.graphs[index].output);
+        self.serial = self.serial.wrapping_add(1);
+        if self.serial == 0 {
+            self.serial = 1;
+        }
+        self.graphs[index].request.req_id = self.serial;
+        self.pending = true;
+        let response = if self.device.os.window_len() != 0 && index < self.fast_count {
+            self.device.execute(index as u32, false)?;
+            self.device.result(0)?
+        } else {
+            let request = self.graphs[index].request;
+            let cmd = if self.submission == Submission::Split {
+                self.device.write_mem(in_host, request.input.offset, request.input.size)?;
+                Command::NpuRunReq
+            } else {
+                Command::WriteInputDmaCh0
+            };
+            let r = self
+                .device
+                .os
+                .run_legacy(cmd, &request, in_host, out_host)
+                .map_err(|(c, e)| Error::system(&format!("DXRT command {}", c as i32), &e))?;
+            if r.status != 0 || r.req_id != request.req_id || r.proc_id != request.proc_id || r.dma_ch != 0 {
+                return Err(Error::runtime(format!("unexpected completion id={} status={}", r.req_id, r.status)));
+            }
+            r
+        };
+        self.pending = false;
+        Ok(response)
+    }
+
+    fn check_f32(&self, graph: usize, what: &str) -> Result<()> {
+        let m = self.model(graph)?;
+        if m.inputs.len() != 1
+            || m.outputs.len() != 1
+            || m.inputs[0].dtype != DType::F32
+            || m.outputs[0].dtype != DType::F32
+        {
+            return Err(Error::invalid(format!("{what} expects one FP32 input and output")));
+        }
+        Ok(())
+    }
+
+    /// Run a graph with one FP32 input and one FP32 output.
+    pub fn run_f32(&mut self, graph: usize, input: &[f32], output: &mut [f32]) -> Result<Response> {
+        self.check_f32(graph, "run_f32")?;
+        self.run(graph, &[bytemuck::cast_slice(input)], &mut [bytemuck::cast_slice_mut(output)])
+    }
+
+    /// Like [`Session::run_f32`] for graphs whose host data is already token-major
+    /// (`rows` x `channels`): rows are copied without the channel transpose.
+    pub fn run_f32_rows(&mut self, graph: usize, input: &[f32], output: &mut [f32]) -> Result<Response> {
+        self.check_f32(graph, "run_f32_rows")?;
+        self.run_layout(graph, &[bytemuck::cast_slice(input)], &mut [bytemuck::cast_slice_mut(output)], true)
+    }
+
+    /// Run an FP32 projection with `fill` writing the logical input vector and `read`
+    /// consuming the logical output. The input may be split over several tensors (a K-split
+    /// vector): their concatenation in offset order is the logical vector. Dense encodings
+    /// that sit back to back are filled and read in place in the transfer area, which saves
+    /// the staging copies; other encodings go through scratch buffers. Results equal
+    /// [`Session::run`].
+    pub fn run_f32_with<R>(
+        &mut self,
+        graph: usize,
+        fill: impl FnOnce(&mut [f32]),
+        read: impl FnOnce(&[f32]) -> R,
+    ) -> Result<(Response, R)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
+        let v =
+            g.vector.as_ref().ok_or_else(|| Error::invalid("projection expects FP32 inputs and one FP32 output"))?;
+        let Some((input, output)) = v.direct.clone() else {
+            let m = &g.model;
+            let sizes: Vec<usize> = m.inputs.iter().map(|t| t.logical_bytes()).collect();
+            let mut input = vec![0.0f32; v.elements];
+            fill(&mut input);
+            let bytes: &[u8] = bytemuck::cast_slice(&input);
+            let mut parts: Vec<&[u8]> = vec![&[]; sizes.len()];
+            let mut at = 0;
+            for &i in &v.order {
+                parts[i] = &bytes[at..at + sizes[i]];
+                at += sizes[i];
+            }
+            let mut out = vec![0.0f32; m.outputs[0].elements()];
+            let response = self.run(graph, &parts, &mut [bytemuck::cast_slice_mut(&mut out)])?;
+            return Ok((response, read(&out)));
+        };
+        let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
+        let (out_host, out_bytes) = (g.output, g.request.output.size as usize);
+        let dma = host_mut(&mut self.device.os, in_host, in_bytes);
+        fill(bytemuck::try_cast_slice_mut(&mut dma[input]).map_err(|_| Error::runtime("misaligned transfer area"))?);
+        let response = self.submit(graph)?;
+        let dma = host(&self.device.os, out_host, out_bytes);
+        let out = bytemuck::try_cast_slice(&dma[output]).map_err(|_| Error::runtime("misaligned transfer area"))?;
+        Ok((response, read(out)))
+    }
+
+    /// Run graph `graph` on its encoded transfer areas: `fill` writes the whole input area
+    /// (tensor offsets, strides and padding as the model declares them) and `read` sees the
+    /// whole output area. Nothing is packed or unpacked.
+    pub fn run_raw_with<R>(
+        &mut self,
+        graph: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+    ) -> Result<(Response, R)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
+        let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
+        let (out_host, out_bytes) = (g.output, g.request.output.size as usize);
+        fill(&self.graphs[graph].model, host_mut(&mut self.device.os, in_host, in_bytes))?;
+        let response = self.submit(graph)?;
+        let r = read(&self.graphs[graph].model, host(&self.device.os, out_host, out_bytes))?;
+        Ok((response, r))
+    }
+
+    /// Byte offset of graph `first + i`'s output area in a [`Session::run_batch_raw_with`]
+    /// batch, from the start of its shared input area.
+    pub fn batch_output_offset(&self, first: usize, count: usize, i: usize) -> Result<usize> {
+        if count == 0 || i >= count || first >= self.graphs.len() || count > self.graphs.len() - first {
+            return Err(Error::range("invalid graph range"));
+        }
+        let models = &self.graphs[first..first + count];
+        let input = models.iter().map(|g| g.model.input_bytes as usize).max().unwrap_or(0);
+        Ok(input + models[..i].iter().map(|g| g.model.output_arena as usize).sum::<usize>())
+    }
+
+    /// Run `count` consecutive window graphs as one batch on different inputs: one input
+    /// area, sized for the largest graph input, is shared and each graph reads its own
+    /// tensors from it. `fill` writes that area; `read` sees it followed by every output area
+    /// (graph `i` at [`Session::batch_output_offset`]). Returns the summed firmware
+    /// microseconds and the result of `read`.
+    pub fn run_batch_raw_with<R>(
+        &mut self,
+        first: usize,
+        count: usize,
+        fill: impl FnOnce(&mut [u8]),
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<(u64, R)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if count < 2
+            || count > self.batch_capacity as usize
+            || first >= self.graphs.len()
+            || count > self.graphs.len() - first
+        {
+            return Err(Error::invalid("invalid raw batch"));
+        }
+        if !self.coherent[first..first + count].iter().all(|&c| c) {
+            return Err(Error::invalid("raw batches need window graphs"));
+        }
+        let models = &self.graphs[first..first + count];
+        let input = models.iter().map(|g| g.model.input_bytes).max().unwrap_or(0);
+        let mut required = u64::from(input);
+        let mut extent = u64::from(input);
+        for (k, g) in models.iter().enumerate() {
+            required += u64::from(g.model.output_arena);
+            extent += u64::from(if k + 1 < count { g.model.output_arena } else { g.model.output_bytes });
+        }
+        if required > self.available || extent + PAGE > self.device.os.window_len() as u64 {
+            return Err(Error::invalid("raw batch exceeds the window"));
+        }
+        let slot = match self.raw_batches.get(&(first, count)) {
+            Some(&slot) => slot,
+            None => {
+                let slot = (self.max_plans - 1 - self.raw_batches.len()) as u32;
+                if (slot as usize) < self.graphs.len() + 1 + self.chain.len() {
+                    return Err(Error::runtime("no execution plan slot left"));
+                }
+                let mut plan = Plan {
+                    slot,
+                    count: count as u32,
+                    spin_us: self.spin,
+                    input_offset: PAGE as u32,
+                    input_bytes: input,
+                    ..Plan::default()
+                };
+                for (p, graph) in plan.graph.iter_mut().zip(first..first + count) {
+                    *p = self.descriptor(graph);
+                }
+                self.device.install(&plan, None)?;
+                self.raw_batches.insert((first, count), slot);
+                slot
+            }
+        };
+        let (start, input) = (PAGE as usize, input as usize);
+        fill(&mut self.device.os.window_mut()[start..start + input]);
+        self.pending = true;
+        self.device.execute(slot, true)?;
+        let mut us = 0u64;
+        for i in 0..count {
+            us += u64::from(self.device.result(i)?.inf_time);
+        }
+        self.pending = false;
+        Ok((us, read(&self.device.os.window()[start..start + extent as usize])))
+    }
+
+    /// Run a linear chain of one-input, one-output graphs; adjacent tensors must have the
+    /// same shape and type. With execution ABI 3 and identical dense encodings the
+    /// intermediates stay in device memory (`SKIP_OUT`/`SKIP_IN` plans); otherwise each
+    /// step goes through the host. Use it only where no host computation sits between the
+    /// graphs.
+    pub fn run_chain(&mut self, graphs: &[usize], input: &[u8], output: &mut [u8]) -> Result<ChainResult> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if graphs.is_empty() {
+            return Err(Error::invalid("empty graph chain"));
+        }
+        let mut direct = graphs.len() > 1
+            && graphs.iter().all(|&i| self.coherent.get(i) == Some(&true))
+            && self.graphs.len() + 1 + graphs.len() <= self.max_plans - self.raw_batches.len();
+        let (mut offset, mut arena_end) = (PAGE, PAGE);
+        let mut previous: Option<&Model> = None;
+        for &index in graphs {
+            let m = self.model(index)?;
+            if m.inputs.len() != 1 || m.outputs.len() != 1 {
+                return Err(Error::invalid("chain graphs must have one input and one output"));
+            }
+            if let Some(p) = previous {
+                let (a, b) = (&p.outputs[0], &m.inputs[0]);
+                if a.dtype != b.dtype || a.shape != b.shape {
+                    return Err(Error::invalid("chain tensor type or shape mismatch"));
+                }
+                // The previous output must already be the exact next input, padding included.
+                direct &= a.offset == 0
+                    && b.offset == 0
+                    && a.bytes as usize == a.logical_bytes()
+                    && b.bytes as usize == b.logical_bytes()
+                    && p.output_bytes == a.bytes
+                    && m.input_bytes == b.bytes
+                    && (a.batch, a.rows, a.channels, a.stride, a.transpose)
+                        == (b.batch, b.rows, b.channels, b.stride, b.transpose);
+            }
+            arena_end = arena_end.max(offset + u64::from(m.input_bytes) + u64::from(m.output_arena));
+            offset += u64::from(m.input_bytes);
+            previous = Some(m);
+        }
+        let (first, last) = (self.model(graphs[0])?, self.model(graphs[graphs.len() - 1])?);
+        if input.len() != first.inputs[0].logical_bytes() || output.len() != last.outputs[0].logical_bytes() {
+            return Err(Error::invalid("chain input or output size mismatch"));
+        }
+        direct &= arena_end <= PAGE + self.device_available;
+        if !direct {
+            let mut us = 0u64;
+            let mut current = input.to_vec();
+            for (i, &index) in graphs.iter().enumerate() {
+                let bytes = self.model(index)?.outputs[0].logical_bytes();
+                if i + 1 == graphs.len() {
+                    us += u64::from(self.run(index, &[&current], &mut [&mut *output])?.inf_time);
+                } else {
+                    let mut next = vec![0u8; bytes];
+                    us += u64::from(self.run(index, &[&current], &mut [&mut next])?.inf_time);
+                    current = next;
+                }
+            }
+            return Ok(ChainResult { firmware_us: us, device_resident: false });
+        }
+        let base = self.graphs.len() + 1; // The slot before is the shared-input batch plan.
+        if self.chain != graphs {
+            self.chain.clear();
+            let mut offset = PAGE as u32;
+            for (i, &index) in graphs.iter().enumerate() {
+                let input_bytes = self.graphs[index].model.input_bytes;
+                let mut plan = Plan {
+                    slot: (base + i) as u32,
+                    count: 1,
+                    flags: if i > 0 { SKIP_IN } else { 0 } | if i + 1 < graphs.len() { SKIP_OUT } else { 0 },
+                    spin_us: self.spin,
+                    input_offset: offset,
+                    input_bytes,
+                    ..Plan::default()
+                };
+                plan.graph[0] = self.descriptor(index);
+                self.device.install(&plan, None)?;
+                offset += input_bytes;
+            }
+            self.chain = graphs.to_vec();
+        }
+        if arena_end > self.arena_end {
+            self.used += arena_end - self.arena_end;
+            self.arena_end = arena_end;
+        }
+        // The mapping mirrors each plan: result page, that plan's input, then its output.
+        let last = &self.graphs[graphs[graphs.len() - 1]].model;
+        let (first_bytes, start, last_out) = (
+            self.graphs[graphs[0]].model.input_bytes as usize,
+            PAGE as usize + last.input_bytes as usize,
+            last.output_bytes as usize,
+        );
+        let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + first_bytes];
+        self.graphs[graphs[0]].model.inputs[0].pack(input, window)?;
+        self.pending = true;
+        let mut us = 0u64;
+        for i in 0..graphs.len() {
+            self.device.execute((base + i) as u32, false)?;
+            us += u64::from(self.device.result(0)?.inf_time);
+        }
+        let tensor = &self.graphs[graphs[graphs.len() - 1]].model.outputs[0];
+        tensor.unpack(&self.device.os.window()[start..start + last_out], output)?;
+        self.pending = false;
+        Ok(ChainResult { firmware_us: us, device_resident: true })
+    }
+
+    /// Run `count` consecutive independent FP32 graphs on one shared input. Outputs are
+    /// concatenated in graph order. Returns the summed firmware microseconds.
+    pub fn run_shared_f32(&mut self, first: usize, count: usize, input: &[f32], output: &mut [f32]) -> Result<u64> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if count == 0 || first >= self.graphs.len() || count > self.graphs.len() - first {
+            return Err(Error::range("invalid graph range"));
+        }
+        let initial = &self.graphs[first].model;
+        let mut remaining = output.len();
+        let mut required = u64::from(initial.input_bytes);
+        for g in &self.graphs[first..first + count] {
+            let m = &g.model;
+            let (i0, t0) = (&initial.inputs[0], m.inputs.first());
+            let compatible = m.inputs.len() == 1
+                && m.outputs.len() == 1
+                && m.inputs[0].dtype == DType::F32
+                && m.outputs[0].dtype == DType::F32
+                && m.inputs[0].elements() == input.len()
+                && m.outputs[0].elements() <= remaining
+                && m.input_bytes == initial.input_bytes
+                && t0.is_some_and(|t| t.shape == i0.shape && t.offset == i0.offset && t.transpose == i0.transpose)
+                && t0.is_some_and(|t| t.stride == i0.stride && t.bytes == i0.bytes);
+            if !compatible {
+                return Err(Error::invalid("incompatible shared FP32 tensors"));
+            }
+            remaining -= m.outputs[0].elements();
+            required += u64::from(m.output_arena);
+        }
+        if remaining != 0 {
+            return Err(Error::invalid("wrong concatenated output size"));
+        }
+        let window = self.device.os.window_len() as u64;
+        let all_window = self.coherent.get(first..first + count).is_some_and(|c| c.iter().all(|&c| c));
+        if count == 1
+            || !all_window
+            || count > self.batch_capacity as usize
+            || required > self.available
+            || required + PAGE > window
+        {
+            let mut us = 0u64;
+            let mut rest = output;
+            for i in 0..count {
+                let n = self.graphs[first + i].model.outputs[0].elements();
+                let (head, tail) = rest.split_at_mut(n);
+                us += u64::from(self.run_f32(first + i, input, head)?.inf_time);
+                rest = tail;
+            }
+            return Ok(us);
+        }
+        let slot = self.graphs.len() as u32;
+        if self.batch != Some((first, count)) {
+            let mut plan = Plan {
+                slot,
+                count: count as u32,
+                spin_us: self.spin,
+                input_offset: PAGE as u32,
+                input_bytes: initial.input_bytes,
+                ..Plan::default()
+            };
+            for (slot, graph) in plan.graph.iter_mut().zip(first..first + count) {
+                *slot = self.descriptor(graph);
+            }
+            self.device.install(&plan, None)?;
+            self.batch = Some((first, count));
+        }
+        let input_bytes = initial.input_bytes as usize;
+        let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
+        self.graphs[first].model.inputs[0].pack_f32(input, window)?;
+        self.pending = true;
+        self.device.execute(slot, true)?;
+        let mut us = 0u64;
+        let mut src = PAGE as usize + input_bytes;
+        let mut rest = output;
+        for i in 0..count {
+            us += u64::from(self.device.result(i)?.inf_time);
+            let m = &self.graphs[first + i].model;
+            let n = m.outputs[0].elements();
+            let (head, tail) = rest.split_at_mut(n);
+            m.outputs[0].unpack_f32(&self.device.os.window()[src..src + m.output_bytes as usize], head)?;
+            rest = tail;
+            src += m.output_arena as usize;
+        }
+        self.pending = false;
+        Ok(us)
+    }
+}
+
+fn host_mut(os: &mut dx_uapi::Device, host: Host, bytes: usize) -> &mut [u8] {
+    match host {
+        Host::Window(offset) => &mut os.window_mut()[offset..offset + bytes],
+        Host::Buffer(id, offset) => &mut os.buffer_mut(id)[offset..offset + bytes],
+    }
+}
+
+fn host(os: &dx_uapi::Device, host: Host, bytes: usize) -> &[u8] {
+    match host {
+        Host::Window(offset) => &os.window()[offset..offset + bytes],
+        Host::Buffer(id, offset) => &os.buffer(id)[offset..offset + bytes],
+    }
+}
+
+/// FP32 inputs and one FP32 output: the input tensors in offset order, and whether they are
+/// dense and back to back (in name order when there are several), so that the logical input
+/// vector can be written in place.
+fn vector_inputs(m: &Model) -> Result<(Vec<usize>, bool)> {
+    if m.inputs.is_empty()
+        || m.outputs.len() != 1
+        || m.outputs[0].dtype != DType::F32
+        || m.inputs.iter().any(|t| t.dtype != DType::F32)
+    {
+        return Err(Error::invalid("projection expects FP32 inputs and one FP32 output"));
+    }
+    let mut order: Vec<usize> = (0..m.inputs.len()).collect();
+    order.sort_by_key(|&i| m.inputs[i].offset);
+    let mut next = m.inputs[order[0]].offset;
+    let mut contiguous = true;
+    for (k, &i) in order.iter().enumerate() {
+        let t = &m.inputs[i];
+        let named = k == 0 || m.inputs[order[k - 1]].name < t.name;
+        contiguous &= dense(t) && t.offset == next && named && (order.len() == 1 || t.rows == 1);
+        next = t.offset + t.bytes;
+    }
+    Ok((order, contiguous))
+}
+
+/// Token-major FP32 rows: copy each `channels`-wide row and zero its padding.
+fn pack_rows(t: &dxnn::Tensor, raw: &[u8], dma: &mut [u8]) -> Result<()> {
+    if raw.len() != t.logical_bytes() || dma.len() < t.offset as usize + t.bytes as usize {
+        return Err(Error::invalid(format!("input size mismatch: {}", t.name)));
+    }
+    let width = t.channels * 4;
+    let region = &mut dma[t.offset as usize..t.offset as usize + t.bytes as usize];
+    if width == t.stride {
+        region[..raw.len()].copy_from_slice(raw);
+        return Ok(());
+    }
+    for (row, src) in region.chunks_exact_mut(t.stride).zip(raw.chunks_exact(width)) {
+        row[..width].copy_from_slice(src);
+        row[width..].fill(0);
+    }
+    Ok(())
+}
+
+fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
+    if dma.len() < t.offset as usize + t.bytes as usize {
+        return Err(Error::invalid(format!("output extent mismatch: {}", t.name)));
+    }
+    let width = t.channels * 4;
+    let region = &dma[t.offset as usize..t.offset as usize + t.bytes as usize];
+    if width == t.stride {
+        let n = raw.len();
+        raw.copy_from_slice(&region[..n]);
+        return Ok(());
+    }
+    for (row, dst) in region.chunks_exact(t.stride).zip(raw.chunks_exact_mut(width)) {
+        dst.copy_from_slice(&row[..width]);
+    }
+    Ok(())
+}

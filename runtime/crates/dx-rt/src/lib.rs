@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Open runtime for DXNN v9 models on DEEPX DX-M1 over `/dev/dxrt0`.
+//!
+//! [`Session`] keeps many graphs resident and runs them synchronously; [`Runtime`] wraps
+//! a single model with named host buffers.
+
+mod device;
+mod error;
+mod runtime;
+mod session;
+
+pub use dx_uapi::{Capabilities, DeviceInfo, Response};
+pub use dxnn::{DType, Model, Tensor};
+pub use error::{Error, ErrorKind, Result, catch_panic};
+pub use runtime::Runtime;
+pub use session::{ChainResult, DEFAULT_SPIN_US, Residency, Session, Submission};
+
+use dx_uapi::{Direction, Host};
+use std::path::Path;
+use std::time::Instant;
+
+/// Open the device and report its identity.
+pub fn device_info() -> Result<DeviceInfo> {
+    Ok(device::Device::open()?.info)
+}
+
+/// Clear a fenced device: reboot its firmware (`DXRT_CMD_RECOVERY`) and wait until IDENTIFY
+/// answers again. Refuses while other processes have `device` open unless `force` is set.
+pub fn recover(device: &Path, force: bool) -> Result<DeviceInfo> {
+    device::recover(device, force)
+}
+
+/// Execution ABI 3 limits (all zero without a usable fast path).
+pub fn driver_capabilities() -> Result<Capabilities> {
+    device::Device::open()?.capabilities()
+}
+
+/// Parse a model file without opening the device.
+pub fn inspect(model: &Path) -> Result<Model> {
+    Ok(dxnn::inspect(model)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DmaResult {
+    pub write_gbps: f64,
+    pub read_gbps: f64,
+}
+
+/// Round-trip 4 MiB through the top 64 MiB of device memory and check it bit for bit.
+pub fn dma_test() -> Result<DmaResult> {
+    const BYTES: u32 = 4 << 20;
+    let mut d = device::Device::open()?;
+    if d.info.mem_size < 64 << 20 {
+        return Err(Error::runtime("DMA window too small"));
+    }
+    let offset = (d.info.mem_size - (64 << 20)) as u32;
+    let alloc = |d: &mut device::Device| d.os.alloc(BYTES as usize).map_err(|e| Error::system("DMA allocation", &e));
+    let (src, dst) = (alloc(&mut d)?, alloc(&mut d)?);
+    d.pin(src, BYTES, Direction::HostToCard)?;
+    d.pin(dst, BYTES, Direction::CardToHost)?;
+    for (i, b) in d.os.buffer_mut(src).iter_mut().enumerate() {
+        *b = (i.wrapping_mul(157).wrapping_add(i / 64) & 255) as u8;
+    }
+    let start = Instant::now();
+    d.write_mem(Host::Buffer(src, 0), offset, BYTES)?;
+    let mid = Instant::now();
+    d.read_mem(Host::Buffer(dst, 0), offset, BYTES)?;
+    let end = Instant::now();
+    if d.os.buffer(src) != d.os.buffer(dst) {
+        return Err(Error::runtime("DMA mismatch"));
+    }
+    let gbps = |ns: f64| f64::from(BYTES) / ns;
+    Ok(DmaResult { write_gbps: gbps((mid - start).as_nanos() as f64), read_gbps: gbps((end - mid).as_nanos() as f64) })
+}

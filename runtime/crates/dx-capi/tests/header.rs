@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! `include/dx_open.h` must match what cbindgen generates from the crate.
+//! Regenerate with `DX_BLESS=1 cargo test -p dx-capi --test header`.
+
+#[test]
+fn header_is_current() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let config = cbindgen::Config::from_file(format!("{dir}/cbindgen.toml")).expect("cbindgen.toml");
+    let mut generated = Vec::new();
+    cbindgen::Builder::new().with_crate(dir).with_config(config).generate().expect("cbindgen").write(&mut generated);
+    let path = format!("{dir}/include/dx_open.h");
+    if std::env::var_os("DX_BLESS").is_some() {
+        std::fs::write(&path, &generated).expect("write header");
+    }
+    let committed = std::fs::read(&path).unwrap_or_default();
+    assert!(committed == generated, "include/dx_open.h is stale; run DX_BLESS=1 cargo test -p dx-capi --test header");
+}

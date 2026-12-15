@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[workspace]
+resolver = "3"
+members = [
+    "crates/dx-uapi",
+    "crates/dxnn",
+    "crates/dx-rt",
+    "crates/dx-llm",
+    "crates/dx-cli",
+    "crates/dx-capi",
+    "crates/dx-python",
+]
+# The Python extension needs a Python interpreter at build time; build it with maturin.
+default-members = [
+    "crates/dx-uapi",
+    "crates/dxnn",
+    "crates/dx-rt",
+    "crates/dx-llm",
+    "crates/dx-cli",
+    "crates/dx-capi",
+]
+
+[workspace.package]
+version = "3.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+authors = ["Jiyong Youn (Xylolabs Inc.)"]
+repository = "https://github.com/XylolabsInc/dx-open-runtime"
+
+[workspace.dependencies]
+dx-uapi = { path = "crates/dx-uapi", version = "3.1.0" }
+dxnn = { path = "crates/dxnn", version = "3.1.0" }
+dx-rt = { path = "crates/dx-rt", version = "3.1.0" }
+dx-llm = { path = "crates/dx-llm", version = "3.1.0" }
+libc = "0.2"
+bytemuck = "1.25"
+rayon = "1.12"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Unwind, so the C and Python entry points can turn a panic into an error.
+debug = false
+strip = "symbols"
+
+# Kept for existing build commands; the release profile already unwinds.
+[profile.release-unwind]
+inherits = "release"

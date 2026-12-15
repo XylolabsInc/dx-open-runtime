@@ -21,7 +21,7 @@ Exports and compiles all 114 `NPU 1 / CPU 0` DXNN v9 graphs (including 18 Smooth
 
 ```sh
 python3 tools/lfm3/reference.py /path/to/LFM3-1.7B /tmp/lfm3-work
-/tmp/dx-build/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
+/tmp/dx-build/release/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
   --pack /tmp/lfm3-work/artifacts/pack --ctx 128 --max-new 16 \
   --ids /tmp/lfm3-work/fixtures/en_capital.ids --trace --output /tmp/lfm3-work/fp32-trace
 python3 tools/lfm3/evaluate.py /tmp/lfm3-work/fixtures /tmp/lfm3-work/fp32-trace \
@@ -37,28 +37,34 @@ Reproduces DX-COM's INT8 pointwise weight packing layout (`4608 + floor(o / 64) 
 ```sh
 python3 tools/probe_weights.py /tmp/dxm1-probe --fixtures
 for m in a/conv b/conv swap-full swap-matrix; do
-  /tmp/dx-build/dx_open_rt --model "/tmp/dxm1-probe/$m.dxnn" \
+  /tmp/dx-build/release/dx_open_rt --model "/tmp/dxm1-probe/$m.dxnn" \
     --inputs /tmp/dxm1-probe/inputs --outputs "/tmp/dxm1-probe/out/$m" --frames 4
 done
 ```
 
 ## DX-M1 dispatch benchmark
 
-Build with `g++ -std=c++20 -O2 tools/dispatch_bench.cpp -o /tmp/dispatch_bench`.
+The driver probes are examples of the `dx-rt` crate. Build them once:
+
+```sh
+cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build \
+  --examples -p dx-rt
+```
+
 Run on an idle device with exclusive access. The default mode uses synchronous
 execution and prints the output hash and latency percentiles.
 
 ```sh
-/tmp/dispatch_bench --iters 100 --spin-us 2000 graph.dxnn
-/tmp/dispatch_bench --async --host-us 100 --batch 5 graph.dxnn
-/tmp/dispatch_bench --async --teardown --iters 5 long-graph.dxnn
-/tmp/dispatch_bench --window-4m --async medium.dxnn
-/tmp/dispatch_bench --sg --async large.dxnn
+/tmp/dx-build/release/examples/dispatch_bench --iters 100 --spin-us 2000 graph.dxnn
+/tmp/dx-build/release/examples/dispatch_bench --async --host-us 100 --batch 5 graph.dxnn
+/tmp/dx-build/release/examples/dispatch_bench --async --teardown --iters 5 long-graph.dxnn
+/tmp/dx-build/release/examples/dispatch_bench --window-4m --async medium.dxnn
+/tmp/dx-build/release/examples/dispatch_bench --sg --async large.dxnn
 ```
 
 - `--async` runs a synchronous reference for every input outside the timed region, overwrites the output buffer, executes independent CPU work between submit and wait, and checks all output bytes. Wall time includes that CPU work. The default work interval is 50 µs.
 - `--batch N` repeats a graph in one shared-input plan with separate output arenas. Counts above three exercise refill during wait.
-- `--teardown` starts separate child sessions, closes one with a live mapping and kills the other with `SIGKILL` directly after submission. A new session must complete a synchronous request after each exit. Use a long graph to exercise an in-flight request.
+- `--teardown` starts separate child processes (the probe runs itself again), closes one session's file with a live mapping and kills the other with `SIGKILL` directly after submission. A new session must complete a synchronous request after each exit. Use a long graph to exercise an in-flight request.
 - `--window-4m` maps exactly 4 MiB. Pick a graph whose input, output and results page fit. `--sg` requires a transfer over 4 MiB and at most 32 MiB, with sufficient memlock for both registered buffers. Both flags require `dxrt_driver fast_trace=1`; `--window-4m` needs `fast_opt` bit 2 and `--sg` needs bit 9 (`0x200`, off by default). They fail if either polled block count is zero. With bit 9 clear, the same graph without `--sg` uses registered buffers over dmaengine, which gives the reference hash for the polled SG run. Without an IOMMU that merges mappings, a buffer over 4 MiB maps to more than 1024 separate pages; `--huge` backs every registered buffer with transparent huge pages (`madvise`, rounded up to 2 MiB) so the list fits `fast_sg_max_blocks`.
 
 ## DX-M1 driver checks
@@ -66,10 +72,29 @@ execution and prints the output hash and latency percentiles.
 Run on an idle device with exclusive access, after loading a new `dxrt_driver`.
 
 ```sh
-g++ -std=c++20 -O2 -Iruntime tools/map_probe.cpp -o /tmp/map_probe && /tmp/map_probe 20
-g++ -std=c++20 -O2 -Iruntime tools/chain_test.cpp -o /tmp/chain_test
-/tmp/chain_test --rounds 20 l00_operator_out.dxnn l02_operator_out.dxnn
+/tmp/dx-build/release/examples/map_probe 20
+/tmp/dx-build/release/examples/chain_test --rounds 20 l00_operator_out.dxnn l02_operator_out.dxnn
 ```
 
 - `map_probe` maps `FAST_CAPS.max_mapping` in 20 fresh sessions, as 3.1.0-era clients do for multi-graph sessions, and fails unless every mapping succeeds and the size is at most 1 MiB. It also times the `FAST_CAPS_V2` size; `ENOMEM` there is allowed because the 3.2 runtime retries smaller windows.
 - `chain_test` runs 2 to 8 graphs as one `EXEC_CHAIN` and as separate `EXEC_SYNC` calls with the output carried through host memory, and requires identical final bytes. Each graph's input size must equal the previous output size. It also checks that a chain with a plain plan or a single plan is refused.
+
+## C++ parity
+
+`tools/parity.sh` builds the C++ runtime at tag `cpp-runtime-3.0.0` (CMake with `-DDX_OPEN_NATIVE=ON`, or the same flags passed to `g++`), `dx_open_vlm` at tag `cpp-runtime-3.2.2` (the last C++ sources, with OpenMP) and the Rust workspace, runs each check with both on a DX-M1, and compares the outputs byte for byte:
+
+```sh
+tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
+  vision:/models/resnet50.dxnn:/models/resnet50/inputs:40 \
+  llm:/models/qwen3/runtime:/models/qwen3/build/baseline:/models/qwen3/trace.ids:256 \
+  lfm3:/models/lfm3/pack:/models/lfm3/graphs:/models/lfm3/en_capital.ids:512 \
+  vlm:/models/qwen35/pack:/models/qwen35/graphs:/models/qwen35/en_capital.ids:320:prefill
+```
+
+- `vision:MODEL:INPUT_DIR:FRAMES` compares every output file of `dx_open_rt --run`.
+- `llm:PACK:GRAPHS:IDS[:CTX]` compares teacher-forced logits (when the ids file has a continuation line) and 128 greedy tokens.
+- `lfm3:...` does the same with `--lfm3`; the Rust side runs with `--compat-3.0`.
+- `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]` compares `dx_open_vlm` logits of every traced row and 64 greedy tokens. `OPTS` is a comma list: `prefill` (batched prefill, then the continuation rows) and `outliers`.
+- `--cpp-llm PATH` compares against another C++ `dx_open_llm` and `--cpp-vlm PATH` against a prebuilt C++ `dx_open_vlm`; `--rust DIR` and `--cpp DIR` use prebuilt binaries instead of building; `--work DIR` sets the build and output directory (default `/tmp/dx-parity`).
+
+The dense results are byte-identical only against that native build with GCC 15.2 on a Zen 5 host (see [runtime/README.md](../runtime/README.md#host-math)). The script exits 1 if any check differs.

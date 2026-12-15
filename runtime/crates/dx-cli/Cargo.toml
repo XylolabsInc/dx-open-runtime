@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[package]
+name = "dx-cli"
+description = "dx_open_rt, dx_open_llm and dx_open_vlm command-line tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dx_open_rt"
+path = "src/bin/dx_open_rt.rs"
+
+[[bin]]
+name = "dx_open_llm"
+path = "src/bin/dx_open_llm.rs"
+
+[[bin]]
+name = "dx_open_vlm"
+path = "src/bin/dx_open_vlm.rs"
+
+[dependencies]
+dx-rt.workspace = true
+dx-llm.workspace = true
+
+[lints]
+workspace = true

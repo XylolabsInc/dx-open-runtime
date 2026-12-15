@@ -10,7 +10,7 @@
 
 <h1 align="center">dx-open-runtime</h1>
 
-<p align="center">Open-source runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code>.</p>
+<p align="center">Open-source Rust runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code>.</p>
 
 Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) or DX-COM on [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`): text LLMs up to Qwen3-4B, VLMs, speech, embeddings, vision, and openpilot.
 
@@ -66,9 +66,8 @@ sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash dx-open-driver/driver/in
 
 # 2. Build runtime and run LFM3-1.7B
 huggingface-cli download Xylolabs/LFM3-1.7B-DX-M1 --local-dir lfm3-dxm1
-cmake -S runtime -B /tmp/dx-build -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON
-cmake --build /tmp/dx-build --parallel
-/tmp/dx-build/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
+cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
+/tmp/dx-build/release/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 

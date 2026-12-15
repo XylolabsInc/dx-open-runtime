@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+[package]
+name = "dx-capi"
+description = "C ABI for the DX-M1 open runtime (libdx_open.so / libdx_open.a, include/dx_open.h)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "dx_open"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+dx-rt.workspace = true
+dx-llm.workspace = true
+
+[dev-dependencies]
+cbindgen = { version = "0.29", default-features = false }
+
+[lints]
+workspace = true

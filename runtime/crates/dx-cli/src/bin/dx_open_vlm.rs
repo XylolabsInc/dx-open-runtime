@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Open DX-M1 decoder for Qwen3, Qwen3-VL text, Qwen3.5 hybrid (Gated DeltaNet plus
+//! attention) and Gemma-4 text packs. Projections and the vocabulary head run on DX-M1;
+//! embeddings, norms, RoPE, attention, DeltaNet state, activations and argmax on the host.
+
+use dx_llm::vlm::{Projector, ProjectorOptions, Vlm, fmt_g, math};
+use dx_llm::{Error, Result, Submission, Timing};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
+        [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
+        [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--threads N] [--ref DIR]
+        [--stop ID,ID]";
+
+struct Options {
+    pack: PathBuf,
+    graphs: Option<PathBuf>,
+    dense: Option<PathBuf>,
+    output: PathBuf,
+    reference: Option<PathBuf>,
+    stop: Vec<i64>,
+    ids: Vec<PathBuf>,
+    context: usize,
+    max_new: usize,
+    repeat: usize,
+    threads: usize,
+    trace: bool,
+    continuation_only: bool,
+    ignore_eos: bool,
+    batch: bool,
+    prefill: bool,
+    outliers: bool,
+    submission: Submission,
+    spin_us: u32,
+}
+
+fn parse() -> Result<Options> {
+    let mut o = Options {
+        pack: PathBuf::new(),
+        graphs: None,
+        dense: None,
+        output: PathBuf::new(),
+        reference: None,
+        stop: Vec::new(),
+        ids: Vec::new(),
+        context: 320,
+        max_new: 128,
+        repeat: 1,
+        threads: 1,
+        trace: false,
+        continuation_only: false,
+        ignore_eos: false,
+        batch: true,
+        prefill: false,
+        outliers: false,
+        submission: Submission::Automatic,
+        spin_us: dx_rt::DEFAULT_SPIN_US,
+    };
+    let usage = || Error::invalid(USAGE);
+    let number = |v: &str| v.parse::<usize>().map_err(|_| usage());
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--trace" => o.trace = true,
+            "--continuation-only" => o.continuation_only = true,
+            "--ignore-eos" => o.ignore_eos = true,
+            "--no-batch" => o.batch = false,
+            "--prefill" => o.prefill = true,
+            "--outliers" => o.outliers = true,
+            "--fast" => o.submission = Submission::Fast,
+            "--v2" => o.submission = Submission::Combined,
+            "--split" => o.submission = Submission::Split,
+            _ => {
+                let v = args.next().ok_or_else(usage)?;
+                match a.as_str() {
+                    "--pack" => o.pack = v.into(),
+                    "--graphs" => o.graphs = Some(v.into()),
+                    "--fp32" => o.dense = Some(v.into()),
+                    "--output" => o.output = v.into(),
+                    "--ids" => o.ids.push(v.into()),
+                    "--ctx" => o.context = number(&v)?,
+                    "--max-new" => o.max_new = number(&v)?,
+                    "--repeat" => o.repeat = number(&v)?,
+                    "--threads" => o.threads = number(&v)?,
+                    "--ref" => o.reference = Some(v.into()),
+                    "--stop" => {
+                        o.stop = v.split(',').map(|t| t.trim().parse().map_err(|_| usage())).collect::<Result<_>>()?;
+                    }
+                    "--spin-us" => o.spin_us = v.parse().map_err(|_| usage())?,
+                    _ => return Err(Error::invalid(format!("unknown option {a}\n{USAGE}"))),
+                }
+            }
+        }
+    }
+    if o.pack.as_os_str().is_empty()
+        || o.output.as_os_str().is_empty()
+        || o.ids.is_empty()
+        || o.graphs.is_some() == o.dense.is_some()
+    {
+        return Err(usage());
+    }
+    Ok(o)
+}
+
+/// Integers of one line, up to the first that does not parse.
+fn token_line(line: &str) -> Vec<i64> {
+    line.split_whitespace().map_while(|t| t.parse().ok()).collect()
+}
+
+/// Per-row score of traced logits against the full-vocabulary FP32 reference (`NAME.lp16`,
+/// float16 log-softmax, and `NAME.arg`, the FP32 argmax): KL(FP32 || device), top-1
+/// agreement and NLL, accumulated without storing logits.
+struct RefScore {
+    file: BufReader<File>,
+    arg: BufReader<File>,
+    half: Vec<u8>,
+    kl: f64,
+    nll: f64,
+    rows: u64,
+    top1: u64,
+    softcap: f32,
+}
+
+impl RefScore {
+    fn open(lp16: &Path, vocab: usize, softcap: f32) -> Result<Self> {
+        let open =
+            |p: &Path| File::open(p).map_err(|_| Error::runtime(format!("cannot open reference {}", lp16.display())));
+        Ok(Self {
+            file: BufReader::new(open(lp16)?),
+            arg: BufReader::new(open(&lp16.with_extension("arg"))?),
+            half: vec![0; vocab * 2],
+            kl: 0.0,
+            nll: 0.0,
+            rows: 0,
+            top1: 0,
+            softcap,
+        })
+    }
+
+    fn f16(h: u16) -> f64 {
+        let (e, m) = (i32::from((h >> 10) & 31), f64::from(h & 1023));
+        if e == 31 {
+            return if h & 0x8000 != 0 { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
+        let v = if e == 0 { m * 2f64.powi(-24) } else { (m + 1024.0) * 2f64.powi(e - 25) };
+        if h & 0x8000 != 0 { -v } else { v }
+    }
+
+    fn score(&mut self, raw: &[f32], target: i64) -> Result<()> {
+        let mut top = [0u8; 4];
+        if self.file.read_exact(&mut self.half).is_err() || self.arg.read_exact(&mut top).is_err() {
+            return Err(Error::runtime("reference shorter than the trace"));
+        }
+        let ref_top = i32::from_ne_bytes(top);
+        let x: Vec<f64> = raw
+            .iter()
+            .map(|&r| f64::from(if self.softcap > 0.0 { (r / self.softcap).tanh() * self.softcap } else { r }))
+            .collect();
+        let hi = x.iter().fold(x[0], |m, &v| if m < v { v } else { m });
+        let z = x.iter().fold(0.0f64, |z, &v| z + (v - hi).exp());
+        let logz = hi + z.ln();
+        let mut part = 0.0f64;
+        for (i, c) in self.half.as_chunks::<2>().0.iter().enumerate() {
+            let lr = Self::f16(u16::from_le_bytes(*c));
+            if lr.is_finite() {
+                part = lr.exp().mul_add(lr - (x[i] - logz), part);
+            }
+        }
+        self.kl += part;
+        let best = x.iter().enumerate().fold(0, |b, (i, &v)| if x[b] < v { i } else { b });
+        self.top1 += u64::from(best as i64 == i64::from(ref_top));
+        if let Ok(t) = usize::try_from(target) {
+            self.nll -= x[t] - logz;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+}
+
+fn create(path: &str) -> Result<BufWriter<File>> {
+    File::create(path).map(BufWriter::new).map_err(|e| Error::system(&format!("create {path}"), &e))
+}
+
+fn io(e: std::io::Error) -> Error {
+    Error::system("write output", &e)
+}
+
+fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
+    let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&format!("read {}", ids.display()), &e))?;
+    let mut lines = text.lines();
+    let mut prompt = token_line(lines.next().unwrap_or(""));
+    let truth = token_line(lines.next().unwrap_or(""));
+    let first = prompt.len();
+    if o.trace {
+        prompt.extend_from_slice(&truth[..truth.len().saturating_sub(1)]);
+    }
+    if prompt.len() + if o.trace { 0 } else { o.max_new } > m.context {
+        return Err(Error::invalid("prompt exceeds --ctx"));
+    }
+    let name = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut stem = o.output.join(&name).to_string_lossy().into_owned();
+    if o.repeat > 1 {
+        stem += &format!(".r{rep}");
+    }
+    let mut tokens = create(&format!("{stem}.tokens"))?;
+    let mut csv = create(&format!("{stem}.csv"))?;
+    let mut reference = match (&o.reference, o.trace) {
+        (Some(dir), true) => Some(RefScore::open(&dir.join(format!("{name}.lp16")), m.logits.len(), m.softcap)?),
+        _ => None,
+    };
+    let mut trace = if o.trace && reference.is_none() { Some(create(&format!("{stem}.logits.f32"))?) } else { None };
+    writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,host_ms,prediction,head_ms,head_npu_sum_ms").map_err(io)?;
+    let row = |csv: &mut BufWriter<File>, pos: usize, stage: &str, t: &Timing, next: i64| {
+        writeln!(
+            csv,
+            "{pos},{stage},{:.4},{:.4},{:.4},{:.4},{next},{:.4},{:.4}",
+            t.wall,
+            t.device,
+            t.runtime,
+            t.wall - t.runtime,
+            t.head_wall,
+            t.head_device
+        )
+        .map_err(io)
+    };
+    let logits_bytes = |l: &[f32]| -> Vec<u8> { l.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let step = |m: &mut Vlm,
+                csv: &mut BufWriter<File>,
+                trace: &mut Option<BufWriter<File>>,
+                reference: &mut Option<RefScore>,
+                tok: i64,
+                pos: usize,
+                predict: bool,
+                stage: &str|
+     -> Result<i64> {
+        let mut t = Timing::default();
+        let start = Instant::now();
+        m.forward(tok, pos, predict, &mut t)?;
+        let next = if predict { math::argmax(&m.logits) as i64 } else { -1 };
+        t.wall = start.elapsed().as_secs_f64() * 1000.0;
+        row(csv, pos, stage, &t, next)?;
+        if o.trace && predict {
+            if let Some(r) = reference {
+                let target = if pos + 1 < prompt.len() { prompt[pos + 1] } else { truth.last().copied().unwrap_or(-1) };
+                r.score(&m.logits, target)?;
+            } else if let Some(f) = trace {
+                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
+            }
+        }
+        Ok(next)
+    };
+    let mut next = -1;
+    let mut begin = 0;
+    if o.prefill && (!o.trace || o.continuation_only) {
+        // Batched prompt prefill (positions 0 to first - 1), logits for the first new token.
+        let mut t = Timing::default();
+        let start = Instant::now();
+        if m.prefill(&prompt[..first], &mut t)? {
+            next = math::argmax(&m.logits) as i64;
+            t.wall = start.elapsed().as_secs_f64() * 1000.0;
+            row(&mut csv, first.wrapping_sub(1), "prefill_batch", &t, next)?;
+            if let Some(f) = &mut trace {
+                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
+            }
+            begin = first;
+        }
+    }
+    for (i, &token) in prompt.iter().enumerate().skip(begin) {
+        let stage = if i + 1 < first {
+            "prefill"
+        } else if i + 1 == first {
+            "first"
+        } else {
+            "decode"
+        };
+        let predict = (o.trace && !o.continuation_only) || i + 1 >= first;
+        next = step(m, &mut csv, &mut trace, &mut reference, token, i, predict, stage)?;
+    }
+    if !o.trace {
+        for i in 0..o.max_new {
+            writeln!(tokens, "{next}").map_err(io)?;
+            if (!o.ignore_eos && m.stop(next)) || i + 1 == o.max_new {
+                break;
+            }
+            next = step(m, &mut csv, &mut trace, &mut reference, next, prompt.len() + i, true, "decode")?;
+        }
+    }
+    if let Some(r) = &reference {
+        let mut st = create(&format!("{stem}.stats"))?;
+        writeln!(
+            st,
+            "{{\"rows\": {}, \"kl_sum\": {}, \"top1\": {}, \"nll_sum\": {}}}",
+            r.rows,
+            fmt_g(r.kl, 12),
+            r.top1,
+            fmt_g(r.nll, 12)
+        )
+        .map_err(io)?;
+        st.flush().map_err(io)?;
+    }
+    for f in [&mut tokens, &mut csv].into_iter().chain(trace.as_mut()) {
+        f.flush().map_err(io)?;
+    }
+    println!("done={name} rep={rep} prompt_tokens={first}");
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let o = parse()?;
+    std::fs::create_dir_all(&o.output).map_err(|e| Error::system(&format!("create {}", o.output.display()), &e))?;
+    let start = Instant::now();
+    let dims = dx_llm::vlm::Dims::open(&o.pack.join("dims.txt"))?;
+    let options = ProjectorOptions {
+        graphs: o.graphs.clone(),
+        dense: o.dense.clone(),
+        submission: o.submission,
+        spin_us: o.spin_us,
+        batch: o.batch,
+        prefill: o.prefill,
+        outliers: o.outliers,
+    };
+    let proj = Projector::open(&o.pack, dims.usize("vocab")?, dims.usize("width")?, &options)?;
+    let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
+    if !o.stop.is_empty() {
+        m.eos = o.stop.clone();
+    }
+    let r = m.proj.residency();
+    println!(
+        "kind={} load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} batch_head={} batch_capacity={} ctx={} host_state_bytes={} outlier_graphs={}",
+        m.kind,
+        start.elapsed().as_secs_f64() * 1000.0,
+        m.proj.graphs.len(),
+        r.device_bytes,
+        r.pinned_buffers,
+        r.dma_buffers,
+        r.mapped_bytes,
+        u8::from(m.proj.batch_head),
+        r.batch_capacity,
+        o.context,
+        m.state_bytes,
+        m.proj.outlier_graphs
+    );
+    for rep in 0..o.repeat {
+        for ids in &o.ids {
+            run_prompt(&mut m, &o, ids, rep)?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match dx_rt::catch_panic(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dx_open_vlm: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
