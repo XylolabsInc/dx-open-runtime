@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+//! Run and score VLA action chunks.
+
+use dx_llm::vla::score::{RunIdentity, score_directory, valid_case_id};
+use dx_llm::vla::{InferenceOptions, Observation, Stage, Vla, Weights};
+use dx_llm::{Error, Result};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S]
+dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S]
+dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
+
+#[derive(Default)]
+struct Args {
+    pack: Option<PathBuf>,
+    graphs: Option<PathBuf>,
+    host: Option<PathBuf>,
+    output: Option<PathBuf>,
+    observations: Vec<PathBuf>,
+    steps: Option<usize>,
+    seed: Option<u64>,
+    score: Option<PathBuf>,
+}
+
+impl Args {
+    fn parse() -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = std::env::args().skip(1).peekable();
+        while let Some(flag) = args.next() {
+            let arg = args.next_if(|s| !s.starts_with("--")).ok_or_else(|| Error::invalid(USAGE))?;
+            let duplicate = match flag.as_str() {
+                "--pack" => options.pack.replace(arg.into()).is_some(),
+                "--graphs" => options.graphs.replace(arg.into()).is_some(),
+                "--host-fp32" => options.host.replace(arg.into()).is_some(),
+                "--out" => options.output.replace(arg.into()).is_some(),
+                "--score" => options.score.replace(arg.into()).is_some(),
+                "--steps" => {
+                    options.steps.replace(arg.parse().map_err(|_| Error::invalid("invalid --steps"))?).is_some()
+                }
+                "--seed" => options.seed.replace(arg.parse().map_err(|_| Error::invalid("invalid --seed"))?).is_some(),
+                "--obs" => {
+                    options.observations.push(arg.into());
+                    while let Some(path) = args.next_if(|s| !s.starts_with("--")) {
+                        options.observations.push(path.into());
+                    }
+                    false
+                }
+                _ => return Err(Error::invalid(format!("unknown option {flag}\n{USAGE}"))),
+            };
+            if duplicate {
+                return Err(Error::invalid(format!("duplicate option {flag}")));
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    std::fs::write(path, bytes).map_err(|e| Error::system(&format!("write {}", path.display()), &e))
+}
+
+fn score(reference: &Path, produced: &Path) -> Result<bool> {
+    let report = score_directory(reference, produced)?;
+    print!("case,mode,normalized_l2,success");
+    for d in 0..report.cases[0].candidate.max_abs.len() {
+        print!(",max_abs_{d}");
+    }
+    println!();
+    for row in &report.cases {
+        for (name, m) in [("candidate", &row.candidate), ("rtn4", &row.baseline)] {
+            print!("{},{name},{:.12e},{}", row.id, m.normalized_l2, u8::from(m.success));
+            for error in &m.max_abs {
+                print!(",{error:.12e}");
+            }
+            println!();
+        }
+    }
+    let n = report.cases.len();
+    let candidate = report.candidates;
+    let rtn = report.baseline;
+    eprintln!(
+        "{n} cases | mean normalized L2 candidate {:.9e}, RTN4 {:.9e} | success candidate {}/{} ({:.2}%), RTN4 {}/{} ({:.2}%) | {}",
+        candidate.mean_normalized_l2,
+        rtn.mean_normalized_l2,
+        candidate.successful,
+        n,
+        100.0 * candidate.successful as f64 / n as f64,
+        rtn.successful,
+        n,
+        100.0 * rtn.successful as f64 / n as f64,
+        if report.passes() { "PASS" } else { "FAIL" },
+    );
+    Ok(report.passes())
+}
+
+fn run() -> Result<bool> {
+    let a = Args::parse()?;
+    let usage = || Error::invalid(USAGE);
+    if let Some(reference) = a.score {
+        if a.pack.is_some()
+            || a.graphs.is_some()
+            || a.host.is_some()
+            || !a.observations.is_empty()
+            || a.steps.is_some()
+            || a.seed.is_some()
+        {
+            return Err(usage());
+        }
+        return score(&reference, a.output.as_deref().unwrap_or(Path::new(".")));
+    }
+
+    let pack = a.pack.ok_or_else(usage)?;
+    let output = a.output.ok_or_else(usage)?;
+    let weights = match (a.host.as_deref(), a.graphs.as_deref()) {
+        (Some(file), _) => Weights::HostFp32(file),
+        (None, Some(dir)) => Weights::Graphs(dir),
+        (None, None) => return Err(usage()),
+    };
+    if a.observations.is_empty() {
+        return Err(usage());
+    }
+    let mut stems = HashSet::new();
+    let inputs: Vec<&str> = a
+        .observations
+        .iter()
+        .map(|file| {
+            let stem = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| valid_case_id(s))
+                .ok_or_else(|| Error::invalid(format!("invalid observation stem {}", file.display())))?;
+            if !stems.insert(stem.to_ascii_lowercase()) {
+                return Err(Error::invalid(format!("duplicate observation stem {stem}")));
+            }
+            Ok(stem)
+        })
+        .collect::<Result<_>>()?;
+    std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
+    let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
+    let mut model = Vla::open(&pack, weights)?;
+    for (path, stem) in a.observations.iter().zip(inputs) {
+        let (obs, observation) = Observation::open(path)?;
+        let chunk = model.infer(&obs, options)?;
+        let actions: Vec<u8> = chunk.actions.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let identity = RunIdentity { observation, noise: chunk.noise_fingerprint, steps: chunk.steps };
+        let mut csv = String::from("stage,step,wall_ms,npu_sum_ms,submit_ms,host_ms\n");
+        use std::fmt::Write as _;
+        for entry in chunk.timings {
+            let (name, step) = match entry.stage {
+                Stage::Vision => ("vision", 0),
+                Stage::Prefix => ("vlm_prefix", 0),
+                Stage::Denoise(i) => ("denoise", i),
+                Stage::Total => ("total", 0),
+            };
+            let t = entry.time;
+            writeln!(
+                csv,
+                "{name},{step},{:.6},{:.6},{:.6},{:.6}",
+                t.wall,
+                t.device,
+                t.runtime,
+                (t.wall - t.runtime).max(0.0)
+            )
+            .unwrap();
+        }
+        write_file(&output.join(format!("{stem}.actions.f32")), &actions)?;
+        write_file(&output.join(format!("{stem}.timings.csv")), csv)?;
+        write_file(&output.join(format!("{stem}.run.txt")), identity.sidecar(&actions))?;
+    }
+    Ok(true)
+}
+
+fn main() -> ExitCode {
+    if std::env::args().nth(1).is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match dx_rt::catch_panic(run) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("dx_open_vla: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
