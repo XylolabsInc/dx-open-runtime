@@ -16,9 +16,15 @@
 //!
 //! With `head_scale.f32` in a Llama-style pack, the LM-head input gets the same per-token
 //! normalisation as the projections (zoo packs always have it).
+//!
+//! `outlier_k.txt` (one count `k`, at most 16) with `down_wt.bf16` (the down projection's
+//! weights as BF16 rows, one per layer and input channel, `width` values each) takes the `k`
+//! inputs of each `mlp_out` call with the largest `|x * s|` off the INT8 graph: they are zeroed
+//! in its input and their products with the BF16 rows are added to its output on the host.
 
 use crate::kernels::{
-    attend, attend_on, f16, normalize, rms, rms_fast, rms_in_place, rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
+    attend, attend_on, bf16, f16, normalize, rms, rms_fast, rms_in_place, rms_in_place_fast, rotate, swiglu,
+    swiglu_lfm3,
 };
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::{Engine, Error, Numerics, Result, Timing, ms};
@@ -234,6 +240,81 @@ fn rotary_table(pack: &Path, d: &Dimensions) -> Result<Vec<f32>> {
     Ok(table)
 }
 
+/// Most outlier inputs per down projection.
+const MAX_OUTLIERS: usize = 16;
+
+/// Host outlier inputs of the down projection.
+#[derive(Debug)]
+struct Outliers {
+    k: usize,
+    /// BF16 rows `layer * ffn + input`, `width` values each.
+    weights: Table16,
+}
+
+/// The count in `outlier_k.txt`: a single integer from 0 to [`MAX_OUTLIERS`].
+fn outlier_count(path: &Path) -> Result<usize> {
+    match words(path)?.as_slice() {
+        [k] => k.parse::<usize>().ok().filter(|&k| k <= MAX_OUTLIERS).ok_or_else(|| invalid(path)),
+        _ => Err(invalid(path)),
+    }
+}
+
+/// `outlier_k.txt` and `down_wt.bf16`, or none when the pack has no outliers (or `k` is 0).
+fn load_outliers(pack: &Path, d: &Dimensions) -> Result<Option<Outliers>> {
+    let file = pack.join("outlier_k.txt");
+    if !file.exists() {
+        return Ok(None);
+    }
+    let k = outlier_count(&file)?;
+    if k == 0 {
+        return Ok(None);
+    }
+    let weights = Table16::open(&pack.join("down_wt.bf16"), d.layers * d.ffn, d.width)?;
+    Ok(Some(Outliers { k, weights }))
+}
+
+/// Take the `k` inputs with the largest `|x * scale|` off the INT8 down projection: `masked` is
+/// `x` with them zeroed, and `extra` gets their products with the BF16 weight rows `first + i`,
+/// largest first. Ties keep the lower index; zero products are never taken.
+fn split_outliers(
+    x: &[f32],
+    scale: &[f32],
+    k: usize,
+    weights: &Table16,
+    first: usize,
+    masked: &mut [f32],
+    extra: &mut [f32],
+) {
+    masked.copy_from_slice(x);
+    extra.fill(0.0);
+    if k == 0 {
+        return;
+    }
+    let mut top = [(0.0f32, 0usize); MAX_OUTLIERS];
+    let top = &mut top[..k];
+    for (i, (&v, &s)) in x.iter().zip(scale).enumerate() {
+        let magnitude = (v * s).abs();
+        if magnitude > top[k - 1].0 {
+            let mut at = k - 1;
+            while at > 0 && magnitude > top[at - 1].0 {
+                top[at] = top[at - 1];
+                at -= 1;
+            }
+            top[at] = (magnitude, i);
+        }
+    }
+    for &(magnitude, i) in top.iter() {
+        if magnitude == 0.0 {
+            continue;
+        }
+        let v = x[i];
+        masked[i] = 0.0;
+        for (e, &bits) in extra.iter_mut().zip(weights.row(first + i)) {
+            *e += v * bf16(bits);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Layer {
     keys: Vec<f32>,
@@ -256,6 +337,9 @@ pub struct Decoder {
     qkv_bias: Vec<f32>,
     conv_filters: Vec<f32>,
     head_scale: Vec<f32>,
+    outliers: Option<Outliers>,
+    /// The host part of a down projection with outliers.
+    extra: Vec<f32>,
     layers: Vec<Layer>,
     hidden: Vec<f32>,
     normalized: Vec<f32>,
@@ -320,6 +404,7 @@ impl Decoder {
         // Zoo packs always carry head scales; a Llama-style pack may add them (per-token head input).
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
+        let outliers = load_outliers(pack, &d)?;
         let mut decoder = Self {
             embedding,
             norms,
@@ -329,6 +414,8 @@ impl Decoder {
             qkv_bias,
             conv_filters,
             head_scale,
+            extra: if outliers.is_some() { vec![0.0; d.width] } else { Vec::new() },
+            outliers,
             layers: Vec::with_capacity(d.layers),
             hidden: vec![0.0; d.width],
             normalized: vec![0.0; d.width],
@@ -413,6 +500,7 @@ impl Decoder {
             In::Normalized => &self.normalized,
             In::Attention(n) => &self.attention[..n],
             In::Product => &self.product,
+            In::Scaled(n) => &self.scaled[..n],
         };
         let out: &mut [f32] = match output {
             Out::Qkv(m) => &mut self.qkv[..m],
@@ -586,7 +674,25 @@ impl Decoder {
             } else {
                 swiglu(gate, up, &mut self.product)
             }
-            self.linear(graph + 3, In::Product, Out::Projected, &mut scale, timing)?;
+            if let Some(o) = &self.outliers {
+                let ffn = self.dims.ffn;
+                let (product, masked) = (&self.product, &mut self.scaled[..ffn]);
+                split_outliers(
+                    product,
+                    &self.scales[scale..scale + ffn],
+                    o.k,
+                    &o.weights,
+                    index * ffn,
+                    masked,
+                    &mut self.extra,
+                );
+                self.linear(graph + 3, In::Scaled(ffn), Out::Projected, &mut scale, timing)?;
+                for (p, &e) in self.projected.iter_mut().zip(&self.extra) {
+                    *p += e;
+                }
+            } else {
+                self.linear(graph + 3, In::Product, Out::Projected, &mut scale, timing)?;
+            }
         }
         for (h, &p) in self.hidden.iter_mut().zip(&self.projected) {
             *h += p;
@@ -638,6 +744,7 @@ enum In {
     Normalized,
     Attention(usize),
     Product,
+    Scaled(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -742,6 +849,14 @@ mod tests {
         p
     }
 
+    /// Two attention layers, width 64, two 512-entry head shards.
+    fn tiny_pack(name: &str) -> TestPack {
+        let p = TestPack::new(name);
+        p.write("dims.txt", "2 64 128 2 1 64 1000 512 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0 0");
+        p
+    }
+
     #[test]
     fn zoo_context_may_pass_the_rope_table() {
         let p = zoo_pack("context");
@@ -755,5 +870,58 @@ mod tests {
         q.write("dims.txt", "28 1024 3072 16 8 128 151936 8192 40960 1 1e-06 2 151645 151643");
         assert!(Dimensions::load(&q.0, 40960).is_ok());
         assert!(Dimensions::load(&q.0, 40961).is_err());
+    }
+
+    #[test]
+    fn outlier_files() {
+        let p = TestPack::new("outliers");
+        p.write("k.txt", "8\n");
+        assert_eq!(outlier_count(&p.0.join("k.txt")).unwrap(), 8);
+        for bad in ["", "17", "-1", "8 8", "eight", "1.5"] {
+            p.write("k.txt", bad);
+            assert!(outlier_count(&p.0.join("k.txt")).is_err(), "{bad:?}");
+        }
+        assert!(outlier_count(&p.0.join("missing.txt")).is_err());
+        // No outlier_k.txt, or k = 0: no outliers and no down_wt.bf16 needed.
+        let z = tiny_pack("outliers-zoo");
+        let d = Dimensions::load(&z.0, 16).unwrap();
+        assert!(load_outliers(&z.0, &d).unwrap().is_none());
+        z.write("outlier_k.txt", "0");
+        assert!(load_outliers(&z.0, &d).unwrap().is_none());
+        z.write("outlier_k.txt", "8");
+        assert!(load_outliers(&z.0, &d).is_err());
+        z.write("down_wt.bf16", vec![0u8; d.layers * d.ffn * d.width * 2 - 2]);
+        assert!(load_outliers(&z.0, &d).is_err());
+        z.write("down_wt.bf16", vec![0u8; d.layers * d.ffn * d.width * 2]);
+        assert_eq!(load_outliers(&z.0, &d).unwrap().map(|o| o.k), Some(8));
+    }
+
+    #[test]
+    fn outliers_leave_the_int8_input() {
+        let p = TestPack::new("split");
+        // 2 layers x 4 inputs, width 2: row r = [r + 1, -(r + 1)] in BF16 (exact small integers).
+        let rows: Vec<u8> = (0..8u16)
+            .flat_map(|r| {
+                let v = (r + 1) as f32;
+                [v, -v].map(|x| (x.to_bits() >> 16) as u16)
+            })
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        p.write("w.bf16", rows);
+        let weights = Table16::open(&p.0.join("w.bf16"), 8, 2).unwrap();
+        let (x, scale) = ([1.0f32, -3.0, 2.0, 0.0], [1.0f32, 1.0, 2.0, 5.0]);
+        let (mut masked, mut extra) = ([9.0f32; 4], [9.0f32; 2]);
+        // |x * s| = 1, 3, 4, 0: the two largest are inputs 2 then 1 (layer 1: rows 6 and 5).
+        split_outliers(&x, &scale, 2, &weights, 4, &mut masked, &mut extra);
+        assert_eq!(masked, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(extra, [2.0 * 7.0 + -3.0 * 6.0, -(2.0 * 7.0) + 3.0 * 6.0]);
+        // A zero product is never taken, and k = 0 copies the input.
+        split_outliers(&x, &scale, 4, &weights, 0, &mut masked, &mut extra);
+        assert_eq!(masked, [0.0, 0.0, 0.0, 0.0]);
+        split_outliers(&x, &scale, 0, &weights, 0, &mut masked, &mut extra);
+        assert_eq!((masked, extra), (x, [0.0, 0.0]));
+        // Ties keep the lower index.
+        split_outliers(&[2.0, 2.0, 1.0, 1.0], &[1.0; 4], 1, &weights, 0, &mut masked, &mut extra);
+        assert_eq!(masked, [0.0, 2.0, 1.0, 1.0]);
     }
 }
