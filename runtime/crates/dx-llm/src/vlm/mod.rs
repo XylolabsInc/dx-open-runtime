@@ -9,6 +9,8 @@
 //! names the decoder), `graphs.txt`, `scales.f32`, `embed.bf16`, `host.f32` and optionally
 //! `prefill.txt`/`scales_prefill.f32` (static S-token prefill copies of the body graphs) and
 //! `outliers.txt`/`outliers_wt.bf16` (per-token outlier inputs applied on the host).
+//! Qwen packs can supply `prefill128.txt`/`scales_prefill128.f32` to use 128-row
+//! projections and a two-plane fused FFN in place of the split prefill graphs.
 //!
 //! Two more manifests are optional. `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward
 //! graphs: each takes a layer's normed state as raw f32 (the input scale is folded into the
@@ -29,6 +31,10 @@
 
 mod gemma4;
 pub mod math;
+mod prefill;
+#[cfg(test)]
+mod prefill_tests;
+mod project;
 mod qwen3;
 mod qwen35;
 
@@ -146,6 +152,8 @@ pub struct Projector {
     scales: Vec<f32>,
     scale_off: Vec<usize>,
     session: Option<Session>,
+    #[cfg(test)]
+    mock: Option<prefill_tests::MockDevice>,
     dense: Option<Table16>,
     embed: Option<Table16>,
     dense_off: Vec<usize>,
@@ -162,6 +170,9 @@ pub struct Projector {
     batch_in: Vec<f32>,
     batch_out: Vec<f32>,
     gains: Vec<f32>,
+    pack128: Option<project::Pack>,
+    row_io: Vec<Option<project::Input>>,
+    row_scratch: project::RowScratch,
     pub prefill_seq: usize,
     outlier_k: Vec<usize>,
     outlier_wt: Vec<Option<usize>>,
@@ -200,6 +211,8 @@ impl Projector {
             scales: Vec::new(),
             scale_off: Vec::new(),
             session: None,
+            #[cfg(test)]
+            mock: None,
             dense: None,
             embed: None,
             dense_off: Vec::new(),
@@ -216,6 +229,9 @@ impl Projector {
             batch_in: Vec::new(),
             batch_out: Vec::new(),
             gains: Vec::new(),
+            pack128: None,
+            row_io: Vec::new(),
+            row_scratch: project::RowScratch::default(),
             prefill_seq: 0,
             outlier_k: Vec::new(),
             outlier_wt: Vec::new(),
@@ -290,7 +306,10 @@ impl Projector {
         if so != p.scales.len() {
             return Err(Error::runtime("scales.f32 size mismatch"));
         }
-        if o.prefill && pack.join("prefill.txt").exists() {
+        if o.prefill {
+            p.pack128 = project::Pack::load(&mut p, pack)?;
+        }
+        if o.prefill && p.pack128.is_none() && pack.join("prefill.txt").exists() {
             // Static S-token prefill copies of the body projections, with their own scale tables.
             for r in records(&pack.join("prefill.txt"), 4)? {
                 let (Ok(input), Ok(output), Ok(seq)) = (r[1].parse(), r[2].parse(), r[3].parse::<usize>()) else {
@@ -330,12 +349,15 @@ impl Projector {
             for r in records(&pack.join("outliers.txt"), 2)? {
                 let Ok(k) = r[1].parse::<usize>() else { break };
                 let g = p.id(&r[0])?;
+                if k > p.graphs[g].input || (p.graphs[g].fused && k > 0) {
+                    return Err(Error::runtime(format!("invalid outlier count for {}", r[0])));
+                }
                 listed.push((g, k));
                 total += p.graphs[g].input * p.graphs[g].output;
             }
             if total > 0 {
                 p.outlier_map = Some(Table16::open(&pack.join("outliers_wt.bf16"), 1, total)?);
-                let twin_seq = prefill_seq_hint(pack);
+                let twin_seq = if p.fused_prefill() { project::ROWS } else { prefill_seq_hint(pack) };
                 let mut at = 0;
                 for &(g, k) in &listed {
                     p.outlier_k[g] = k;
@@ -398,7 +420,9 @@ impl Projector {
         };
         let mut paths = Vec::new();
         let (mut weights, mut arena) = (0u64, 0u64);
-        for g in &mut p.graphs {
+        let (mut batch_in, mut batch_out) = (0, 0);
+        p.row_io.resize(p.graphs.len(), None);
+        for (idx, g) in p.graphs.iter_mut().enumerate() {
             if g.skip {
                 p.sid.push(None);
                 continue;
@@ -411,7 +435,10 @@ impl Projector {
             };
             let m = dx_rt::inspect(&path)?;
             let s = g.seq;
-            let ok = m.inputs.len() == 1
+            let rows128 = p.pack128.as_ref().is_some_and(|pack| pack.graphs.contains(&idx));
+            let row_io = project::row_layout(g, &m, p.pack128.as_ref(), idx);
+            let legacy = s > 0
+                && m.inputs.len() == 1
                 && m.inputs[0].dtype == dx_rt::DType::F32
                 && m.inputs[0].elements() == g.input * s
                 && m.outputs.len() == 1
@@ -419,6 +446,7 @@ impl Projector {
                 && m.outputs[0].elements() >= g.output * s
                 && m.outputs[0].elements() <= (g.output + 128) * s
                 && m.outputs[0].elements() % s == 0;
+            let ok = row_io.is_some() || (!rows128 && legacy);
             if !ok {
                 return Err(Error::runtime(format!("unexpected DXNN I/O in {}", path.display())));
             }
@@ -427,8 +455,11 @@ impl Projector {
                 p.padded.resize(g.padded, 0.0);
             }
             if s > 1 {
-                p.batch_in.resize(p.batch_in.len().max(g.input * s), 0.0);
-                p.batch_out.resize(p.batch_out.len().max(g.padded * s), 0.0);
+                if !rows128 && legacy {
+                    batch_in = batch_in.max(g.input * s);
+                    batch_out = batch_out.max(g.padded * s);
+                }
+                p.row_io[idx] = row_io;
                 p.prefill_seq = s;
             }
             weights += align(u64::from(m.weight.size), PAGE) + align(u64::from(m.rmap.size), PAGE);
@@ -440,7 +471,22 @@ impl Projector {
         if resident >= RESIDENT_LIMIT {
             return Err(Error::runtime("graph set exceeds the 3.5 GiB residency limit"));
         }
-        p.session = Some(Session::new(&paths, o.submission, o.spin_us)?);
+        p.batch_in = prefill::prefault(batch_in, 0.0);
+        p.batch_out = prefill::prefault(batch_out, 0.0);
+        p.gains = prefill::prefault(p.prefill_seq, 0.0);
+        p.row_scratch = project::RowScratch::new(&p);
+        p.session = Some(if let Some(pack) = &p.pack128 {
+            let first = p.sid[pack.graphs.start].expect("first prefill graph is resident");
+            Session::with_pinned_io(
+                &paths,
+                o.submission,
+                o.spin_us,
+                first..first + pack.graphs.len(),
+                project::DMA_BUDGET,
+            )?
+        } else {
+            Session::new(&paths, o.submission, o.spin_us)?
+        });
         if std::env::var_os("ZOO_ZERO").is_some() {
             p.zero_offsets()?;
         }
@@ -456,14 +502,14 @@ impl Projector {
             if shared {
                 p.batch_head = true;
                 let total = p.graphs[p.head_first..p.head_first + p.head_count].iter().map(|g| g.padded).sum();
-                p.head_padded.resize(total, 0.0);
+                p.head_padded = prefill::prefault(total, 0.0);
             }
         }
         Ok(p)
     }
 
-    fn session(&mut self) -> &mut Session {
-        self.session.as_mut().expect("device projector")
+    fn fused_prefill(&self) -> bool {
+        self.pack128.is_some()
     }
 
     pub fn residency(&self) -> Residency {
@@ -478,16 +524,25 @@ impl Projector {
         self.index.contains_key(name)
     }
 
+    fn measure_offset(&mut self, g: usize, sg: usize, value: f32) -> Result<Vec<f32>> {
+        let graph = &self.graphs[g];
+        let session = self.session.as_mut().expect("device projector");
+        if let Some(layout) = self.row_io[g] {
+            return project::probe_offsets(session, sg, graph, layout, value);
+        }
+        let (s, input, padded) = (graph.seq, graph.input, graph.padded);
+        let mut out = vec![0.0f32; padded * s];
+        session.run_f32(sg, &vec![value; input * s], &mut out)?;
+        Ok((0..padded).map(|o| out[o * s]).collect())
+    }
+
     /// `ZOO_ZERO`: each graph's output for an all-zero input, subtracted from later outputs.
     fn zero_offsets(&mut self) -> Result<()> {
         self.zero = vec![Vec::new(); self.graphs.len()];
         let (mut worst, mut worst_name) = (0.0f64, String::new());
         for g in 0..self.graphs.len() {
             let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused && !self.graphs[g].raw) else { continue };
-            let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
-            let mut out = vec![0.0f32; padded * s];
-            self.session().run_f32(sg, &vec![0.0; input * s], &mut out)?;
-            self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
+            self.zero[g] = self.measure_offset(g, sg, 0.0)?;
             let n2: f64 = self.zero[g].iter().fold(0.0, |a, &v| a + f64::from(v) * f64::from(v));
             if n2.sqrt() > worst {
                 worst = n2.sqrt();
@@ -510,10 +565,7 @@ impl Projector {
                 continue;
             }
             let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused && !self.graphs[g].raw) else { continue };
-            let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
-            let mut out = vec![0.0f32; padded * s];
-            self.session().run_f32(sg, &vec![c / (1.0 + c); input * s], &mut out)?;
-            self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
+            self.zero[g] = self.measure_offset(g, sg, c / (1.0 + c))?;
             self.shift[g] = c;
             count += 1;
         }
@@ -570,6 +622,15 @@ impl Projector {
     /// Run `n <= seq` rows (row-major `n x input`) through a static prefill graph laid out
     /// `[1, C, 1, S]`.
     pub fn run_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
+        if self.pack128.as_ref().is_some_and(|p| p.graphs.contains(&g))
+            || matches!(self.row_io.get(g), Some(Some(project::Input::Fixed)))
+        {
+            return self.run_qwen_batch(g, x, n, y, None, t);
+        }
+        self.run_legacy_batch(g, x, n, y, t)
+    }
+
+    fn run_legacy_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
         let (input, output, padded, s) =
             (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded, self.graphs[g].seq);
         if self.dense.is_some() {
@@ -788,8 +849,14 @@ fn absmax(v: &[f32]) -> f32 {
 /// Zero the `k` largest `|scaled|` inputs and leave their indices first in `order`, in
 /// the order libstdc++'s `nth_element` leaves them.
 fn split_outliers(order: &mut Vec<usize>, scaled: &mut [f32], k: usize) {
-    order.clear();
-    order.extend(0..scaled.len());
+    order.resize(scaled.len(), 0);
+    select_outliers(order, scaled, k);
+}
+
+fn select_outliers(order: &mut [usize], scaled: &mut [f32], k: usize) {
+    for (i, at) in order.iter_mut().enumerate() {
+        *at = i;
+    }
     {
         let s = &*scaled;
         nth_element(order, k, &|a, b| s[a].abs() > s[b].abs());
@@ -965,6 +1032,7 @@ pub struct Vlm {
     pub proj: Projector,
     model: Kind,
     pool: Option<rayon::ThreadPool>,
+    prefill_reference: bool,
 }
 
 impl std::fmt::Debug for Vlm {
@@ -979,18 +1047,18 @@ impl std::fmt::Debug for Vlm {
 }
 
 impl Vlm {
-    /// Open the decoder `dims.txt` names; `threads` workers split prefill heads.
+    /// Open the decoder `dims.txt` names; `threads` workers split prefill work.
     pub fn open(pack: &Path, mut proj: Projector, context: usize, threads: usize) -> Result<Self> {
         let dims = Dims::open(&pack.join("dims.txt"))?;
         let kind = dims.text("kind")?;
         let (model, eos, vocab, state_bytes) = match kind.as_str() {
             "qwen3" => {
-                let m = qwen3::Qwen3::open(pack, &mut proj, context)?;
+                let m = qwen3::Qwen3::open(pack, &proj, context, threads.max(1))?;
                 let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
                 (Kind::Qwen3(Box::new(m)), e, v, s)
             }
             "qwen35" => {
-                let m = qwen35::Qwen35::open(pack, &mut proj, context)?;
+                let m = qwen35::Qwen35::open(pack, &proj, context, threads.max(1))?;
                 let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
                 (Kind::Qwen35(Box::new(m)), e, v, s)
             }
@@ -1004,7 +1072,7 @@ impl Vlm {
         let softcap = if dims.has("softcap") { dims.f32("softcap")? } else { 0.0 };
         Ok(Self {
             kind,
-            logits: vec![0.0; vocab],
+            logits: prefill::prefault(vocab, 0.0),
             eos,
             vocab,
             context,
@@ -1013,7 +1081,13 @@ impl Vlm {
             proj,
             model,
             pool: crate::pool(threads)?,
+            prefill_reference: false,
         })
+    }
+
+    /// Use the token-by-token Qwen prompt mixers with the selected prefill graphs.
+    pub fn set_prefill_reference(&mut self, enabled: bool) {
+        self.prefill_reference = enabled;
     }
 
     pub fn stop(&self, id: i64) -> bool {
@@ -1040,14 +1114,20 @@ impl Vlm {
     /// Batched prompt prefill from position 0 through the static prefill graphs, with
     /// logits for the last token; `false` when the pack has none.
     pub fn prefill(&mut self, tokens: &[i64], t: &mut Timing) -> Result<bool> {
+        if tokens.is_empty() {
+            return Ok(false);
+        }
+        if tokens.len() > self.context {
+            return Err(Error::invalid("prompt exceeds context"));
+        }
         let ids: Vec<usize> = tokens
             .iter()
             .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
             .collect::<Result<_>>()?;
         let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
         match &mut self.model {
-            Kind::Qwen3(m) => m.prefill(proj, logits, pool, &ids, t),
-            Kind::Qwen35(m) => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Qwen3(m) => m.prefill(proj, logits, pool, self.prefill_reference, &ids, t),
+            Kind::Qwen35(m) => m.prefill(proj, logits, pool, self.prefill_reference, &ids, t),
             Kind::Gemma4(m) => m.prefill(proj, logits, pool, &ids, t),
         }
     }

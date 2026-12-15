@@ -15,7 +15,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
-        [--threads N] [--ref DIR] [--stop ID,ID]";
+        [--prefill-reference] [--threads N] [--ref DIR] [--stop ID,ID]";
 
 struct Options {
     pack: PathBuf,
@@ -34,6 +34,7 @@ struct Options {
     ignore_eos: bool,
     batch: bool,
     prefill: bool,
+    prefill_reference: bool,
     outliers: bool,
     fused_ffn: bool,
     submission: Submission,
@@ -58,6 +59,7 @@ fn parse() -> Result<Options> {
         ignore_eos: false,
         batch: true,
         prefill: false,
+        prefill_reference: false,
         outliers: false,
         fused_ffn: true,
         submission: Submission::Automatic,
@@ -73,6 +75,7 @@ fn parse() -> Result<Options> {
             "--ignore-eos" => o.ignore_eos = true,
             "--no-batch" => o.batch = false,
             "--prefill" => o.prefill = true,
+            "--prefill-reference" => o.prefill_reference = true,
             "--outliers" => o.outliers = true,
             "--no-fused-ffn" => o.fused_ffn = false,
             "--fast" => o.submission = Submission::Fast,
@@ -330,12 +333,13 @@ fn run() -> Result<()> {
     };
     let proj = Projector::open(&o.pack, dims.usize("vocab")?, dims.usize("width")?, &options)?;
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
+    m.set_prefill_reference(o.prefill_reference);
     if !o.stop.is_empty() {
         m.eos = o.stop.clone();
     }
     let r = m.proj.residency();
     println!(
-        "kind={} load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} batch_head={} batch_capacity={} ctx={} host_state_bytes={} outlier_graphs={} ffn_graphs={}",
+        "kind={} load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} batch_head={} batch_capacity={} ctx={} host_state_bytes={} outlier_graphs={} ffn_graphs={} prefill_rows={}",
         m.kind,
         start.elapsed().as_secs_f64() * 1000.0,
         m.proj.graphs.len(),
@@ -348,7 +352,8 @@ fn run() -> Result<()> {
         o.context,
         m.state_bytes,
         m.proj.outlier_graphs,
-        m.proj.ffn_graphs
+        m.proj.ffn_graphs,
+        m.proj.prefill_seq
     );
     for rep in 0..o.repeat {
         for ids in &o.ids {

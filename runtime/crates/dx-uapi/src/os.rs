@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-//! Every `unsafe` operation of the runtime lives in this module.
+//! Device and host OS operations used by the runtime.
 //!
 //! * [`Device`] owns the `/dev/dxrt0` descriptor, the execution-ABI-3 mapping and all
 //!   host DMA buffers. Raw host addresses reach the kernel only through its methods,
@@ -27,12 +27,15 @@ use crate::abi::{
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
-use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{ffi::CString, os::fd::FromRawFd};
 
+#[cfg(target_os = "linux")]
 fn cpath(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
@@ -68,9 +71,8 @@ impl DmaBuffer {
         Ok(Self { ptr, layout })
     }
 
-    /// Buffer backed by transparent huge pages: 2 MiB aligned, its length rounded up to
-    /// 2 MiB, advised `MADV_HUGEPAGE` before the first write (which zeroes it), so a polled
-    /// scatter-gather list over it needs few blocks.
+    /// A zeroed 2 MiB-aligned buffer with a length rounded to 2 MiB. On Linux,
+    /// advise `MADV_HUGEPAGE` before the first write for short polled SG lists.
     pub fn huge(bytes: usize) -> io::Result<Self> {
         const HUGE: usize = 2 << 20;
         let span = bytes.max(1).div_ceil(HUGE) * HUGE;
@@ -80,6 +82,7 @@ impl DmaBuffer {
         // Owned from here, so an error below frees it; nothing reads it before the zeroing.
         let buffer = Self { ptr, layout };
         // SAFETY: madvise on memory this buffer owns.
+        #[cfg(target_os = "linux")]
         check(unsafe { libc::madvise(ptr.as_ptr().cast(), span, libc::MADV_HUGEPAGE) })?;
         // SAFETY: ptr is valid for `span` writable bytes.
         unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, span) };
@@ -159,6 +162,7 @@ fn check(rc: libc::c_int) -> io::Result<()> {
 
 impl Device {
     /// Open the device node read-write with close-on-exec.
+    #[cfg(target_os = "linux")]
     pub fn open(path: &Path) -> io::Result<Self> {
         let name = cpath(path)?;
         // SAFETY: name is a valid NUL-terminated string.
@@ -167,6 +171,12 @@ impl Device {
         // SAFETY: fd is a fresh descriptor we own.
         let file = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self { window: None, file: Some(file), buffers: Vec::new() })
+    }
+
+    /// Device I/O requires the Linux DX-M1 driver.
+    #[cfg(target_os = "macos")]
+    pub fn open(_path: &Path) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "the DX-M1 driver requires Linux"))
     }
 
     fn fd(&self) -> libc::c_int {
@@ -506,6 +516,7 @@ pub fn thread_cpu_time() -> io::Result<std::time::Duration> {
 }
 
 /// Pin the calling thread to `cpu`.
+#[cfg(target_os = "linux")]
 pub fn set_cpu_affinity(cpu: usize) -> io::Result<()> {
     if cpu >= libc::CPU_SETSIZE as usize {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -518,6 +529,12 @@ pub fn set_cpu_affinity(cpu: usize) -> io::Result<()> {
     check(unsafe { libc::sched_setaffinity(0, core::mem::size_of::<libc::cpu_set_t>(), &set) })
 }
 
+/// Pinning a thread to an individual CPU requires Linux.
+#[cfg(target_os = "macos")]
+pub fn set_cpu_affinity(_cpu: usize) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 /// Current `RLIMIT_MEMLOCK` soft limit in bytes.
 pub fn memlock_limit() -> io::Result<u64> {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -526,17 +543,25 @@ pub fn memlock_limit() -> io::Result<u64> {
     Ok(limit.rlim_cur)
 }
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     #[link_name = "sincosf"]
     fn c_sincosf(x: f32, sine: *mut f32, cosine: *mut f32);
 }
 
 /// `(sinf(x), cosf(x))` from the C library's `sincosf`.
+#[cfg(target_os = "linux")]
 pub fn sincosf(x: f32) -> (f32, f32) {
     let (mut s, mut c) = (0.0f32, 0.0f32);
     // SAFETY: both outputs are valid f32 locations.
     unsafe { c_sincosf(x, &mut s, &mut c) };
     (s, c)
+}
+
+/// Sine and cosine for host-only execution on macOS.
+#[cfg(target_os = "macos")]
+pub fn sincosf(x: f32) -> (f32, f32) {
+    x.sin_cos()
 }
 
 #[cfg(test)]

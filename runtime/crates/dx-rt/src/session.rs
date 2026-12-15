@@ -18,6 +18,7 @@ use crate::{Error, Result};
 use dx_uapi::{BufferId, Command, Direction, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
 use dxnn::{Container, DType, Model};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
@@ -94,6 +95,7 @@ pub struct Session {
     submission: Submission,
     used: u64,
     pinned: usize,
+    dma_remaining: Option<usize>,
     serial: u32,
     pending: bool,
     spin: u32,
@@ -161,7 +163,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
     ) -> Result<Self> {
-        Self::open(paths, submission, spin_us, fast_graphs, &[])
+        Self::open(paths, submission, spin_us, fast_graphs, &[], None)
     }
 
     /// Like [`Session::new`], plus shared-input groups: each `(first, count)` runs graphs
@@ -176,7 +178,23 @@ impl Session {
         spin_us: u32,
         groups: &[(usize, usize)],
     ) -> Result<Self> {
-        Self::open(paths, submission, spin_us, 0, groups)
+        Self::open(paths, submission, spin_us, 0, groups, None)
+    }
+
+    /// Like [`Session::new`], but the specified graph range always uses registered
+    /// buffers. Buffers are shared by exact transfer length and direction, with a
+    /// session-wide budget in page-rounded bytes.
+    pub fn with_pinned_io<P: AsRef<Path>>(
+        paths: &[P],
+        submission: Submission,
+        spin_us: u32,
+        pinned: Range<usize>,
+        dma_budget: usize,
+    ) -> Result<Self> {
+        if pinned.is_empty() || pinned.end > paths.len() {
+            return Err(Error::invalid("invalid pinned graph range"));
+        }
+        Self::open(paths, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
     }
 
     fn open<P: AsRef<Path>>(
@@ -185,6 +203,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         groups: &[(usize, usize)],
+        pinned_io: Option<(Range<usize>, usize)>,
     ) -> Result<Self> {
         if paths.is_empty() {
             return Err(Error::invalid("a session needs at least one graph"));
@@ -211,6 +230,7 @@ impl Session {
             submission,
             used: 0,
             pinned: 0,
+            dma_remaining: pinned_io.as_ref().map(|(_, limit)| *limit),
             serial: 0,
             pending: false,
             spin: 0,
@@ -227,11 +247,17 @@ impl Session {
             group_specs: groups.to_vec(),
             groups: Vec::new(),
         };
-        s.load(&mut files, spin_us, fast_graphs)?;
+        s.load(&mut files, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
     }
 
-    fn load(&mut self, files: &mut [Container], spin_us: u32, fast_graphs: usize) -> Result<()> {
+    fn load(
+        &mut self,
+        files: &mut [Container],
+        spin_us: u32,
+        fast_graphs: usize,
+        pinned_io: Option<Range<usize>>,
+    ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
         }
@@ -274,7 +300,7 @@ impl Session {
         let mut payload = 0u64;
         for (i, g) in self.graphs.iter().enumerate().take(fast_end) {
             let io = u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes);
-            if fast && io + PAGE <= u64::from(caps.max_mapping) {
+            if fast && io + PAGE <= u64::from(caps.max_mapping) && !pinned_io.as_ref().is_some_and(|r| r.contains(&i)) {
                 coherent[i] = true;
                 payload = payload.max(io);
             }
@@ -282,6 +308,9 @@ impl Session {
         let any_coherent = coherent.iter().any(|&c| c);
         if coherent.iter().any(|&c| !c) {
             let pinned = self.prepare_buffers(|i| !coherent[i])?;
+            if !pinned && pinned_io.is_some() {
+                return Err(Error::runtime("registered prefill buffers unavailable"));
+            }
             // Plans can only name registered buffers.
             fast &= pinned || coherent[..fast_end].iter().all(|&c| c);
         }
@@ -316,7 +345,10 @@ impl Session {
             fast = self.map_window(bytes as usize)?;
         }
         if !fast {
-            self.prepare_buffers(|i| coherent[i])?;
+            let pinned = self.prepare_buffers(|i| coherent[i])?;
+            if !pinned && pinned_io.is_some() {
+                return Err(Error::runtime("registered prefill buffers unavailable"));
+            }
             if self.submission == Submission::Fast {
                 return Err(Error::runtime("v3 DMA resources unavailable"));
             }
@@ -527,6 +559,13 @@ impl Session {
         let pool = if output { &self.outputs } else { &self.inputs };
         if let Some(&id) = pool.get(&bytes) {
             return Ok(id);
+        }
+        if let Some(remaining) = &mut self.dma_remaining {
+            let page = dx_uapi::page_size().map_err(|e| Error::system("DMA page size", &e))?;
+            let needed = (bytes as usize).div_ceil(page) * page;
+            *remaining = remaining
+                .checked_sub(needed)
+                .ok_or_else(|| Error::runtime("prefill DMA buffers exceed the byte budget"))?;
         }
         let id = self.device.os.alloc(bytes as usize).map_err(|e| Error::system("DMA allocation", &e))?;
         self.pinned += usize::from(self.device.pin(id, bytes, dir)?);

@@ -10,6 +10,7 @@ pub mod kernels;
 pub mod lfm3;
 mod pack;
 mod prefill;
+mod quant;
 pub mod sample;
 pub mod vlm;
 

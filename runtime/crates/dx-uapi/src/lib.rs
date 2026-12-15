@@ -3,9 +3,9 @@
 //! DX-M1 driver UAPI mirror (legacy message interface, execution ABI 3 and its dxm1-open 3.2
 //! extension) plus the operating-system wrappers the runtime needs.
 //!
-//! [`abi`] holds plain data. [`os`] is the only module in the workspace that uses
-//! `unsafe`; see its documentation for the invariants.
-#![cfg(all(target_os = "linux", target_pointer_width = "64"))]
+//! [`abi`] holds plain data. [`os`] wraps the device ioctls and documents their
+//! safety invariants.
+#![cfg(all(any(target_os = "linux", target_os = "macos"), target_pointer_width = "64"))]
 
 pub mod abi;
 pub mod os;

@@ -3,6 +3,7 @@
 //! Qwen3 dense decoder (the Qwen3-VL-2B text model).
 
 use super::math::{Rope, attend, rms, rms_in_place, silu};
+use super::prefill::{Attention, Prefill, prefault};
 use super::{Common, Projector, for_heads};
 use crate::{Result, Timing};
 use rayon::ThreadPool;
@@ -90,10 +91,11 @@ pub struct Qwen3 {
     prod: Vec<f32>,
     probs: Vec<f32>,
     rope: Rope,
+    prefill: Option<Prefill>,
 }
 
 impl Qwen3 {
-    pub fn open(pack: &Path, proj: &mut Projector, context: usize) -> Result<Self> {
+    pub fn open(pack: &Path, proj: &Projector, context: usize, workers: usize) -> Result<Self> {
         let mut c = Common::open(pack)?;
         let d = &c.dims;
         let (l, dm, f, h, kv, hd) = (
@@ -122,12 +124,13 @@ impl Qwen3 {
                 g_gu: id("gate_up")?,
                 g_down: id("down")?,
                 g_ffn: proj.fused_ffn(i),
-                k: vec![0.0; cache],
-                v: vec![0.0; cache],
+                k: prefault(cache, 0.0),
+                v: prefault(cache, 0.0),
             });
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(hd / 2)?);
         c.finish()?;
+        let prefill = Prefill::open(proj, layers.iter().map(|y| (y.g_qkv, y.g_o)), dm, f, inv.len(), context, workers)?;
         Ok(Self {
             c,
             d: dm,
@@ -150,8 +153,9 @@ impl Qwen3 {
             o: vec![0.0; dm],
             gu: vec![0.0; 2 * f],
             prod: vec![0.0; f],
-            probs: vec![0.0; h * context],
+            probs: prefault(h * context, 0.0),
             rope: Rope::default(),
+            prefill,
         })
     }
 
@@ -205,77 +209,50 @@ impl Qwen3 {
         Shape { h: self.h, kv: self.kv, hd: self.hd, eps: self.eps, context: self.context }
     }
 
-    fn prefill_chunk(
-        &mut self,
-        proj: &mut Projector,
-        pool: Option<&ThreadPool>,
-        tokens: &[usize],
-        p0: usize,
-        t: &mut Timing,
-    ) -> Result<()> {
-        let n = tokens.len();
-        let sfx = format!("_p{}", proj.prefill_seq);
-        let (d, f, h, hd) = (self.d, self.f, self.h, self.hd);
-        let qkv_w = (h + 2 * self.kv) * hd;
-        let mut hs = vec![0.0f32; n * d];
-        let mut xs = vec![0.0f32; n * d];
-        let mut q = vec![0.0f32; n * qkv_w];
-        let mut a = vec![0.0f32; n * h * hd];
-        let mut o = vec![0.0f32; n * d];
-        let mut gu = vec![0.0f32; n * 2 * f];
-        let mut p = vec![0.0f32; n * f];
-        for (r, &tok) in tokens.iter().enumerate() {
-            self.c.lookup(tok, &mut hs[r * d..(r + 1) * d], 1.0)?;
-        }
-        let s = self.shape();
-        for (l, y) in self.layers.iter_mut().enumerate() {
-            let b = format!("l{l:02}");
-            for r in 0..n {
-                rms(&hs[r * d..(r + 1) * d], Some(&y.in_norm), &mut xs[r * d..(r + 1) * d], s.eps);
-            }
-            proj.run_batch(proj.id(&format!("{b}_qkv{sfx}"))?, &xs, n, &mut q, t)?;
-            for pos in 0..n {
-                self.rope.set(&self.inv, p0 + pos);
-                let row = &mut q[pos * qkv_w..(pos + 1) * qkv_w];
-                let att = &mut a[pos * h * hd..(pos + 1) * h * hd];
-                attention(s, y, row, p0 + pos, att, &self.rope, &mut self.probs, pool);
-            }
-            proj.run_batch(proj.id(&format!("{b}_o{sfx}"))?, &a, n, &mut o, t)?;
-            for (h, &v) in hs.iter_mut().zip(&o) {
-                *h += v;
-            }
-            for r in 0..n {
-                rms(&hs[r * d..(r + 1) * d], Some(&y.post_norm), &mut xs[r * d..(r + 1) * d], s.eps);
-            }
-            proj.run_batch(proj.id(&format!("{b}_gate_up{sfx}"))?, &xs, n, &mut gu, t)?;
-            for r in 0..n {
-                for i in 0..f {
-                    p[r * f + i] = silu(gu[r * 2 * f + i]) * gu[r * 2 * f + f + i];
-                }
-            }
-            proj.run_batch(proj.id(&format!("{b}_down{sfx}"))?, &p, n, &mut o, t)?;
-            for (h, &v) in hs.iter_mut().zip(&o) {
-                *h += v;
-            }
-        }
-        self.hidden.copy_from_slice(&hs[(n - 1) * d..n * d]);
-        Ok(())
-    }
-
     pub fn prefill(
         &mut self,
         proj: &mut Projector,
         logits: &mut [f32],
         pool: Option<&ThreadPool>,
+        reference: bool,
         tokens: &[usize],
         t: &mut Timing,
     ) -> Result<bool> {
-        let s = proj.prefill_seq;
-        if s == 0 || !proj.has(&format!("l00_qkv_p{s}")) {
-            return Ok(false);
-        }
-        for (i, chunk) in tokens.chunks(s).enumerate() {
-            self.prefill_chunk(proj, pool, chunk, i * s, t)?;
+        let s = self.shape();
+        let Some(p) = &mut self.prefill else { return Ok(false) };
+        let (d, f, qkv_w, att_w) = (self.d, self.f, self.qkv.len(), self.att.len());
+        for (i, chunk) in tokens.chunks(p.rows).enumerate() {
+            let (p0, n) = (i * p.rows, chunk.len());
+            p.embed(&self.c, chunk, d, &self.inv, p0)?;
+            for (l, y) in self.layers.iter_mut().enumerate() {
+                let graphs = p.layers[l];
+                p.normalize(n, &y.in_norm, s.eps, pool);
+                let qkv = &mut p.input[..n * qkv_w];
+                let mixed = &mut p.mixed[..n * att_w];
+                proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, qkv, pool, t)?;
+                if reference {
+                    for (r, (q, out)) in qkv.chunks_exact_mut(qkv_w).zip(mixed.chunks_exact_mut(att_w)).enumerate() {
+                        attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, pool);
+                    }
+                } else {
+                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: false }.run(
+                        qkv,
+                        (&y.q_norm, &y.k_norm),
+                        (&mut y.k, &mut y.v),
+                        mixed,
+                        &mut p.probs,
+                        &p.ropes[..n],
+                        p0,
+                        pool,
+                    );
+                }
+                proj.run_qwen_batch(graphs.output, mixed, n, &mut p.out[..n * d], pool, t)?;
+                p.residual(n * d);
+                p.normalize(n, &y.post_norm, s.eps, pool);
+                p.ffn(proj, pool, graphs.ffn, d, f, n, t)?;
+                p.residual(n * d);
+            }
+            self.hidden.copy_from_slice(&p.hidden[(n - 1) * d..n * d]);
         }
         rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head(&self.x, logits, t)?;
