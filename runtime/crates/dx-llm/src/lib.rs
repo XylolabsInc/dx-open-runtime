@@ -12,6 +12,7 @@ mod pack;
 mod prefill;
 mod quant;
 pub mod sample;
+pub mod vla;
 pub mod vlm;
 
 pub use dx_rt::{Error, ErrorKind, Residency, Result, Submission};

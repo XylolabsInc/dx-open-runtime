@@ -705,6 +705,35 @@ impl Session {
         self.run_layout(graph, &[bytemuck::cast_slice(input)], &mut [bytemuck::cast_slice_mut(output)], true)
     }
 
+    /// Run an installed shared-input group with token-major FP32 data.
+    /// Output contains each tile's full row tensor in graph order.
+    pub fn run_group_f32_rows(&mut self, id: usize, input: &[f32], output: &mut [f32]) -> Result<u64> {
+        let group = self.groups.get(id).ok_or_else(|| Error::range("graph group out of range"))?;
+        let mut elements = 0;
+        for index in group.first..group.first + group.count {
+            self.check_f32(index, "run_group_f32_rows")?;
+            elements += self.graphs[index].model.outputs[0].elements();
+        }
+        if output.len() != elements {
+            return Err(Error::invalid("wrong concatenated group output size"));
+        }
+        let (us, ()) = self.run_group_with(
+            id,
+            |model, dma| pack_rows(&model.inputs[0], bytemuck::cast_slice(input), dma),
+            |models, dma, offsets| {
+                let mut rest = bytemuck::cast_slice_mut(output);
+                for (m, &at) in models.iter().zip(offsets) {
+                    let t = &m.outputs[0];
+                    let (tile, tail) = rest.split_at_mut(t.logical_bytes());
+                    unpack_rows(t, &dma[at..], tile)?;
+                    rest = tail;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(us)
+    }
+
     /// Run an FP32 projection with `fill` writing the logical input vector and `read`
     /// consuming the logical output. The input may be split over several tensors (a K-split
     /// vector): their concatenation in offset order is the logical vector. Dense encodings

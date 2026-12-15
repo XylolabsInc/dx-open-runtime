@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "dx-cli"
-description = "dx_open_rt, dx_open_llm, dx_open_vlm, and dx_open_pack command-line tools"
+description = "dx_open_rt, dx_open_llm, dx_open_vlm, dx_open_vla, and dx_open_pack command-line tools"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -25,6 +25,10 @@ path = "src/bin/dx_open_vlm.rs"
 [[bin]]
 name = "dx_open_pack"
 path = "src/bin/dx_open_pack.rs"
+
+[[bin]]
+name = "dx_open_vla"
+path = "src/bin/dx_open_vla.rs"
 
 [dependencies]
 dx-rt.workspace = true
