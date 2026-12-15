@@ -524,7 +524,8 @@ struct Prefill {
     group: Vec<[Option<usize>; 4]>,
     /// Group requests `(first graph, tiles)` for the session.
     specs: Vec<(usize, usize)>,
-    /// Scales of the prefill graphs when they differ from the decode pack's (LFM3_PREFILL_SCALES).
+    /// Scales of the prefill graphs when they differ from the decode pack's (`prefill_scales.f32`
+    /// in the pack, or LFM3_PREFILL_SCALES).
     scales: Option<Vec<f32>>,
     /// Per layer: the feed-forward block as two-plane fused slices (`pXX_ffn_tT_J`), replacing the
     /// gate/up and down prefill graphs.
@@ -697,9 +698,13 @@ impl Lfm3 {
                 let file = pack.join("scales.f32");
                 scales = positive(&file, count).map_err(|_| bad_file(&file))?;
                 // Prefill graphs built for another pack (the deployed INT8 one) next to decode graphs
-                // with their own scales: LFM3_PREFILL_SCALES names that pack's scales.f32.
-                if let Some(path) = std::env::var_os("LFM3_PREFILL_SCALES") {
-                    let file = std::path::PathBuf::from(path);
+                // with their own scales: the pack's prefill_scales.f32, or LFM3_PREFILL_SCALES naming
+                // that pack's scales.f32.
+                let file = match std::env::var_os("LFM3_PREFILL_SCALES") {
+                    Some(path) => Some(PathBuf::from(path)),
+                    None => Some(pack.join("prefill_scales.f32")).filter(|f| f.exists()),
+                };
+                if let Some(file) = file {
                     prefill.scales = Some(positive(&file, count).map_err(|_| bad_file(&file))?);
                 }
                 head_scale = graphs_list[..head_first].iter().map(|g| g.input + g.output).sum();
