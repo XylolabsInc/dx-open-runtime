@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Compare serial and batched execution of independent projections that share one FP32
 //! input. Pass graphs in output order:
 //! `cargo run --release --example bench_shared -- input.f32 graph0.dxnn graph1.dxnn ...`

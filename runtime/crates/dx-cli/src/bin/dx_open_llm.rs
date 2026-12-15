@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Greedy or sampled decoding, and teacher-forced logit traces, for DX-M1 LLM packs.
 
 use dx_llm::driver::{Options as RunOptions, number, run_prompt};

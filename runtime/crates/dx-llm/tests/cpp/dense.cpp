@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Kernels as written in runtime/dx_open_llm.cpp of the 3.0 C++ runtime (FMA contraction on).
 #include "common.hpp"
 #include <cmath>

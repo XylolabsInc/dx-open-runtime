@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! The JSON subset the DX-COM v9 schema uses: objects, arrays, unescaped strings,
 //! unsigned integers, booleans and null. Other scalar encodings are rejected instead
 //! of guessed.

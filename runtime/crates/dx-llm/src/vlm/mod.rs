@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Text decoders of the VLM packs: Qwen3 (Qwen3-VL text), Qwen3.5 (Gated DeltaNet plus gated
 //! attention) and Gemma-4 (per-layer embeddings, sliding and global attention, KV sharing).
 //!

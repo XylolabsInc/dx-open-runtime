@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! ABI 4 (`dxm1-open 3.2.2`) execution chain scheduler lowering [`ExecChainSpec`] into concrete
 //! zero-copy LPDDR5 plan slots, `EXEC_CHAIN` groups, and 3-core `EXEC_SUBMIT` async stages.
 

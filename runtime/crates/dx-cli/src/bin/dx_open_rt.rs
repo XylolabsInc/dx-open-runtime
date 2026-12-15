@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Device checks, model inspection and single-model inference.
 
 use dx_rt::{DEFAULT_SPIN_US, DType, Error, Model, Result, Runtime, Submission, Tensor};

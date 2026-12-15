@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! DX-M1 driver UAPI mirror (legacy message interface, execution ABI 3 and its dxm1-open 3.2
 //! extension) plus the operating-system wrappers the runtime needs.
 //!

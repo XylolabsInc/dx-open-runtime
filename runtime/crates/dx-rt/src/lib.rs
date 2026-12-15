@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Open runtime for DXNN v9 models on DEEPX DX-M1 over `/dev/dxrt0`.
 //!
 //! [`Session`] keeps many graphs resident and runs them synchronously; [`Runtime`] wraps

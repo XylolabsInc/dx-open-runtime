@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! `EXEC_CHAIN` hardware check (dxm1-open 3.2). Runs graphs G0..Gn-1 as one chain and as
 //! separate `EXEC_SYNC` calls with the output carried through the host, and compares the
 //! final output bytes. Each graph's input size must equal the previous graph's output size.

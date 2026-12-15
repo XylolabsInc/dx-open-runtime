@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Host math of the VLM text decoders in the evaluation order of the C++ `dx_open_vlm`
 //! (GCC 15, `-O3 -march=native -fopenmp` on the Zen 5 DX-M1 hosts), read from its object
 //! code: [`dot`] runs 16 lanes as in [`kernels::dot`], [`dot_bf`] 32, RMSNorm sums squares

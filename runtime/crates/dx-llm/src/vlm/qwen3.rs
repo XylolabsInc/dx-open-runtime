@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Qwen3 dense decoder (the Qwen3-VL-2B text model).
 
 use super::math::{Rope, attend, rms, rms_in_place, silu};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Host-math timing for a SmolLM2-shaped token: 30 layers of 9-head attention at position
 //! 192 (head_dim 64, 3 KV heads) and the argmax over 49,152 logits.
 

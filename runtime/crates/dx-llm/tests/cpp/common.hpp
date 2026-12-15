@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Deterministic inputs shared with the Rust test: an LCG mapped to [-1, 1).
 #include <cstdint>
 #include <cstdio>

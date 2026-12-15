@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #![allow(unsafe_code)]
 
 use super::{FP24_F64_MASK, FP24_F64_SHIFT, INPUT_INV, INPUT_OFF, TwoPlane};

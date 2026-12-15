@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! A session owns the device, keeps every graph's commands and weights resident in
 //! device memory and runs graphs synchronously over one shared activation arena.
 //!

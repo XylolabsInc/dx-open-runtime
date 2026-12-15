@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Fixed-layout mirror of the DX-M1 driver user ABI.
 //!
 //! The legacy message interface follows `modules/include/dxrt_drv.h` of the GPL-2.0 DX-M1

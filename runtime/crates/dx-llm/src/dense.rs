@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Decoder for Llama-style packs: SmolLM2 and Qwen3 (`qkv_scales.f32`), and "zoo" packs
 //! (`zoo.txt`): Qwen2.5 with FP32 Q/K/V bias, Llama-3.2 and MiniCPM5 through their RoPE
 //! tables, and LFM2.5 with causal depthwise ShortConv layers.

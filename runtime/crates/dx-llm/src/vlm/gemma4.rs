@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Gemma-4 text decoder: per-layer embeddings (PLE), sliding and global attention, KV
 //! sharing between layers, GeGLU.
 

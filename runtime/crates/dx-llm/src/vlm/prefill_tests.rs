@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::{DEFAULT_PREFILL_SPLIT_ROWS, Graph, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, project};
 use crate::pack::Table16;

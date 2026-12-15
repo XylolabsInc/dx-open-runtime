@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Per-call dispatch latency of the DX-M1 fast ABI. Loads the graphs resident, runs them back
 //! to back through `EXEC_SYNC` and reports wall time, firmware time and (with `dxrt_driver
 //! fast_trace=1`) the per-phase trace. Outputs are hashed so two driver settings can be

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Fast-window mapping check for dxm1-open 3.2. An ABI 3 client (the 3.1.0 runtime) maps
 //! `FAST_CAPS.max_mapping` for multi-graph sessions and gives up on ENOMEM. `FAST_CAPS` must
 //! stay at 1 MiB and that mapping must succeed. The ABI 4 size is tried too and timed: a

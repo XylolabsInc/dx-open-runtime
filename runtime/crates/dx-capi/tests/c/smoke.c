@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  *
  * C ABI check on DX-M1 hardware. Build against the static library:
  *   cc -O2 -I include tests/c/smoke.c target/release/libdx_open.a -lm -o smoke
