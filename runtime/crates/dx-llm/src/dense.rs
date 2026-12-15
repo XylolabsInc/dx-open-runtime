@@ -25,7 +25,10 @@
 //! Batched prefill runs `pXX_{qkv,o,mlp_in,mlp_out}` graphs of S rows (S > 1) from a prefill
 //! folder: the prompt goes through them S tokens at a time, each row with its own input gain,
 //! while attention, ShortConv and the KV cache stay the decode path's, row by row. The last
-//! row's logits come from the decode LM head. When the decode and prefill graphs together
+//! row's logits come from the decode LM head. The prefill graphs read their scales from
+//! `balanced_prefill.f32` when the pack has it (the layout of `balanced.f32`), so prefill graphs
+//! quantized for one pack can pair with decode graphs quantized differently; without it they
+//! share `balanced.f32`. When the decode and prefill graphs together
 //! exceed about 3.82 GiB, the prefill graphs and the LM head form a second bank: the session
 //! holds one bank at a time and reloads the decode graphs before the first decode step.
 
@@ -416,6 +419,8 @@ struct Prefill {
     /// The prefill graphs followed by the LM-head shards when they do not fit beside the decode
     /// graphs, else empty.
     bank: Vec<PathBuf>,
+    /// `balanced_prefill.f32`, or none to share the decode table.
+    scales: Option<Vec<f32>>,
     /// Row strides of `op` and `attn`.
     op_width: usize,
     attn_width: usize,
@@ -441,6 +446,7 @@ impl Prefill {
             rows,
             first: 0,
             bank: Vec::new(),
+            scales: None,
             op_width,
             attn_width,
             h: vec![0.0; rows * w],
@@ -455,6 +461,15 @@ impl Prefill {
             extra: if outliers { vec![0.0; rows * w] } else { Vec::new() },
         }
     }
+}
+
+/// `balanced_prefill.f32` (positive, laid out like `balanced.f32`), or none without the file.
+fn prefill_scales(pack: &Path, d: &Dimensions) -> Result<Option<Vec<f32>>> {
+    let file = pack.join("balanced_prefill.f32");
+    if !file.exists() {
+        return Ok(None);
+    }
+    positive(&file, d.scale_count()).map(Some)
 }
 
 /// Inspect the prefill graphs: all present, the same S > 1 rows, FP32 inputs and outputs of
@@ -556,6 +571,7 @@ impl Decoder {
                 }
                 let rows = models[0].inputs[0].rows;
                 let mut p = Prefill::new(&d, rows, outliers.is_some());
+                p.scales = prefill_scales(pack, &d)?;
                 if resident_bytes(&all) <= CO_RESIDENT_LIMIT {
                     p.first = decode_paths.len();
                     let session = Session::new(&[decode_paths.as_slice(), &paths].concat(), submission, spin_us)?;
@@ -916,7 +932,7 @@ impl Decoder {
             rms_mode(fast, &p.h[row.clone()], &self.norms[norm..norm + w], &mut p.n[row], eps);
         }
         let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.op, ys: ow, n: op_in };
-        let scales = &self.scales[scale..scale + w + op_in];
+        let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + w + op_in];
         project(active(&mut self.session)?, self.pool.as_ref(), graph, scales, &mut p.gain, io, count, timing)?;
         scale += w + op_in;
         for r in 0..count {
@@ -929,7 +945,7 @@ impl Decoder {
             p.attn[r * aw..r * aw + op_out].copy_from_slice(&self.attention[..op_out]);
         }
         let io = Rows { x: &p.attn, xs: aw, k: op_out, y: &mut p.proj, ys: w, n: w };
-        let scales = &self.scales[scale..scale + op_out + w];
+        let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + op_out + w];
         project(active(&mut self.session)?, self.pool.as_ref(), graph + 1, scales, &mut p.gain, io, count, timing)?;
         scale += op_out + w;
         for r in 0..count {
@@ -940,7 +956,7 @@ impl Decoder {
             rms_mode(fast, &p.h[row.clone()], &self.norms[norm + w..norm + 2 * w], &mut p.n[row], eps);
         }
         let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
-        let scales = &self.scales[scale..scale + w + 2 * ffn];
+        let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + w + 2 * ffn];
         project(active(&mut self.session)?, self.pool.as_ref(), graph + 2, scales, &mut p.gain, io, count, timing)?;
         scale += w + 2 * ffn;
         let gate_up = &p.gu;
@@ -953,7 +969,7 @@ impl Decoder {
             }
             Ok(())
         })?;
-        let scales = &self.scales[scale..scale + ffn + w];
+        let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + ffn + w];
         let x = if let Some(o) = &self.outliers {
             for r in 0..count {
                 let (rf, rw) = (r * ffn..(r + 1) * ffn, r * w..(r + 1) * w);
@@ -1245,6 +1261,22 @@ mod tests {
         let decode = graph_paths(&p.0, &d, false);
         assert_eq!(decode.len(), 2 * GRAPHS_PER_LAYER + 2);
         assert!(decode[2 * GRAPHS_PER_LAYER].ends_with("head00.dxnn"));
+    }
+
+    #[test]
+    fn prefill_scale_table() {
+        let p = tiny_pack("prefill-scales");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        assert!(prefill_scales(&p.0, &d).unwrap().is_none());
+        let table: Vec<f32> = (0..d.scale_count()).map(|i| 1.0 + i as f32).collect();
+        p.write("balanced_prefill.f32", bytemuck::cast_slice::<f32, u8>(&table));
+        assert_eq!(prefill_scales(&p.0, &d).unwrap(), Some(table.clone()));
+        p.write("balanced_prefill.f32", bytemuck::cast_slice::<f32, u8>(&table[1..]));
+        assert!(prefill_scales(&p.0, &d).is_err());
+        let mut zero = table;
+        zero[7] = 0.0;
+        p.write("balanced_prefill.f32", bytemuck::cast_slice::<f32, u8>(&zero));
+        assert!(prefill_scales(&p.0, &d).is_err());
     }
 
     #[test]
