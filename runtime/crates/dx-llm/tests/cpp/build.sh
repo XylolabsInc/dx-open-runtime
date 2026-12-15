@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # Regenerate ../data/kernels.golden with the 3.0 C++ reference flags (CMake Release +
 # DX_OPEN_NATIVE). Run on the reference host: GCC 15.2 on Zen 5.
 set -euo pipefail

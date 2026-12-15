@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "dx-pack"
 description = "Zero-copy .dxpack (DXPK v1) loader, xylo_ext reader, shared-weight planner, ABI 4 chain scheduler, pre/post processor, and hybrid DAG executor"

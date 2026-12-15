@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! LiquidAI LFM3-1.7B: 24 layers of gated ShortConv, full attention (every fourth layer
 //! from layer 2) and 256-position sliding attention, with per-head QK norms and sigmoid
 //! output gates. All projections and the 128k-entry LM head run on the NPU.

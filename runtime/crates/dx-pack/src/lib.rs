@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Open format extensions for `dx-open-runtime`:
 //! - Zero-copy `mmap` `.dxpack` (`DXPK` v1) archive loader and verifier ([`DxPackArchive`]).
 //! - Optional `.dxnn` v9 `xylo_ext` reader ([`read_xylo_ext`], [`read_xylo_ext_path`]).

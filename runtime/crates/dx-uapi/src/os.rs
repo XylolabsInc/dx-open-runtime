@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Device and host OS operations used by the runtime.
 //!
 //! * [`Device`] owns the `/dev/dxrt0` descriptor, the execution-ABI-3 mapping and all

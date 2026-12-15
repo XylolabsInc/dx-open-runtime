@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! End-to-end integration tests for `dx-pack` (archive, `xylo_ext`, shared-weight planner,
 //! ABI 4 chain scheduler, pre/post processor, hybrid DAG executor, declarative model config).
 

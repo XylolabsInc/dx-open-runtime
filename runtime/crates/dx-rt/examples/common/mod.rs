@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Raw execution-ABI setup shared by the driver probes (`chain_test`, `dispatch_bench`,
 //! `map_probe`). They drive `/dev/dxrt0` through `dx_uapi` directly, without a session, so
 //! each driver path can be checked on its own.

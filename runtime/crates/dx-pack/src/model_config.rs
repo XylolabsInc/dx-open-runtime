@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Translates `.dxpack`'s declarative [`ArchSpec`] into runtime execution parameters for all
 //! supported LLM, VLM, ASR, and Vision architectures without hardcoded family CLI flags.
 

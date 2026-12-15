@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! LLM decoders for DX-M1. Projections and LM heads run as resident INT8 graphs on the
 //! NPU; embeddings, norms, RoPE, attention, ShortConv, SwiGLU and sampling run on the
 //! host in a fixed evaluation order (see [`kernels`]).

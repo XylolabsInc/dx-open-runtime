@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # x86-64-v3 (AVX2 + FMA) covers every supported DX-M1 host. Results do not depend on
 # the CPU level: the decoders spell out every reduction order and fused multiply-add.
 [target.x86_64-unknown-linux-gnu]

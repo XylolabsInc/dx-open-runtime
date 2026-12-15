@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Token selection. Temperature sampling reproduces `std::mt19937_64` and the libstdc++
 //! `std::discrete_distribution` algorithm, so seeded runs match the C++ runtime.
 

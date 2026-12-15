@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // Kernels as written in runtime/lfm3.cpp of the 3.0 C++ runtime (built with -ffp-contract=off).
 #include "common.hpp"
 #include <cmath>

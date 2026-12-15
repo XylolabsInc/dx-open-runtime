@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Reader for DX-COM DXNN v9 single-NPU-graph models (M1A, 4K MAC). A model may also start
 //! with CPU graphs that only feed the NPU graph (a `Cast` of a uint8 input); only the NPU
 //! graph is described and the host supplies its inputs directly.

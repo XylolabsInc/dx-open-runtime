@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Zero-copy `mmap` reader and integrity verifier for `.dxpack` (`DXPK` v1) archives.
 
 use crate::format::{Compression, DxPackHeader, PAGE_ALIGN, TOC_ENTRY_SIZE, TocEntry, decompress_bytes, sha256_bytes};

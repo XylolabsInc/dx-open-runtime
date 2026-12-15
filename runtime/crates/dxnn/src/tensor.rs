@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Tensor encodings and the host-side packing into device activation memory.
 //!
 //! Logical (raw) tensors use the shape from the model. Encoded tensors put channels last

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! INT8 `FORMATTED` inputs (the 64-channel block layout) hold one batch item.
 
 use dxnn::{DType, Json, tensor::tensor};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Whole-container parsing on synthetic DXNN v9 files: our own JSON and zero-filled
 //! sections laid out like a DX-COM single-linear graph.
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Open DX-M1 decoder for Qwen3, Qwen3-VL text, Qwen3.5 hybrid (Gated DeltaNet plus
 //! attention) and Gemma-4 text packs. Projections and the vocabulary head run on DX-M1;
 //! embeddings, norms, RoPE, attention, DeltaNet state, activations and argmax on the host.

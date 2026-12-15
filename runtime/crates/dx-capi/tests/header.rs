@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! `include/dx_open.h` must match what cbindgen generates from the crate.
 //! Regenerate with `DX_BLESS=1 cargo test -p dx-capi --test header`.
 

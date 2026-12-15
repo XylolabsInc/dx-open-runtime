@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # Regenerate ../data/lfm3_fast.golden on any x86-64 host with AVX2 and FMA.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

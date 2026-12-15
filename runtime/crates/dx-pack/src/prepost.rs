@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Declarative SIMD-friendly pre- and post-processing driven by [`IoHints`]:
 //! RGB normalization, aspect-preserving letterbox resize, Softmax, Top-K, anchor-free YOLO
 //! decode + NMS, and log-Mel spectrogram computation.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Single-copy LPDDR5 memory planner for `.dxpack` shared weight pools and per-graph bindings.
 
 use crate::format::{PAGE_ALIGN, align_up};

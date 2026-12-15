@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // AVX2 host kernels of the shipped LFM3 runtime (exp256, hsum256, SwiGLU and grouped-query
 // attention from its lfm3.cpp), for ../data/lfm3_fast.golden. Intrinsics fix every rounding,
 // so any AVX2 + FMA host gives the same bits.

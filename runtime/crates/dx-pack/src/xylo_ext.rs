@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Read optional `xylo_ext` JSON extensions from standard `.dxnn` v9 containers.
 
 use crate::schema::{XYLO_EXT_VERSION, XyloExt};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Run graphs as a device-resident chain and through the host, and compare the outputs
 //! byte for byte: `cargo run --release --example chain -- input.f32 a.dxnn b.dxnn ...`
 

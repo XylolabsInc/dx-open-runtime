@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Prompt files in, `<stem>.tokens`, `<stem>.csv` and `<stem>.logits.f32` out.
 //!
 //! An ids file holds the prompt token IDs on its first line. With `trace`, the second

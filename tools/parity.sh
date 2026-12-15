@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
 # Compare the Rust runtime with the C++ runtime on a DX-M1: the 3.0 runtime (tag
 # cpp-runtime-3.0.0) for vision and LLM checks, and dx_open_vlm as of tag cpp-runtime-3.2.2

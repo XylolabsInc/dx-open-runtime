@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! The f32 LFM3 host kernels against `tests/data/lfm3_fast.golden`, produced from the AVX2
 //! code of the shipped LFM3 runtime (`tests/cpp/lfm3_fast.cpp`, `build_fast.sh`). Every value
 //! must match bit for bit.
