@@ -374,6 +374,8 @@ pub fn tensor(j: &Json, region: &str, limit: u32) -> Result<Tensor> {
     } else {
         channels = *encoded.last().expect("rank checked") as usize;
         require(!formatted || channels.is_multiple_of(64), &format!("blocked channels {name}"))?;
+        // The block layout is packed and unpacked for one batch item only.
+        require(!formatted || batch == 1, &format!("blocked batch {name}"))?;
         stride = align(channels) * element as usize;
         let mut r = 1usize;
         // Dimensions between batch and channels; none for rank 1 and 2 (rows = 1, as in 3.0).
