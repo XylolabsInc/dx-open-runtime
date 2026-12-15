@@ -191,7 +191,7 @@ let r = s.run_f32(0, &input, &mut output)?;
 - `--fp32 dense.bf16` replaces `--graphs` and runs the projections in bfloat16 on the host, as a check of the host math.
 - `ZOO_ZERO=1` and `ZOO_SHIFT=c` (with `ZOO_SHIFT_ON=PATTERN`) apply the calibration offsets of the C++ runner.
 
-At `17cf5df` on DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. The default Qwen3.5 prefill now uses a chunkwise DeltaNet evaluation order. Qwen attention retains the token-by-token reduction order.
+At `17cf5df` on DX-M1 (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` at tag `cpp-runtime-3.2.2` built with `-O3 -march=native -fopenmp` (GCC 15.2, Zen 5) for Qwen3.5-0.8B (token by token and with `--prefill`), Qwen3-VL-2B text (with and without `--outliers`) and Gemma-4-E2B. Qwen3.5 defaults to the token-by-token prompt mixer. Qwen3 batched attention retains the token-by-token reduction order.
 
 The driver probes `chain_test`, `map_probe` and `dispatch_bench` are examples of the `dx-rt` crate (see [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)). They drive the dxm1-open 3.2 calls (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) through `dx_uapi::Device`. Sessions run graphs synchronously and map at most `FAST_CAPS.max_mapping`; the 3.2.2 C++ library's asynchronous session calls and larger ABI 4 windows were not carried over.
 

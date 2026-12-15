@@ -73,6 +73,8 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
 
 API and `dx_open_vlm` / vision CLI usage: [runtime/README.md](runtime/README.md).
 
+[Engineering documentation](docs/README.md)
+
 Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through the `dx-pack` crate and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`).
 
 ## License
