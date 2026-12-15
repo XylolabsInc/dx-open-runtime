@@ -1026,11 +1026,14 @@ impl Vlm {
             return Err(Error::invalid("context"));
         }
         let token = usize::try_from(token).map_err(|_| Error::invalid(format!("token id {token} out of range")))?;
-        let (proj, logits) = (&mut self.proj, &mut self.logits);
+        // Decode attention (and the Gated DeltaNet heads) split over the --threads pool like
+        // prefill: each head writes only its own output and probability rows, so results do not
+        // depend on the thread count.
+        let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
         match &mut self.model {
-            Kind::Qwen3(m) => m.forward(proj, logits, token, pos, predict, t),
-            Kind::Qwen35(m) => m.forward(proj, logits, token, pos, predict, t),
-            Kind::Gemma4(m) => m.forward(proj, logits, token, pos, predict, t),
+            Kind::Qwen3(m) => m.forward(proj, pool, logits, token, pos, predict, t),
+            Kind::Qwen35(m) => m.forward(proj, pool, logits, token, pos, predict, t),
+            Kind::Gemma4(m) => m.forward(proj, pool, logits, token, pos, predict, t),
         }
     }
 

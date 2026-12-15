@@ -155,9 +155,11 @@ impl Qwen3 {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
         proj: &mut Projector,
+        pool: Option<&ThreadPool>,
         logits: &mut [f32],
         token: usize,
         pos: usize,
@@ -170,7 +172,7 @@ impl Qwen3 {
         for y in &mut self.layers {
             rms(&self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
             proj.run(y.g_qkv, &self.x, &mut self.qkv, t)?;
-            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, None);
+            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, pool);
             proj.run(y.g_o, &self.att, &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
                 *h += o;

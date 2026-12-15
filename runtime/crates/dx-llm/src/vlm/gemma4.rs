@@ -207,7 +207,14 @@ impl Gemma4 {
         }
     }
 
-    fn decode_layer(&mut self, proj: &mut Projector, l: usize, pos: usize, t: &mut Timing) -> Result<()> {
+    fn decode_layer(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        l: usize,
+        pos: usize,
+        t: &mut Timing,
+    ) -> Result<()> {
         let eps = self.eps;
         let rows = proj.graphs[self.layers[l].g_qkv].output;
         rms(&self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
@@ -224,7 +231,7 @@ impl Gemma4 {
             self.w,
             &mut self.att[..h * hd],
             &mut self.probs,
-            None,
+            pool,
         );
         let y = &self.layers[l];
         proj.run(y.g_o, &self.att[..h * hd], &mut self.o, t)?;
@@ -260,9 +267,11 @@ impl Gemma4 {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
         proj: &mut Projector,
+        pool: Option<&ThreadPool>,
         logits: &mut [f32],
         token: usize,
         pos: usize,
@@ -277,7 +286,7 @@ impl Gemma4 {
         self.hidden.copy_from_slice(&self.emb);
         self.set_ropes(pos);
         for l in 0..self.l {
-            self.decode_layer(proj, l, pos, t)?;
+            self.decode_layer(proj, pool, l, pos, t)?;
         }
         if predict {
             // The final softcap is monotonic; the scorer applies it, argmax does not need it.
@@ -406,7 +415,7 @@ impl Gemma4 {
         let last = tokens.len() - 1;
         self.set_ropes(last);
         for l in self.split()..self.l {
-            self.decode_layer(proj, l, last, t)?;
+            self.decode_layer(proj, pool, l, last, t)?;
         }
         rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head(&self.x, logits, t)?;

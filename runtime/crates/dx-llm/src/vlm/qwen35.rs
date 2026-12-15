@@ -205,9 +205,11 @@ impl Qwen35 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
         proj: &mut Projector,
+        pool: Option<&ThreadPool>,
         logits: &mut [f32],
         token: usize,
         pos: usize,
@@ -224,7 +226,7 @@ impl Qwen35 {
             rms(&self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
             let rows = proj.graphs[y.g_in].output;
             proj.run(y.g_in, &self.x, &mut self.input[..rows], t)?;
-            Self::mix(s, y, &self.input, &mut self.conv, &mut self.core, &self.rope, &mut self.probs, pos, None);
+            Self::mix(s, y, &self.input, &mut self.conv, &mut self.core, &self.rope, &mut self.probs, pos, pool);
             let cols = proj.graphs[y.g_out].input;
             proj.run(y.g_out, &self.core[..cols], &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
