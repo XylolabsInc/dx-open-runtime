@@ -15,16 +15,16 @@ pub mod hybrid;
 pub mod model_config;
 pub mod planner;
 pub mod prepost;
-pub mod schema;
 pub mod scheduler;
+pub mod schema;
 pub mod xylo_ext;
 
 pub use archive::{DxPackArchive, VerifyReport};
 pub use dxnn::crc32;
 pub use format::{
     Compression, DXPK_MAGIC, DXPK_VERSION, DxPackHeader, FLAG_HAS_COMPRESSION, FLAG_HAS_SHA256,
-    FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED,
-    TocEntry, sha256_bytes,
+    FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry,
+    sha256_bytes,
 };
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use hybrid::DxRtBackend;
@@ -32,17 +32,16 @@ pub use hybrid::{GraphBackend, HybridGraphExecutor, MockGraphBackend, TensorValu
 pub use model_config::{DeclarativeModelConfig, WorkloadClass};
 pub use planner::{DEFAULT_DXM1_LPDDR5_BYTES, GraphMemoryBinding, MemoryPlan, PoolBinding, SharedWeightPlanner};
 pub use prepost::{Detection, LetterboxTransform, PrePostProcessor};
-pub use schema::{
-    ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep,
-    ClassificationHint, CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest,
-    EncoderLink, ExecChainSpec, GraphRole, GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry,
-    HostTensorRole, HybridDag, IoHints, LayerKind, LetterboxHint, NormKind, OutlierChannelSpec, QuantBlock, QuantExt,
-    RgbNormalizeHint, RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef, XYLO_EXT_VERSION,
-    XyloExt, YoloHint,
-};
 pub use scheduler::{
     ABI4_MAX_CHAIN, ChainGroup, ExecChainScheduler, LoweredAlias, PLAN_FLAG_SKIP_IN, PLAN_FLAG_SKIP_OUT,
     ScheduledChain, ScheduledPlanSlot,
+};
+pub use schema::{
+    ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep,
+    ClassificationHint, CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest,
+    EncoderLink, ExecChainSpec, GraphRole, GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole,
+    HybridDag, IoHints, LayerKind, LetterboxHint, NormKind, OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint,
+    RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef, XYLO_EXT_VERSION, XyloExt, YoloHint,
 };
 pub use xylo_ext::{read_xylo_ext, read_xylo_ext_path};
 

@@ -2,9 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 //! Zero-copy `mmap` reader and integrity verifier for `.dxpack` (`DXPK` v1) archives.
 
-use crate::format::{
-    Compression, DxPackHeader, PAGE_ALIGN, TOC_ENTRY_SIZE, TocEntry, decompress_bytes, sha256_bytes,
-};
+use crate::format::{Compression, DxPackHeader, PAGE_ALIGN, TOC_ENTRY_SIZE, TocEntry, decompress_bytes, sha256_bytes};
 use crate::schema::{DXPACK_MANIFEST_VERSION, DxPackManifest, HostDType};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -64,7 +62,8 @@ impl DxPackArchive {
         {
             let meta = std::fs::metadata(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
             let len = usize::try_from(meta.len()).map_err(|_| Error::format("bundle file exceeds address space"))?;
-            let mapped = dx_uapi::MappedFile::open(path, len).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
+            let mapped =
+                dx_uapi::MappedFile::open(path, len).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
             Self::from_backing(ArchiveBacking::Mapped(mapped))
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -109,10 +108,7 @@ impl DxPackArchive {
         for i in 0..header.toc_count as usize {
             let entry = TocEntry::decode(&toc_slice[i * TOC_ENTRY_SIZE..(i + 1) * TOC_ENTRY_SIZE])?;
             if entry.section_id != i as u32 {
-                return Err(Error::format(format!(
-                    "TOC entry {i} has mismatched section_id {}",
-                    entry.section_id
-                )));
+                return Err(Error::format(format!("TOC entry {i} has mismatched section_id {}", entry.section_id)));
             }
             toc.push(entry);
         }
@@ -133,10 +129,7 @@ impl DxPackArchive {
         let manifest: DxPackManifest =
             serde_json::from_slice(m_slice).map_err(|e| Error::format(format!("manifest JSON: {e}")))?;
         if manifest.format_version != DXPACK_MANIFEST_VERSION {
-            return Err(Error::format(format!(
-                "unsupported manifest format_version {}",
-                manifest.format_version
-            )));
+            return Err(Error::format(format!("unsupported manifest format_version {}", manifest.format_version)));
         }
         Ok(Self { backing, header, toc, manifest })
     }
@@ -194,7 +187,8 @@ impl DxPackArchive {
             }
             return Ok(Cow::Borrowed(stored));
         }
-        let uncomp_len = usize::try_from(entry.uncompressed_size).map_err(|_| Error::format("uncompressed size overflow"))?;
+        let uncomp_len =
+            usize::try_from(entry.uncompressed_size).map_err(|_| Error::format("uncompressed size overflow"))?;
         let out = decompress_bytes(stored, entry.compression, uncomp_len)?;
         let uncomp_crc = crc32fast::hash(&out);
         if uncomp_crc != entry.uncompressed_crc32 {
@@ -233,12 +227,7 @@ impl DxPackArchive {
                 Err(e) => issues.push(format!("section {}: {e}", entry.section_id)),
             }
         }
-        VerifyReport {
-            ok: issues.is_empty(),
-            sections_checked: self.toc.len(),
-            sha256_verified: verify_sha256,
-            issues,
-        }
+        VerifyReport { ok: issues.is_empty(), sections_checked: self.toc.len(), sha256_verified: verify_sha256, issues }
     }
 
     /// Borrow or decompress a host tensor by name.
@@ -345,10 +334,7 @@ impl DxPackArchive {
             written += len;
         }
         if written != g.weight_bytes as usize {
-            return Err(Error::format(format!(
-                "graph '{graph_name}' weight bytes {written} != {}",
-                g.weight_bytes
-            )));
+            return Err(Error::format(format!("graph '{graph_name}' weight bytes {written} != {}", g.weight_bytes)));
         }
         Ok(out)
     }

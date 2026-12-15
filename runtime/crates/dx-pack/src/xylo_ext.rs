@@ -62,9 +62,9 @@ fn json_to_serde(j: &Json) -> Result<serde_json::Value> {
                     .ok_or_else(|| Error::format(format!("non-finite number {n}")))
             }
         }
-        Json::Array(items) => Ok(serde_json::Value::Array(
-            items.iter().map(json_to_serde).collect::<Result<Vec<_>>>()?,
-        )),
+        Json::Array(items) => {
+            Ok(serde_json::Value::Array(items.iter().map(json_to_serde).collect::<Result<Vec<_>>>()?))
+        }
         Json::Object(map) => {
             let mut obj = serde_json::Map::new();
             for (k, v) in map {

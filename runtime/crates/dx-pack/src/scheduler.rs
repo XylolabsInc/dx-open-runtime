@@ -85,11 +85,7 @@ impl Default for ExecChainScheduler {
 
 impl ExecChainScheduler {
     pub fn new(default_spin_us: u32, driver_abi_version: u32, driver_max_chain: usize) -> Self {
-        Self {
-            default_spin_us,
-            driver_abi_version,
-            driver_max_chain: driver_max_chain.clamp(1, ABI4_MAX_CHAIN),
-        }
+        Self { default_spin_us, driver_abi_version, driver_max_chain: driver_max_chain.clamp(1, ABI4_MAX_CHAIN) }
     }
 
     pub fn schedule(&self, spec: &ExecChainSpec, mem: &MemoryPlan) -> Result<ScheduledChain> {
@@ -153,9 +149,9 @@ impl ExecChainScheduler {
                 let mut cmd_offsets = Vec::with_capacity(batch_steps.len());
                 let mut weight_offsets = Vec::with_capacity(batch_steps.len());
                 for bs in batch_steps {
-                    let b = mem
-                        .graph(&bs.graph_name)
-                        .ok_or_else(|| Error::invalid(format!("exec_chain references unknown graph '{}'", bs.graph_name)))?;
+                    let b = mem.graph(&bs.graph_name).ok_or_else(|| {
+                        Error::invalid(format!("exec_chain references unknown graph '{}'", bs.graph_name))
+                    })?;
                     max_in = max_in.max(b.input_bytes);
                     total_out_arena = total_out_arena.saturating_add(b.output_arena);
                     step_ids.push(bs.step_id);
