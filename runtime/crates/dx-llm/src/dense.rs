@@ -21,14 +21,23 @@
 //! weights as BF16 rows, one per layer and input channel, `width` values each) takes the `k`
 //! inputs of each `mlp_out` call with the largest `|x * s|` off the INT8 graph: they are zeroed
 //! in its input and their products with the BF16 rows are added to its output on the host.
+//!
+//! Batched prefill runs `pXX_{qkv,o,mlp_in,mlp_out}` graphs of S rows (S > 1) from a prefill
+//! folder: the prompt goes through them S tokens at a time, each row with its own input gain,
+//! while attention, ShortConv and the KV cache stay the decode path's, row by row. The last
+//! row's logits come from the decode LM head. When the decode and prefill graphs together
+//! exceed about 3.82 GiB, the prefill graphs and the LM head form a second bank: the session
+//! holds one bank at a time and reloads the decode graphs before the first decode step.
 
 use crate::kernels::{
     attend, attend_on, bf16, f16, normalize, rms, rms_fast, rms_in_place, rms_in_place_fast, rotate, swiglu,
     swiglu_lfm3,
 };
 use crate::pack::{Table16, floats, invalid, positive, words};
-use crate::{Engine, Error, Numerics, Result, Timing, ms};
-use dx_rt::{DType, Residency, Session, Submission};
+use crate::prefill::{Rows, check_rows, each_row, project};
+use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
+use dx_rt::{DType, Model, Residency, Session, Submission};
+use dx_uapi::PAGE;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -201,6 +210,10 @@ impl Dimensions {
 }
 
 pub const GRAPHS_PER_LAYER: usize = 4;
+/// The projections of a layer, in session order.
+const KINDS: [&str; GRAPHS_PER_LAYER] = ["qkv", "o", "mlp_in", "mlp_out"];
+/// Device bytes up to which the decode and prefill graphs stay resident together (about 3.82 GiB).
+const CO_RESIDENT_LIMIT: u64 = 4_100_000_000;
 
 /// Whether `folder` holds fused feed-forward graphs that the decoder will use.
 pub fn fused_ffn(folder: &Path) -> bool {
@@ -210,7 +223,7 @@ pub fn fused_ffn(folder: &Path) -> bool {
 /// Graph files in session order: four per layer (three with fused feed-forward graphs), then
 /// the LM-head shards.
 pub fn graph_paths(folder: &Path, d: &Dimensions, fused: bool) -> Vec<PathBuf> {
-    let kinds: &[&str] = if fused { &["qkv", "o", "ffn"] } else { &["qkv", "o", "mlp_in", "mlp_out"] };
+    let kinds: &[&str] = if fused { &["qkv", "o", "ffn"] } else { &KINDS };
     let mut paths = Vec::new();
     for layer in 0..d.layers {
         for kind in kinds {
@@ -221,6 +234,28 @@ pub fn graph_paths(folder: &Path, d: &Dimensions, fused: bool) -> Vec<PathBuf> {
         paths.push(folder.join(format!("head{index:02}.dxnn")));
     }
     paths
+}
+
+/// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn`).
+pub fn has_prefill(folder: &Path) -> bool {
+    folder.join("p00_qkv.dxnn").is_file()
+}
+
+/// Prefill graph files in session order: `pXX_{qkv,o,mlp_in,mlp_out}` for every layer.
+pub fn prefill_paths(folder: &Path, d: &Dimensions) -> Vec<PathBuf> {
+    (0..d.layers).flat_map(|i| KINDS.map(|kind| folder.join(format!("p{i:02}_{kind}.dxnn")))).collect()
+}
+
+/// Device bytes that `models` need when resident together: page-aligned weights and commands
+/// plus the largest transfer area.
+fn resident_bytes(models: &[Model]) -> u64 {
+    let align = |bytes: u32| u64::from(bytes).div_ceil(PAGE) * PAGE;
+    let (mut weights, mut arena) = (0u64, 1u64 << 20);
+    for m in models {
+        weights += align(m.weight.size) + align(m.rmap.size);
+        arena = arena.max(PAGE + (u64::from(m.input_bytes) + u64::from(m.output_arena)).div_ceil(PAGE) * PAGE);
+    }
+    weights + arena
 }
 
 /// RoPE cosine/sine rows; positions past the pack's table use `theta`.
@@ -351,7 +386,16 @@ pub struct Decoder {
     gate_up: Vec<f32>,
     product: Vec<f32>,
     logits: Vec<f32>,
-    session: Session,
+    /// None only after a failed bank swap.
+    session: Option<Session>,
+    decode_paths: Vec<PathBuf>,
+    /// The session holds the decode graphs (else the prefill bank).
+    decode_resident: bool,
+    /// Session index of the first LM-head shard.
+    head: usize,
+    prefill: Option<Prefill>,
+    submission: Submission,
+    spin_us: u32,
     batch: bool,
     /// Each layer's feed-forward block is one fused graph.
     fused: bool,
@@ -360,6 +404,87 @@ pub struct Decoder {
     /// Reordered sums and a polynomial `exp` (not bit-identical; see [`Numerics::Fast`]).
     fast: bool,
     pool: Option<rayon::ThreadPool>,
+}
+
+/// Batched prefill graphs and their row buffers.
+#[derive(Debug)]
+struct Prefill {
+    /// Token rows per call.
+    rows: usize,
+    /// Session index of `p00_qkv`.
+    first: usize,
+    /// The prefill graphs followed by the LM-head shards when they do not fit beside the decode
+    /// graphs, else empty.
+    bank: Vec<PathBuf>,
+    /// Row strides of `op` and `attn`.
+    op_width: usize,
+    attn_width: usize,
+    h: Vec<f32>,
+    n: Vec<f32>,
+    op: Vec<f32>,
+    attn: Vec<f32>,
+    proj: Vec<f32>,
+    gu: Vec<f32>,
+    pr: Vec<f32>,
+    gain: Vec<f32>,
+    /// Down-projection inputs and host parts with outliers.
+    masked: Vec<f32>,
+    extra: Vec<f32>,
+}
+
+impl Prefill {
+    fn new(d: &Dimensions, rows: usize, outliers: bool) -> Self {
+        let (w, ffn) = (d.width, d.ffn);
+        let op_width = d.qkv_width().max(if d.filter > 0 { 3 * w } else { 0 });
+        let attn_width = d.query_width().max(w);
+        Self {
+            rows,
+            first: 0,
+            bank: Vec::new(),
+            op_width,
+            attn_width,
+            h: vec![0.0; rows * w],
+            n: vec![0.0; rows * w],
+            op: vec![0.0; rows * op_width],
+            attn: vec![0.0; rows * attn_width],
+            proj: vec![0.0; rows * w],
+            gu: vec![0.0; rows * 2 * ffn],
+            pr: vec![0.0; rows * ffn],
+            gain: vec![0.0; rows],
+            masked: if outliers { vec![0.0; rows * ffn] } else { Vec::new() },
+            extra: if outliers { vec![0.0; rows * w] } else { Vec::new() },
+        }
+    }
+}
+
+/// Inspect the prefill graphs: all present, the same S > 1 rows, FP32 inputs and outputs of
+/// the projection widths.
+fn prefill_models(paths: &[PathBuf], d: &Dimensions) -> Result<Vec<Model>> {
+    if let Some(missing) = paths.iter().find(|path| !path.is_file()) {
+        return Err(Error::invalid(format!("missing prefill graph {}", missing.display())));
+    }
+    let mut models: Vec<Model> = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let m = dx_rt::inspect(path)?;
+        let rows = models.first().unwrap_or(&m).inputs.first().map_or(0, |t| t.rows);
+        let layer = index / GRAPHS_PER_LAYER;
+        let (k, n) = match index % GRAPHS_PER_LAYER {
+            0 => (d.width, d.operator_in(layer)),
+            1 => (d.operator_out(layer), d.width),
+            2 => (d.width, 2 * d.ffn),
+            _ => (d.ffn, d.width),
+        };
+        if rows < 2 || !check_rows(&m, rows, k, n) {
+            return Err(Error::runtime(format!("prefill tensor size or type mismatch in {}", path.display())));
+        }
+        models.push(m);
+    }
+    Ok(models)
+}
+
+/// The session, or an error after a failed bank swap.
+fn active(session: &mut Option<Session>) -> Result<&mut Session> {
+    session.as_mut().ok_or_else(|| Error::runtime("no device session after a failed graph bank swap"))
 }
 
 /// RMSNorm into `out`, exact or fast.
@@ -376,6 +501,19 @@ impl Decoder {
         spin_us: u32,
         batch: bool,
     ) -> Result<Self> {
+        Self::with_prefill(pack, graphs, None, context, submission, spin_us, batch)
+    }
+
+    /// [`Decoder::new`] plus the batched prefill graphs of `prefill` (see the module notes).
+    pub fn with_prefill(
+        pack: &Path,
+        graphs: &Path,
+        prefill: Option<&Path>,
+        context: usize,
+        submission: Submission,
+        spin_us: u32,
+        batch: bool,
+    ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let embedding = Table16::open(&pack.join("embed_head.f16"), d.vocab, d.width)?;
         let norms = floats(&pack.join("norms.f32"), d.norm_count())?;
@@ -383,7 +521,6 @@ impl Decoder {
         let scales = floats(&pack.join("balanced.f32"), d.scale_count())?;
         let rotary = rotary_table(pack, &d)?;
         let fused = fused_ffn(graphs);
-        let session = Session::new(&graph_paths(graphs, &d, fused), submission, spin_us)?;
         if qkv_scales.iter().chain(&scales).any(|&s| s <= 0.0) {
             return Err(invalid(&pack.join("scale tables")));
         }
@@ -405,6 +542,30 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
+        let per_layer = if fused { GRAPHS_PER_LAYER - 1 } else { GRAPHS_PER_LAYER };
+        let decode_paths = graph_paths(graphs, &d, fused);
+        let decode_head = per_layer * d.layers;
+        let (session, head, prefill) = match prefill {
+            None => (Session::new(&decode_paths, submission, spin_us)?, decode_head, None),
+            Some(folder) => {
+                let paths = prefill_paths(folder, &d);
+                let models = prefill_models(&paths, &d)?;
+                let mut all = models.clone();
+                for path in &decode_paths {
+                    all.push(dx_rt::inspect(path)?);
+                }
+                let rows = models[0].inputs[0].rows;
+                let mut p = Prefill::new(&d, rows, outliers.is_some());
+                if resident_bytes(&all) <= CO_RESIDENT_LIMIT {
+                    p.first = decode_paths.len();
+                    let session = Session::new(&[decode_paths.as_slice(), &paths].concat(), submission, spin_us)?;
+                    (session, decode_head, Some(p))
+                } else {
+                    p.bank = [paths.as_slice(), &decode_paths[decode_head..]].concat();
+                    (Session::new(&p.bank, submission, spin_us)?, paths.len(), Some(p))
+                }
+            }
+        };
         let mut decoder = Self {
             embedding,
             norms,
@@ -427,20 +588,28 @@ impl Decoder {
             gate_up: vec![0.0; 2 * d.ffn],
             product: vec![0.0; d.ffn],
             logits: vec![0.0; d.vocab],
-            session,
+            session: Some(session),
+            decode_paths,
+            decode_resident: prefill.as_ref().is_none_or(|p| p.bank.is_empty()),
+            head,
+            prefill,
+            submission,
+            spin_us,
             batch,
             fused,
-            per_layer: if fused { GRAPHS_PER_LAYER - 1 } else { GRAPHS_PER_LAYER },
+            per_layer,
             fast: false,
             pool: None,
             dims: d,
         };
-        decoder.check_layout()?;
+        decoder.init_layers();
+        decoder.check_session()?;
         Ok(decoder)
     }
 
     fn check_io(&self, graph: usize, input: usize, output: usize) -> Result<()> {
-        let m = self.session.model(graph)?;
+        let session = self.session.as_ref().ok_or_else(|| Error::runtime("no device session"))?;
+        let m = session.model(graph)?;
         if m.inputs.len() != 1
             || m.inputs[0].dtype != DType::F32
             || m.inputs[0].elements() != input
@@ -453,11 +622,10 @@ impl Decoder {
         Ok(())
     }
 
-    fn check_layout(&mut self) -> Result<()> {
+    /// Check the decode graphs (when resident) and the LM-head shards of the session.
+    fn check_session(&self) -> Result<()> {
         let d = &self.dims;
-        let (mut norm, mut scale, mut conv) = (0, 0, 0);
-        let mut layers = Vec::with_capacity(d.layers);
-        for i in 0..d.layers {
+        for i in (0..d.layers).filter(|_| self.decode_resident) {
             let graph = i * self.per_layer;
             self.check_io(graph, d.width, d.operator_in(i))?;
             self.check_io(graph + 1, d.operator_out(i), d.width)?;
@@ -467,6 +635,39 @@ impl Decoder {
                 self.check_io(graph + 2, d.width, 2 * d.ffn)?;
                 self.check_io(graph + 3, d.ffn, d.width)?;
             }
+        }
+        for s in 0..d.head_shards() {
+            self.check_io(self.head + s, d.width, d.shard.min(d.vocab - s * d.shard))?;
+        }
+        Ok(())
+    }
+
+    /// Load the decode graphs, or the prefill bank, in place of the other.
+    fn swap_bank(&mut self, decode: bool) -> Result<()> {
+        let Some(p) = self.prefill.as_ref().filter(|p| !p.bank.is_empty()) else {
+            return Ok(());
+        };
+        if decode == self.decode_resident && self.session.is_some() {
+            return Ok(());
+        }
+        // Free the device memory of one bank before loading the other.
+        self.session = None;
+        let (paths, head) = if decode {
+            (&self.decode_paths, self.per_layer * self.dims.layers)
+        } else {
+            (&p.bank, p.bank.len() - self.dims.head_shards())
+        };
+        self.session = Some(Session::new(paths, self.submission, self.spin_us)?);
+        self.decode_resident = decode;
+        self.head = head;
+        self.check_session()
+    }
+
+    fn init_layers(&mut self) {
+        let d = &self.dims;
+        let (mut norm, mut scale, mut conv) = (0, 0, 0);
+        let mut layers = Vec::with_capacity(d.layers);
+        for i in 0..d.layers {
             let history = if d.convolution[i] { d.width * d.filter } else { 0 };
             let kv = if history != 0 { 0 } else { d.context * d.kv_width() };
             layers.push(Layer {
@@ -481,12 +682,7 @@ impl Decoder {
             scale += d.scales_per_layer(i);
             conv += history;
         }
-        let head = self.per_layer * d.layers;
-        for s in 0..d.head_shards() {
-            self.check_io(head + s, d.width, d.shard.min(d.vocab - s * d.shard))?;
-        }
         self.layers = layers;
-        Ok(())
     }
 
     pub fn dimensions(&self) -> &Dimensions {
@@ -511,7 +707,7 @@ impl Decoder {
         let (in_scale, out_scale) = self.scales[*scale..*scale + n + m].split_at(n);
         let gain = Cell::new(0.0f32);
         let start = Instant::now();
-        let (r, ()) = self.session.run_f32_with(
+        let (r, ()) = active(&mut self.session)?.run_f32_with(
             graph,
             |dst| gain.set(normalize(src, in_scale, dst)),
             |y| {
@@ -533,7 +729,7 @@ impl Decoder {
         let w = self.dims.width;
         let (src, in_scale, out) = (&self.normalized, &self.scales[scale..scale + w], &mut self.projected);
         let start = Instant::now();
-        let (r, ()) = self.session.run_f32_with(
+        let (r, ()) = active(&mut self.session)?.run_f32_with(
             graph,
             |dst| {
                 for ((d, &x), &s) in dst.iter_mut().zip(src).zip(in_scale) {
@@ -700,6 +896,130 @@ impl Decoder {
         Ok(())
     }
 
+    /// One layer of a prefill batch: rows `0..count` of `p.h` at positions `first..`. Attention
+    /// and ShortConv run row by row through the decode path, which fills the KV cache.
+    fn prefill_layer(
+        &mut self,
+        p: &mut Prefill,
+        index: usize,
+        first: usize,
+        count: usize,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        let (w, ffn, eps, fast) = (self.dims.width, self.dims.ffn, self.dims.epsilon, self.fast);
+        let (op_in, op_out) = (self.dims.operator_in(index), self.dims.operator_out(index));
+        let (ow, aw) = (p.op_width, p.attn_width);
+        let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
+        let graph = p.first + index * GRAPHS_PER_LAYER;
+        for r in 0..count {
+            let row = r * w..(r + 1) * w;
+            rms_mode(fast, &p.h[row.clone()], &self.norms[norm..norm + w], &mut p.n[row], eps);
+        }
+        let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.op, ys: ow, n: op_in };
+        let scales = &self.scales[scale..scale + w + op_in];
+        project(active(&mut self.session)?, self.pool.as_ref(), graph, scales, &mut p.gain, io, count, timing)?;
+        scale += w + op_in;
+        for r in 0..count {
+            self.qkv[..op_in].copy_from_slice(&p.op[r * ow..r * ow + op_in]);
+            if self.dims.convolution[index] {
+                self.short_conv(index, first + r);
+            } else {
+                self.attention_layer(index, first + r);
+            }
+            p.attn[r * aw..r * aw + op_out].copy_from_slice(&self.attention[..op_out]);
+        }
+        let io = Rows { x: &p.attn, xs: aw, k: op_out, y: &mut p.proj, ys: w, n: w };
+        let scales = &self.scales[scale..scale + op_out + w];
+        project(active(&mut self.session)?, self.pool.as_ref(), graph + 1, scales, &mut p.gain, io, count, timing)?;
+        scale += op_out + w;
+        for r in 0..count {
+            let row = r * w..(r + 1) * w;
+            for (h, &x) in p.h[row.clone()].iter_mut().zip(&p.proj[row.clone()]) {
+                *h += x;
+            }
+            rms_mode(fast, &p.h[row.clone()], &self.norms[norm + w..norm + 2 * w], &mut p.n[row], eps);
+        }
+        let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
+        let scales = &self.scales[scale..scale + w + 2 * ffn];
+        project(active(&mut self.session)?, self.pool.as_ref(), graph + 2, scales, &mut p.gain, io, count, timing)?;
+        scale += w + 2 * ffn;
+        let gate_up = &p.gu;
+        each_row(self.pool.as_ref(), &mut p.pr, ffn, count, |r, product| {
+            let (gate, up) = gate_up[r * 2 * ffn..(r + 1) * 2 * ffn].split_at(ffn);
+            if fast {
+                swiglu_lfm3(gate, up, product);
+            } else {
+                swiglu(gate, up, product);
+            }
+            Ok(())
+        })?;
+        let scales = &self.scales[scale..scale + ffn + w];
+        let x = if let Some(o) = &self.outliers {
+            for r in 0..count {
+                let (rf, rw) = (r * ffn..(r + 1) * ffn, r * w..(r + 1) * w);
+                let first = index * ffn;
+                split_outliers(
+                    &p.pr[rf.clone()],
+                    &scales[..ffn],
+                    o.k,
+                    &o.weights,
+                    first,
+                    &mut p.masked[rf],
+                    &mut p.extra[rw],
+                );
+            }
+            &p.masked
+        } else {
+            &p.pr
+        };
+        let io = Rows { x, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
+        project(active(&mut self.session)?, self.pool.as_ref(), graph + 3, scales, &mut p.gain, io, count, timing)?;
+        if self.outliers.is_some() {
+            for (x, &e) in p.proj[..count * w].iter_mut().zip(&p.extra[..count * w]) {
+                *x += e;
+            }
+        }
+        for (h, &x) in p.h[..count * w].iter_mut().zip(&p.proj[..count * w]) {
+            *h += x;
+        }
+        Ok(())
+    }
+
+    /// Prefill `tokens` (already checked) at positions `start..` in batches of `p.rows`.
+    fn run_prefill(
+        &mut self,
+        p: &mut Prefill,
+        tokens: &[i64],
+        start: usize,
+        predict_last: bool,
+        timing: &mut Timing,
+        mut on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        let (w, n) = (self.dims.width, tokens.len());
+        for c0 in (0..n).step_by(p.rows) {
+            let count = p.rows.min(n - c0);
+            for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
+                for (h, &bits) in p.h[r * w..(r + 1) * w].iter_mut().zip(self.embedding.row(token as usize)) {
+                    *h = f16(bits);
+                }
+            }
+            for index in 0..self.dims.layers {
+                self.prefill_layer(p, index, start + c0, count, timing)?;
+            }
+            if let Some(sink) = on_row.as_mut() {
+                for r in 0..count {
+                    self.hidden.copy_from_slice(&p.h[r * w..(r + 1) * w]);
+                    self.predict_next(&mut Timing::default())?;
+                    sink(c0 + r, &self.logits)?;
+                }
+            } else if predict_last && c0 + count == n {
+                self.hidden.copy_from_slice(&p.h[(count - 1) * w..count * w]);
+                self.predict_next(timing)?;
+            }
+        }
+        Ok(())
+    }
+
     fn predict_next(&mut self, timing: &mut Timing) -> Result<()> {
         let w = self.dims.width;
         let final_norm = self.norms.len() - w;
@@ -712,10 +1032,11 @@ impl Decoder {
         };
         let start = Instant::now();
         let body_device = timing.device;
-        let head = self.per_layer * self.dims.layers;
+        let head = self.head;
         let input = &self.scaled[..w];
         if self.head_batched() {
-            let us = self.session.run_shared_f32(head, self.dims.head_shards(), input, &mut self.logits)?;
+            let us =
+                active(&mut self.session)?.run_shared_f32(head, self.dims.head_shards(), input, &mut self.logits)?;
             timing.head_wall = ms(start);
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
@@ -723,7 +1044,7 @@ impl Decoder {
         } else {
             for (s, shard) in self.logits.chunks_mut(self.dims.shard).enumerate() {
                 let t = Instant::now();
-                let r = self.session.run_f32(head + s, input, shard)?;
+                let r = active(&mut self.session)?.run_f32(head + s, input, shard)?;
                 timing.runtime += ms(t);
                 timing.device += f64::from(r.inf_time) / 1000.0;
             }
@@ -772,7 +1093,7 @@ impl Engine for Decoder {
     }
 
     fn residency(&self) -> Residency {
-        self.session.residency()
+        self.session.as_ref().map_or_else(Residency::default, Session::residency)
     }
 
     fn kv_bytes(&self) -> u64 {
@@ -785,7 +1106,7 @@ impl Engine for Decoder {
     }
 
     fn head_batched(&self) -> bool {
-        self.batch && self.session.residency().batch_capacity > 0
+        self.batch && self.residency().batch_capacity > 0
     }
 
     fn set_numerics(&mut self, numerics: Numerics) {
@@ -797,7 +1118,40 @@ impl Engine for Decoder {
         Ok(())
     }
 
+    fn prefill_rows(&self) -> usize {
+        self.prefill.as_ref().map_or(0, |p| p.rows)
+    }
+
+    fn prefill(
+        &mut self,
+        tokens: &[i64],
+        start: usize,
+        predict_last: bool,
+        timing: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        if self.prefill.is_none() {
+            return Err(Error::runtime("batched prefill unavailable"));
+        }
+        if tokens.is_empty() || start + tokens.len() > self.dims.context {
+            return Err(Error::range("prefill tokens exceed the context"));
+        }
+        if tokens.iter().any(|&t| t < 0 || t >= self.dims.vocab as i64) {
+            return Err(Error::range("input token exceeds model limits"));
+        }
+        self.swap_bank(false)?;
+        let mut p = self.prefill.take().expect("checked above");
+        let result = self.run_prefill(&mut p, tokens, start, predict_last, timing, on_row);
+        self.prefill = Some(p);
+        result
+    }
+
+    fn after_prefill(&mut self) -> Result<()> {
+        self.swap_bank(true)
+    }
+
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.swap_bank(true)?;
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
@@ -870,6 +1224,43 @@ mod tests {
         q.write("dims.txt", "28 1024 3072 16 8 128 151936 8192 40960 1 1e-06 2 151645 151643");
         assert!(Dimensions::load(&q.0, 40960).is_ok());
         assert!(Dimensions::load(&q.0, 40961).is_err());
+    }
+
+    #[test]
+    fn prefill_graph_order() {
+        let p = tiny_pack("prefill-order");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        assert!(!has_prefill(&p.0));
+        let names: Vec<String> =
+            prefill_paths(&p.0, &d).iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let expected =
+            ["p00_qkv", "p00_o", "p00_mlp_in", "p00_mlp_out", "p01_qkv", "p01_o", "p01_mlp_in", "p01_mlp_out"];
+        assert_eq!(names, expected.map(|n| format!("{n}.dxnn")));
+        p.write("p00_qkv.dxnn", []);
+        assert!(has_prefill(&p.0));
+        // A missing graph is reported before anything is parsed.
+        let err = prefill_models(&prefill_paths(&p.0, &d), &d).unwrap_err();
+        assert!(err.to_string().contains("p00_o.dxnn"), "{err}");
+        // Decode graphs (four per layer, then the head shards) are unchanged.
+        let decode = graph_paths(&p.0, &d, false);
+        assert_eq!(decode.len(), 2 * GRAPHS_PER_LAYER + 2);
+        assert!(decode[2 * GRAPHS_PER_LAYER].ends_with("head00.dxnn"));
+    }
+
+    #[test]
+    fn co_residency_estimate() {
+        let model = |weight: u32, rmap: u32, input: u32, output: u32| {
+            let mut m = Model { input_bytes: input, output_arena: output, ..Model::default() };
+            m.weight.size = weight;
+            m.rmap.size = rmap;
+            m
+        };
+        // Weights and commands round up to pages; the arena is the largest transfer area
+        // (at least 1 MiB) plus one page.
+        let models = [model(1, 4096, 100, 100), model(8192, 1, 3 << 20, 1)];
+        let arena = PAGE + ((3u64 << 20) + 1).div_ceil(PAGE) * PAGE;
+        assert_eq!(resident_bytes(&models), 4096 + 4096 + 8192 + 4096 + arena);
+        assert_eq!(resident_bytes(&models[..1]), 2 * 4096 + (1 << 20));
     }
 
     #[test]
