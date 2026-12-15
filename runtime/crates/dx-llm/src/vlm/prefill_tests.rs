@@ -223,6 +223,7 @@ impl Drop for Fixture {
 
 fn logits(model: &mut Vlm, prompt: &[i64], reference: bool) -> Vec<f32> {
     model.set_prefill_reference(reference);
+    model.set_prefill_chunked(!reference);
     assert!(model.prefill(prompt, &mut Timing::default()).unwrap());
     let mut result = model.logits.clone();
     for (r, &token) in CONTINUATION.iter().enumerate() {
