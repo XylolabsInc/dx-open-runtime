@@ -10,6 +10,13 @@
 //! `prefill.txt`/`scales_prefill.f32` (static S-token prefill copies of the body graphs) and
 //! `outliers.txt`/`outliers_wt.bf16` (per-token outlier inputs applied on the host).
 //!
+//! Two more manifests are optional. `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward
+//! graphs: each takes a layer's normed state as raw f32 (the input scale is folded into the
+//! norm weight) and returns the block output, in place of that layer's decode `gate_up` and
+//! `down` graphs, which then stay out of the session (their prefill copies stay).
+//! `graph_map.txt` (lines `NAME FILE [BITS]`, `#` starts a comment) loads `FILE`, relative
+//! to the graph folder unless absolute, for graph `NAME` with the same I/O.
+//!
 //! Two environment variables tune the projections for calibration work: `ZOO_ZERO=1`
 //! subtracts each graph's output for an all-zero input, and `ZOO_SHIFT=c` with
 //! `ZOO_SHIFT_ON=PATTERN` (default `_down`) feeds `(x + c) / (1 + c)` to the matching graphs.
@@ -117,6 +124,10 @@ pub struct Graph {
     pub padded: usize,
     pub head: bool,
     pub seq: usize,
+    /// A fused feed-forward graph from `ffn.txt`: raw f32 in and out.
+    pub fused: bool,
+    /// Replaced by a fused graph and left out of the session.
+    pub skip: bool,
 }
 
 /// The pack's projections: resident INT8 graphs with per-token input normalisation, or
@@ -149,6 +160,9 @@ pub struct Projector {
     outlier_map: Option<Table16>,
     pub outlier_graphs: usize,
     order: Vec<usize>,
+    /// Session index of each graph; `None` for graphs left out of the session.
+    sid: Vec<Option<usize>>,
+    pub ffn_graphs: usize,
 }
 
 /// How a [`Projector`] runs its graphs.
@@ -166,6 +180,8 @@ pub struct ProjectorOptions {
     pub prefill: bool,
     /// Apply `outliers.txt`.
     pub outliers: bool,
+    /// Use the fused feed-forward graphs `ffn.txt` lists (when the pack has one).
+    pub fused_ffn: bool,
 }
 
 impl Projector {
@@ -198,6 +214,8 @@ impl Projector {
             outlier_map: None,
             outlier_graphs: 0,
             order: Vec::new(),
+            sid: Vec::new(),
+            ffn_graphs: 0,
         };
         let (mut max_in, mut max_pad, mut head_rows, mut off) = (0, 0, 0, 0);
         for r in records(&pack.join("graphs.txt"), 3)? {
@@ -205,7 +223,7 @@ impl Projector {
             let head = r[0].starts_with("head");
             p.index.insert(r[0].clone(), p.graphs.len());
             let padded = align(output as u64, 64) as usize;
-            p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head, seq: 1 });
+            p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head, seq: 1, fused: false, skip: false });
             p.dense_off.push(off);
             p.head_row.push(head_rows);
             if head {
@@ -262,7 +280,16 @@ impl Projector {
                 };
                 p.index.insert(r[0].clone(), p.graphs.len());
                 let padded = align(output as u64, 64) as usize;
-                p.graphs.push(Graph { name: r[0].clone(), input, output, padded, head: false, seq });
+                p.graphs.push(Graph {
+                    name: r[0].clone(),
+                    input,
+                    output,
+                    padded,
+                    head: false,
+                    seq,
+                    fused: false,
+                    skip: false,
+                });
                 p.scale_off.push(so);
                 so += input + output;
             }
@@ -303,10 +330,53 @@ impl Projector {
                 p.outlier_graphs = listed.len();
             }
         }
+        if o.fused_ffn && pack.join("ffn.txt").exists() {
+            for (name, d) in parse_ffn(&records(&pack.join("ffn.txt"), 3)?) {
+                let layer = &name[..name.len() - 4];
+                for suffix in ["_gate_up", "_down"] {
+                    if let Some(&g) = p.index.get(&format!("{layer}{suffix}")) {
+                        p.graphs[g].skip = true;
+                    }
+                }
+                p.index.insert(name.clone(), p.graphs.len());
+                let padded = align(d as u64, 64) as usize;
+                p.graphs.push(Graph {
+                    name,
+                    input: d,
+                    output: d,
+                    padded,
+                    head: false,
+                    seq: 1,
+                    fused: true,
+                    skip: false,
+                });
+                p.scale_off.push(0);
+                p.outlier_k.push(0);
+                p.outlier_wt.push(None);
+                p.ffn_graphs += 1;
+            }
+        }
+        let remap = match std::fs::read_to_string(pack.join("graph_map.txt")) {
+            Ok(text) => {
+                let map = parse_graph_map(&text);
+                eprintln!("graph_map entries={}", map.len());
+                map
+            }
+            Err(_) => HashMap::new(),
+        };
         let mut paths = Vec::new();
         let (mut weights, mut arena) = (0u64, 0u64);
         for g in &mut p.graphs {
-            let path = graph_dir.join(format!("{}.dxnn", g.name));
+            if g.skip {
+                p.sid.push(None);
+                continue;
+            }
+            p.sid.push(Some(paths.len()));
+            let path = match remap.get(&g.name) {
+                Some(file) if file.is_absolute() => file.clone(),
+                Some(file) => graph_dir.join(file),
+                None => graph_dir.join(format!("{}.dxnn", g.name)),
+            };
             let m = dx_rt::inspect(&path)?;
             let s = g.seq;
             let ok = m.inputs.len() == 1
@@ -381,9 +451,10 @@ impl Projector {
         self.zero = vec![Vec::new(); self.graphs.len()];
         let (mut worst, mut worst_name) = (0.0f64, String::new());
         for g in 0..self.graphs.len() {
+            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused) else { continue };
             let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
             let mut out = vec![0.0f32; padded * s];
-            self.session().run_f32(g, &vec![0.0; input * s], &mut out)?;
+            self.session().run_f32(sg, &vec![0.0; input * s], &mut out)?;
             self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
             let n2: f64 = self.zero[g].iter().fold(0.0, |a, &v| a + f64::from(v) * f64::from(v));
             if n2.sqrt() > worst {
@@ -406,9 +477,10 @@ impl Projector {
             if self.graphs[g].head || !matches(&self.graphs[g].name, on) {
                 continue;
             }
+            let Some(sg) = self.sid[g].filter(|_| !self.graphs[g].fused) else { continue };
             let (s, input, padded) = (self.graphs[g].seq, self.graphs[g].input, self.graphs[g].padded);
             let mut out = vec![0.0f32; padded * s];
-            self.session().run_f32(g, &vec![c / (1.0 + c); input * s], &mut out)?;
+            self.session().run_f32(sg, &vec![c / (1.0 + c); input * s], &mut out)?;
             self.zero[g] = (0..padded).map(|o| out[o * s]).collect();
             self.shift[g] = c;
             count += 1;
@@ -434,10 +506,11 @@ impl Projector {
             return Ok(1);
         }
         let cap = count.min(mem.batch_capacity as usize);
-        let mut bytes = PAGE + u64::from(session.model(first)?.input_bytes);
+        let sid = |g: usize| self.sid[g].ok_or_else(|| Error::runtime("head shard left out of the session"));
+        let mut bytes = PAGE + u64::from(session.model(sid(first)?)?.input_bytes);
         let mut fit = 0;
         while fit < cap {
-            let arena = u64::from(session.model(first + fit)?.output_arena);
+            let arena = u64::from(session.model(sid(first + fit)?)?.output_arena);
             if bytes + arena > mem.mapped_bytes as u64 {
                 break;
             }
@@ -501,8 +574,10 @@ impl Projector {
             self.gains[r] = gain;
         }
         let start = Instant::now();
+        let sg = self.sid[g]
+            .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
         let session = self.session.as_mut().expect("device projector");
-        let r = session.run_f32(g, &self.batch_in[..input * s], &mut self.batch_out[..padded * s])?;
+        let r = session.run_f32(sg, &self.batch_in[..input * s], &mut self.batch_out[..padded * s])?;
         t.device += f64::from(r.inf_time) / 1000.0;
         t.runtime += ms(start);
         let m = 1.0 + shift;
@@ -560,8 +635,10 @@ impl Projector {
             }
         }
         let start = Instant::now();
+        let sg = self.sid[g]
+            .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
         let session = self.session.as_mut().expect("device projector");
-        let r = session.run_f32(g, &self.scaled[..input], &mut self.padded[..padded])?;
+        let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
         t.device += f64::from(r.inf_time) / 1000.0;
         t.runtime += ms(start);
         let m = 1.0 + c;
@@ -572,6 +649,30 @@ impl Projector {
             self.add_outliers(g, x, y, k);
         }
         Ok(())
+    }
+
+    /// A fused graph: raw f32 in (no input scale, gain or outlier split) and the first
+    /// `y.len()` output values out.
+    pub fn run_raw(&mut self, g: usize, x: &[f32], y: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (input, padded) = (self.graphs[g].input, self.graphs[g].padded);
+        if x.len() != input || y.len() > padded {
+            return Err(Error::runtime(format!("fused shape {}", self.graphs[g].name)));
+        }
+        let sg = self.sid[g]
+            .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
+        self.scaled[..input].copy_from_slice(x);
+        let start = Instant::now();
+        let session = self.session.as_mut().expect("device projector");
+        let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
+        t.device += f64::from(r.inf_time) / 1000.0;
+        t.runtime += ms(start);
+        y.copy_from_slice(&self.padded[..y.len()]);
+        Ok(())
+    }
+
+    /// The fused feed-forward graph of `layer` (`lLL_ffn`), when the pack lists one.
+    pub fn fused_ffn(&self, layer: usize) -> Option<usize> {
+        self.index.get(&format!("l{layer:02}_ffn")).copied().filter(|&g| self.graphs[g].fused)
     }
 
     /// The vocabulary head: every `head*` shard on `x`, concatenated into `logits`.
@@ -598,13 +699,15 @@ impl Projector {
         while done < count {
             let chunk = self.batch_limit(first + done, count - done)?;
             let elems: usize = self.graphs[first + done..first + done + chunk].iter().map(|g| g.padded).sum();
+            // Head shards stay contiguous in the session.
+            let hs = self.sid[first + done].ok_or_else(|| Error::runtime("head shard left out of the session"))?;
             let session = self.session.as_mut().expect("device projector");
             let input = &self.scaled[..width];
             let out = &mut self.head_padded[poff..poff + elems];
             fw += if chunk > 1 {
-                session.run_shared_f32(first + done, chunk, input, out)? as f64 / 1000.0
+                session.run_shared_f32(hs, chunk, input, out)? as f64 / 1000.0
             } else {
-                f64::from(session.run_f32(first + done, input, out)?.inf_time) / 1000.0
+                f64::from(session.run_f32(hs, input, out)?.inf_time) / 1000.0
             };
             done += chunk;
             poff += elems;
@@ -659,6 +762,31 @@ fn split_outliers(order: &mut Vec<usize>, scaled: &mut [f32], k: usize) {
     for &i in &order[..k] {
         scaled[i] = 0.0;
     }
+}
+
+/// `ffn.txt` records (`lLL_ffn D F`): the fused graphs and their width `D`, up to the first
+/// malformed record.
+fn parse_ffn(records: &[Vec<String>]) -> Vec<(String, usize)> {
+    records
+        .iter()
+        .map_while(|r| {
+            let (Ok(d), Ok(_)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else { return None };
+            Some((r[0].clone(), d))
+        })
+        .filter(|(name, _)| name.len() > 4)
+        .collect()
+}
+
+/// `graph_map.txt`: `NAME FILE [BITS]` per line; lines starting with `#` and lines without
+/// a file are skipped.
+fn parse_graph_map(text: &str) -> HashMap<String, PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (name, file) = (words.next()?, words.next()?);
+            (!name.starts_with('#')).then(|| (name.to_owned(), PathBuf::from(file)))
+        })
+        .collect()
 }
 
 /// `name` contains `on`, or matches `PREFIX*SUFFIX`.
@@ -890,6 +1018,25 @@ mod tests {
         assert_eq!(fmt_g(100.0, 12), "100");
         assert_eq!(fmt_g(1.234_567_890_123_45, 12), "1.23456789012");
         assert_eq!(fmt_g(-2.5e-310, 3), "-2.5e-310");
+    }
+
+    #[test]
+    fn ffn_manifest() {
+        let rec = |r: &[&str]| r.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        let parsed = parse_ffn(&[rec(&["l00_ffn", "1024", "3584"]), rec(&["l01_ffn", "1024", "3584"])]);
+        assert_eq!(parsed, [("l00_ffn".to_owned(), 1024), ("l01_ffn".to_owned(), 1024)]);
+        // Like the C++ stream reads, parsing stops at the first malformed record.
+        let parsed = parse_ffn(&[
+            rec(&["l00_ffn", "1024", "3584"]),
+            rec(&["l01_ffn", "x", "3584"]),
+            rec(&["l02_ffn", "1024", "3584"]),
+        ]);
+        assert_eq!(parsed.len(), 1);
+        let map =
+            parse_graph_map("# NAME FILE BITS\nl00_ffn packed/l00_ffn_w6.dxnn 6\n\nhead00 /abs/head00.dxnn\nlonely\n");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["l00_ffn"], PathBuf::from("packed/l00_ffn_w6.dxnn"));
+        assert!(map["head00"].is_absolute());
     }
 
     #[test]

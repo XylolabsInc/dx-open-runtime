@@ -17,6 +17,8 @@ struct Layer {
     g_o: usize,
     g_gu: usize,
     g_down: usize,
+    /// Fused feed-forward graph replacing `gate_up` and `down` in decoding.
+    g_ffn: Option<usize>,
     k: Vec<f32>,
     v: Vec<f32>,
 }
@@ -119,6 +121,7 @@ impl Qwen3 {
                 g_o: id("o")?,
                 g_gu: id("gate_up")?,
                 g_down: id("down")?,
+                g_ffn: proj.fused_ffn(i),
                 k: vec![0.0; cache],
                 v: vec![0.0; cache],
             });
@@ -173,12 +176,16 @@ impl Qwen3 {
                 *h += o;
             }
             rms(&self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
-            proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
-            let f = self.f;
-            for i in 0..f {
-                self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
+            if let Some(g) = y.g_ffn {
+                proj.run_raw(g, &self.x, &mut self.o, t)?;
+            } else {
+                proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
+                let f = self.f;
+                for i in 0..f {
+                    self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
+                }
+                proj.run(y.g_down, &self.prod, &mut self.o, t)?;
             }
-            proj.run(y.g_down, &self.prod, &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
                 *h += o;
             }

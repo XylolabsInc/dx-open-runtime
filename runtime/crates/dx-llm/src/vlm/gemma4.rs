@@ -31,6 +31,8 @@ struct Layer {
     g_down: usize,
     g_pg: usize,
     g_pu: usize,
+    /// Fused feed-forward graph replacing `gate_up` and `down` in decoding.
+    g_ffn: Option<usize>,
     k: Vec<f32>,
     v: Vec<f32>,
 }
@@ -128,6 +130,7 @@ impl Gemma4 {
                 g_down: id("down")?,
                 g_pg: id("ple_gate")?,
                 g_pu: id("ple_up")?,
+                g_ffn: proj.fused_ffn(i),
                 k: vec![0.0; cache],
                 v: vec![0.0; cache],
             };
@@ -230,12 +233,16 @@ impl Gemma4 {
             *v += o;
         }
         rms(&self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
-        let ff = proj.graphs[y.g_gu].output / 2;
-        proj.run(y.g_gu, &self.x, &mut self.gu[..2 * ff], t)?;
-        for i in 0..ff {
-            self.prod[i] = gelu_tanh(self.gu[i]) * self.gu[ff + i];
+        if let Some(g) = y.g_ffn {
+            proj.run_raw(g, &self.x, &mut self.o, t)?;
+        } else {
+            let ff = proj.graphs[y.g_gu].output / 2;
+            proj.run(y.g_gu, &self.x, &mut self.gu[..2 * ff], t)?;
+            for i in 0..ff {
+                self.prod[i] = gelu_tanh(self.gu[i]) * self.gu[ff + i];
+            }
+            proj.run(y.g_down, &self.prod[..ff], &mut self.o, t)?;
         }
-        proj.run(y.g_down, &self.prod[..ff], &mut self.o, t)?;
         rms_in_place(&mut self.o, Some(&y.post_ffn), eps);
         for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
             *v += o;

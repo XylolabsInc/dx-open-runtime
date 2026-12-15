@@ -176,6 +176,7 @@ let r = s.run_f32(0, &input, &mut output)?;
 
 - `--prefill` loads `prefill.txt` (static S-token copies of the body graphs) and runs the prompt through them; `--threads N` splits prefill attention heads.
 - `--outliers` applies `outliers.txt`: the largest inputs of the listed graphs per token are taken out and applied on the host from `outliers_wt.bf16`.
+- `ffn.txt` (lines `lLL_ffn D F`) lists fused feed-forward graphs. Each listed layer decodes its feed-forward block in one call to `lLL_ffn`, which takes the normed state as raw f32 (the input scale is folded into the norm weight), and its decode `gate_up` and `down` graphs are not loaded. `--no-fused-ffn` ignores the file. `graph_map.txt` (lines `NAME FILE [BITS]`) loads another file with the same I/O for a graph.
 - `--trace [--continuation-only]` writes the logits of every predicting row; with `--ref DIR` they are scored against `NAME.lp16` and `NAME.arg` instead (KL, top-1 and NLL in `NAME.stats`).
 - `--fp32 dense.bf16` replaces `--graphs` and runs the projections in bfloat16 on the host, as a check of the host math.
 - `ZOO_ZERO=1` and `ZOO_SHIFT=c` (with `ZOO_SHIFT_ON=PATTERN`) apply the calibration offsets of the C++ runner.
