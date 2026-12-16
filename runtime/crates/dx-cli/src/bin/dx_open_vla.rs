@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math] [--stop-file PATH] [--allow-generic-build]
 dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
 
@@ -26,6 +26,8 @@ struct Args {
     score: Option<PathBuf>,
     vision_profile: bool,
     exact_host_math: bool,
+    allow_generic_build: bool,
+    stop_file: Option<PathBuf>,
 }
 
 impl Args {
@@ -36,6 +38,7 @@ impl Args {
             let switch = match flag.as_str() {
                 "--vision-profile" => Some(&mut options.vision_profile),
                 "--exact-host-math" => Some(&mut options.exact_host_math),
+                "--allow-generic-build" => Some(&mut options.allow_generic_build),
                 _ => None,
             };
             if let Some(value) = switch {
@@ -50,6 +53,7 @@ impl Args {
                 "--graphs" => options.graphs.replace(arg.into()).is_some(),
                 "--host-fp32" => options.host.replace(arg.into()).is_some(),
                 "--out" => options.output.replace(arg.into()).is_some(),
+                "--stop-file" => options.stop_file.replace(arg.into()).is_some(),
                 "--score" => options.score.replace(arg.into()).is_some(),
                 "--steps" => {
                     options.steps.replace(arg.parse().map_err(|_| Error::invalid("invalid --steps"))?).is_some()
@@ -112,6 +116,7 @@ fn score(reference: &Path, produced: &Path) -> Result<bool> {
 
 fn run() -> Result<bool> {
     let a = Args::parse()?;
+    dx_llm::build_info::check("dx_open_vla", a.allow_generic_build)?;
     let usage = || Error::invalid(USAGE);
     if let Some(reference) = a.score {
         if a.pack.is_some()
@@ -158,7 +163,13 @@ fn run() -> Result<bool> {
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
     let mut model = Vla::open(&pack, weights)?;
     model.set_exact_host_math(a.exact_host_math);
-    for (path, stem) in a.observations.iter().zip(inputs) {
+    for (done, (path, stem)) in a.observations.iter().zip(inputs).enumerate() {
+        // A stop file ends the run between observations, never inside one: the device hold
+        // creates it shortly before its deadline so no submission is cut off.
+        if a.stop_file.as_deref().is_some_and(Path::exists) {
+            eprintln!("dx_open_vla: stop file present, stopping before observation {done} of {}", a.observations.len());
+            break;
+        }
         let (obs, observation) = Observation::open(path)?;
         let chunk = if a.vision_profile {
             let (chunk, profile) = model.infer_profiled(&obs, options)?;

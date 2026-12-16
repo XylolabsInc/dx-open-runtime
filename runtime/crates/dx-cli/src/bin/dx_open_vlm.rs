@@ -380,6 +380,10 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = dx_llm::build_info::check("dx_open_vlm", false) {
+        eprintln!("dx_open_vlm: {e}");
+        return ExitCode::from(2);
+    }
     match dx_rt::catch_panic(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

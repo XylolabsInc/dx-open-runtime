@@ -216,6 +216,10 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = dx_llm::build_info::check("dx_open_llm", false) {
+        eprintln!("dx_open_llm: {e}");
+        return ExitCode::from(2);
+    }
     let args: Vec<String> = std::env::args().collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
