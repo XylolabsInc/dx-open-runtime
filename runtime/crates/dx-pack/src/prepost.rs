@@ -34,6 +34,11 @@ pub struct Detection {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PrePostProcessor;
 
+const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TENSOR_ELEMS: usize = 64 * 1024 * 1024;
+const MAX_FFT_SIZE: usize = 65_536;
+const MAX_MELS: usize = 4_096;
+
 impl PrePostProcessor {
     /// Resize packed `u8` RGB `[src_h, src_w, 3]` with aspect-preserving letterbox padding.
     pub fn letterbox_rgb(
@@ -42,8 +47,14 @@ impl PrePostProcessor {
         src_h: u32,
         hint: &LetterboxHint,
     ) -> Result<(Vec<u8>, LetterboxTransform)> {
-        let expected = (src_w as usize) * (src_h as usize) * 3;
-        if rgb.len() != expected || src_w == 0 || src_h == 0 || hint.target_width == 0 || hint.target_height == 0 {
+        if src_w == 0 || src_h == 0 || hint.target_width == 0 || hint.target_height == 0 {
+            return Err(Error::invalid("invalid RGB input or letterbox dimensions"));
+        }
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::invalid("RGB input dimensions overflow"))?;
+        if rgb.len() != expected {
             return Err(Error::invalid("invalid RGB input or letterbox dimensions"));
         }
         let scale = (hint.target_width as f32 / src_w as f32).min(hint.target_height as f32 / src_h as f32);
@@ -54,7 +65,14 @@ impl PrePostProcessor {
 
         let dst_w = hint.target_width as usize;
         let dst_h = hint.target_height as usize;
-        let mut out = vec![hint.pad_value; dst_w * dst_h * 3];
+        let out_bytes = dst_w
+            .checked_mul(dst_h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::invalid("letterbox target dimensions overflow"))?;
+        if out_bytes > MAX_IMAGE_BYTES {
+            return Err(Error::invalid("letterbox target image exceeds size limit"));
+        }
+        let mut out = vec![hint.pad_value; out_bytes];
 
         // Bilinear resize into the centered ROI.
         let sw = src_w as usize;
@@ -103,8 +121,19 @@ impl PrePostProcessor {
 
     /// Normalize packed `u8` RGB/BGR `[height, width, 3]` to FP32 using `(x * scale - mean[c]) / std[c]`.
     pub fn rgb_normalize(rgb: &[u8], width: u32, height: u32, hint: &RgbNormalizeHint) -> Result<Vec<f32>> {
-        let pixels = (width as usize) * (height as usize);
-        if rgb.len() != pixels * 3 || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
+            return Err(Error::invalid("RGB buffer length does not match width * height * 3"));
+        }
+        if !hint.scale.is_finite()
+            || hint.mean.iter().any(|v| !v.is_finite())
+            || hint.std.iter().any(|v| !v.is_finite() || *v == 0.0)
+        {
+            return Err(Error::invalid("invalid RGB normalization scale, mean, or std"));
+        }
+        let pixels =
+            (width as usize).checked_mul(height as usize).ok_or_else(|| Error::invalid("RGB dimensions overflow"))?;
+        let total = pixels.checked_mul(3).ok_or_else(|| Error::invalid("RGB buffer size overflow"))?;
+        if rgb.len() != total {
             return Err(Error::invalid("RGB buffer length does not match width * height * 3"));
         }
         let inv_std = [1.0 / hint.std[0], 1.0 / hint.std[1], 1.0 / hint.std[2]];
@@ -114,7 +143,10 @@ impl PrePostProcessor {
 
         match hint.output_layout {
             TensorLayout::Nchw => {
-                let mut out = vec![0.0f32; pixels * 3];
+                if total > MAX_TENSOR_ELEMS {
+                    return Err(Error::invalid("normalized RGB tensor exceeds size limit"));
+                }
+                let mut out = vec![0.0f32; total];
                 let (c0, rest) = out.split_at_mut(pixels);
                 let (c1, c2) = rest.split_at_mut(pixels);
                 for (p, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
@@ -125,14 +157,23 @@ impl PrePostProcessor {
                 Ok(out)
             }
             TensorLayout::Nhwc => {
-                let row_elems_unpadded = (width as usize) * 3;
+                let row_elems_unpadded =
+                    (width as usize).checked_mul(3).ok_or_else(|| Error::invalid("RGB row width overflow"))?;
+                let min_stride_bytes =
+                    row_elems_unpadded.checked_mul(4).ok_or_else(|| Error::invalid("RGB row byte stride overflow"))?;
                 let row_stride_elems = match hint.nhwc_stride_bytes {
-                    Some(stride_b) if (stride_b as usize) >= row_elems_unpadded * 4 && stride_b.is_multiple_of(4) => {
+                    Some(stride_b) if (stride_b as usize) >= min_stride_bytes && stride_b.is_multiple_of(4) => {
                         (stride_b as usize) / 4
                     }
                     _ => row_elems_unpadded,
                 };
-                let mut out = vec![0.0f32; (height as usize) * row_stride_elems];
+                let out_elems = (height as usize)
+                    .checked_mul(row_stride_elems)
+                    .ok_or_else(|| Error::invalid("NHWC output tensor size overflow"))?;
+                if out_elems > MAX_TENSOR_ELEMS {
+                    return Err(Error::invalid("NHWC normalized RGB tensor exceeds size limit"));
+                }
+                let mut out = vec![0.0f32; out_elems];
                 for y in 0..height as usize {
                     let src_row = &rgb[y * row_elems_unpadded..(y + 1) * row_elems_unpadded];
                     let dst_row = &mut out[y * row_stride_elems..y * row_stride_elems + row_elems_unpadded];
@@ -213,17 +254,22 @@ impl PrePostProcessor {
             return Ok(Vec::new());
         }
         let nc = hint.num_classes as usize;
-        let direct_cols = 4 + nc;
-        let dfl_cols = (4 * hint.reg_max as usize) + nc;
+        let direct_cols = nc.checked_add(4).ok_or_else(|| Error::invalid("YOLO class count overflow"))?;
+        let dfl_cols = (hint.reg_max as usize)
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(nc))
+            .ok_or_else(|| Error::invalid("YOLO DFL column count overflow"))?;
 
-        let is_dfl = hint.reg_max > 0 && raw.len() == num_boxes * dfl_cols;
-        let is_direct = raw.len() == num_boxes * direct_cols;
+        let direct_len = num_boxes.checked_mul(direct_cols);
+        let dfl_len = num_boxes.checked_mul(dfl_cols);
+        let is_dfl = hint.reg_max > 0 && dfl_len == Some(raw.len());
+        let is_direct = direct_len == Some(raw.len());
         if !is_dfl && !is_direct {
             return Err(Error::invalid(format!(
-                "YOLO output length {} matches neither direct ({}) nor DFL ({}) for {num_boxes} boxes",
+                "YOLO output length {} matches neither direct ({:?}) nor DFL ({:?}) for {num_boxes} boxes",
                 raw.len(),
-                num_boxes * direct_cols,
-                num_boxes * dfl_cols
+                direct_len,
+                dfl_len
             )));
         }
 
@@ -239,6 +285,23 @@ impl PrePostProcessor {
                 candidates.push(Detection { x1, y1, x2, y2, score: best_score, class_id: best_cls });
             }
         } else {
+            let mut total_cells = 0usize;
+            for &stride in &hint.strides {
+                if stride == 0 {
+                    return Err(Error::invalid("YOLO stride must be non-zero"));
+                }
+                let gw = (hint.input_width / stride) as usize;
+                let gh = (hint.input_height / stride) as usize;
+                let cells = gw.checked_mul(gh).ok_or_else(|| Error::invalid("YOLO grid dimensions overflow"))?;
+                total_cells =
+                    total_cells.checked_add(cells).ok_or_else(|| Error::invalid("YOLO total grid cells overflow"))?;
+            }
+            if total_cells != num_boxes {
+                return Err(Error::invalid(format!(
+                    "DFL grid size {total_cells} != num_boxes {num_boxes} for strides {:?}",
+                    hint.strides
+                )));
+            }
             // Build multi-scale anchor grid centers from hint.strides.
             let mut grid: Vec<(f32, f32, f32)> = Vec::with_capacity(num_boxes);
             for &stride in &hint.strides {
@@ -249,13 +312,6 @@ impl PrePostProcessor {
                         grid.push(((x as f32 + 0.5) * stride as f32, (y as f32 + 0.5) * stride as f32, stride as f32));
                     }
                 }
-            }
-            if grid.len() != num_boxes {
-                return Err(Error::invalid(format!(
-                    "DFL grid size {} != num_boxes {num_boxes} for strides {:?}",
-                    grid.len(),
-                    hint.strides
-                )));
             }
             let rm = hint.reg_max as usize;
             for (row, &(ax, ay, stride)) in raw.chunks_exact(dfl_cols).zip(&grid) {
@@ -296,12 +352,33 @@ impl PrePostProcessor {
         let hop = hint.hop_length as usize;
         let win_len = hint.win_length as usize;
         let n_mels = hint.n_mels as usize;
-        if n_fft == 0 || hop == 0 || win_len == 0 || win_len > n_fft || n_mels == 0 {
+        if hint.sample_rate == 0
+            || n_fft == 0
+            || n_fft > MAX_FFT_SIZE
+            || hop == 0
+            || win_len == 0
+            || win_len > n_fft
+            || n_mels == 0
+            || n_mels > MAX_MELS
+            || !hint.f_min.is_finite()
+            || !hint.f_max.is_finite()
+            || hint.f_min < 0.0
+            || hint.f_max <= hint.f_min
+            || !hint.log_floor.is_finite()
+            || hint.log_floor <= 0.0
+        {
             return Err(Error::invalid("invalid audio_mel parameters"));
         }
         let padded: Vec<f32> = if hint.center {
             let pad = n_fft / 2;
-            let mut v = vec![0.0f32; pcm.len() + 2 * pad];
+            let padded_len = pad
+                .checked_mul(2)
+                .and_then(|p| pcm.len().checked_add(p))
+                .ok_or_else(|| Error::invalid("padded audio length overflow"))?;
+            if padded_len > MAX_TENSOR_ELEMS {
+                return Err(Error::invalid("padded audio length exceeds size limit"));
+            }
+            let mut v = vec![0.0f32; padded_len];
             v[pad..pad + pcm.len()].copy_from_slice(pcm);
             v
         } else {
@@ -312,38 +389,76 @@ impl PrePostProcessor {
         }
         let n_frames = (padded.len() - n_fft) / hop + 1;
         let n_bins = n_fft / 2 + 1;
+        let basis_len = n_bins.checked_mul(win_len).ok_or_else(|| Error::invalid("DFT basis size overflow"))?;
+        let fb_len = n_mels.checked_mul(n_bins).ok_or_else(|| Error::invalid("Mel filterbank size overflow"))?;
+        let out_len = n_frames.checked_mul(n_mels).ok_or_else(|| Error::invalid("Mel spectrogram size overflow"))?;
+        if basis_len > MAX_TENSOR_ELEMS || fb_len > MAX_TENSOR_ELEMS || out_len > MAX_TENSOR_ELEMS {
+            return Err(Error::invalid("Mel spectrogram workspace exceeds size limit"));
+        }
 
-        // Periodic Hann window.
+        // Periodic Hann window folded into precomputed DFT basis rows [n_bins, win_len].
         let window: Vec<f32> = (0..win_len)
             .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / win_len as f32).cos()))
             .collect();
+        let mut cos_basis = vec![0.0f32; basis_len];
+        let mut sin_basis = vec![0.0f32; basis_len];
+        for k in 0..n_bins {
+            let freq = -2.0 * std::f32::consts::PI * k as f32 / n_fft as f32;
+            let c_row = &mut cos_basis[k * win_len..(k + 1) * win_len];
+            let s_row = &mut sin_basis[k * win_len..(k + 1) * win_len];
+            for n in 0..win_len {
+                let (sn, cs) = (freq * n as f32).sin_cos();
+                c_row[n] = window[n] * cs;
+                s_row[n] = window[n] * sn;
+            }
+        }
         let mel_fb = build_mel_filterbank(hint.sample_rate as f32, n_fft, n_mels, hint.f_min, hint.f_max);
+        let mel_spans: Vec<(usize, usize)> = (0..n_mels)
+            .map(|m| {
+                let row = &mel_fb[m * n_bins..(m + 1) * n_bins];
+                let first = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+                let last = row.iter().rposition(|&w| w > 0.0).map_or(first, |i| i + 1);
+                (first, last)
+            })
+            .collect();
 
-        let mut out = vec![0.0f32; n_frames * n_mels];
+        let mut out = vec![0.0f32; out_len];
         let mut power = vec![0.0f32; n_bins];
-        let mut frame_buf = vec![0.0f32; n_fft];
 
         for f in 0..n_frames {
-            frame_buf.fill(0.0);
-            let start = f * hop;
-            for i in 0..win_len {
-                frame_buf[i] = padded[start + i] * window[i];
-            }
+            let frame = &padded[f * hop..f * hop + win_len];
+            let (f_chunks, f_tail) = frame.as_chunks::<8>();
             for (k, p_slot) in power.iter_mut().enumerate() {
-                let mut re = 0.0f32;
-                let mut im = 0.0f32;
-                let freq = -2.0 * std::f32::consts::PI * k as f32 / n_fft as f32;
-                for (n, &sample) in frame_buf.iter().enumerate() {
-                    let angle = freq * n as f32;
-                    re += sample * angle.cos();
-                    im += sample * angle.sin();
+                let c_row = &cos_basis[k * win_len..(k + 1) * win_len];
+                let s_row = &sin_basis[k * win_len..(k + 1) * win_len];
+                let (c_chunks, c_tail) = c_row.as_chunks::<8>();
+                let (s_chunks, s_tail) = s_row.as_chunks::<8>();
+                let mut re_acc = [0.0f32; 8];
+                let mut im_acc = [0.0f32; 8];
+                for ((fc, cc), sc) in f_chunks.iter().zip(c_chunks).zip(s_chunks) {
+                    for l in 0..8 {
+                        re_acc[l] = fc[l].mul_add(cc[l], re_acc[l]);
+                        im_acc[l] = fc[l].mul_add(sc[l], im_acc[l]);
+                    }
+                }
+                let mut re = (re_acc[0] + re_acc[4])
+                    + (re_acc[2] + re_acc[6])
+                    + (re_acc[1] + re_acc[5])
+                    + (re_acc[3] + re_acc[7]);
+                let mut im = (im_acc[0] + im_acc[4])
+                    + (im_acc[2] + im_acc[6])
+                    + (im_acc[1] + im_acc[5])
+                    + (im_acc[3] + im_acc[7]);
+                for ((&s, &c), &sn) in f_tail.iter().zip(c_tail).zip(s_tail) {
+                    re = s.mul_add(c, re);
+                    im = s.mul_add(sn, im);
                 }
                 *p_slot = re * re + im * im;
             }
             let out_frame = &mut out[f * n_mels..(f + 1) * n_mels];
-            for m in 0..n_mels {
-                let row = &mel_fb[m * n_bins..(m + 1) * n_bins];
-                let energy: f32 = row.iter().zip(&power).map(|(&w, &p)| w * p).sum();
+            for (m, &(lo, hi)) in mel_spans.iter().enumerate() {
+                let row = &mel_fb[m * n_bins + lo..m * n_bins + hi];
+                let energy: f32 = row.iter().zip(&power[lo..hi]).fold(0.0f32, |acc, (&w, &p)| w.mul_add(p, acc));
                 out_frame[m] = energy.max(hint.log_floor).ln();
             }
         }

@@ -670,3 +670,79 @@ fn declarative_model_config_covers_all_fifteen_families() {
     assert_eq!(lfm3.kv_cache_bytes_per_token_fp32, 2 * 6 * 4 * 128 * 4);
     assert_eq!(lfm3.kv_cache_bytes(1024), 2 * 6 * 4 * 128 * 4 * 1024);
 }
+
+#[test]
+fn prepost_rejects_overflow_zero_stride_zero_std_and_zero_sample_rate() {
+    // Letterbox source and target overflow / size limit.
+    let small_lb = LetterboxHint { target_width: 4, target_height: 4, pad_value: 0, stride_align: 1 };
+    assert!(PrePostProcessor::letterbox_rgb(&[], u32::MAX, u32::MAX, &small_lb).is_err());
+    let huge_lb = LetterboxHint { target_width: 50_000, target_height: 50_000, pad_value: 0, stride_align: 1 };
+    assert!(PrePostProcessor::letterbox_rgb(&[0, 0, 0], 1, 1, &huge_lb).is_err());
+
+    // RGB normalize overflow, zero/NaN std, and huge NHWC stride.
+    let mut norm = RgbNormalizeHint {
+        mean: [0.0, 0.0, 0.0],
+        std: [1.0, 1.0, 1.0],
+        scale: 1.0 / 255.0,
+        bgr: false,
+        output_layout: TensorLayout::Nchw,
+        nhwc_stride_bytes: None,
+        letterbox: None,
+    };
+    assert!(PrePostProcessor::rgb_normalize(&[], u32::MAX, u32::MAX, &norm).is_err());
+    norm.std = [0.0, 1.0, 1.0];
+    assert!(PrePostProcessor::rgb_normalize(&[0, 0, 0], 1, 1, &norm).is_err());
+    norm.std = [f32::NAN, 1.0, 1.0];
+    assert!(PrePostProcessor::rgb_normalize(&[0, 0, 0], 1, 1, &norm).is_err());
+    norm.std = [1.0, 1.0, 1.0];
+    norm.output_layout = TensorLayout::Nhwc;
+    norm.nhwc_stride_bytes = Some(u32::MAX - 3);
+    assert!(PrePostProcessor::rgb_normalize(&[0u8; 3 * 1000], 1, 1000, &norm).is_err());
+
+    // YOLO zero stride (div-by-zero) and box-count overflow.
+    let bad_yolo = YoloHint {
+        anchor_free: true,
+        num_classes: 2,
+        reg_max: 4,
+        strides: vec![0],
+        conf_threshold: 0.25,
+        iou_threshold: 0.45,
+        max_detections: 10,
+        input_width: 64,
+        input_height: 64,
+        class_agnostic: false,
+    };
+    assert!(PrePostProcessor::yolo_decode_and_nms(&[0.0; 18], 1, &bad_yolo, None).is_err());
+    assert!(PrePostProcessor::yolo_decode_and_nms(&[], usize::MAX, &bad_yolo, None).is_err());
+
+    // Audio Mel zero sample_rate, invalid log_floor / frequency bounds, and oversized FFT.
+    let base_mel = AudioMelHint {
+        sample_rate: 16_000,
+        n_fft: 256,
+        hop_length: 128,
+        win_length: 256,
+        n_mels: 32,
+        f_min: 0.0,
+        f_max: 8_000.0,
+        log_floor: 1e-10,
+        center: true,
+    };
+    let pcm = [0.0f32; 512];
+    assert!(
+        PrePostProcessor::audio_mel_spectrogram(&pcm, &AudioMelHint { sample_rate: 0, ..base_mel.clone() }).is_err()
+    );
+    assert!(
+        PrePostProcessor::audio_mel_spectrogram(&pcm, &AudioMelHint { log_floor: 0.0, ..base_mel.clone() }).is_err()
+    );
+    assert!(
+        PrePostProcessor::audio_mel_spectrogram(&pcm, &AudioMelHint { log_floor: -1.0, ..base_mel.clone() }).is_err()
+    );
+    assert!(
+        PrePostProcessor::audio_mel_spectrogram(&pcm, &AudioMelHint { f_min: 500.0, f_max: 500.0, ..base_mel.clone() })
+            .is_err()
+    );
+    assert!(
+        PrePostProcessor::audio_mel_spectrogram(&pcm, &AudioMelHint { n_fft: u32::MAX, win_length: 256, ..base_mel })
+            .is_err()
+    );
+}

@@ -4,8 +4,12 @@
 //! attention) and Gemma-4 text packs. Projections and the vocabulary head run on DX-M1;
 //! embeddings, norms, RoPE, attention, DeltaNet state, activations and argmax on the host.
 
+use dx_llm::multimodal::{
+    AudioPreset, AudioSpec, EmbedSpec, MediaInputs, PromptPlan, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
+    parse_splice_arg,
+};
 use dx_llm::vlm::{DEFAULT_PREFILL_SPLIT_ROWS, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, fmt_g, math};
-use dx_llm::{Error, Result, Submission, Timing};
+use dx_llm::{Error, Numerics, Result, Submission, Timing};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,9 +17,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
-        [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
+        [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only] [--fast-math]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
-        [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]";
+        [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]
+        [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
+        [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
+        [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]";
 
 struct Options {
     pack: PathBuf,
@@ -32,6 +39,7 @@ struct Options {
     trace: bool,
     continuation_only: bool,
     ignore_eos: bool,
+    fast_math: bool,
     batch: bool,
     prefill: bool,
     prefill_reference: bool,
@@ -41,6 +49,7 @@ struct Options {
     fused_ffn: bool,
     submission: Submission,
     spin_us: u32,
+    media: MediaInputs,
 }
 
 fn parse() -> Result<Options> {
@@ -59,6 +68,7 @@ fn parse() -> Result<Options> {
         trace: false,
         continuation_only: false,
         ignore_eos: false,
+        fast_math: false,
         batch: true,
         prefill: false,
         prefill_reference: false,
@@ -68,7 +78,18 @@ fn parse() -> Result<Options> {
         fused_ffn: true,
         submission: Submission::Automatic,
         spin_us: dx_rt::DEFAULT_SPIN_US,
+        media: MediaInputs::default(),
     };
+    let mut pending_splice_token: Option<i64> = None;
+    let mut vision_graph: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut image_token: Option<i64> = None;
+    let mut vision_preset = VisionPreset::Qwen3Vl;
+    let mut audio_graph: Option<PathBuf> = None;
+    let mut audio_path: Option<PathBuf> = None;
+    let mut audio_token: Option<i64> = None;
+    let mut audio_preset = AudioPreset::Qwen3Asr;
+
     let usage = || Error::invalid(USAGE);
     let number = |v: &str| v.parse::<usize>().map_err(|_| usage());
     let mut args = std::env::args().skip(1);
@@ -77,6 +98,7 @@ fn parse() -> Result<Options> {
             "--trace" => o.trace = true,
             "--continuation-only" => o.continuation_only = true,
             "--ignore-eos" => o.ignore_eos = true,
+            "--fast-math" => o.fast_math = true,
             "--no-batch" => o.batch = false,
             "--prefill" => o.prefill = true,
             "--prefill-reference" => o.prefill_reference = true,
@@ -112,10 +134,58 @@ fn parse() -> Result<Options> {
                         o.stop = v.split(',').map(|t| t.trim().parse().map_err(|_| usage())).collect::<Result<_>>()?;
                     }
                     "--spin-us" => o.spin_us = v.parse().map_err(|_| usage())?,
+                    "--embeds" => {
+                        o.media.embeds.push(EmbedSpec {
+                            token_id: pending_splice_token.take(),
+                            path: v.into(),
+                            deepstack: Vec::new(),
+                        });
+                    }
+                    "--splice-token" => {
+                        let tok: i64 = v.parse().map_err(|_| usage())?;
+                        if let Some(last) = o.media.embeds.last_mut().filter(|e| e.token_id.is_none()) {
+                            last.token_id = Some(tok);
+                        } else {
+                            pending_splice_token = Some(tok);
+                        }
+                    }
+                    "--splice" => {
+                        let (tok, path) = parse_splice_arg(&v)?;
+                        o.media.embeds.push(EmbedSpec { token_id: Some(tok), path, deepstack: Vec::new() });
+                    }
+                    "--deepstack" => {
+                        let pair = parse_deepstack_arg(&v)?;
+                        let last = o
+                            .media
+                            .embeds
+                            .last_mut()
+                            .ok_or_else(|| Error::invalid("--deepstack must follow --embeds or --splice"))?;
+                        last.deepstack.push(pair);
+                    }
+                    "--vision-graph" => vision_graph = Some(v.into()),
+                    "--image" => image_path = Some(v.into()),
+                    "--image-token" => image_token = Some(v.parse().map_err(|_| usage())?),
+                    "--vision-preset" => vision_preset = VisionPreset::parse(&v)?,
+                    "--audio-graph" => audio_graph = Some(v.into()),
+                    "--audio" => audio_path = Some(v.into()),
+                    "--audio-token" => audio_token = Some(v.parse().map_err(|_| usage())?),
+                    "--audio-preset" => audio_preset = AudioPreset::parse(&v)?,
                     _ => return Err(Error::invalid(format!("unknown option {a}\n{USAGE}"))),
                 }
             }
         }
+    }
+    if vision_graph.is_some() != image_path.is_some() {
+        return Err(Error::invalid("--vision-graph and --image must be provided together"));
+    }
+    if let (Some(graph), Some(image)) = (vision_graph, image_path) {
+        o.media.vision = Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset });
+    }
+    if audio_graph.is_some() != audio_path.is_some() {
+        return Err(Error::invalid("--audio-graph and --audio must be provided together"));
+    }
+    if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
+        o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
     if o.pack.as_os_str().is_empty()
         || o.output.as_os_str().is_empty()
@@ -139,6 +209,7 @@ struct RefScore {
     file: BufReader<File>,
     arg: BufReader<File>,
     half: Vec<u8>,
+    x: Vec<f64>,
     kl: f64,
     nll: f64,
     rows: u64,
@@ -154,6 +225,7 @@ impl RefScore {
             file: BufReader::new(open(lp16)?),
             arg: BufReader::new(open(&lp16.with_extension("arg"))?),
             half: vec![0; vocab * 2],
+            x: vec![0.0; vocab],
             kl: 0.0,
             nll: 0.0,
             rows: 0,
@@ -177,10 +249,14 @@ impl RefScore {
             return Err(Error::runtime("reference shorter than the trace"));
         }
         let ref_top = i32::from_ne_bytes(top);
-        let x: Vec<f64> = raw
-            .iter()
-            .map(|&r| f64::from(if self.softcap > 0.0 { (r / self.softcap).tanh() * self.softcap } else { r }))
-            .collect();
+        if raw.is_empty() || raw.len() != self.x.len() {
+            return Err(Error::runtime("logit length mismatch against reference"));
+        }
+        let softcap = self.softcap;
+        for (dst, &r) in self.x.iter_mut().zip(raw) {
+            *dst = f64::from(if softcap > 0.0 { (r / softcap).tanh() * softcap } else { r });
+        }
+        let x = &self.x;
         let hi = x.iter().fold(x[0], |m, &v| if m < v { v } else { m });
         let z = x.iter().fold(0.0f64, |z, &v| z + (v - hi).exp());
         let logz = hi + z.ln();
@@ -210,12 +286,13 @@ fn io(e: std::io::Error) -> Error {
     Error::system("write output", &e)
 }
 
-fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
+fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usize) -> Result<()> {
     let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&format!("read {}", ids.display()), &e))?;
     let mut lines = text.lines();
     let mut prompt = token_line(lines.next().unwrap_or(""));
     let truth = token_line(lines.next().unwrap_or(""));
     let first = prompt.len();
+    let plan = PromptPlan::new(&prompt, splices.to_vec(), m.width)?;
     if o.trace {
         prompt.extend_from_slice(&truth[..truth.len().saturating_sub(1)]);
     }
@@ -248,7 +325,6 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
         )
         .map_err(io)
     };
-    let logits_bytes = |l: &[f32]| -> Vec<u8> { l.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let step = |m: &mut Vlm,
                 csv: &mut BufWriter<File>,
                 trace: &mut Option<BufWriter<File>>,
@@ -260,8 +336,12 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
      -> Result<i64> {
         let mut t = Timing::default();
         let start = Instant::now();
-        m.forward(tok, pos, predict, &mut t)?;
-        let next = if predict { math::argmax(&m.logits) as i64 } else { -1 };
+        let next = if predict && !o.trace {
+            m.forward_planned_greedy(tok, pos, &plan, &mut t)? as i64
+        } else {
+            m.forward_planned(tok, pos, &plan, predict, &mut t)?;
+            if predict { math::argmax(&m.logits) as i64 } else { -1 }
+        };
         t.wall = start.elapsed().as_secs_f64() * 1000.0;
         row(csv, pos, stage, &t, next)?;
         if o.trace && predict {
@@ -269,7 +349,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
                 let target = if pos + 1 < prompt.len() { prompt[pos + 1] } else { truth.last().copied().unwrap_or(-1) };
                 r.score(&m.logits, target)?;
             } else if let Some(f) = trace {
-                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
+                f.write_all(bytemuck::cast_slice(&m.logits)).map_err(io)?;
             }
         }
         Ok(next)
@@ -277,15 +357,30 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
     let mut next = -1;
     let mut begin = 0;
     if o.prefill && (!o.trace || o.continuation_only) {
-        // Batched prompt prefill (positions 0 to first - 1), logits for the first new token.
+        // Batched prompt prefill (positions 0 to first - 1), logits or greedy prediction for the first new token.
         let mut t = Timing::default();
         let start = Instant::now();
-        if m.prefill(&prompt[..first], &mut t)? {
+        let ran = if !o.trace {
+            if let Some(pred) = m.prefill_with_plan_greedy(&prompt[..first], &plan, &mut t)? {
+                next = pred as i64;
+                true
+            } else {
+                false
+            }
+        } else if m.prefill_with_plan(&prompt[..first], &plan, &mut t)? {
             next = math::argmax(&m.logits) as i64;
+            true
+        } else {
+            false
+        };
+        if ran {
             t.wall = start.elapsed().as_secs_f64() * 1000.0;
             row(&mut csv, first.wrapping_sub(1), "prefill_batch", &t, next)?;
-            if let Some(f) = &mut trace {
-                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
+            if let Some(r) = &mut reference {
+                let target = if first < prompt.len() { prompt[first] } else { truth.last().copied().unwrap_or(-1) };
+                r.score(&m.logits, target)?;
+            } else if let Some(f) = &mut trace {
+                f.write_all(bytemuck::cast_slice(&m.logits)).map_err(io)?;
             }
             begin = first;
         }
@@ -326,7 +421,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
     for f in [&mut tokens, &mut csv].into_iter().chain(trace.as_mut()) {
         f.flush().map_err(io)?;
     }
-    println!("done={name} rep={rep} prompt_tokens={first}");
+    println!("done={name} rep={rep} prompt_tokens={first} spliced_tokens={}", plan.total_spliced());
     Ok(())
 }
 
@@ -335,6 +430,10 @@ fn run() -> Result<()> {
     std::fs::create_dir_all(&o.output).map_err(|e| Error::system(&format!("create {}", o.output.display()), &e))?;
     let start = Instant::now();
     let dims = dx_llm::vlm::Dims::open(&o.pack.join("dims.txt"))?;
+    let (vocab, width) = (dims.usize("vocab")?, dims.usize("width")?);
+    // Run any standalone vision/audio encoder before opening the resident LLM session so encoder
+    // device memory is released prior to loading decoder weights.
+    let splices = o.media.resolve(width, o.submission, o.spin_us)?;
     let options = ProjectorOptions {
         graphs: o.graphs.clone(),
         dense: o.dense.clone(),
@@ -345,8 +444,11 @@ fn run() -> Result<()> {
         outliers: o.outliers,
         fused_ffn: o.fused_ffn,
     };
-    let proj = Projector::open(&o.pack, dims.usize("vocab")?, dims.usize("width")?, &options)?;
+    let proj = Projector::open(&o.pack, vocab, width, &options)?;
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
+    if o.fast_math {
+        m.set_numerics(Numerics::Fast);
+    }
     m.set_prefill_reference(o.prefill_reference);
     m.set_prefill_chunked(o.prefill_chunked);
     m.set_prefill_split_rows(o.prefill_split_rows);
@@ -373,7 +475,7 @@ fn run() -> Result<()> {
     );
     for rep in 0..o.repeat {
         for ids in &o.ids {
-            run_prompt(&mut m, &o, ids, rep)?;
+            run_prompt(&mut m, &o, ids, &splices, rep)?;
         }
     }
     Ok(())

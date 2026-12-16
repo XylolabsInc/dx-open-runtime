@@ -7,8 +7,10 @@
 pub mod build_info;
 pub mod dense;
 pub mod driver;
+pub mod host_simd;
 pub mod kernels;
 pub mod lfm3;
+pub mod multimodal;
 mod pack;
 mod prefill;
 mod quant;
@@ -85,6 +87,10 @@ impl Numerics {
 pub trait Engine {
     fn context(&self) -> usize;
     fn vocab(&self) -> usize;
+    /// Hidden embedding width (0 if unspecified by a custom engine).
+    fn width(&self) -> usize {
+        0
+    }
     fn stop(&self, token: u32) -> bool;
     /// Logits of the last predicting step.
     fn output(&self) -> &[f32];
@@ -94,6 +100,16 @@ pub trait Engine {
     fn head_batched(&self) -> bool;
     /// Run one token at `position`; with `predict`, also produce logits.
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()>;
+    /// Run one precomputed embedding vector (`len == width()`) at `position`.
+    fn forward_embed(&mut self, _embed: &[f32], _position: i64, _predict: bool, _timing: &mut Timing) -> Result<()> {
+        Err(Error::runtime("embedding injection unavailable"))
+    }
+    /// Run one predicting token step and return its greedy argmax token ID, avoiding
+    /// logit materialization when the decoder supports fused head argmax.
+    fn forward_greedy(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
+        self.forward(token, position, true, timing)?;
+        Ok(crate::kernels::argmax(self.output()))
+    }
     /// Host arithmetic; see [`Numerics`].
     fn set_numerics(&mut self, _numerics: Numerics) {}
     /// Spread attention heads over `threads` worker threads (1 keeps it on the caller).
@@ -117,6 +133,23 @@ pub trait Engine {
         _on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
         Err(Error::runtime("batched prefill unavailable"))
+    }
+    /// Like [`Engine::prefill`], splicing soft-token embeddings from `plan` at placeholder
+    /// positions.
+    fn prefill_with_plan(
+        &mut self,
+        tokens: &[i64],
+        plan: &multimodal::PromptPlan,
+        start: usize,
+        predict_last: bool,
+        timing: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        if plan.is_empty() {
+            self.prefill(tokens, start, predict_last, timing, on_row)
+        } else {
+            Err(Error::runtime("multimodal prefill unavailable"))
+        }
     }
     /// Called between a batched prefill and the decode steps that follow it, so a decoder that
     /// keeps its prefill and decode graphs in separate device banks swaps outside both timings.
