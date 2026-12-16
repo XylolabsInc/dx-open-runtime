@@ -77,7 +77,7 @@ impl Tensor {
         self.channels * self.element_bytes()
     }
 
-    fn plain(&self) -> bool {
+    pub fn plain(&self) -> bool {
         (!self.transpose || self.rows == 1) && self.stride == self.width()
     }
 

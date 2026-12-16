@@ -15,6 +15,7 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
+            [--image-embeds FILE] [--image-token-id N]
 ";
 
 #[derive(Debug)]
@@ -41,6 +42,12 @@ struct Options {
     submission: Submission,
     spin_us: u32,
     batch: bool,
+    image_embeds: Option<PathBuf>,
+    vis4: Option<PathBuf>,
+    deepstack: Option<PathBuf>,
+    image_token_id: Option<i64>,
+    mrope_grid: Option<[usize; 3]>,
+    mrope_section: [usize; 3],
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -67,6 +74,12 @@ fn parse(args: &[String]) -> Result<Options> {
         submission: Submission::Automatic,
         spin_us: dx_rt_default_spin(),
         batch: true,
+        image_embeds: None,
+        vis4: None,
+        deepstack: None,
+        image_token_id: None,
+        mrope_grid: None,
+        mrope_section: [24, 20, 20],
     };
     let mut i = 1;
     while i < args.len() {
@@ -104,6 +117,12 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--image-embeds" => o.image_embeds = Some(value.into()),
+                    "--vis4" => o.vis4 = Some(value.into()),
+                    "--deepstack" => o.deepstack = Some(value.into()),
+                    "--image-token-id" => o.image_token_id = Some(number::<i64>(value)?),
+                    "--mrope-grid" => o.mrope_grid = Some(parse_triplet(value, option)?),
+                    "--mrope-section" => o.mrope_section = parse_triplet(value, option)?,
                     _ => return Err(Error::invalid(format!("unknown option: {option}"))),
                 }
             }
@@ -139,13 +158,70 @@ fn parse(args: &[String]) -> Result<Options> {
     Ok(o)
 }
 
+fn parse_triplet(value: &str, flag: &str) -> Result<[usize; 3]> {
+    let parts: Vec<&str> = value.split(",").collect();
+    if parts.len() != 3 {
+        return Err(Error::invalid(format!("{flag} expects T,H,W")));
+    }
+    Ok([
+        parts[0].parse().map_err(|_| Error::invalid(format!("bad {flag}")))?,
+        parts[1].parse().map_err(|_| Error::invalid(format!("bad {flag}")))?,
+        parts[2].parse().map_err(|_| Error::invalid(format!("bad {flag}")))?,
+    ])
+}
+
 fn dx_rt_default_spin() -> u32 {
     dx_rt::DEFAULT_SPIN_US
+}
+
+fn read_f32_file(path: &std::path::Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+    if !bytes.len().is_multiple_of(4) {
+        return Err(Error::invalid(format!("{} is not a multiple of 4 bytes", path.display())));
+    }
+    Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
+    if let Some(ref vis4_path) = o.vis4 {
+        let token_id = o.image_token_id.unwrap_or(151_655);
+        let all = read_f32_file(vis4_path)?;
+        if all.is_empty() || !all.len().is_multiple_of(4) {
+            return Err(Error::invalid("--vis4 float count must be a positive multiple of 4"));
+        }
+        let chunk = all.len() / 4;
+        engine.set_vision_embeds(token_id, all[..chunk].to_vec())?;
+        engine.set_deepstack(vec![
+            all[chunk..2 * chunk].to_vec(),
+            all[2 * chunk..3 * chunk].to_vec(),
+            all[3 * chunk..4 * chunk].to_vec(),
+        ])?;
+    } else if let Some(ref embeds_path) = o.image_embeds {
+        let token_id = match o.image_token_id {
+            Some(id) => id,
+            None if o.lfm3 => 125_030,
+            None => return Err(Error::invalid("--image-embeds requires --image-token-id for dense decoders")),
+        };
+        let embeds = read_f32_file(embeds_path)?;
+        engine.set_vision_embeds(token_id, embeds)?;
+    }
+    if let Some(ref ds_path) = o.deepstack {
+        let all = read_f32_file(ds_path)?;
+        if all.is_empty() || !all.len().is_multiple_of(3) {
+            return Err(Error::invalid("--deepstack float count must be a positive multiple of 3"));
+        }
+        let chunk = all.len() / 3;
+        engine.set_deepstack(vec![
+            all[..chunk].to_vec(),
+            all[chunk..2 * chunk].to_vec(),
+            all[2 * chunk..3 * chunk].to_vec(),
+        ])?;
+    }
+    if let Some(grid) = o.mrope_grid {
+        engine.set_mrope(grid, o.mrope_section)?;
+    }
     let r = engine.residency();
     println!(
         "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} head_shards={} batch_capacity={} ctx={} fp32_kv_bytes={}",

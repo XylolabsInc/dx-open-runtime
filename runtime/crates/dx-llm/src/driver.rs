@@ -192,6 +192,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
     let target = |position: usize| prompt.get(position + 1).or(truth.last()).copied().unwrap_or(-1);
     writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms,host_cpu_ms,since_prompt_ms")
         .map_err(write_err(&csv_path))?;
+    engine.prepare_prompt(&prompt)?;
     let prompt_start = Instant::now();
     let mut next = -1;
     let batched = options.prefill && engine.prefill_rows() > 0;
@@ -251,9 +252,13 @@ pub fn run_prompt<E: Engine + ?Sized>(
         let mut t = Timing::default();
         let cpu = thread_cpu_ms()?;
         let start = Instant::now();
-        engine.forward(token, position as i64, predict, &mut t)?;
         let temperature = if options.trace { 0.0 } else { options.temperature };
-        let next = if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 };
+        let next = if predict && !options.trace && temperature == 0.0 {
+            engine.forward_argmax(token, position as i64, &mut t)? as i64
+        } else {
+            engine.forward(token, position as i64, predict, &mut t)?;
+            if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
+        };
         t.wall = ms(start);
         let elapsed = ms(prompt_start);
         let cpu = thread_cpu_ms()? - cpu;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! LLM decoders for DX-M1. Projections and LM heads run as resident INT8 graphs on the
-//! NPU; embeddings, norms, RoPE, attention, ShortConv, SwiGLU and sampling run on the
-//! host in a fixed evaluation order (see [`kernels`]).
+//! NPU. The host handles embeddings, RoPE, attention, sampling and any unfused stages
+//! in a fixed evaluation order (see [`kernels`]).
 
 pub mod build_info;
 pub mod dense;
@@ -13,12 +13,58 @@ mod pack;
 mod prefill;
 mod quant;
 pub mod sample;
+mod shortconv;
+mod spinkv;
 pub mod vla;
 pub mod vlm;
 
 pub use dx_rt::{Error, ErrorKind, Residency, Result, Submission};
 
 use std::time::Instant;
+
+fn flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v == "1")
+}
+
+fn add_residual(hidden: &mut [f32], projection: &[f32]) {
+    debug_assert_eq!(hidden.len(), projection.len());
+    for (h, &x) in hidden.iter_mut().zip(projection) {
+        *h += x;
+    }
+}
+
+/// Fused graphs quantize on device and consume activations at their original gain.
+fn scaled_input(dst: &mut [f32], x: &[f32], scale: &[f32]) {
+    if scale.is_empty() {
+        dst.copy_from_slice(x);
+    } else {
+        debug_assert_eq!(dst.len(), x.len());
+        debug_assert_eq!(x.len(), scale.len());
+        for ((d, &v), &s) in dst.iter_mut().zip(x).zip(scale) {
+            *d = v * s;
+        }
+    }
+}
+
+/// Device-split and one-plane FFNs both take one scaled row and return FP32 values.
+fn fused_ffn(
+    session: &mut dx_rt::Session,
+    graph: usize,
+    normalized: &[f32],
+    scale: &[f32],
+    out: &mut [f32],
+    time: &mut Timing,
+) -> Result<()> {
+    let start = Instant::now();
+    let (r, ()) = session.run_f32_with(
+        graph,
+        |dst| scaled_input(dst, normalized, scale),
+        |y| out.copy_from_slice(&y[..out.len()]),
+    )?;
+    time.runtime += ms(start);
+    time.device += f64::from(r.inf_time) / 1000.0;
+    Ok(())
+}
 
 /// Milliseconds of one forward step.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,7 +83,7 @@ pub(crate) fn ms(start: Instant) -> f64 {
 }
 
 /// Live positions from which attention is worth splitting over threads.
-pub(crate) const PARALLEL_POSITIONS: usize = 64;
+pub(crate) const PARALLEL_POSITIONS: usize = 1024;
 
 /// A worker pool for [`Engine::set_threads`], or none for one thread.
 pub(crate) fn pool(threads: usize) -> Result<Option<rayon::ThreadPool>> {
@@ -96,6 +142,16 @@ pub trait Engine {
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()>;
     /// Host arithmetic; see [`Numerics`].
     fn set_numerics(&mut self, _numerics: Numerics) {}
+    /// Run one token at `position` and return the greedy argmax token ID directly.
+    fn forward_argmax(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
+        self.forward(token, position, true, timing)?;
+        Ok(crate::kernels::argmax(self.output()))
+    }
+    /// Fast math: reordered sums and a polynomial `exp` on the host. Logits then differ from
+    /// the exact build by rounding (about 1e-5 relative); off by default.
+    fn set_fast_math(&mut self, on: bool) {
+        self.set_numerics(if on { Numerics::Fast } else { Numerics::Default });
+    }
     /// Spread attention heads over `threads` worker threads (1 keeps it on the caller).
     /// Results do not change.
     fn set_threads(&mut self, _threads: usize) -> Result<()> {
@@ -122,5 +178,48 @@ pub trait Engine {
     /// keeps its prefill and decode graphs in separate device banks swaps outside both timings.
     fn after_prefill(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// Attach external FP32 multimodal embeddings (`[n_tokens, width]`) that replace
+    /// occurrences of `token_id` in order during prompt prefill and single-token forward.
+    fn set_vision_embeds(&mut self, _token_id: i64, _embeds: Vec<f32>) -> Result<()> {
+        Err(Error::invalid("multimodal embeddings are not supported by this engine"))
+    }
+    /// Reset the multimodal embedding cursor at the start of a new prompt.
+    fn reset_vision_cursor(&mut self) {}
+    /// Attach DeepStack visual residual tensors (one `[n_vision_tokens, width]` per early layer).
+    fn set_deepstack(&mut self, _layers: Vec<Vec<f32>>) -> Result<()> {
+        Err(Error::invalid("deepstack embeddings are not supported by this engine"))
+    }
+    /// Configure interleaved 3D MRoPE (`grid_thw = [T, H_merged, W_merged]`, `section = [s0, s1, s2]`).
+    fn set_mrope(&mut self, _grid_thw: [usize; 3], _section: [usize; 3]) -> Result<()> {
+        Err(Error::invalid("3D MRoPE is not supported by this engine"))
+    }
+    /// Prepare multimodal state (vision cursor and optional 3D MRoPE table) for a prompt.
+    fn prepare_prompt(&mut self, _prompt: &[i64]) -> Result<()> {
+        self.reset_vision_cursor();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+struct TestPack(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestPack {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("dx-llm-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, file: &str, data: impl AsRef<[u8]>) {
+        std::fs::write(self.0.join(file), data).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPack {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
