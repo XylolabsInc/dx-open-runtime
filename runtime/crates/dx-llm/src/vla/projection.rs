@@ -837,7 +837,14 @@ mod tests {
             scratch: RowScratch::default(),
         };
         let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];
-        let mut runner = Runner { c: &c, layout: &layout, host: &host, projections: &mut projections, exact: false };
+        let mut runner = Runner {
+            c: &c,
+            layout: &layout,
+            host: &host,
+            token_embed: None,
+            projections: &mut projections,
+            exact: false,
+        };
         let y = runner.project(id, &x, &mut Timing::default()).unwrap();
         for ((&y, expected), bias) in y.iter().zip(reference(&x, &scales)).zip(bias.into_iter().cycle()) {
             assert!((y - (expected + bias)).abs() < 1e-4);

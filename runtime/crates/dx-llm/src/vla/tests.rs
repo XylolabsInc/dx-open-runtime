@@ -255,6 +255,7 @@ fn prefix_and_cross_kv_are_computed_once_per_observation() {
         config: Config::parse(TINY).unwrap(),
         layout,
         host,
+        token_embed: None,
         projections: Box::new(MockProjections { calls: Arc::clone(&calls) }),
         exact_host_math: false,
     };
@@ -314,6 +315,52 @@ fn host_fp32_and_pi05_run_without_graph_files() {
         tensor_file(&file, &[(blocks[0].0.clone(), vec![0.0])]);
         assert!(Vla::open(&dir.0, Weights::HostFp32(&file)).is_err());
     }
+}
+
+#[test]
+fn bf16_token_embedding_matches_the_same_values_in_fp32() {
+    let dir = TestDir::new();
+    let config = Config::parse(TINY).unwrap();
+    let layout = fixture(&dir.0, TINY);
+    std::fs::write(dir.0.join("vla.txt"), TINY).unwrap();
+    let file = dir.0.join("linear.f32");
+    let blocks = (layout.ops.iter().filter(|op| !op.fused).enumerate())
+        .map(|(i, op)| {
+            let w = seeded_noise(100 + i as u64, op.input * op.output);
+            (op.name.clone(), w.iter().map(|v| v * 0.25).collect::<Vec<_>>())
+        })
+        .collect::<Vec<_>>();
+    tensor_file(&file, &blocks);
+    let embed_bits = |seed| -> Vec<u16> {
+        seeded_noise(seed, config.vocab * config.prefix.width).iter().map(|v| (v.to_bits() >> 16) as u16).collect()
+    };
+    let mut host = (layout.host.iter())
+        .map(|(name, len)| {
+            let value =
+                if name.ends_with("_weight") || name == "state_divisor" || name == "action_scale" { 1.0 } else { 0.0 };
+            (name.clone(), vec![value; *len])
+        })
+        .collect::<Vec<_>>();
+    host[layout.token_embed].1 = embed_bits(7).into_iter().map(bf16).collect();
+    tensor_file(&dir.0.join("host.f32"), &host);
+    let obs = observation(Some(seeded_noise(1, 4 * CHUNK_ROWS)));
+    let options = InferenceOptions { seed: 42, steps: Some(2) };
+    let run =
+        || Vla::open(&dir.0, Weights::HostFp32(&file)).and_then(|mut m| m.infer(&obs, options)).map(|c| c.actions);
+    let fp32 = run().unwrap();
+
+    host[layout.token_embed].1.clear();
+    tensor_file(&dir.0.join("host.f32"), &host);
+    let write_bf16 = |bits: &[u16]| {
+        std::fs::write(dir.0.join("token_embed.bf16"), bits.iter().flat_map(|b| b.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap()
+    };
+    write_bf16(&embed_bits(7));
+    assert_eq!(run().unwrap(), fp32);
+    write_bf16(&embed_bits(8));
+    assert_ne!(run().unwrap(), fp32);
+    write_bf16(&embed_bits(7)[1..]);
+    assert!(run().is_err());
 }
 
 #[test]
