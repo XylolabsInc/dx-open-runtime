@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-use super::math::{Rope, attend, rms, rms_in_place, sigmoid};
+use super::math::{Rope, RopeTable, attend_mode, rms_in_place_mode, rms_mode, sigmoid};
 use super::project;
 use super::{Common, Projector};
+use crate::multimodal::PromptPlan;
 use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -180,25 +181,51 @@ impl Prefill {
         }))
     }
 
-    pub fn embed(&mut self, c: &Common, tokens: &[usize], d: usize, inv: &[f32], p0: usize) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_planned(
+        &mut self,
+        c: &Common,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        d: usize,
+        table: &RopeTable,
+        inv: &[f32],
+        p0: usize,
+    ) -> Result<()> {
         for (r, &tok) in tokens.iter().enumerate() {
-            c.lookup(tok, &mut self.hidden[r * d..(r + 1) * d], 1.0)?;
-            self.ropes[r].set(inv, p0 + r);
+            let dst = &mut self.hidden[r * d..(r + 1) * d];
+            if let Some(embed) = plan.and_then(|p| p.embed(p0 + r)) {
+                dst.copy_from_slice(embed);
+            } else {
+                c.lookup(tok, dst, 1.0)?;
+            }
+            table.fill(p0 + r, inv, &mut self.ropes[r]);
         }
         Ok(())
     }
 
-    pub fn normalize(&mut self, count: usize, weight: &[f32], eps: f32, pool: Option<&ThreadPool>) {
+    pub fn normalize(&mut self, count: usize, weight: &[f32], eps: f32, fast: bool, pool: Option<&ThreadPool>) {
         let d = weight.len();
         let hidden = &self.hidden;
         for_rows(pool.filter(|_| count * d >= 32_768), &mut self.norm[..count * d], d, |r, dst| {
-            rms(&hidden[r * d..(r + 1) * d], Some(weight), dst, eps);
+            rms_mode(fast, &hidden[r * d..(r + 1) * d], Some(weight), dst, eps);
         });
     }
 
     pub fn residual(&mut self, len: usize) {
         for (v, &o) in self.hidden[..len].iter_mut().zip(&self.out) {
             *v += o;
+        }
+    }
+
+    pub fn add_deepstack(&mut self, plan: Option<&PromptPlan>, layer: usize, d: usize, n: usize, p0: usize) {
+        let Some(plan) = plan.filter(|p| p.has_deepstack()) else { return };
+        for r in 0..n {
+            if let Some(ds) = plan.deepstack(p0 + r, layer) {
+                for (h, &v) in self.hidden[r * d..(r + 1) * d].iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
         }
     }
 
@@ -211,6 +238,7 @@ impl Prefill {
         d: usize,
         f: usize,
         n: usize,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
         let x = &self.norm[..n * d];
@@ -223,7 +251,11 @@ impl Prefill {
                 proj.run_qwen_batch(gate_up, x, n, gu, pool, t)?;
                 for_rows(pool.filter(|_| n * f >= 8192), prod, f, |r, row| {
                     let (gate, up) = gu[r * 2 * f..(r + 1) * 2 * f].split_at(f);
-                    crate::kernels::swiglu(gate, up, row);
+                    if fast {
+                        crate::kernels::swiglu_lfm3(gate, up, row);
+                    } else {
+                        crate::kernels::swiglu(gate, up, row);
+                    }
                 });
                 proj.run_qwen_batch(down, prod, n, out, pool, t)
             }
@@ -238,6 +270,7 @@ pub(super) struct Attention {
     pub eps: f32,
     pub context: usize,
     pub gated: bool,
+    pub fast: bool,
 }
 
 impl Attention {
@@ -255,7 +288,7 @@ impl Attention {
         p0: usize,
         pool: Option<&ThreadPool>,
     ) {
-        let Self { heads, kv, hd, eps, context, gated } = self;
+        let Self { heads, kv, hd, eps, context, gated, fast } = self;
         let n = ropes.len();
         let q_width = heads * hd;
         let q_stride = hd * (1 + usize::from(gated));
@@ -267,11 +300,11 @@ impl Attention {
             let (q, rest) = x.split_at_mut(key_at);
             let (k, v) = rest.split_at_mut(kv_width);
             for head in q.chunks_exact_mut(q_stride) {
-                rms_in_place(&mut head[..hd], Some(norms.0), eps);
+                rms_in_place_mode(fast, &mut head[..hd], Some(norms.0), eps);
                 ropes[r].apply(&mut head[..hd]);
             }
             for head in k.chunks_exact_mut(hd) {
-                rms_in_place(head, Some(norms.1), eps);
+                rms_in_place_mode(fast, head, Some(norms.1), eps);
                 ropes[r].apply(head);
             }
             keys.copy_from_slice(k);
@@ -304,10 +337,26 @@ impl Attention {
                     let q = &qkv[r * stride..r * stride + key_at];
                     for (h, (q, o)) in q.chunks_exact(q_stride).zip(row.chunks_exact_mut(hd)).enumerate() {
                         let at = h / (heads / kv) * hd;
-                        attend(&q[..hd], &keys[at..], &values[at..], kv_width, context, p0 + r, context, scale, p, o);
+                        attend_mode(
+                            fast,
+                            &q[..hd],
+                            &keys[at..],
+                            &values[at..],
+                            kv_width,
+                            context,
+                            p0 + r,
+                            context,
+                            scale,
+                            p,
+                            o,
+                        );
                         if gated {
-                            for (o, &g) in o.iter_mut().zip(&q[hd..]) {
-                                *o *= sigmoid(g);
+                            if fast {
+                                crate::host_simd::sigmoid_mul_in_place_fast(o, &q[hd..]);
+                            } else {
+                                for (o, &g) in o.iter_mut().zip(&q[hd..]) {
+                                    *o *= sigmoid(g);
+                                }
                             }
                         }
                     }

@@ -313,37 +313,69 @@ impl PrePostProcessor {
         let n_frames = (padded.len() - n_fft) / hop + 1;
         let n_bins = n_fft / 2 + 1;
 
-        // Periodic Hann window.
+        // Periodic Hann window folded into precomputed DFT basis rows [n_bins, win_len].
         let window: Vec<f32> = (0..win_len)
             .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / win_len as f32).cos()))
             .collect();
+        let mut cos_basis = vec![0.0f32; n_bins * win_len];
+        let mut sin_basis = vec![0.0f32; n_bins * win_len];
+        for k in 0..n_bins {
+            let freq = -2.0 * std::f32::consts::PI * k as f32 / n_fft as f32;
+            let c_row = &mut cos_basis[k * win_len..(k + 1) * win_len];
+            let s_row = &mut sin_basis[k * win_len..(k + 1) * win_len];
+            for n in 0..win_len {
+                let (sn, cs) = (freq * n as f32).sin_cos();
+                c_row[n] = window[n] * cs;
+                s_row[n] = window[n] * sn;
+            }
+        }
         let mel_fb = build_mel_filterbank(hint.sample_rate as f32, n_fft, n_mels, hint.f_min, hint.f_max);
+        let mel_spans: Vec<(usize, usize)> = (0..n_mels)
+            .map(|m| {
+                let row = &mel_fb[m * n_bins..(m + 1) * n_bins];
+                let first = row.iter().position(|&w| w > 0.0).unwrap_or(0);
+                let last = row.iter().rposition(|&w| w > 0.0).map_or(first, |i| i + 1);
+                (first, last)
+            })
+            .collect();
 
         let mut out = vec![0.0f32; n_frames * n_mels];
         let mut power = vec![0.0f32; n_bins];
-        let mut frame_buf = vec![0.0f32; n_fft];
 
         for f in 0..n_frames {
-            frame_buf.fill(0.0);
-            let start = f * hop;
-            for i in 0..win_len {
-                frame_buf[i] = padded[start + i] * window[i];
-            }
+            let frame = &padded[f * hop..f * hop + win_len];
+            let (f_chunks, f_tail) = frame.as_chunks::<8>();
             for (k, p_slot) in power.iter_mut().enumerate() {
-                let mut re = 0.0f32;
-                let mut im = 0.0f32;
-                let freq = -2.0 * std::f32::consts::PI * k as f32 / n_fft as f32;
-                for (n, &sample) in frame_buf.iter().enumerate() {
-                    let angle = freq * n as f32;
-                    re += sample * angle.cos();
-                    im += sample * angle.sin();
+                let c_row = &cos_basis[k * win_len..(k + 1) * win_len];
+                let s_row = &sin_basis[k * win_len..(k + 1) * win_len];
+                let (c_chunks, c_tail) = c_row.as_chunks::<8>();
+                let (s_chunks, s_tail) = s_row.as_chunks::<8>();
+                let mut re_acc = [0.0f32; 8];
+                let mut im_acc = [0.0f32; 8];
+                for ((fc, cc), sc) in f_chunks.iter().zip(c_chunks).zip(s_chunks) {
+                    for l in 0..8 {
+                        re_acc[l] = fc[l].mul_add(cc[l], re_acc[l]);
+                        im_acc[l] = fc[l].mul_add(sc[l], im_acc[l]);
+                    }
+                }
+                let mut re = (re_acc[0] + re_acc[4])
+                    + (re_acc[2] + re_acc[6])
+                    + (re_acc[1] + re_acc[5])
+                    + (re_acc[3] + re_acc[7]);
+                let mut im = (im_acc[0] + im_acc[4])
+                    + (im_acc[2] + im_acc[6])
+                    + (im_acc[1] + im_acc[5])
+                    + (im_acc[3] + im_acc[7]);
+                for ((&s, &c), &sn) in f_tail.iter().zip(c_tail).zip(s_tail) {
+                    re = s.mul_add(c, re);
+                    im = s.mul_add(sn, im);
                 }
                 *p_slot = re * re + im * im;
             }
             let out_frame = &mut out[f * n_mels..(f + 1) * n_mels];
-            for m in 0..n_mels {
-                let row = &mel_fb[m * n_bins..(m + 1) * n_bins];
-                let energy: f32 = row.iter().zip(&power).map(|(&w, &p)| w * p).sum();
+            for (m, &(lo, hi)) in mel_spans.iter().enumerate() {
+                let row = &mel_fb[m * n_bins + lo..m * n_bins + hi];
+                let energy: f32 = row.iter().zip(&power[lo..hi]).fold(0.0f32, |acc, (&w, &p)| w.mul_add(p, acc));
                 out_frame[m] = energy.max(hint.log_floor).ln();
             }
         }

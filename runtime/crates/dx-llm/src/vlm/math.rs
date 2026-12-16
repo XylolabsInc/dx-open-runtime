@@ -83,6 +83,26 @@ pub fn rms_in_place(x: &mut [f32], w: Option<&[f32]>, eps: f32) {
     }
 }
 
+/// [`rms`] selecting exact or fast SIMD reduction.
+#[inline]
+pub fn rms_mode(fast: bool, x: &[f32], w: Option<&[f32]>, out: &mut [f32], eps: f32) {
+    if fast {
+        crate::host_simd::rms_fast(x, w, out, eps);
+    } else {
+        rms(x, w, out, eps);
+    }
+}
+
+/// [`rms_in_place`] selecting exact or fast SIMD reduction.
+#[inline]
+pub fn rms_in_place_mode(fast: bool, x: &mut [f32], w: Option<&[f32]>, eps: f32) {
+    if fast {
+        crate::host_simd::rms_in_place_fast(x, w, eps);
+    } else {
+        rms_in_place(x, w, eps);
+    }
+}
+
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -132,10 +152,78 @@ impl Rope {
     }
 }
 
+/// Precomputed rotate-half RoPE tables for positions `0..rows`, using the exact same
+/// `dx_uapi::sincosf(pos as f32 * f)` evaluation as [`Rope::set`].
+#[derive(Debug, Default)]
+pub struct RopeTable {
+    half: usize,
+    rows: usize,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+/// Cap eager table precomputation at 8,192 positions (~4 MiB for `half=64`); longer
+/// positions compute on demand via [`Rope::set`].
+const MAX_PRECOMPUTED_ROPE_ROWS: usize = 8192;
+
+impl RopeTable {
+    pub fn new(inv: &[f32], context: usize) -> Self {
+        let half = inv.len();
+        let rows = context.min(MAX_PRECOMPUTED_ROPE_ROWS);
+        let mut cos = vec![0.0f32; rows * half];
+        let mut sin = vec![0.0f32; rows * half];
+        for pos in 0..rows {
+            let p = pos as f32;
+            let c_row = &mut cos[pos * half..(pos + 1) * half];
+            let s_row = &mut sin[pos * half..(pos + 1) * half];
+            for ((c, s), &f) in c_row.iter_mut().zip(s_row.iter_mut()).zip(inv) {
+                (*s, *c) = dx_uapi::sincosf(p * f);
+            }
+        }
+        Self { half, rows, cos, sin }
+    }
+
+    #[inline]
+    pub fn get(&self, pos: usize) -> Option<(&[f32], &[f32])> {
+        if pos < self.rows {
+            let at = pos * self.half;
+            Some((&self.cos[at..at + self.half], &self.sin[at..at + self.half]))
+        } else {
+            None
+        }
+    }
+
+    /// Populate `rope` from the precomputed table when in range, otherwise compute directly.
+    #[inline]
+    pub fn fill(&self, pos: usize, inv: &[f32], rope: &mut Rope) {
+        if let Some((c, s)) = self.get(pos) {
+            rope.cos.resize(c.len(), 0.0);
+            rope.sin.resize(s.len(), 0.0);
+            rope.cos.copy_from_slice(c);
+            rope.sin.copy_from_slice(s);
+        } else {
+            rope.set(inv, pos);
+        }
+    }
+
+    /// Rotate the first `2 * half` elements of `v` at `pos` with zero transcendental calls
+    /// when `pos` is in the table.
+    #[inline]
+    pub fn apply(&self, pos: usize, inv: &[f32], fallback: &mut Rope, v: &mut [f32]) {
+        if let Some((c, s)) = self.get(pos) {
+            kernels::rotate(&mut v[..2 * self.half], c, s);
+        } else {
+            fallback.set(inv, pos);
+            fallback.apply(v);
+        }
+    }
+}
+
 /// Causal softmax attention of one query head over a ring of `slots` cached positions.
 /// `keys` and `values` start at the head's group; row `slot` begins at `slot * stride`.
-/// Scores are [`dot`] times `scale`, the total is summed in order in f64, and the value
-/// rows accumulate with fused multiply-adds.
+/// Scores are [`dot`] times `scale` (4 keys per call over contiguous ring spans, bit-identical
+/// to [`dot`]), the total is summed in order in f64, and the value rows accumulate with fused
+/// multiply-adds.
 #[allow(clippy::too_many_arguments)]
 pub fn attend(
     q: &[f32],
@@ -152,12 +240,40 @@ pub fn attend(
     let hd = q.len();
     let count = (pos + 1).min(window);
     let start = pos + 1 - count;
+    let ring_start = start % slots;
+    let first = count.min(slots - ring_start);
+    let second = count - first;
     let probs = &mut probs[..count];
     let mut peak = f32::NEG_INFINITY;
-    for (j, p) in probs.iter_mut().enumerate() {
-        let slot = (start + j) % slots * stride;
-        *p = dot(q, &keys[slot..slot + hd]) * scale;
-        peak = if peak < *p { *p } else { peak };
+    let mut score_span = |base_slot: usize, dst: &mut [f32]| {
+        let (blocks, tail) = dst.as_chunks_mut::<4>();
+        for (bi, pb) in blocks.iter_mut().enumerate() {
+            let s0 = (base_slot + bi * 4) * stride;
+            let k = [
+                &keys[s0..s0 + hd],
+                &keys[s0 + stride..s0 + stride + hd],
+                &keys[s0 + 2 * stride..s0 + 2 * stride + hd],
+                &keys[s0 + 3 * stride..s0 + 3 * stride + hd],
+            ];
+            for (p, s) in pb.iter_mut().zip(kernels::dot4(q, k)) {
+                *p = s * scale;
+                if peak < *p {
+                    peak = *p;
+                }
+            }
+        }
+        let tail_base = base_slot + blocks.len() * 4;
+        for (ti, p) in tail.iter_mut().enumerate() {
+            let slot = (tail_base + ti) * stride;
+            *p = dot(q, &keys[slot..slot + hd]) * scale;
+            if peak < *p {
+                peak = *p;
+            }
+        }
+    };
+    score_span(ring_start, &mut probs[..first]);
+    if second > 0 {
+        score_span(0, &mut probs[first..]);
     }
     let mut total = 0.0f64;
     for p in probs.iter_mut() {
@@ -166,9 +282,108 @@ pub fn attend(
     }
     let inv = (1.0 / total) as f32;
     out.fill(0.0);
-    for (j, &p) in probs.iter().enumerate() {
-        let slot = (start + j) % slots * stride;
+    for (j, &p) in probs[..first].iter().enumerate() {
+        let slot = (ring_start + j) * stride;
         kernels::axpy(p * inv, &values[slot..slot + hd], out);
+    }
+    for (j, &p) in probs[first..].iter().enumerate() {
+        let slot = j * stride;
+        kernels::axpy(p * inv, &values[slot..slot + hd], out);
+    }
+}
+
+/// Fast SIMD causal attention over a ring of `slots` cached positions: 4-way SIMD dot
+/// products, 8-lane polynomial softmax, and 4-way SIMD value accumulation.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_fast(
+    q: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    stride: usize,
+    slots: usize,
+    pos: usize,
+    window: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let hd = q.len();
+    let count = (pos + 1).min(window);
+    let start = pos + 1 - count;
+    let ring_start = start % slots;
+    let first = count.min(slots - ring_start);
+    let second = count - first;
+    let probs = &mut probs[..count];
+    let score_span = |base_slot: usize, dst: &mut [f32]| {
+        let (blocks, tail) = dst.as_chunks_mut::<4>();
+        for (bi, pb) in blocks.iter_mut().enumerate() {
+            let s0 = (base_slot + bi * 4) * stride;
+            let k = [
+                &keys[s0..s0 + hd],
+                &keys[s0 + stride..s0 + stride + hd],
+                &keys[s0 + 2 * stride..s0 + 2 * stride + hd],
+                &keys[s0 + 3 * stride..s0 + 3 * stride + hd],
+            ];
+            for (p, s) in pb.iter_mut().zip(crate::host_simd::dot4_f32_fast(q, k)) {
+                *p = s * scale;
+            }
+        }
+        let tail_base = base_slot + blocks.len() * 4;
+        for (ti, p) in tail.iter_mut().enumerate() {
+            let slot = (tail_base + ti) * stride;
+            *p = crate::host_simd::dot_f32_fast(q, &keys[slot..slot + hd]) * scale;
+        }
+    };
+    score_span(ring_start, &mut probs[..first]);
+    if second > 0 {
+        score_span(0, &mut probs[first..]);
+    }
+    crate::host_simd::softmax_fast_in_place(probs);
+    out.fill(0.0);
+    let accum_span = |base_slot: usize, weights: &[f32], out: &mut [f32]| {
+        let (blocks, tail) = weights.as_chunks::<4>();
+        for (bi, &pb) in blocks.iter().enumerate() {
+            let s0 = (base_slot + bi * 4) * stride;
+            let v = [
+                &values[s0..s0 + hd],
+                &values[s0 + stride..s0 + stride + hd],
+                &values[s0 + 2 * stride..s0 + 2 * stride + hd],
+                &values[s0 + 3 * stride..s0 + 3 * stride + hd],
+            ];
+            crate::host_simd::axpy4_f32(pb, v, out);
+        }
+        let tail_base = base_slot + blocks.len() * 4;
+        for (ti, &p) in tail.iter().enumerate() {
+            let slot = (tail_base + ti) * stride;
+            kernels::axpy(p, &values[slot..slot + hd], out);
+        }
+    };
+    accum_span(ring_start, &probs[..first], out);
+    if second > 0 {
+        accum_span(0, &probs[first..], out);
+    }
+}
+
+/// Dispatch [`attend`] (exact) or [`attend_fast`] (SIMD fast-math).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn attend_mode(
+    fast: bool,
+    q: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    stride: usize,
+    slots: usize,
+    pos: usize,
+    window: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    if fast {
+        attend_fast(q, keys, values, stride, slots, pos, window, scale, probs, out);
+    } else {
+        attend(q, keys, values, stride, slots, pos, window, scale, probs, out);
     }
 }
 
@@ -373,5 +588,78 @@ mod tests {
         let mut x = [3.0f32, 4.0];
         rms_in_place(&mut x, None, 0.0);
         assert!((x[0] - 0.848_528_1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rope_table_is_bit_exact_with_dynamic_rope_set() {
+        let inv: Vec<f32> = (0..64).map(|i| 1.0 / 1_000_000.0f32.powf(2.0 * i as f32 / 128.0)).collect();
+        let table = RopeTable::new(&inv, 256);
+        let (mut dyn_rope, mut tab_rope) = (Rope::default(), Rope::default());
+        for pos in [0, 1, 7, 63, 128, 255, 512] {
+            dyn_rope.set(&inv, pos);
+            table.fill(pos, &inv, &mut tab_rope);
+            assert_eq!(
+                dyn_rope.cos.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                tab_rope.cos.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "cos mismatch at pos={pos}"
+            );
+            assert_eq!(
+                dyn_rope.sin.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                tab_rope.sin.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "sin mismatch at pos={pos}"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_split_attend_is_bit_exact_and_attend_fast_matches() {
+        let (hd, kv, slots) = (64usize, 2usize, 16usize);
+        let stride = kv * hd;
+        let mut seed = 12345u32;
+        let mut next = |scale: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+        };
+        let q: Vec<f32> = (0..hd).map(|_| next(1.0)).collect();
+        let keys: Vec<f32> = (0..slots * stride).map(|_| next(0.8)).collect();
+        let values: Vec<f32> = (0..slots * stride).map(|_| next(1.2)).collect();
+        let scale = 1.0 / (hd as f32).sqrt();
+        for pos in [0usize, 3, 7, 15, 16, 19, 25, 39] {
+            let count = (pos + 1).min(slots);
+            let start = pos + 1 - count;
+            // Naive modulo reference matching the original single-key loop.
+            let mut ref_probs = vec![0.0f32; count];
+            let mut peak = f32::NEG_INFINITY;
+            for (j, p) in ref_probs.iter_mut().enumerate() {
+                let slot = (start + j) % slots * stride;
+                *p = dot(&q, &keys[slot..slot + hd]) * scale;
+                peak = if peak < *p { *p } else { peak };
+            }
+            let mut total = 0.0f64;
+            for p in &mut ref_probs {
+                *p = (*p - peak).exp();
+                total += f64::from(*p);
+            }
+            let inv = (1.0 / total) as f32;
+            let mut ref_out = vec![0.0f32; hd];
+            for (j, &p) in ref_probs.iter().enumerate() {
+                let slot = (start + j) % slots * stride;
+                kernels::axpy(p * inv, &values[slot..slot + hd], &mut ref_out);
+            }
+
+            let mut probs = vec![0.0f32; slots];
+            let mut out = vec![0.0f32; hd];
+            attend(&q, &keys, &values, stride, slots, pos, slots, scale, &mut probs, &mut out);
+            assert_eq!(
+                out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "ring-split attend drifted at pos={pos}"
+            );
+
+            let mut fast_out = vec![0.0f32; hd];
+            attend_fast(&q, &keys, &values, stride, slots, pos, slots, scale, &mut probs, &mut fast_out);
+            let max_err = fast_out.iter().zip(&ref_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_err < 2e-5, "attend_fast max_err={max_err} at pos={pos}");
+        }
     }
 }

@@ -502,3 +502,228 @@ fn device_mixed_prefill_parity() {
         mixed_prefill_matches_staged(&mut model, &prompt, &truth[..truth.len() - 1], reference);
     }
 }
+
+#[test]
+fn multimodal_splice_deepstack_greedy_and_fast_math() {
+    use super::math::argmax;
+    use crate::Numerics;
+    use crate::multimodal::{PromptPlan, SoftTokens, Splice};
+
+    let synth = |seed: u32, len: usize, scale: f32| -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((s >> 8) as f32 / 8_388_608.0 - 1.0) * scale
+            })
+            .collect()
+    };
+
+    // Prompt containing 3 image-pad tokens (29) and 2 audio-pad tokens (30) across chunk boundary (>16).
+    let prompt: Vec<i64> = vec![3, 15, 29, 29, 29, 5, 11, 21, 8, 2, 17, 0, 16, 10, 5, 1, 27, 30, 30, 7, 19];
+    let img_plain = SoftTokens::new(3, WIDTH, synth(301, 3 * WIDTH, 0.35)).unwrap();
+    let img_ds = img_plain
+        .clone()
+        .with_deepstack(0, synth(307, 3 * WIDTH, 0.25))
+        .unwrap()
+        .with_deepstack(1, synth(311, 3 * WIDTH, 0.20))
+        .unwrap();
+    let aud = SoftTokens::new(2, WIDTH, synth(313, 2 * WIDTH, 0.35)).unwrap();
+
+    for hybrid in [false, true] {
+        let f = Fixture::new(hybrid, Sets::Dense);
+        let plan_ds = PromptPlan::new(
+            &prompt,
+            vec![Splice { token_id: 29, tokens: img_ds.clone() }, Splice { token_id: 30, tokens: aud.clone() }],
+            WIDTH,
+        )
+        .unwrap();
+        let plan_plain = PromptPlan::new(
+            &prompt,
+            vec![Splice { token_id: 29, tokens: img_plain.clone() }, Splice { token_id: 30, tokens: aud.clone() }],
+            WIDTH,
+        )
+        .unwrap();
+
+        // 1. Token-by-token planned decode vs batched prefill_with_plan (+ continuation).
+        let mut dec = f.open(1);
+        let mut dec_logits = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            dec.forward_planned(tok, pos, &plan_ds, pos + 1 == prompt.len(), &mut Timing::default()).unwrap();
+        }
+        dec_logits.extend_from_slice(&dec.logits);
+        for (r, &tok) in CONTINUATION.iter().enumerate() {
+            dec.forward(tok, prompt.len() + r, true, &mut Timing::default()).unwrap();
+            dec_logits.extend_from_slice(&dec.logits);
+        }
+
+        let mut pf = f.open(3);
+        pf.set_prefill_reference(true);
+        assert!(pf.prefill_with_plan(&prompt, &plan_ds, &mut Timing::default()).unwrap());
+        let pf_logits = continuation_logits(&mut pf, prompt.len(), CONTINUATION);
+        assert!(same(&dec_logits, &pf_logits), "hybrid={hybrid} prefill_with_plan drifted from forward_planned");
+
+        // 2. Verify both soft-token splice and DeepStack actually affect logits.
+        let mut no_ds = f.open(1);
+        no_ds.set_prefill_reference(true);
+        assert!(no_ds.prefill_with_plan(&prompt, &plan_plain, &mut Timing::default()).unwrap());
+        assert!(diff(&pf_logits[..VOCAB], &no_ds.logits) > 1e-3, "DeepStack had no effect");
+
+        let mut text_only = f.open(1);
+        text_only.set_prefill_reference(true);
+        assert!(text_only.prefill(&prompt, &mut Timing::default()).unwrap());
+        assert!(diff(&no_ds.logits, &text_only.logits) > 1e-3, "soft-token splice had no effect");
+
+        // 3. Standalone forward_embed matches forward_planned (without DeepStack) bit-for-bit.
+        let mut emb_m = f.open(1);
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let predict = pos + 1 == prompt.len();
+            if let Some(e) = plan_plain.embed(pos) {
+                emb_m.forward_embed(e, pos, predict, &mut Timing::default()).unwrap();
+            } else {
+                emb_m.forward(tok, pos, predict, &mut Timing::default()).unwrap();
+            }
+        }
+        assert!(same(&emb_m.logits, &no_ds.logits), "forward_embed diverged from forward_planned");
+
+        // 4. Greedy zero-copy head_argmax matches materialized argmax 100% exactly.
+        let mut greedy = f.open(2);
+        greedy.set_prefill_reference(true);
+        let first_greedy = greedy.prefill_with_plan_greedy(&prompt, &plan_ds, &mut Timing::default()).unwrap().unwrap();
+        assert_eq!(first_greedy, argmax(&pf_logits[..VOCAB]));
+        for (r, &tok) in CONTINUATION.iter().enumerate() {
+            let got = greedy.forward_greedy(tok, prompt.len() + r, &mut Timing::default()).unwrap();
+            let want = argmax(&pf_logits[(r + 1) * VOCAB..(r + 2) * VOCAB]);
+            assert_eq!(got, want, "hybrid={hybrid} greedy step {r} mismatch");
+        }
+
+        // 5. Numerics::Fast tracks exact within tight tolerance and matches greedy argmax.
+        let mut fast_m = f.open(2);
+        fast_m.set_numerics(Numerics::Fast);
+        fast_m.set_prefill_reference(false);
+        assert!(fast_m.prefill_with_plan(&prompt, &plan_ds, &mut Timing::default()).unwrap());
+        let fast_logits = continuation_logits(&mut fast_m, prompt.len(), CONTINUATION);
+        let fast_err = diff(&fast_logits, &pf_logits);
+        assert!(fast_err < 1e-3, "hybrid={hybrid} fast_err={fast_err}");
+    }
+}
+
+#[test]
+fn gemma4_multimodal_splice_greedy_and_fast_math() {
+    use super::math::argmax;
+    use crate::Numerics;
+    use crate::multimodal::{PromptPlan, SoftTokens, Splice};
+
+    static NEXT_G4: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "vlm-gemma4-mm-{}-{}",
+        std::process::id(),
+        NEXT_G4.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+
+    // 3 layers: S (own), F (own), S (shares layer 0 KV).
+    let (l, d, ffn, h, kv, hd, ghd, gkv, ple_d, win, vocab) = (3usize, 64, 96, 4, 2, 8, 16, 2, 16, 8, 32);
+    let mut host = Vec::new();
+    host.extend(vec![1.0f32; ple_d]); // ple_norm
+    let mut graphs = String::new();
+    let mut matrix_len = 0usize;
+    let mut add_graph = |name: &str, inp: usize, out: usize| {
+        writeln!(graphs, "{name} {inp} {out}").unwrap();
+        matrix_len += inp * out;
+    };
+    add_graph("ple_proj", d, l * ple_d);
+    for i in 0..l {
+        let full = i == 1;
+        let shared = i == 2;
+        let (lhd, kvh) = if full { (ghd, gkv) } else { (hd, kv) };
+        host.extend(vec![1.0; 5 * d]); // in, post_attn, pre_ffn, post_ffn, post_ple
+        host.extend(vec![1.0; lhd]); // q_norm
+        if !shared {
+            host.extend(vec![1.0; lhd]); // k_norm
+        }
+        host.push(1.0); // layer scalar
+        let qkv_out = if shared { h * lhd } else { (h + 2 * kvh) * lhd };
+        add_graph(&format!("l{i:02}_qkv"), d, qkv_out);
+        add_graph(&format!("l{i:02}_o"), h * lhd, d);
+        add_graph(&format!("l{i:02}_gate_up"), d, 2 * ffn);
+        add_graph(&format!("l{i:02}_down"), ffn, d);
+        add_graph(&format!("l{i:02}_ple_gate"), d, ple_d);
+        add_graph(&format!("l{i:02}_ple_up"), ple_d, d);
+    }
+    host.extend(vec![1.0; d]); // final_norm
+    host.extend((0..hd / 2).map(|i| 1.0 / 10_000.0f32.powf(2.0 * i as f32 / hd as f32)));
+    host.extend((0..ghd / 2).map(|i| 1.0 / 1_000_000.0f32.powf(2.0 * i as f32 / ghd as f32)));
+    writeln!(graphs, "head00 {d} {vocab}").unwrap();
+
+    let dims = format!(
+        "kind gemma4\nwidth {d}\nffn {ffn}\nlayers {l}\nheads {h}\nkv_heads {kv}\nhead_dim {hd}\n\
+         global_head_dim {ghd}\nglobal_kv_heads {gkv}\nple_dim {ple_d}\nwindow {win}\nvocab {vocab}\n\
+         eps 0.000001\neos 1 1\nembed_scale 8.0\nple_embed_scale 4.0\nlayer_types SFS\n\
+         kv_source 3 0 1 0\nsoftcap 30.0\nhost_floats {}\n",
+        host.len()
+    );
+    let write_bf16 = |name: &str, n: usize, mut seed: u32, scale: f32| {
+        let bytes: Vec<u8> = (0..n)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        fs::write(dir.join(name), bytes).unwrap();
+    };
+    fs::write(dir.join("dims.txt"), dims).unwrap();
+    fs::write(dir.join("graphs.txt"), graphs).unwrap();
+    fs::write(dir.join("host.f32"), host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    write_bf16("embed.bf16", vocab * d, 19, 0.25);
+    write_bf16("ple.bf16", vocab * l * ple_d, 29, 0.2);
+    write_bf16("dense.bf16", matrix_len, 43, 0.08);
+
+    let open = || {
+        let opts = ProjectorOptions {
+            graphs: None,
+            dense: Some(dir.join("dense.bf16")),
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            outliers: false,
+            fused_ffn: false,
+        };
+        let proj = Projector::open(&dir, vocab, d, &opts).unwrap();
+        Vlm::open(&dir, proj, 64, 2).unwrap()
+    };
+
+    let prompt = [2i64, 28, 28, 7, 29, 11, 4, 15, 9, 3, 12];
+    let img = SoftTokens::new(2, d, (0..2 * d).map(|i| ((i as f32 * 0.13).sin()) * 0.5).collect()).unwrap();
+    let aud = SoftTokens::new(1, d, (0..d).map(|i| ((i as f32 * 0.27).cos()) * 0.5).collect()).unwrap();
+    let plan =
+        PromptPlan::new(&prompt, vec![Splice { token_id: 28, tokens: img }, Splice { token_id: 29, tokens: aud }], d)
+            .unwrap();
+
+    let mut dec = open();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        dec.forward_planned(tok, pos, &plan, pos + 1 == prompt.len(), &mut Timing::default()).unwrap();
+    }
+    let dec_first = dec.logits.clone();
+
+    let mut pf = open();
+    assert!(pf.prefill_with_plan(&prompt, &plan, &mut Timing::default()).unwrap());
+    assert!(same(&dec_first, &pf.logits), "Gemma-4 prefill_with_plan diverged from forward_planned");
+
+    let mut greedy = open();
+    let got_greedy = greedy.prefill_with_plan_greedy(&prompt, &plan, &mut Timing::default()).unwrap().unwrap();
+    assert_eq!(got_greedy, argmax(&dec_first));
+    let next_greedy = greedy.forward_greedy(got_greedy as i64, prompt.len(), &mut Timing::default()).unwrap();
+    dec.forward(got_greedy as i64, prompt.len(), true, &mut Timing::default()).unwrap();
+    assert_eq!(next_greedy, argmax(&dec.logits));
+
+    let mut fast_m = open();
+    fast_m.set_numerics(Numerics::Fast);
+    assert!(fast_m.prefill_with_plan(&prompt, &plan, &mut Timing::default()).unwrap());
+    let fast_err = diff(&fast_m.logits, &dec_first);
+    assert!(fast_err < 1e-3, "Gemma-4 fast_err={fast_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -92,42 +92,26 @@ pub fn dot4(q: &[f32], k: [&[f32]; 4]) -> [f32; 4] {
     sums
 }
 
-/// Fast-math dot product: 16 fused lanes reduced as a tree, the tail fused into the sum.
+/// Fast-math dot product: SIMD fused lanes reduced as a tree.
 /// Not bit-identical to [`dot`] (about 1 ulp per add of difference).
 #[inline]
 pub fn dot_fast(a: &[f32], b: &[f32]) -> f32 {
-    let (xs, x_tail) = a.as_chunks::<LANES>();
-    let (ys, y_tail) = b[..a.len()].as_chunks::<LANES>();
-    let mut lanes = [0.0f32; LANES];
-    for (x, y) in xs.iter().zip(ys) {
-        for l in 0..LANES {
-            lanes[l] = x[l].mul_add(y[l], lanes[l]);
-        }
-    }
-    let mut half = [0.0f32; 8];
-    for l in 0..8 {
-        half[l] = lanes[l] + lanes[l + 8];
-    }
-    let mut sum = hsum8(half);
-    for (x, y) in x_tail.iter().zip(y_tail) {
-        sum = x.mul_add(*y, sum);
-    }
-    sum
+    crate::host_simd::dot_f32_fast(a, b)
 }
 
-/// [`rms`] with [`dot_fast`].
+/// [`rms`] with SIMD [`crate::host_simd::sum_sq_f32`].
 #[inline]
 pub fn rms_fast(input: &[f32], weight: &[f32], out: &mut [f32], epsilon: f32) {
-    let factor = 1.0 / (dot_fast(input, input) / input.len() as f32 + epsilon).sqrt();
+    let factor = 1.0 / (crate::host_simd::sum_sq_f32(input) / input.len() as f32 + epsilon).sqrt();
     for ((o, &x), &w) in out.iter_mut().zip(input).zip(weight) {
         *o = (x * factor) * w;
     }
 }
 
-/// [`rms_in_place`] with [`dot_fast`].
+/// [`rms_in_place`] with SIMD [`crate::host_simd::sum_sq_f32`].
 #[inline]
 pub fn rms_in_place_fast(x: &mut [f32], weight: &[f32], epsilon: f32) {
-    let factor = 1.0 / (dot_fast(x, x) / x.len() as f32 + epsilon).sqrt();
+    let factor = 1.0 / (crate::host_simd::sum_sq_f32(x) / x.len() as f32 + epsilon).sqrt();
     for (v, &w) in x.iter_mut().zip(weight) {
         *v = (*v * factor) * w;
     }
@@ -319,26 +303,45 @@ fn attend_head(query: &[f32], k: &[f32], v: &[f32], probs: &mut [f32], result: &
     let head_dim = query.len();
     let scale = 1.0 / (head_dim as f32).sqrt();
     if fast {
-        for (p, row) in probs.iter_mut().zip(k.chunks_exact(head_dim)) {
-            *p = dot_fast(query, row) * scale;
-        }
-    } else {
         let (blocks, tail) = probs.as_chunks_mut::<4>();
         let mut rows = k.chunks_exact(head_dim);
         for p in blocks {
             let r: [&[f32]; 4] = std::array::from_fn(|_| rows.next().unwrap_or(&[]));
-            for (p, s) in p.iter_mut().zip(dot4(query, r)) {
+            for (p, s) in p.iter_mut().zip(crate::host_simd::dot4_f32_fast(query, r)) {
                 *p = s * scale;
             }
         }
         for (p, row) in tail.iter_mut().zip(rows) {
-            *p = dot(query, row) * scale;
+            *p = crate::host_simd::dot_f32_fast(query, row) * scale;
         }
+        crate::host_simd::softmax_fast_in_place(probs);
+        result.fill(0.0);
+        let (p_blocks, p_tail) = probs.as_chunks::<4>();
+        let mut v_rows = v.chunks_exact(head_dim);
+        for &p in p_blocks {
+            let vr: [&[f32]; 4] = std::array::from_fn(|_| v_rows.next().unwrap_or(&[]));
+            crate::host_simd::axpy4_f32(p, vr, result);
+        }
+        for (&p, row) in p_tail.iter().zip(v_rows) {
+            axpy(p, row, result);
+        }
+        return;
+    }
+    let (blocks, tail) = probs.as_chunks_mut::<4>();
+    let mut rows = k.chunks_exact(head_dim);
+    for p in blocks {
+        let r: [&[f32]; 4] = std::array::from_fn(|_| rows.next().unwrap_or(&[]));
+        for (p, s) in p.iter_mut().zip(dot4(query, r)) {
+            *p = s * scale;
+        }
+    }
+    for (p, row) in tail.iter_mut().zip(rows) {
+        *p = dot(query, row) * scale;
     }
     let high = max(probs);
     let mut total = 0.0f32;
     for p in probs.iter_mut() {
-        *p = if fast { exp_cephes(*p - high) } else { (*p - high).exp() };
+        *p = (*p - high).exp();
         total += *p;
     }
     result.fill(0.0);
