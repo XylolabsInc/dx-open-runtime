@@ -12,6 +12,6 @@ pub mod os;
 
 pub use abi::*;
 pub use os::{
-    BufferId, Device, DmaBuffer, Host, MappedFile, Submitted, memlock_limit, page_size, set_cpu_affinity, sincosf,
-    thread_cpu_time,
+    BufferId, Device, DmaBuffer, Host, MappedFile, Submitted, memlock_limit, page_size, process_cpu_time,
+    set_cpu_affinity, sincosf, thread_cpu_time,
 };

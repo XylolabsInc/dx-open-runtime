@@ -1553,8 +1553,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(slot) = self.async_slot.take() {
-            let _ = self.device.wait_async(slot as u32);
+        if let Some(slot) = self.async_slot
+            && self.device.wait_async(slot as u32).is_ok()
+        {
+            self.async_slot = None;
             self.pending = false;
         }
     }
