@@ -27,8 +27,12 @@ pub struct VisionBench {
 }
 
 impl VisionBench {
-    pub fn new() -> std::result::Result<Self, Box<dyn std::error::Error>> {
-        let config = Config::parse(BASE)?;
+    pub fn new(rows: usize) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        if !matches!(rows, 128 | 256 | 512) {
+            return Err("expected 128, 256 or 512 rows".into());
+        }
+        let mut config = Config::parse(BASE)?;
+        config.vision_rows = rows;
         let layout = Layout::new(&config);
         let dir = std::env::temp_dir().join(format!("dx-vla-vision-{}", std::process::id()));
         create_dir(&dir)?;
@@ -37,7 +41,7 @@ impl VisionBench {
         write_host(&path, &layout)?;
         let host = Tensors::open(&path, layout.host.iter().map(|(name, count)| (name.as_str(), *count)))?;
         let projections = projection::mock_projections(&layout)?;
-        let model = Vla { config, layout, host, projections };
+        let model = Vla { config, layout, host, projections, exact_host_math: false };
         let images = std::array::from_fn(|cam| Image {
             height: 480,
             width: 640,
@@ -50,6 +54,10 @@ impl VisionBench {
         self.run_with(&Off)
     }
 
+    pub fn set_exact_host_math(&mut self, exact: bool) {
+        self.model.set_exact_host_math(exact);
+    }
+
     pub fn run_profiled(&mut self) -> Result<(Timing, u64, VisionProfile)> {
         let profile = VisionProfile::default();
         let (time, checksum) = self.run_with(&profile)?;
@@ -57,8 +65,8 @@ impl VisionBench {
     }
 
     fn run_with(&mut self, profile: &impl Measure) -> Result<(Timing, u64)> {
-        let Vla { config, layout, host, projections } = &mut self.model;
-        let mut runner = Runner { c: config, layout, host, projections: projections.as_mut() };
+        let Vla { config, layout, host, projections, exact_host_math } = &mut self.model;
+        let mut runner = Runner { c: config, layout, host, projections: projections.as_mut(), exact: *exact_host_math };
         let mut time = Timing::default();
         let start = Instant::now();
         let tokens = runner.vision_cameras(&self.images, &mut time, profile)?;

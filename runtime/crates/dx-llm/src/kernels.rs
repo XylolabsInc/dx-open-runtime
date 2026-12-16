@@ -404,10 +404,15 @@ pub fn max(x: &[f32]) -> f32 {
 /// polynomial runs as fused multiply-adds. Each step is one lane of the 8-wide AVX2 code of
 /// the shipped LFM3 runtime, so results match it bit for bit.
 #[inline]
-#[allow(clippy::excessive_precision)] // the literals are the reference's float constants
 pub fn exp_cephes(x: f32) -> f32 {
     let x = if x > -87.3 { x } else { -87.3 };
     let x = if x < 88.3 { x } else { 88.3 };
+    exp_cephes_normal(x)
+}
+
+#[inline]
+#[allow(clippy::excessive_precision)] // the literals are the reference's float constants
+pub(crate) fn exp_cephes_normal(x: f32) -> f32 {
     let n = (x * std::f32::consts::LOG2_E).round_ties_even();
     let r = (-n).mul_add(0.693_359_375, x);
     let r = (-n).mul_add(-2.121_944_40e-4, r);
@@ -417,12 +422,11 @@ pub fn exp_cephes(x: f32) -> f32 {
     y = y.mul_add(r, 4.166_579_589_4e-2);
     y = y.mul_add(r, 1.666_666_545_9e-1);
     y = y.mul_add(r, 5.000_000_120_1e-1);
-    y = y.mul_add(r * r, r + 1.0);
     // 2^n for the integral n in [-126, 127]: adding 1.5 * 2^23 leaves n exactly in the low
     // mantissa bits, which avoids a saturating float-to-int conversion (that one does not
     // vectorise). Same bits as `(n as i32 + 127) << 23`.
     let bits = (n + 12_582_912.0).to_bits().wrapping_sub(0x4B40_0000 - 127) << 23;
-    y * f32::from_bits(bits)
+    y.mul_add(r * r, r + 1.0) * f32::from_bits(bits)
 }
 
 /// Horizontal sum of 8 lanes in the AVX2 order: `((0+4)+(2+6)) + ((1+5)+(3+7))`.

@@ -5,12 +5,20 @@ use dx_llm::vla::benchmark::VisionBench;
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = std::env::args().skip(1);
-    let repeats = args.next().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(3);
+    const USAGE: &str = "usage: vla_vision_bench [repeats] [rows] [--exact-host-math]";
+    let mut args = std::env::args().skip(1).peekable();
+    let repeats = args.next_if(|s| !s.starts_with("--")).map(|s| s.parse::<usize>()).transpose()?.unwrap_or(3);
+    let rows = args.next_if(|s| !s.starts_with("--")).map(|s| s.parse::<usize>()).transpose()?.unwrap_or(128);
+    let exact = match args.next().as_deref() {
+        None => false,
+        Some("--exact-host-math") => true,
+        _ => return Err(USAGE.into()),
+    };
     if repeats == 0 || args.next().is_some() {
-        return Err("usage: vla_vision_bench [repeats]".into());
+        return Err(USAGE.into());
     }
-    let mut bench = VisionBench::new()?;
+    let mut bench = VisionBench::new(rows)?;
+    bench.set_exact_host_math(exact);
     println!("threads,run,wall_ms,mock_ms,host_ms,checksum");
     for threads in [1, 4, 8] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
