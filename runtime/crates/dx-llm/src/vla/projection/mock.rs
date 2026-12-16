@@ -12,7 +12,8 @@ struct MockDevice {
 }
 
 impl RowDevice for MockDevice {
-    fn rows(&mut self, graph: &Graph, input: &[f32], output: &mut [f32]) -> Result<u64> {
+    fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64> {
+        debug_assert!(tile.is_none(), "the vision mock has one tile per op and no two-plane ops");
         let weights = &self.weights[graph.first];
         for (row, out) in input.chunks_exact(self.inputs[graph.first]).zip(output.chunks_exact_mut(weights.len())) {
             for (out, &(i, w)) in out.iter_mut().zip(weights) {
