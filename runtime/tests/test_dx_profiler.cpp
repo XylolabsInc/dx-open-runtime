@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//
+// Standalone C++20 unit test for runtime/include/dx_profiler.hpp.
+
+#include "dx_profiler.hpp"
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+static void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+static bool approx(double a, double b, double eps = 1e-4) { return std::abs(a - b) <= eps; }
+
+int main(int argc, char** argv) {
+    // 1. Zero-overhead nullptr guard must be a pure no-op.
+    {
+        dx::Profiler* disabled = nullptr;
+        dx::HostScope guard(disabled, dx::HostOpKind::RmsNorm, "rms_norm", 0, 0);
+    }
+
+    // 2. Synthetic fixture matching exact roofline math.
+    dx::Profiler prof("Qwen3-VL-2B-cpp-fixture");
+    prof.set_poll_temperature(false);
+    prof.set_resident_bytes(2ULL * 1024ULL * 1024ULL * 1024ULL);  // 2048 MiB
+
+    prof.register_graph(dx::GraphMeta{"l00_gate_up", 29000000, 500000, 250000, 250000, 520, false, 1});
+    prof.register_graph(dx::GraphMeta{"l00_qkv", 1000000, 0, 0, 0, 16, true, 3});
+
+    prof.record_npu_call("l00_gate_up", 0.0, 1100.0, 1000.0, false, 1, 0);
+    prof.record_npu_call("l00_qkv", 1200.0, 400.0, 200.0, true, 3, 0);
+    prof.record_host_op(dx::HostOpKind::RmsNorm, "rms_norm", 1600.0, 120.0, 0, 0);
+    prof.record_host_op(dx::HostOpKind::Attention, "spin_kv_pool", 1720.0, 280.0, 0, 0);
+    prof.record_host_op(dx::HostOpKind::OutlierMatvec, "outlier_k8", 2000.0, 50.0, 0, 0);
+    prof.record_host_op(dx::HostOpKind::Fwht, "fwht_hadamard", 2050.0, 30.0, 0, 0);
+    prof.record_host_op(dx::HostOpKind::BankSwap, "bank_swap", 2080.0, 20.0, std::nullopt, 0);
+
+    const double tpots[] = {10.0, 20.0, 30.0, 40.0, 50.0};
+    for (std::uint32_t i = 0; i < 5; ++i) {
+        prof.record_token_step(i, "decode", tpots[i], std::nullopt, 52.0 + static_cast<double>(i));
+    }
+
+    const auto summary = prof.analyze();
+    require(approx(summary.total_wall_ms, 2.0), "total_wall_ms == 2.0");
+    require(approx(summary.npu_fw_ms, 1.2), "npu_fw_ms == 1.2");
+    require(approx(summary.ioctl_gap_ms, 0.3), "ioctl_gap_ms == 0.3");
+    require(approx(summary.host_cpu_ms, 0.5), "host_cpu_ms == 0.5");
+    require(approx(summary.npu_fw_pct, 60.0), "npu_fw_pct == 60.0");
+    require(approx(summary.ioctl_gap_pct, 15.0), "ioctl_gap_pct == 15.0");
+    require(approx(summary.host_cpu_pct, 25.0), "host_cpu_pct == 25.0");
+    require(summary.overall_bottleneck == dx::BottleneckTag::Lpddr5Bound, "overall LPDDR5-bound");
+    require(summary.top_graphs.size() == 2, "2 top graphs");
+    require(summary.top_graphs[0].name == "l00_gate_up", "hotspot #1 is l00_gate_up");
+    require(approx(summary.top_graphs[0].achieved_bw_gbs, 30.0), "achieved BW == 30.0");
+    require(summary.top_graphs[0].bottleneck == dx::BottleneckTag::Lpddr5Bound, "graph #1 LPDDR5-bound");
+    require(summary.top_graphs[1].bottleneck == dx::BottleneckTag::LaunchIrqBound, "graph #2 Launch/IRQ-bound");
+    require(summary.top_host_gaps.size() >= 2, "top_host_gaps populated");
+    require(summary.top_host_gaps[0].label == "spin_kv_pool", "host gap #1 is spin_kv_pool");
+    require(summary.top_host_gaps[1].label == "ioctl:l00_qkv", "host gap #2 is ioctl:l00_qkv");
+    require(summary.top_host_gaps[1].source == "driver_irq", "host gap #2 source is driver_irq");
+    require(summary.tpot.count == 5, "5 TPOT samples");
+    require(approx(summary.tpot.p50_ms, 30.0), "p50 == 30.0");
+    require(approx(summary.tpot.p95_ms, 48.0), "p95 == 48.0");
+    require(approx(summary.tpot.p99_ms, 49.6), "p99 == 49.6");
+    require(summary.mean_temp_c.has_value() && approx(*summary.mean_temp_c, 54.0), "mean temp == 54.0");
+    require(summary.peak_temp_c.has_value() && approx(*summary.peak_temp_c, 56.0), "peak temp == 56.0");
+
+    const std::string json = prof.export_perfetto_json();
+    require(json.find("\"traceEvents\"") != std::string::npos, "traceEvents present");
+    require(json.find("\"ph\":\"M\"") != std::string::npos, "M records present");
+    require(json.find("\"ph\":\"X\"") != std::string::npos, "X records present");
+    require(json.find("\"ph\":\"C\"") != std::string::npos, "C records present");
+
+    if (argc >= 2) {
+        prof.write_perfetto_json(argv[1]);
+    }
+
+    std::cout << summary.format_table();
+    std::cout << "CPP20_PROFILER_TESTS_PASS\n";
+    return 0;
+}
