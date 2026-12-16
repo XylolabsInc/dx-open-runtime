@@ -30,6 +30,6 @@ On driver 3.0.0 (same host/FW, 10 warmups, 100 timed calls, byte-identical), the
 
 ## Multiplier and DRAM limits
 
-Single-core packed LFM3 projections hit multiplier limits: `gate_up` took 756 µs (W8), 614 µs (W6), and 600 µs (W4). INT8 weight streaming approached 43 GB per second effective device traffic; 3 concurrent cores scale packed throughput to the shared DRAM limit ([quantization.md](quantization.md#packed-weight-measurements)).
+On one core, unpacked INT8 `gate_up` is DRAM-bound at 756 µs (41.8 GB per second; `down` 489 µs, 32.2 GB per second), whereas packed W6 (614 µs), W4 (600 µs), and W2 (543 µs) hit per-core multiplier limits. Three-core INT8 reaches ~43 GB per second effective DRAM traffic; across all three cores, W6 and W4 approach that DRAM ceiling while W2 stays compute-limited at 30.8 GB per second (`gate_up`) and 26.1 GB per second (`down`; [quantization.md](quantization.md#packed-weight-measurements)).
 
 On LFM3-1.7B W6 decode (`3.2.2`), 3-core FFN slicing gave 40.70 ms/token vs ~40.0 ms/token unsliced due to extra dispatch, output span gaps, and host reduction, so decode tiling stays off by default. Prefill benefits from weight reuse, though the 3-slice LFM3 batch still returns ~8.4 MB/layer including arena gaps ([`lfm3.rs`](../runtime/crates/dx-llm/src/lfm3.rs)).

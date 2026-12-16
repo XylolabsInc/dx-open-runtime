@@ -18,7 +18,7 @@ File offset  Preamble fields read
 32           JSON header, then payload at payload_offset
 ```
 
-Bytes 20 through 31 are ignored. Header requires `version = 9`, `schema_version = 1`, `hw_config` `M1A` (`mac = 4`), and nonzero typed payload sections (metadata text max 4 MiB each):
+Bytes 20 through 31 are ignored. Header requires `version = 9`, `schema_version = 1`, `hw_config` `M1A` (`mac = 4`), and nonzero typed payload sections (metadata text max 4 MiB each). DX-RT and `dxcc` allow JSON headers up to 16 MiB, so a `dxcc` file with a 4 to 16 MiB header loads in DX-RT and fails in `dx-open-runtime`:
 
 | Section | Consumer |
 | --- | --- |
