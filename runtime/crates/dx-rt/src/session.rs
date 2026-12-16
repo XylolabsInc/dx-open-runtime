@@ -696,10 +696,9 @@ impl Session {
         if !self.pending || self.async_slot != Some(graph) {
             return Err(Error::runtime("no matching async submission"));
         }
-        let wait_res = self.device.wait_async(graph as u32);
+        self.device.wait_async(graph as u32)?;
         self.pending = false;
         self.async_slot = None;
-        wait_res?;
         let response = self.device.result(0)?;
         let (out_host, out_bytes) = (self.graphs[graph].output, self.graphs[graph].request.output.size as usize);
         let r = read(&self.graphs[graph].model, host(&self.device.os, out_host, out_bytes))?;
@@ -797,11 +796,7 @@ impl Session {
                         std::thread::sleep(dur);
                     }
                 }
-                let w = self.device.wait_async(index as u32);
-                if let Err(e) = w {
-                    self.pending = false;
-                    return Err(e);
-                }
+                self.device.wait_async(index as u32)?;
             } else {
                 self.device.execute(index as u32, false)?;
             }
@@ -1001,17 +996,37 @@ impl Session {
             && self.coherent.get(second) == Some(&true)
             && self.graphs.get(first).and_then(|g| g.vector.as_ref()).and_then(|v| v.direct.as_ref()).is_some()
             && self.graphs.get(second).and_then(|g| g.vector.as_ref()).and_then(|v| v.direct.as_ref()).is_some();
-        let (a_in, a_out, a_arena) = {
-            let m = self.model(first)?;
-            (m.input_bytes, m.output_bytes, m.output_arena)
-        };
-        let (b_in, b_out, b_arena) = {
-            let m = self.model(second)?;
-            (m.input_bytes, m.output_bytes, m.output_arena)
+        let (a_in, a_out, a_arena, b_in, b_out, b_arena, io_match) = {
+            let ma = self.model(first)?;
+            let mb = self.model(second)?;
+            let io_match =
+                ma.inputs.len() == 1 && ma.outputs.len() == 1 && mb.inputs.len() == 1 && mb.outputs.len() == 1 && {
+                    let (a, b) = (&ma.outputs[0], &mb.inputs[0]);
+                    a.dtype == b.dtype
+                        && a.shape == b.shape
+                        && a.offset == 0
+                        && b.offset == 0
+                        && a.bytes as usize == a.logical_bytes()
+                        && b.bytes as usize == b.logical_bytes()
+                        && ma.output_bytes == a.bytes
+                        && mb.input_bytes == b.bytes
+                        && (a.batch, a.rows, a.channels, a.stride, a.transpose)
+                            == (b.batch, b.rows, b.channels, b.stride, b.transpose)
+                };
+            (
+                ma.input_bytes,
+                ma.output_bytes,
+                ma.output_arena,
+                mb.input_bytes,
+                mb.output_bytes,
+                mb.output_arena,
+                io_match,
+            )
         };
         let arena_need = PAGE + u64::from(a_in) + u64::from(a_arena).max(u64::from(b_in) + u64::from(b_arena));
         let host_need = PAGE as usize + (b_in as usize + b_out as usize).max(a_in as usize);
         if !direct
+            || !io_match
             || a_out != b_in
             || arena_need > PAGE + self.device_available
             || host_need > self.device.os.window_len()
@@ -1066,15 +1081,11 @@ impl Session {
         let dma = host_mut(&mut self.device.os, Host::Window(PAGE as usize), a_in as usize);
         fill(bytemuck::try_cast_slice_mut(&mut dma[in_range]).map_err(|_| Error::runtime("misaligned transfer area"))?);
         self.pending = true;
-        let run = (|| -> Result<(Response, Response)> {
-            self.device.execute(slot_a, false)?;
-            let r0 = self.device.result(0)?;
-            self.device.execute(slot_b, false)?;
-            let r1 = self.device.result(0)?;
-            Ok((r0, r1))
-        })();
+        self.device.execute(slot_a, false)?;
+        let r0 = self.device.result(0)?;
+        self.device.execute(slot_b, false)?;
+        let r1 = self.device.result(0)?;
         self.pending = false;
-        let (r0, r1) = run?;
         let dma = host(&self.device.os, Host::Window(PAGE as usize + b_in as usize), b_out as usize);
         let out = bytemuck::try_cast_slice(&dma[out_range]).map_err(|_| Error::runtime("misaligned transfer area"))?;
         Ok((r0, r1, read(out)))
@@ -1469,10 +1480,7 @@ impl Session {
                     std::thread::sleep(dur);
                 }
             }
-            if let Err(e) = self.device.wait_async(slot) {
-                self.pending = false;
-                return Err(e);
-            }
+            self.device.wait_async(slot)?;
         } else {
             self.device.execute(slot, true)?;
         }
