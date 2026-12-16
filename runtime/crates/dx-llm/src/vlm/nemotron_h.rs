@@ -757,19 +757,6 @@ mod tests {
     fn mock_projector(f: &Fixture) -> Projector {
         let mut p = Projector::open(&f.path, 11, 8, &options(f)).unwrap();
         let weights = p.fp32.take().unwrap().values().to_vec();
-        let base_count = p.graphs.len();
-        for g in 0..base_count {
-            if !p.graphs[g].head {
-                for seq in [16, 128] {
-                    let mut copy = p.graphs[g].clone();
-                    copy.name = format!("{}_p{seq}", copy.name);
-                    copy.seq = seq;
-                    p.index.insert(copy.name.clone(), p.graphs.len());
-                    p.graphs.push(copy);
-                    p.fp32_off.push(p.fp32_off[g]);
-                }
-            }
-        }
         let up = p.id("l02_up").unwrap();
         let down = p.id("l02_down").unwrap();
         let fused = p.graphs.len();
@@ -781,6 +768,7 @@ mod tests {
         p.graphs.push(graph);
         p.fp32_off.push(0);
         p.scales.clear();
+        p.scale_off.clear();
         for g in &p.graphs {
             p.scale_off.push(p.scales.len());
             p.scales.extend((0..g.input).map(|i| 0.6 + 0.1 * (i % 5) as f32));
@@ -946,6 +934,106 @@ mod tests {
         let mut model = open(&f, 1).unwrap();
         model.forward(1, 0, true, &mut Timing::default()).unwrap();
         assert!(model.logits.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn fp32_outliers_use_each_rows_scaled_top_k_and_bf16_columns() {
+        use std::fmt::Write as _;
+
+        let f = fixture();
+        let mut opts = options(&f);
+        opts.prefill = false;
+        let baseline = Projector::open(&f.path, 11, 8, &opts).unwrap();
+        let weights = baseline.fp32.as_ref().unwrap().values();
+        let leading_scales = |seq| match seq {
+            1 => [1.0, 3.0, 10.0],
+            16 => [3.0, 1.0, 0.5],
+            128 => [1.0, 4.0, 0.5],
+            _ => unreachable!(),
+        };
+        let mut base_scales = Vec::new();
+        let mut row_scales = Vec::new();
+        let mut manifests = String::new();
+        for g in &baseline.graphs {
+            let mut scales = vec![1.0; g.input + g.output];
+            scales[..3].copy_from_slice(&leading_scales(1));
+            base_scales.extend_from_slice(&scales);
+            if !g.head {
+                for seq in [16, 128] {
+                    writeln!(manifests, "{}_p{seq} {} {} {seq}", g.name, g.input, g.output).unwrap();
+                    scales[..3].copy_from_slice(&leading_scales(seq));
+                    row_scales.extend_from_slice(&scales);
+                }
+            }
+        }
+        floats(&f.path.join("scales.f32"), &base_scales);
+        floats(&f.path.join("scales_prefill.f32"), &row_scales);
+        std::fs::write(f.path.join("prefill.txt"), manifests).unwrap();
+        std::fs::write(f.path.join("outliers.txt"), "l00_out 1\nl02_down 2\n").unwrap();
+
+        let split = [("l00_out", 1), ("l02_down", 2)];
+        let bf16 = |x: f32| (x.to_bits() >> 16) as u16;
+        let mut columns = Vec::new();
+        for (name, _) in split {
+            let id = baseline.id(name).unwrap();
+            let g = &baseline.graphs[id];
+            let at = baseline.fp32_off[id];
+            for i in 0..g.input {
+                for o in 0..g.output {
+                    columns.extend(bf16(weights[at + o * g.input + i]).to_le_bytes());
+                }
+            }
+        }
+        std::fs::write(f.path.join("outliers_wt.bf16"), columns).unwrap();
+        opts.prefill = true;
+        opts.outliers = true;
+        let mut projector = Projector::open(&f.path, 11, 8, &opts).unwrap();
+        assert_eq!(projector.outlier_graphs, 2);
+
+        for (name, k) in split {
+            let id = baseline.id(name).unwrap();
+            let g = &baseline.graphs[id];
+            let mut x = vec![0.125; 2 * g.input];
+            x[..3].copy_from_slice(&[8.0, -5.0, 2.0]);
+            x[g.input..g.input + 4].copy_from_slice(&[-1.0, 0.5, -12.0, 10.0]);
+            let matrices = &weights[baseline.fp32_off[id]..][..g.input * g.output];
+            for seq in [1, 16, 128] {
+                let mut actual = vec![0.0; 2 * g.output];
+                let mut t = Timing::default();
+                if seq == 1 {
+                    for (input, output) in x.chunks_exact(g.input).zip(actual.chunks_exact_mut(g.output)) {
+                        projector.run(id, input, output, &mut t).unwrap();
+                    }
+                } else {
+                    let copy = projector.id(&format!("{name}_p{seq}")).unwrap();
+                    projector.run_batch(copy, &x, 2, &mut actual, &mut t).unwrap();
+                }
+                for (row, output) in x.chunks_exact(g.input).zip(actual.chunks_exact(g.output)) {
+                    let scales = leading_scales(seq);
+                    let rank = |i: usize| (row[i] * scales.get(i).copied().unwrap_or(1.0)).abs();
+                    let mut order: Vec<_> = (0..g.input).collect();
+                    order.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
+                    let expected: Vec<f32> = matrices
+                        .chunks_exact(g.input)
+                        .map(|matrix| {
+                            matrix
+                                .iter()
+                                .zip(row)
+                                .enumerate()
+                                .map(|(i, (&w, &v))| {
+                                    let w = if order[..k].contains(&i) { crate::kernels::bf16(bf16(w)) } else { w };
+                                    v * w
+                                })
+                                .sum()
+                        })
+                        .collect();
+                    let unsplit: Vec<_> =
+                        matrices.chunks_exact(g.input).map(|w| super::super::math::dot(row, w)).collect();
+                    assert!(maximum(output, &expected) < 2e-6, "{name} seq={seq}");
+                    assert!(maximum(output, &unsplit) > 1e-4, "{name} seq={seq}");
+                }
+            }
+        }
     }
 
     #[test]

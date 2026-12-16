@@ -427,24 +427,20 @@ impl Projector {
         }
         p.scaled.resize(max_in, 0.0);
         p.padded.resize(max_pad, 0.0);
+        let outliers = o.outliers && pack.join("outliers.txt").exists();
         if let Some(fp32) = &o.host_fp32 {
             if o.dense.is_some() || o.graphs.is_some() || !strict {
                 return Err(Error::invalid("--host-fp32 requires a nemotron_h pack and no other projector"));
             }
             fp32_off.checked_mul(4).ok_or_else(|| Error::runtime("FP32 weight size overflow"))?;
             p.fp32 = Some(MappedFloats::open(fp32, fp32_off)?);
-            if o.prefill {
-                p.prefill_seq = o.prefill_size.unwrap_or(128);
-                for g in 0..p.graphs.len() {
-                    if !p.graphs[g].head {
-                        for seq in [16, 128] {
-                            if o.prefill_size.is_none_or(|selected| selected == seq) {
-                                p.index.insert(format!("{}_p{seq}", p.graphs[g].name), g);
-                            }
-                        }
-                    }
-                }
+            if outliers {
+                p.load_decode_scales(pack, strict)?;
             }
+            if o.prefill {
+                p.load_fp32_prefill(pack, outliers, o.prefill_size)?;
+            }
+            p.load_outliers(pack, strict, outliers, None)?;
             return Ok((p, Vec::new()));
         }
         if let Some(dense) = &o.dense {
@@ -464,16 +460,7 @@ impl Projector {
         }
         let graph_dir =
             o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs, --fp32 or --host-fp32 required"))?;
-        p.scales =
-            if strict { read_floats_strict(&pack.join("scales.f32"))? } else { read_floats(&pack.join("scales.f32"))? };
-        let mut so = 0;
-        for g in &p.graphs {
-            p.scale_off.push(so);
-            so += g.input + g.output;
-        }
-        if so != p.scales.len() {
-            return Err(Error::runtime("scales.f32 size mismatch"));
-        }
+        p.load_decode_scales(pack, strict)?;
         if o.prefill && pack.join("prefill.txt").exists() {
             p.load_prefill(pack, strict, o.prefill_size)?;
         } else if o.prefill_size.is_some() {
@@ -486,41 +473,7 @@ impl Projector {
         if p.scales.iter().any(|&s| s <= 0.0) {
             return Err(Error::runtime("non-positive scale"));
         }
-        p.outlier_k = vec![0; p.graphs.len()];
-        p.outlier_wt = vec![None; p.graphs.len()];
-        if o.outliers && pack.join("outliers.txt").exists() {
-            // Per-token outlier split: the k largest |x * scale| inputs of these graphs are
-            // applied on the host from bfloat16 W^T; the NPU sees the remaining inputs.
-            let mut listed = Vec::new();
-            let mut total = 0;
-            for r in records(&pack.join("outliers.txt"), 2)? {
-                let Ok(k) = r[1].parse::<usize>() else { break };
-                let g = p.id(&r[0])?;
-                if k > p.graphs[g].input || (strict && (p.graphs[g].seq != 1 || p.graphs[g].head)) {
-                    return Err(Error::runtime(format!("invalid outlier count for {}", r[0])));
-                }
-                listed.push((g, k));
-                total += p.graphs[g].input * p.graphs[g].output;
-            }
-            if total > 0 {
-                p.outlier_map = Some(Table16::open(&pack.join("outliers_wt.bf16"), 1, total)?);
-                let twin_rows = [legacy_rows_hint, p.pack128.as_ref().map(|_| project::ROWS)];
-                let mut at = 0;
-                for &(g, k) in &listed {
-                    p.outlier_k[g] = k;
-                    p.outlier_wt[g] = Some(at);
-                    at += p.graphs[g].input * p.graphs[g].output;
-                    let twin_rows = if strict { [Some(16), Some(128)] } else { twin_rows };
-                    for rows in twin_rows.into_iter().flatten() {
-                        if let Some(&twin) = p.index.get(&format!("{}_p{rows}", p.graphs[g].name)) {
-                            p.outlier_k[twin] = k;
-                            p.outlier_wt[twin] = p.outlier_wt[g];
-                        }
-                    }
-                }
-                p.outlier_graphs = listed.len();
-            }
-        }
+        p.load_outliers(pack, strict, outliers, legacy_rows_hint)?;
         if o.fused_ffn && pack.join("ffn.txt").exists() {
             let rows =
                 if strict { strict_records(&pack.join("ffn.txt"), 3)? } else { records(&pack.join("ffn.txt"), 3)? };
@@ -546,6 +499,10 @@ impl Projector {
             }
             for (name, d) in parse_ffn(&rows) {
                 let layer = &name[..name.len() - 4];
+                if strict && ["_up", "_down"].iter().any(|suffix| p.outlier_k[p.index[&format!("{layer}{suffix}")]] > 0)
+                {
+                    continue;
+                }
                 for suffix in ["_gate_up", "_up", "_down"] {
                     if let Some(&g) = p.index.get(&format!("{layer}{suffix}")) {
                         p.graphs[g].skip = true;
@@ -632,7 +589,7 @@ impl Projector {
                     batch_out = batch_out.max(g.padded * s);
                 }
                 p.row_io[idx] = row_io;
-                p.prefill_seq = s;
+                p.prefill_seq = if strict { p.prefill_seq.max(s) } else { s };
             }
             weights += align(u64::from(m.weight.size), PAGE) + align(u64::from(m.rmap.size), PAGE);
             arena = arena.max(u64::from(m.input_bytes) + u64::from(m.output_arena));
@@ -668,9 +625,102 @@ impl Projector {
         let legacy = self.legacy_prefill_rows();
         if self.pack128.is_some() && legacy > 0 {
             format!("{legacy}+{}", project::ROWS)
+        } else if self.prefill_seq == 128 && self.graphs.iter().any(|g| g.seq == 16) {
+            "16+128".to_owned()
         } else {
             self.prefill_seq.to_string()
         }
+    }
+
+    fn load_decode_scales(&mut self, pack: &Path, strict: bool) -> Result<()> {
+        let path = pack.join("scales.f32");
+        self.scales = if strict { read_floats_strict(&path)? } else { read_floats(&path)? };
+        let mut offset = 0;
+        for g in &self.graphs {
+            self.scale_off.push(offset);
+            offset += g.input + g.output;
+        }
+        if offset != self.scales.len() {
+            return Err(Error::runtime("scales.f32 size mismatch"));
+        }
+        Ok(())
+    }
+
+    fn load_fp32_prefill(&mut self, pack: &Path, outliers: bool, selected: Option<usize>) -> Result<()> {
+        let decode = self.graphs.len();
+        if outliers && pack.join("prefill.txt").exists() {
+            self.load_prefill(pack, true, selected)?;
+        } else {
+            self.scale_off.resize(decode, 0);
+            for seq in [16, 128].into_iter().filter(|&seq| selected.is_none_or(|selected| selected == seq)) {
+                for g in 0..decode {
+                    if self.graphs[g].head {
+                        continue;
+                    }
+                    let mut copy = self.graphs[g].clone();
+                    copy.name = format!("{}_p{seq}", copy.name);
+                    copy.seq = seq;
+                    self.index.insert(copy.name.clone(), self.graphs.len());
+                    self.graphs.push(copy);
+                    self.scale_off.push(self.scale_off[g]);
+                }
+            }
+        }
+        for graph in &self.graphs[decode..] {
+            let base = graph.name.rsplit_once("_p").expect("validated row graph name").0;
+            self.fp32_off.push(self.fp32_off[self.index[base]]);
+            self.prefill_seq = self.prefill_seq.max(graph.seq);
+        }
+        Ok(())
+    }
+
+    fn load_outliers(&mut self, pack: &Path, strict: bool, enabled: bool, legacy_rows: Option<usize>) -> Result<()> {
+        self.outlier_k.resize(self.graphs.len(), 0);
+        self.outlier_wt.resize(self.graphs.len(), None);
+        if !enabled {
+            return Ok(());
+        }
+        if self.scales.iter().any(|&s| s <= 0.0) {
+            return Err(Error::runtime("non-positive outlier scale"));
+        }
+        let path = pack.join("outliers.txt");
+        let rows = if strict { strict_records(&path, 2)? } else { records(&path, 2)? };
+        let twins =
+            if strict { [Some(16), Some(128)] } else { [legacy_rows, self.pack128.as_ref().map(|_| project::ROWS)] };
+        let mut total = 0usize;
+        for r in rows {
+            let Ok(k) = r[1].parse::<usize>() else {
+                if strict {
+                    return Err(Error::runtime(format!("invalid outlier count for {}", r[0])));
+                }
+                break;
+            };
+            let g = self.id(&r[0])?;
+            let graph = &self.graphs[g];
+            if k > graph.input || (strict && (graph.seq != 1 || graph.head || self.outlier_wt[g].is_some())) {
+                return Err(Error::runtime(format!("invalid or duplicate outlier graph {}", r[0])));
+            }
+            for id in std::iter::once(g).chain(
+                twins
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|seq| self.index.get(&format!("{}_p{seq}", graph.name)).copied()),
+            ) {
+                self.outlier_k[id] = k;
+                self.outlier_wt[id] = Some(total);
+            }
+            total = graph
+                .input
+                .checked_mul(graph.output)
+                .and_then(|n| total.checked_add(n))
+                .ok_or_else(|| Error::runtime("outlier weight size overflow"))?;
+            self.outlier_graphs += usize::from(k > 0 || !strict);
+        }
+        if total > 0 {
+            total.checked_mul(2).ok_or_else(|| Error::runtime("outlier weight size overflow"))?;
+            self.outlier_map = Some(Table16::open(&pack.join("outliers_wt.bf16"), 1, total)?);
+        }
+        Ok(())
     }
 
     fn load_prefill(&mut self, pack: &Path, strict: bool, selected: Option<usize>) -> Result<()> {
@@ -861,6 +911,16 @@ impl Projector {
         }
     }
 
+    fn split_projection_outliers(&mut self, g: usize, x: &[f32], k: usize) {
+        let so = self.scale_off[g];
+        let input = x.len();
+        let scaled = &mut self.scaled[..input];
+        for ((d, &v), &scale) in scaled.iter_mut().zip(x).zip(&self.scales[so..so + input]) {
+            *d = v * scale;
+        }
+        split_outliers(&mut self.order, scaled, k);
+    }
+
     /// Run `n <= seq` rows (row-major `n x input`) through a static prefill graph laid out
     /// `[1, C, 1, S]`.
     pub fn run_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
@@ -879,7 +939,7 @@ impl Projector {
         if self.fp32.is_some() {
             let graph = &self.graphs[g];
             let (input, output) = (graph.input, graph.output);
-            if n == 0 || x.len() != n * input || y.len() != n * output {
+            if n == 0 || n > graph.seq || x.len() != n * input || y.len() != n * output {
                 return Err(Error::runtime(format!("prefill projection shape {}", graph.name)));
             }
             for (row, out) in x.chunks_exact(input).zip(y.chunks_exact_mut(output)) {
@@ -986,9 +1046,25 @@ impl Projector {
         if x.len() != input || y.len() != output {
             return Err(Error::runtime(format!("projection shape {}", self.graphs[g].name)));
         }
-        if let Some(fp32) = &self.fp32 {
+        if self.fp32.is_some() {
+            let k = self.outlier_k[g];
+            let residual = if k == 0 {
+                x
+            } else {
+                self.split_projection_outliers(g, x, k);
+                let residual = &mut self.scaled[..input];
+                residual.copy_from_slice(x);
+                for &channel in &self.order[..k] {
+                    residual[channel] = 0.0;
+                }
+                residual
+            };
+            let fp32 = self.fp32.as_ref().expect("FP32 projector");
             let w = &fp32.values()[self.fp32_off[g]..];
-            prefill::for_rows(pool, y, 1, |r, out| out[0] = math::dot(x, &w[r * input..(r + 1) * input]));
+            prefill::for_rows(pool, y, 1, |r, out| out[0] = math::dot(residual, &w[r * input..(r + 1) * input]));
+            if k > 0 {
+                self.add_outliers(g, x, y, k);
+            }
             return Ok(());
         }
         if self.graphs[g].raw && self.dense.is_none() {
@@ -1007,10 +1083,7 @@ impl Projector {
         let so = self.scale_off[g];
         let k = self.outlier_k[g];
         let gain = if k > 0 {
-            for ((d, &v), &sc) in self.scaled[..input].iter_mut().zip(x).zip(&self.scales[so..so + input]) {
-                *d = v * sc;
-            }
-            split_outliers(&mut self.order, &mut self.scaled[..input], k);
+            self.split_projection_outliers(g, x, k);
             let gain = absmax(&self.scaled[..input]);
             let inv = 1.0 / gain;
             for v in &mut self.scaled[..input] {
