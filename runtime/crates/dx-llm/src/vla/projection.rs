@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static row projections shared by the policy stages.
 
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
