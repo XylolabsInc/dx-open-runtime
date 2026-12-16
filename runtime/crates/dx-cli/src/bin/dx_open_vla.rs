@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S]
-dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S]
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile]
+dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile]
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
 
 #[derive(Default)]
@@ -24,6 +24,7 @@ struct Args {
     steps: Option<usize>,
     seed: Option<u64>,
     score: Option<PathBuf>,
+    vision_profile: bool,
 }
 
 impl Args {
@@ -31,6 +32,12 @@ impl Args {
         let mut options = Self::default();
         let mut args = std::env::args().skip(1).peekable();
         while let Some(flag) = args.next() {
+            if flag == "--vision-profile" {
+                if std::mem::replace(&mut options.vision_profile, true) {
+                    return Err(Error::invalid(format!("duplicate option {flag}")));
+                }
+                continue;
+            }
             let arg = args.next_if(|s| !s.starts_with("--")).ok_or_else(|| Error::invalid(USAGE))?;
             let duplicate = match flag.as_str() {
                 "--pack" => options.pack.replace(arg.into()).is_some(),
@@ -107,6 +114,7 @@ fn run() -> Result<bool> {
             || !a.observations.is_empty()
             || a.steps.is_some()
             || a.seed.is_some()
+            || a.vision_profile
         {
             return Err(usage());
         }
@@ -144,7 +152,13 @@ fn run() -> Result<bool> {
     let mut model = Vla::open(&pack, weights)?;
     for (path, stem) in a.observations.iter().zip(inputs) {
         let (obs, observation) = Observation::open(path)?;
-        let chunk = model.infer(&obs, options)?;
+        let chunk = if a.vision_profile {
+            let (chunk, profile) = model.infer_profiled(&obs, options)?;
+            write_file(&output.join(format!("{stem}.vision.csv")), profile.to_string())?;
+            chunk
+        } else {
+            model.infer(&obs, options)?
+        };
         let actions: Vec<u8> = chunk.actions.iter().flat_map(|x| x.to_le_bytes()).collect();
         let identity = RunIdentity { observation, noise: chunk.noise_fingerprint, steps: chunk.steps };
         let mut csv = String::from("stage,step,wall_ms,npu_sum_ms,submit_ms,host_ms\n");

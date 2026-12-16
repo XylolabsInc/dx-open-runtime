@@ -3,9 +3,12 @@
 //! SmolVLA and Pi05 flow policies with resident DX-M1 row projections and host attention.
 //! Prefix keys and values belong to a single observation and are immutable while denoising.
 
+#[doc(hidden)]
+pub mod benchmark;
 mod math;
 mod observation;
 mod pack;
+mod profile;
 mod projection;
 pub mod score;
 #[cfg(test)]
@@ -15,6 +18,7 @@ use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
 use math::{Kv, Mask, attend, euler, layer_norm, patches, rope_table, rotate, shuffle, split_qkv, time_embedding};
 use pack::{Config, ExpertAttention, ExpertNorm, Ffn, Heads, Layer, Layout, Model, Norm, OpId, Tensors};
+use profile::{Measure, Off, Phase};
 use projection::{DeviceProjections, Matrices, Projections};
 use rayon::prelude::*;
 use std::path::Path;
@@ -22,6 +26,7 @@ use std::time::Instant;
 
 pub use math::seeded_noise;
 pub use observation::{Image, Observation};
+pub use profile::VisionProfile;
 
 pub const CHUNK_ROWS: usize = 50;
 const ACTION_ROWS: usize = 64;
@@ -116,6 +121,26 @@ impl Vla {
     }
 
     pub fn infer(&mut self, obs: &Observation, options: InferenceOptions) -> Result<ActionChunk> {
+        self.infer_with(obs, options, &Off)
+    }
+
+    /// Run one observation and collect a detailed profile of its vision stage.
+    pub fn infer_profiled(
+        &mut self,
+        obs: &Observation,
+        options: InferenceOptions,
+    ) -> Result<(ActionChunk, VisionProfile)> {
+        let profile = VisionProfile::default();
+        let chunk = self.infer_with(obs, options, &profile)?;
+        Ok((chunk, profile))
+    }
+
+    fn infer_with(
+        &mut self,
+        obs: &Observation,
+        options: InferenceOptions,
+        profile: &impl Measure,
+    ) -> Result<ActionChunk> {
         let c = &self.config;
         let steps = options.steps.unwrap_or(c.steps);
         self.validate(obs, steps)?;
@@ -124,10 +149,7 @@ impl Vla {
         let mut timings = Vec::with_capacity(steps + 3);
         let mut runner = Runner { c, layout: &self.layout, host: &self.host, projections: self.projections.as_mut() };
         let stage = Instant::now();
-        let mut prefix = Vec::new();
-        for image in &obs.cameras {
-            prefix.extend(runner.vision(image, &mut t)?);
-        }
+        let mut prefix = runner.vision_cameras(&obs.cameras, &mut t, profile)?;
         t.wall = ms(stage);
         timings.push(StageTiming { stage: Stage::Vision, time: t });
 
@@ -180,12 +202,16 @@ struct Runner<'a> {
 
 impl Runner<'_> {
     fn project(&mut self, id: OpId, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
+        self.project_with(id, x, timing, &Off)
+    }
+
+    fn project_with(&mut self, id: OpId, x: &[f32], timing: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
         let op = &self.layout.ops[id];
         debug_assert!(!x.is_empty() && x.len().is_multiple_of(op.input));
-        let mut output = self.projections.run(id, op, x, timing)?;
+        let mut output = p.project(self.projections, id, op, x, timing)?;
         // Unfused row graphs are bias-free on both passes. Add the host bias once to the combined result.
         if let Some(id) = op.bias {
-            add_rows(&mut output, &self.host[id]);
+            p.measure(Phase::Copy, || add_rows(&mut output, &self.host[id]));
         }
         Ok(output)
     }
@@ -201,13 +227,17 @@ impl Runner<'_> {
     }
 
     fn ffn(&mut self, ffn: &Ffn, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
+        self.ffn_with(ffn, x, timing, &Off)
+    }
+
+    fn ffn_with(&mut self, ffn: &Ffn, x: &[f32], timing: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
         if self.projections.fused(ffn.fused) {
-            return self.project(ffn.fused, x, timing);
+            return self.project_with(ffn.fused, x, timing, p);
         }
-        let mut up = self.project(ffn.up, x, timing)?;
+        let mut up = self.project_with(ffn.up, x, timing, p)?;
         if ffn.split == 0 {
-            up.par_iter_mut().for_each(|v| *v = gelu_tanh(*v));
-            return self.project(ffn.down, &up, timing);
+            p.measure(Phase::Gelu, || up.par_iter_mut().for_each(|v| *v = gelu_tanh(*v)));
+            return self.project_with(ffn.down, &up, timing, p);
         }
         let f = ffn.split;
         let activation = match self.c.model {
@@ -221,7 +251,7 @@ impl Runner<'_> {
                 *y = activation(g) * u;
             }
         });
-        self.project(ffn.down, &hidden, timing)
+        self.project_with(ffn.down, &hidden, timing, p)
     }
 
     fn finish_layer(
@@ -231,32 +261,49 @@ impl Runner<'_> {
         attention: &[f32],
         eps: f32,
         t: &mut Timing,
+        p: &impl Measure,
     ) -> Result<()> {
-        let mut residual = self.project(layer.out, attention, t)?;
-        add_residual(x, &residual, None);
-        residual.copy_from_slice(x);
-        self.norm(&mut residual, &layer.ffn_norm, eps);
-        add_residual(x, &self.ffn(&layer.ffn, &residual, t)?, None);
+        let mut residual = self.project_with(layer.out, attention, t, p)?;
+        p.measure(Phase::Residual, || add_residual(x, &residual, None));
+        p.measure(Phase::Copy, || residual.copy_from_slice(x));
+        p.measure(Phase::Norm, || self.norm(&mut residual, &layer.ffn_norm, eps));
+        let delta = self.ffn_with(&layer.ffn, &residual, t, p)?;
+        p.measure(Phase::Residual, || add_residual(x, &delta, None));
         Ok(())
     }
 
-    fn vision(&mut self, image: &Image, t: &mut Timing) -> Result<Vec<f32>> {
+    fn vision_cameras(&mut self, images: &[Image], t: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
+        let mut tokens = Vec::new();
+        for image in images {
+            tokens.extend(self.vision(image, t, p)?);
+        }
+        Ok(tokens)
+    }
+
+    fn vision(&mut self, image: &Image, t: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
         let c = self.c;
         let layout = self.layout;
-        let mut x = self.project(layout.patches, &patches(image, c), t)?;
-        add_residual(&mut x, &self.host[layout.vision_pos], None);
+        let input = p.measure(Phase::Patches, || patches(image, c));
+        let mut x = self.project_with(layout.patches, &input, t, p)?;
+        drop(input);
+        p.measure(Phase::Residual, || add_residual(&mut x, &self.host[layout.vision_pos], None));
         let heads = Heads { q: c.vision_heads, kv: c.vision_heads, dim: c.vision.width / c.vision_heads };
         for layer in &layout.vision {
-            let mut normed = x.clone();
-            self.norm(&mut normed, &layer.attn_norm, c.vision.eps);
-            let (q, k, v) = split_qkv(&self.project(layer.qkv, &normed, t)?, heads);
-            let att = attend(&q, heads, None, &Kv::new(&k, &v, heads), Mask::Full);
-            self.finish_layer(&mut x, layer, &att, c.vision.eps, t)?;
+            let mut normed = p.measure(Phase::Copy, || x.clone());
+            p.measure(Phase::Norm, || self.norm(&mut normed, &layer.attn_norm, c.vision.eps));
+            let qkv = self.project_with(layer.qkv, &normed, t, p)?;
+            let (q, kv) = p.measure(Phase::PackAttention, || {
+                let (q, k, v) = split_qkv(&qkv, heads);
+                (q, Kv::new(&k, &v, heads))
+            });
+            drop(qkv);
+            let att = p.measure(Phase::Attention, || math::attend_with(&q, heads, None, &kv, Mask::Full, p));
+            self.finish_layer(&mut x, layer, &att, c.vision.eps, t, p)?;
         }
-        self.norm(&mut x, &layout.vision_norm, c.vision.eps);
-        let tokens = shuffle(x, c.grid(), c.vision.width, c.shuffle);
-        let mut image_tokens = self.project(layout.connector, &tokens, t)?;
-        image_tokens.iter_mut().for_each(|v| *v *= c.image_gain);
+        p.measure(Phase::Norm, || self.norm(&mut x, &layout.vision_norm, c.vision.eps));
+        let tokens = p.measure(Phase::Shuffle, || shuffle(x, c.grid(), c.vision.width, c.shuffle));
+        let mut image_tokens = self.project_with(layout.connector, &tokens, t, p)?;
+        p.measure(Phase::Scale, || image_tokens.iter_mut().for_each(|v| *v *= c.image_gain));
         Ok(image_tokens)
     }
 
@@ -297,7 +344,7 @@ impl Runner<'_> {
             rotate(&mut k, h.key_value(), h.dim, rope);
             let kv = Kv::new(&k, &v, h);
             let att = attend(&q, h, None, &kv, mask);
-            self.finish_layer(&mut x, layer, &att, c.prefix.eps, t)?;
+            self.finish_layer(&mut x, layer, &att, c.prefix.eps, t, &Off)?;
             if cache.len() < layout.expert.len() && c.prefix_layer(cache.len()) == i {
                 match layout.expert[cache.len()].attention {
                     ExpertAttention::Joint(_) => cache.push(kv),

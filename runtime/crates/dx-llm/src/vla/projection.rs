@@ -3,6 +3,7 @@
 //! Static row projections shared by the policy stages.
 
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
+use super::profile::{Measure, Off, Phase, VisionProfile};
 use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor};
 use dx_uapi::PAGE;
@@ -12,9 +13,16 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod mock;
+pub(super) use mock::mock_projections;
+
 pub(super) trait Projections: Debug + Send {
     fn fused(&self, id: OpId) -> bool;
     fn run(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>>;
+
+    fn run_profiled(&mut self, id: OpId, op: &Op, x: &[f32], t: &mut Timing, p: &VisionProfile) -> Result<Vec<f32>> {
+        p.measure(Phase::HostLinear, || self.run(id, op, x, t))
+    }
 }
 
 #[derive(Debug)]
@@ -301,12 +309,25 @@ impl<D: RowDevice> Projections for DeviceProjections<D> {
     }
 
     fn run(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
+        self.run_rows(id, op, x, timing, &Off)
+    }
+
+    fn run_profiled(&mut self, id: OpId, op: &Op, x: &[f32], t: &mut Timing, p: &VisionProfile) -> Result<Vec<f32>> {
+        self.run_rows(id, op, x, t, p)
+    }
+}
+
+impl<D> DeviceProjections<D> {
+    fn run_rows(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing, p: &impl Measure) -> Result<Vec<f32>>
+    where
+        D: RowDevice,
+    {
         let graph = &self.graphs[id];
         if graph.tiles.is_empty() {
-            return self.small.run(id, op, x, timing);
+            return p.measure(Phase::HostLinear, || self.small.run(id, op, x, timing));
         }
         let scales = graph.scale_at.map(|at| &self.scales[at..at + op.input + op.output]);
-        self.scratch.run(&mut self.device, graph, op, scales, x, timing)
+        self.scratch.run(&mut self.device, graph, op, scales, x, timing, p)
     }
 }
 
@@ -320,6 +341,7 @@ struct RowScratch {
 }
 
 impl RowScratch {
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         device: &mut impl RowDevice,
@@ -328,44 +350,56 @@ impl RowScratch {
         scales: Option<&[f32]>,
         x: &[f32],
         t: &mut Timing,
+        p: &impl Measure,
     ) -> Result<Vec<f32>> {
         let (i, o, rows) = (op.input, op.output, op.rows);
-        self.input.resize(i * rows, 0.0);
-        self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
-        self.gains.resize(rows, 1.0);
         // A two-plane projection keeps the first output in graph units until recombination.
         let single_pass_scales = scales.filter(|_| graph.conversions.is_empty());
-        let mut result = vec![0.0; x.len() / i * o];
+        let mut result = p.measure(Phase::Copy, || {
+            self.input.resize(i * rows, 0.0);
+            self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
+            self.gains.resize(rows, 1.0);
+            vec![0.0; x.len() / i * o]
+        });
         for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
             if let Some(scales) = scales {
-                for ((row, dest), gain) in x.chunks_exact(i).zip(self.input.chunks_exact_mut(i)).zip(&mut self.gains) {
-                    *gain = kernels::normalize(row, &scales[..i], dest);
-                }
-            } else {
-                self.input[..x.len()].copy_from_slice(x);
-            }
-            self.input[x.len()..].fill(0.0);
-            submit_rows(device, graph, None, &self.input, &mut self.output, t)?;
-            let (mut offset, mut channel) = (0, 0);
-            for tile in &graph.tiles {
-                let end = offset + rows * tile.padded;
-                let src = self.output[offset..end].chunks_exact(tile.padded);
-                for ((dest, row), &gain) in y.chunks_exact_mut(o).zip(src).zip(&self.gains) {
-                    let dest = &mut dest[channel..channel + tile.output];
-                    let row = &row[..tile.output];
-                    if let Some(scales) = single_pass_scales {
-                        for ((v, &q), &s) in dest.iter_mut().zip(row).zip(&scales[i + channel..]) {
-                            *v = q * (s * gain);
-                        }
-                    } else {
-                        dest.copy_from_slice(row);
+                p.measure(Phase::Normalize, || {
+                    for ((row, dest), gain) in
+                        x.chunks_exact(i).zip(self.input.chunks_exact_mut(i)).zip(&mut self.gains)
+                    {
+                        *gain = kernels::normalize(row, &scales[..i], dest);
                     }
-                }
-                offset = end;
-                channel += tile.output;
+                });
+            } else {
+                p.measure(Phase::Copy, || self.input[..x.len()].copy_from_slice(x));
             }
+            p.measure(Phase::Copy, || self.input[x.len()..].fill(0.0));
+            p.graph(self.input.len(), self.output.len());
+            submit_rows(device, graph, None, &self.input, &mut self.output, t)?;
+            p.measure(if single_pass_scales.is_some() { Phase::Scale } else { Phase::Copy }, || {
+                let (mut offset, mut channel) = (0, 0);
+                for tile in &graph.tiles {
+                    let end = offset + rows * tile.padded;
+                    let src = self.output[offset..end].chunks_exact(tile.padded);
+                    for ((dest, row), &gain) in y.chunks_exact_mut(o).zip(src).zip(&self.gains) {
+                        let dest = &mut dest[channel..channel + tile.output];
+                        let row = &row[..tile.output];
+                        if let Some(scales) = single_pass_scales {
+                            for ((v, &q), &s) in dest.iter_mut().zip(row).zip(&scales[i + channel..]) {
+                                *v = q * (s * gain);
+                            }
+                        } else {
+                            dest.copy_from_slice(row);
+                        }
+                    }
+                    offset = end;
+                    channel += tile.output;
+                }
+            });
             if !graph.conversions.is_empty() {
                 let out_scales = &scales.expect("two-plane ops have projection scales")[i..];
+                // The residual pass is one more submission of the same graph (per distinct input conversion).
+                p.graph(self.input.len(), self.output.len());
                 self.correct(device, graph, op, y, out_scales, t)?;
             }
         }
@@ -492,8 +526,8 @@ mod tests {
         let x: Vec<_> = (1..=50).flat_map(|i| [i as f32, -2.0]).collect();
         let mut timing = Timing::default();
         // Prefill a full scratch buffer before the short submission.
-        scratch.run(&mut mock, &graph, &op, None, &[1.0; 128], &mut timing).unwrap();
-        let y = scratch.run(&mut mock, &graph, &op, Some(&[2.0, 0.5, 0.25, 0.5]), &x, &mut timing).unwrap();
+        scratch.run(&mut mock, &graph, &op, None, &[1.0; 128], &mut timing, &Off).unwrap();
+        let y = scratch.run(&mut mock, &graph, &op, Some(&[2.0, 0.5, 0.25, 0.5]), &x, &mut timing, &Off).unwrap();
         assert_eq!(mock.inputs[1].len(), 64 * 2);
         assert_eq!(mock.inputs[1][100..], [0.0; 28]);
         assert_eq!(y.len(), 50 * 2);
@@ -520,7 +554,7 @@ mod tests {
         let graph =
             Graph { tiles: vec![Tile { path: "prefix.dxnn".into(), output: 1, padded: 1 }], ..Graph::default() };
         let x = (0..241).flat_map(|i| [i as f32, -1.0]).collect::<Vec<_>>();
-        let y = scratch.run(&mut mock, &graph, &op, None, &x, &mut Timing::default()).unwrap();
+        let y = scratch.run(&mut mock, &graph, &op, None, &x, &mut Timing::default(), &Off).unwrap();
         assert_eq!(mock.inputs.len(), 2);
         assert_eq!(mock.inputs[0], x[..256]);
         assert_eq!(mock.inputs[1][..226], x[256..]);
