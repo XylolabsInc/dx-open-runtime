@@ -128,6 +128,34 @@ impl Numerics {
     }
 }
 
+/// KV-cache storage precision for host attention.
+///
+/// [`KvDtype::Fp32`] is the verified default (including under `--fast-math`).
+/// [`KvDtype::Bf16`] and [`KvDtype::Int8`] are experimental opt-in modes pending
+/// full-vocab KL verification versus FP32 on DX-M1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvDtype {
+    /// Full-precision FP32 KV cache (verified default).
+    #[default]
+    Fp32,
+    /// BF16 KV cache (experimental opt-in; pending full-vocab KL verification vs FP32).
+    Bf16,
+    /// Per-row symmetric INT8 KV cache via `SpinKvPool` (experimental opt-in; pending full-vocab KL verification vs FP32).
+    Int8,
+}
+
+impl KvDtype {
+    /// Parse `fp32`, `bf16`, or `int8`.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "fp32" => Ok(Self::Fp32),
+            "bf16" => Ok(Self::Bf16),
+            "int8" => Ok(Self::Int8),
+            _ => Err(Error::invalid("kv-dtype must be fp32, bf16 or int8")),
+        }
+    }
+}
+
 pub trait Engine {
     fn context(&self) -> usize;
     fn vocab(&self) -> usize;
@@ -148,10 +176,23 @@ pub trait Engine {
         Ok(crate::kernels::argmax(self.output()))
     }
     /// Fast math: reordered sums and a polynomial `exp` on the host. Logits then differ from
-    /// the exact build by rounding (about 1e-5 relative); off by default.
+    /// the exact build by rounding (about 1e-5 relative); off by default. Does not alter KV dtype.
     fn set_fast_math(&mut self, on: bool) {
         self.set_numerics(if on { Numerics::Fast } else { Numerics::Default });
     }
+    /// KV-cache precision; defaults to [`KvDtype::Fp32`] regardless of [`Numerics`].
+    fn set_kv_dtype(&mut self, dtype: KvDtype) -> Result<()> {
+        if dtype != KvDtype::Fp32 {
+            return Err(Error::invalid("this engine supports only --kv-dtype fp32"));
+        }
+        Ok(())
+    }
+    /// Current KV-cache precision.
+    fn kv_dtype(&self) -> KvDtype {
+        KvDtype::Fp32
+    }
+    /// Enable or disable opt-in async submit+reap on dxm1-open 3.2+ (defaults to `false`).
+    fn set_async_reap(&mut self, _on: bool) {}
     /// Spread attention heads over `threads` worker threads (1 keeps it on the caller).
     /// Results do not change.
     fn set_threads(&mut self, _threads: usize) -> Result<()> {
@@ -221,5 +262,19 @@ impl TestPack {
 impl Drop for TestPack {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod kv_tests {
+    use super::*;
+
+    #[test]
+    fn kv_dtype_defaults_to_fp32_and_parses_explicit_variants() {
+        assert_eq!(KvDtype::default(), KvDtype::Fp32);
+        assert_eq!(KvDtype::parse("fp32").unwrap(), KvDtype::Fp32);
+        assert_eq!(KvDtype::parse("bf16").unwrap(), KvDtype::Bf16);
+        assert_eq!(KvDtype::parse("int8").unwrap(), KvDtype::Int8);
+        assert!(KvDtype::parse("fp16").is_err());
     }
 }

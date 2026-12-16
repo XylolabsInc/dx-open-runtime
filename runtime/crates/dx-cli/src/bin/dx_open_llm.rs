@@ -4,7 +4,7 @@
 
 use dx_llm::driver::{Options as RunOptions, number, run_prompt};
 use dx_llm::sample::Mt19937_64;
-use dx_llm::{Engine, Error, Numerics, Result, Submission, dense, lfm3};
+use dx_llm::{Engine, Error, KvDtype, Numerics, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +13,8 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
-            [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math] [--threads N]
+            [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
+            [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
             [--image-embeds FILE] [--image-token-id N]
 ";
@@ -37,6 +38,8 @@ struct Options {
     fixed_length: bool,
     prefill: bool,
     numerics: Numerics,
+    kv_dtype: KvDtype,
+    async_reap: bool,
     threads: usize,
     reference: Option<PathBuf>,
     submission: Submission,
@@ -69,6 +72,8 @@ fn parse(args: &[String]) -> Result<Options> {
         fixed_length: false,
         prefill: false,
         numerics: Numerics::Default,
+        kv_dtype: KvDtype::Fp32,
+        async_reap: dx_rt::DEFAULT_ASYNC_REAP,
         threads: 1,
         reference: None,
         submission: Submission::Automatic,
@@ -92,6 +97,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--prefill" => o.prefill = true,
             "--fast-math" if o.numerics == Numerics::Default => o.numerics = Numerics::Fast,
             "--compat-3.0" if o.numerics == Numerics::Default => o.numerics = Numerics::Compat30,
+            "--async-reap" => o.async_reap = true,
             "--continuation-only" => o.continuation_only = true,
             "--fast" => o.submission = Submission::Fast,
             "--v2" => o.submission = Submission::Combined,
@@ -117,6 +123,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--kv-dtype" => o.kv_dtype = KvDtype::parse(value)?,
                     "--image-embeds" => o.image_embeds = Some(value.into()),
                     "--vis4" => o.vis4 = Some(value.into()),
                     "--deepstack" => o.deepstack = Some(value.into()),
@@ -183,8 +190,10 @@ fn read_f32_file(path: &std::path::Path) -> Result<Vec<f32>> {
 }
 
 fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
+    engine.set_async_reap(o.async_reap);
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
+    engine.set_kv_dtype(o.kv_dtype)?;
     if let Some(ref vis4_path) = o.vis4 {
         let token_id = o.image_token_id.unwrap_or(151_655);
         let all = read_f32_file(vis4_path)?;
@@ -303,5 +312,44 @@ fn main() -> ExitCode {
             eprintln!("dx_open_llm: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> =
+            vec!["dx_open_llm", "--pack", "pack", "--graphs", "graphs", "--output", "out", "--ids", "p.ids"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        v.extend(xs.iter().map(|s| (*s).to_owned()));
+        v
+    }
+
+    #[test]
+    fn fast_math_keeps_fp32_kv_and_async_reap_defaults_off() {
+        let base = parse(&args(&[])).unwrap();
+        assert_eq!(base.numerics, Numerics::Default);
+        assert_eq!(base.kv_dtype, KvDtype::Fp32);
+        assert!(!base.async_reap);
+
+        let fast = parse(&args(&["--fast-math"])).unwrap();
+        assert_eq!(fast.numerics, Numerics::Fast);
+        assert_eq!(fast.kv_dtype, KvDtype::Fp32);
+        assert!(!fast.async_reap);
+
+        let bf16 = parse(&args(&["--fast-math", "--kv-dtype", "bf16", "--async-reap"])).unwrap();
+        assert_eq!(bf16.numerics, Numerics::Fast);
+        assert_eq!(bf16.kv_dtype, KvDtype::Bf16);
+        assert!(bf16.async_reap);
+
+        let int8 = parse(&args(&["--kv-dtype", "int8"])).unwrap();
+        assert_eq!(int8.numerics, Numerics::Default);
+        assert_eq!(int8.kv_dtype, KvDtype::Int8);
+
+        assert!(parse(&args(&["--kv-dtype", "fp16"])).is_err());
     }
 }
