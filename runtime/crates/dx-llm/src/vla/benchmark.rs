@@ -41,7 +41,7 @@ impl VisionBench {
         write_host(&path, &layout)?;
         let host = Tensors::open(&path, layout.host.iter().map(|(name, count)| (name.as_str(), *count)))?;
         let projections = projection::mock_projections(&layout)?;
-        let model = Vla { config, layout, host, projections, exact_host_math: false };
+        let model = Vla { config, layout, host, token_embed: None, projections, exact_host_math: false };
         let images = std::array::from_fn(|cam| Image {
             height: 480,
             width: 640,
@@ -65,8 +65,15 @@ impl VisionBench {
     }
 
     fn run_with(&mut self, profile: &impl Measure) -> Result<(Timing, u64)> {
-        let Vla { config, layout, host, projections, exact_host_math } = &mut self.model;
-        let mut runner = Runner { c: config, layout, host, projections: projections.as_mut(), exact: *exact_host_math };
+        let Vla { config, layout, host, token_embed, projections, exact_host_math } = &mut self.model;
+        let mut runner = Runner {
+            c: config,
+            layout,
+            host,
+            token_embed: token_embed.as_ref(),
+            projections: projections.as_mut(),
+            exact: *exact_host_math,
+        };
         let mut time = Timing::default();
         let start = Instant::now();
         let tokens = runner.vision_cameras(&self.images, &mut time, profile)?;

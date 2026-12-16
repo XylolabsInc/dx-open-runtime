@@ -16,6 +16,8 @@ pub mod score;
 mod tests;
 mod vector;
 
+use crate::kernels::bf16;
+use crate::pack::Table16;
 use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
 use math::{
@@ -81,6 +83,7 @@ pub struct Vla {
     config: Config,
     layout: Layout,
     host: Tensors,
+    token_embed: Option<Table16>,
     projections: Box<dyn Projections>,
     exact_host_math: bool,
 }
@@ -89,8 +92,16 @@ impl Vla {
     pub fn open(pack: &Path, weights: Weights<'_>) -> Result<Self> {
         let config = Config::open(&pack.join("vla.txt"))?;
         let layout = Layout::new(&config);
-        let host =
-            Tensors::open(&pack.join("host.f32"), layout.host.iter().map(|(name, count)| (name.as_str(), *count)))?;
+        // `token_embed.bf16` (vocab x prefix width) replaces the FP32 table; host.f32 then holds it empty.
+        let bf16_path = pack.join("token_embed.bf16");
+        let token_embed =
+            bf16_path.exists().then(|| Table16::open(&bf16_path, config.vocab, config.prefix.width)).transpose()?;
+        let host = Tensors::open(
+            &pack.join("host.f32"),
+            layout.host.iter().enumerate().map(|(i, (name, count))| {
+                (name.as_str(), if token_embed.is_some() && i == layout.token_embed { 0 } else { *count })
+            }),
+        )?;
         if let Some(state) = &layout.state
             && host[state.divisor].iter().any(|&v| v <= 0.0)
         {
@@ -100,7 +111,7 @@ impl Vla {
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
             Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout, |_, op| !op.fused)?),
         };
-        Ok(Self { config, layout, host, projections, exact_host_math: false })
+        Ok(Self { config, layout, host, token_embed, projections, exact_host_math: false })
     }
 
     /// Use the original dot reduction order and scalar exp and tanh for host math.
@@ -162,6 +173,7 @@ impl Vla {
             c,
             layout: &self.layout,
             host: &self.host,
+            token_embed: self.token_embed.as_ref(),
             projections: self.projections.as_mut(),
             exact: self.exact_host_math,
         };
@@ -214,6 +226,7 @@ struct Runner<'a> {
     c: &'a Config,
     layout: &'a Layout,
     host: &'a Tensors,
+    token_embed: Option<&'a Table16>,
     projections: &'a mut dyn Projections,
     exact: bool,
 }
@@ -340,10 +353,16 @@ impl Runner<'_> {
     fn embed_prefix(&mut self, obs: &Observation, prefix: &mut Vec<f32>, t: &mut Timing) -> Result<()> {
         let c = self.c;
         let w = c.prefix.width;
-        let table = &self.host[self.layout.token_embed];
-        for &token in &obs.tokens {
-            let at = token as usize * w;
-            prefix.extend(table[at..at + w].iter().map(|v| v * c.text_gain));
+        if let Some(table) = self.token_embed {
+            for &token in &obs.tokens {
+                prefix.extend(table.row(token as usize).iter().map(|&v| bf16(v) * c.text_gain));
+            }
+        } else {
+            let table = &self.host[self.layout.token_embed];
+            for &token in &obs.tokens {
+                let at = token as usize * w;
+                prefix.extend(table[at..at + w].iter().map(|v| v * c.text_gain));
+            }
         }
         if let Some(state) = &self.layout.state {
             let mut input = vec![0.0; c.state_pad];
