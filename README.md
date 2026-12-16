@@ -72,7 +72,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 
-API and CLI usage: [runtime/README.md](runtime/README.md). [Engineering documentation](docs/README.md). Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`).
+API and CLI usage: [runtime/README.md](runtime/README.md). [Engineering documentation](docs/README.md). Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 roofline reporting run through `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, `runtime/include/dx_profiler.hpp`, and `tools/dx_profile_report.py`.
 
 ## License
 

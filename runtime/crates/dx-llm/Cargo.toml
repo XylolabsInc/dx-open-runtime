@@ -13,6 +13,7 @@ repository.workspace = true
 [dependencies]
 dx-uapi.workspace = true
 dx-rt.workspace = true
+dx-profiler.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 
