@@ -16,7 +16,7 @@ Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-ope
 
 ## vs Stock DX-RT
 
-DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, FW 2.7.6). Same DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
+Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
 
 | Workload | Metric | Stock DX-RT | Open runtime | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -29,7 +29,7 @@ DX-M1 M.2 PCIe Gen3 x4 (3.92 GiB LPDDR5, FW 2.7.6). Same DXNN v9 graphs; `max_ab
 
 ## LLM and VLM Benchmarks
 
-Linear layers and LM-head shards run on the NPU; embeddings, norms, RoPE, attention, and sampling run on the host. Models marked `*` swap prefill graphs out for the decode bank.
+Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attention, and sampling run on host CPU. `*` swaps prefill graphs out for the decode bank.
 
 | Model | Driver / Runtime | LPDDR5 | TTFT (ms) | Decode (tokens/s) |
 | --- | --- | ---: | ---: | ---: |
@@ -55,7 +55,7 @@ Linear layers and LM-head shards run on the NPU; embeddings, norms, RoPE, attent
 | [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-DX-M1) (VLM) | `3.1.0` C++20 | 2.93 GiB | 882.0 | 16.49 |
 | [Gemma-4-E2B-it](https://huggingface.co/Xylolabs/Gemma-4-E2B-DX-M1) (VLM) | `3.1.0` C++20 | 2.68 GiB | 483.2 | 12.02 |
 
-Full CSVs and accuracy data: [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md) · Weights: [DEEPX NPU collection](https://huggingface.co/collections/Xylolabs/deepx-npu).
+CSVs and accuracy: [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md) · Weights: [DEEPX NPU collection](https://huggingface.co/collections/Xylolabs/deepx-npu).
 
 ## Quickstart
 
@@ -71,11 +71,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 
-API and `dx_open_vlm` / vision CLI usage: [runtime/README.md](runtime/README.md).
-
-[Engineering documentation](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md)
-
-Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through the `dx-pack` crate and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`).
+API and CLI usage: [runtime/README.md](runtime/README.md). [Engineering documentation](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md). Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`).
 
 ## License
 
