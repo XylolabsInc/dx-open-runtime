@@ -51,24 +51,67 @@ pub fn page_size() -> io::Result<usize> {
     host_page()
 }
 
-/// Page-aligned, zero-initialised heap buffer used for DMA.
+/// Page-aligned, zero-initialised buffer used for DMA. Buffers >= 1 MiB are
+/// allocated via 2 MiB-aligned anonymous `mmap` + `MADV_HUGEPAGE` before faulting
+/// so dxm1-open 3.2.0 polled SG eDMA coalesces transfers into 2 MiB hugepages.
 #[derive(Debug)]
 pub struct DmaBuffer {
     ptr: NonNull<u8>,
     layout: Layout,
+    mmap_len: usize,
 }
 
-// SAFETY: the buffer is uniquely owned heap memory.
+// SAFETY: the buffer is uniquely owned heap/mmap memory.
 unsafe impl Send for DmaBuffer {}
 
 impl DmaBuffer {
     pub fn new(bytes: usize) -> io::Result<Self> {
-        let layout = Layout::from_size_align(bytes.max(1), host_page()?)
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let size = bytes.max(1);
+        const HP: usize = 2 << 20;
+        if size >= (1 << 20) {
+            let rounded = (size + HP - 1) & !(HP - 1);
+            let total = rounded + HP;
+            // SAFETY: fresh private anonymous mapping.
+            let raw = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    total,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != libc::MAP_FAILED {
+                let base = raw as usize;
+                let aligned = (base + HP - 1) & !(HP - 1);
+                let prefix = aligned - base;
+                // SAFETY: trim unaligned head/tail outside the 2 MiB-aligned region.
+                unsafe {
+                    if prefix > 0 {
+                        libc::munmap(raw, prefix);
+                    }
+                    let suffix = total - prefix - rounded;
+                    if suffix > 0 {
+                        libc::munmap((aligned + rounded) as *mut c_void, suffix);
+                    }
+                    #[cfg(target_os = "linux")]
+                    libc::madvise(aligned as *mut c_void, rounded, libc::MADV_HUGEPAGE);
+                    core::ptr::write_bytes(aligned as *mut u8, 0, size);
+                }
+                let ptr =
+                    NonNull::new(aligned as *mut u8).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                let layout = Layout::from_size_align(size, host_page()?)
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                return Ok(Self { ptr, layout, mmap_len: rounded });
+            }
+        }
+        let layout =
+            Layout::from_size_align(size, host_page()?).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        Ok(Self { ptr, layout })
+        Ok(Self { ptr, layout, mmap_len: 0 })
     }
 
     /// A zeroed 2 MiB-aligned buffer with a length rounded to 2 MiB. On Linux,
@@ -80,7 +123,7 @@ impl DmaBuffer {
         // SAFETY: the layout has a non-zero size.
         let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
         // Owned from here, so an error below frees it; nothing reads it before the zeroing.
-        let buffer = Self { ptr, layout };
+        let buffer = Self { ptr, layout, mmap_len: 0 };
         // SAFETY: madvise on memory this buffer owns.
         #[cfg(target_os = "linux")]
         check(unsafe { libc::madvise(ptr.as_ptr().cast(), span, libc::MADV_HUGEPAGE) })?;
@@ -115,8 +158,13 @@ impl DmaBuffer {
 
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
-        // SAFETY: allocated with this layout in `new`.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+        if self.mmap_len > 0 {
+            // SAFETY: mapped with this aligned pointer and rounded length in `new`.
+            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.mmap_len) };
+        } else {
+            // SAFETY: allocated with this layout in `new`.
+            unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+        }
     }
 }
 
@@ -164,6 +212,9 @@ impl Device {
     /// Open the device node read-write with close-on-exec.
     #[cfg(target_os = "linux")]
     pub fn open(path: &Path) -> io::Result<Self> {
+        unsafe {
+            libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        }
         let name = cpath(path)?;
         // SAFETY: name is a valid NUL-terminated string.
         let fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
@@ -227,7 +278,7 @@ impl Device {
         Ok(caps)
     }
 
-    /// FAST_CAPS_V2 (dxm1-open 3.2). Older drivers fail with ENOTTY, EINVAL or EOPNOTSUPP.
+    /// FAST_CAPS_V2 (dxm1-open 3.2+). Older drivers fail with ENOTTY, EINVAL or EOPNOTSUPP.
     pub fn fast_caps_v2(&self) -> io::Result<CapabilitiesV2> {
         let mut ext = CapabilitiesV2::default();
         // SAFETY: the driver writes one CapabilitiesV2 record.
@@ -417,6 +468,16 @@ impl Device {
     fn wait_slot(&self, slot: u32) -> io::Result<()> {
         // SAFETY: the argument is a plain integer slot.
         check(unsafe { libc::ioctl(self.fd(), DXRT_IOCTL_EXEC_WAIT as _, slot as libc::c_ulong) })
+    }
+
+    /// EXEC_SUBMIT for an installed plan slot (dxm1-open 3.2+ async execution).
+    pub fn exec_submit(&mut self, slot: u32) -> io::Result<()> {
+        self.submit_slot(slot)
+    }
+
+    /// EXEC_WAIT for the in-flight plan slot (dxm1-open 3.2+ async execution).
+    pub fn exec_wait(&mut self, slot: u32) -> io::Result<()> {
+        self.wait_slot(slot)
     }
 
     /// EXEC_SUBMIT (dxm1-open 3.2): start an installed plan and return while it runs. The
