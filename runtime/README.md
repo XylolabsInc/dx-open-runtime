@@ -111,7 +111,9 @@ Common flags:
 - `--fp32 layers.f32`: host FP32 reference instead of NPU graphs (`--lfm3`).
 - `--temperature T --seed S`: sampling (`0` = greedy; seeded runs match 3.0 C++).
 - `--compat-3.0`: LFM3 3.0 C++ host math (f64 attention, libm `exp` SwiGLU; C `dx_llm_set_numerics`, Python `Llm(..., numerics="compat-3.0")`).
-- `--fast-math`: fused tree-reduced host sums and polynomial `exp` (LFM3: f32 norms); faster, differs in rounding.
+- `--fast-math`: fused tree-reduced host sums and polynomial `exp` (LFM3: f32 norms); faster, differs in rounding. Leaves KV cache in FP32.
+- `--kv-dtype fp32|bf16|int8`: host KV-cache precision for dense decoders (default `fp32`). `bf16` and `int8` (`SpinKvPool`) are experimental opt-in modes pending full-vocab KL verification versus FP32 on DX-M1 (`--lfm3` supports `fp32` only).
+- `--async-reap`: opt-in adaptive `EXEC_SUBMIT`/`EXEC_WAIT` reaping on `dxm1-open 3.2+` (off by default; default stays synchronous `EXEC_SYNC`/`EXEC_BATCH`).
 - `--threads N`: parallelize attention heads (`>= 64` live positions dense, `>= 4` LFM3) and `--prefill` scaling, SwiGLU, INT8 quant, FFN slice sums, and LFM3 mixers; bit-exact.
 
 ### Pack layouts
@@ -119,7 +121,7 @@ Common flags:
 | Family | Files |
 | --- | --- |
 | LFM3 (`--lfm3`) | `layout.txt`, `embed.bf16`, `host.f32`, `scales.f32`, `tokenizer.json`, `chat_template.jinja`, `graphs/*.dxnn` (18 shared-input head shards). Optional: `lXX_down` (`x0`/`x1`), `lXX_downA`/`lXX_downB` host-summed pairs, `pXX_{operator_in,operator_out,gate_up,down}` prefill, fused `lXX_ffn` (replaces `gate_up`+`down`), fused `lXX_conv` (replaces `operator_in`+`operator_out`, host keeps 6 prior `B*x` rows; fused disables pairs). Prefill tiles `pXX_KIND_tT_J` (`J = 0..T-1`) batch across 3 cores and may take INT8 `FORMATTED` input behind a CPU `Cast`; `pXX_ffn_tT_J` + `pffn_manifest.json` (`inv_x`, `k`) run two-plane fused prefill FFN. Optional `prefill_scales.f32`. |
-| SmolLM2 / Qwen3 | `dims.txt`, `embed_head.f16`, `norms.f32`, `qkv_scales.f32`, `balanced.f32`, `rotary.f32`, `tokenizer.json`, `lNN_{qkv,o,mlp_in,mlp_out}.dxnn`, `headNN.dxnn`. Per-layer `lNN_ffn.dxnn` replaces `mlp_in`+SwiGLU+`mlp_out` (`DENSE_NO_FUSED=1` disables). |
+| SmolLM2 / Qwen3 | `dims.txt`, `embed_head.f16`, `norms.f32`, `qkv_scales.f32`, `balanced.f32`, `rotary.f32`, `tokenizer.json`, `lNN_{qkv,o,mlp_in,mlp_out}.dxnn`, `headNN.dxnn`. Optional fused graphs: per-layer `lNN_ffn.dxnn` (`DENSE_NO_FUSED=1` disables), `lNN_shortconv.dxnn` (`DX_NO_SHORTCONV=1` disables), `lNN_mega.dxnn`/`lNN_conv_mega.dxnn` (`DX_NO_MEGA=1` disables; `DX_MEGA_HOST_BIAS=1` applies host `qkv_bias.f32`), `chains.txt` (`DX_NO_CHAIN=1` disables), and fused LM head (`DX_NO_FUSED_HEAD=1` disables). |
 | `zoo.txt` packs | As above without `qkv_scales.f32`, plus `zoo.txt` (ShortConv width and layer kinds) and `head_scale.f32`; `qkv_bias.f32` (Qwen2.5), `short_conv.f32` (LFM2.5). Llama-3.2 and MiniCPM5 extrapolate `rotary.f32` frequencies up to `--ctx 4096`. |
 | Dense extras | `outlier_k.txt` (`k <= 16`) + `down_wt.bf16`: top-`k` scaled `mlp_out` channels zeroed on NPU and added on host in decode/prefill (skipped in fused `lNN_ffn`). `balanced_prefill.f32` overrides `pXX` scales. Last prefill row runs decode head + `head_scale.f32`. |
 
@@ -127,7 +129,7 @@ Common flags:
 
 Every reduction accumulates 16 lanes in index order (tail in lane 0, summed from lane 0); dense decoders fuse FMA in RoPE, value sums, and dot tails. This matches `cpp-runtime-3.0.0` built with `-DDX_OPEN_NATIVE=ON` on GCC 15.2 / Zen 5 (AVX-512) bit for bit on any CPU (glibc libm reference; musl libm can differ in last bits). KV caches are head-major.
 
-LFM3 default (S2 numerics): f64 non-fused norms, f32 4-head GQA with 8 fused score lanes, 8-wide Cephes `exp` in softmax/SwiGLU (`--compat-3.0` restores 3.0 f64 attention + libm SwiGLU). Env vars: `LFM3_NO_PREFILL=1`, `LFM3_NO_PAIR=1`, `LFM3_NO_FUSED=1`, `LFM3_NO_FUSED_CONV=1`, `LFM3_PF_TILE_SPEC` (default `operator_in:2,gate_up:3,down:2,ffn:3`), `LFM3_TILE_SPEC` (off by default: INT8 decode is DRAM-bound), `LFM3_NO_TILES=1`, `LFM3_PF_FFN_SERIAL=1`, `LFM3_PREFILL_SCALES`.
+LFM3 default (S2 numerics): f64 non-fused norms, f32 4-head GQA with 8 fused score lanes, 8-wide Cephes `exp` in softmax/SwiGLU (`--compat-3.0` restores 3.0 f64 attention + libm SwiGLU). Env vars: `LFM3_NO_PREFILL=1`, `LFM3_NO_PAIR=1`, `LFM3_NO_FUSED=1`, `LFM3_NO_FUSED_CONV=1`, `LFM3_NO_SHORTCONV=1`, `LFM3_NO_MEGA=1`, `LFM3_NO_CHAIN=1`, `LFM3_SHORTCONV_POST_NORM=1` (apply host post-op RMSNorm to fused ShortConv outputs), `LFM3_PF_TILE_SPEC` (default `operator_in:2,gate_up:3,down:2,ffn:3`), `LFM3_TILE_SPEC` (off by default: INT8 decode is DRAM-bound), `LFM3_NO_TILES=1`, `LFM3_PF_FFN_SERIAL=1`, `LFM3_PREFILL_SCALES`.
 
 ## C API
 
@@ -187,7 +189,7 @@ Runs VLM text decoders (`dims.txt`: `kind qwen3`, `qwen35`, `gemma4`) with proje
 
 At `17cf5df` (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` (`cpp-runtime-3.2.2`, GCC 15.2 `-O3 -march=native -fopenmp`, Zen 5) on Qwen3.5-0.8B (decode and `--prefill`), Qwen3-VL-2B text (with/without `--outliers`), and Gemma-4-E2B.
 
-Driver probes `chain_test`, `map_probe`, and `dispatch_bench` ([tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)) call `dxm1-open 3.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) via `dx_uapi::Device`; `Session` stays synchronous at `FAST_CAPS.max_mapping`.
+Driver probes `chain_test`, `map_probe`, and `dispatch_bench` ([tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)) call `dxm1-open 3.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) via `dx_uapi::Device`; `Session` defaults to synchronous execution (`EXEC_SYNC`/`EXEC_BATCH`, opt-in `--async-reap`) and uses the `FAST_CAPS_V2` window (up to 4 MiB) when available.
 
 ## `dx_open_vla`
 

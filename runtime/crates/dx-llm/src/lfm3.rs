@@ -949,8 +949,8 @@ impl Lfm3 {
             head_unit_output: false,
             prefill,
             shortconv_post_norm: flag("LFM3_SHORTCONV_POST_NORM"),
-            double_attention: env_set("LFM3_DOUBLE_ATTENTION"),
-            scalar_silu: env_set("LFM3_SCALAR_SILU"),
+            double_attention: false,
+            scalar_silu: false,
             fast: false,
             pool: None,
             spin_kv: None,
@@ -1784,6 +1784,12 @@ impl Engine for Lfm3 {
         self.fast = numerics == Numerics::Fast;
         self.double_attention = numerics == Numerics::Compat30;
         self.scalar_silu = numerics == Numerics::Compat30;
+    }
+
+    fn set_async_reap(&mut self, on: bool) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.session.set_async_reap(on);
+        }
     }
 
     fn set_threads(&mut self, threads: usize) -> Result<()> {

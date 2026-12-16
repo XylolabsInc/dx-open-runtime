@@ -197,6 +197,16 @@ pub struct Device {
     /// `None` after [`Device::submit_and_close`]; later calls then fail with EBADF.
     file: Option<OwnedFd>,
     buffers: Vec<DmaBuffer>,
+    /// Plan slot started via `EXEC_SUBMIT` and not yet completed by `EXEC_WAIT`.
+    in_flight: Option<u32>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Some(slot) = self.in_flight.take() {
+            let _ = self.wait_slot(slot);
+        }
+    }
 }
 
 // SAFETY: the raw pointers refer to memory owned by this value.
@@ -220,7 +230,7 @@ impl Device {
         check(fd)?;
         // SAFETY: fd is a fresh descriptor we own.
         let file = unsafe { OwnedFd::from_raw_fd(fd) };
-        Ok(Self { window: None, file: Some(file), buffers: Vec::new() })
+        Ok(Self { window: None, file: Some(file), buffers: Vec::new(), in_flight: None })
     }
 
     /// Device I/O requires the Linux DX-M1 driver.
@@ -231,6 +241,18 @@ impl Device {
 
     fn fd(&self) -> libc::c_int {
         self.file.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+
+    /// Currently in-flight async plan slot, if any.
+    pub fn in_flight(&self) -> Option<u32> {
+        self.in_flight
+    }
+
+    fn ensure_idle(&self) -> io::Result<()> {
+        if self.in_flight.is_some() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "DMA plan already in flight"));
+        }
+        Ok(())
     }
 
     /// Take the advisory exclusive lock without blocking.
@@ -287,6 +309,7 @@ impl Device {
 
     /// Map the execution window. Fails with the driver errno, leaving no mapping.
     pub fn map_window(&mut self, bytes: usize) -> io::Result<()> {
+        self.ensure_idle()?;
         if self.window.is_some() || bytes == 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
@@ -307,17 +330,19 @@ impl Device {
     }
 
     pub fn window(&self) -> &[u8] {
+        assert!(self.in_flight.is_none(), "cannot read DMA window while plan is in flight");
         match &self.window {
             // SAFETY: the mapping is readable and only the driver writes it, during
-            // ioctls that require &mut self.
+            // ioctls that require &mut self (and no async plan is in flight).
             Some(w) => unsafe { core::slice::from_raw_parts(w.ptr.as_ptr(), w.bytes) },
             None => &[],
         }
     }
 
     pub fn window_mut(&mut self) -> &mut [u8] {
+        assert!(self.in_flight.is_none(), "cannot write DMA window while plan is in flight");
         match &mut self.window {
-            // SAFETY: as above, with unique access through &mut self.
+            // SAFETY: as above, with unique access through &mut self and no in-flight plan.
             Some(w) => unsafe { core::slice::from_raw_parts_mut(w.ptr.as_ptr(), w.bytes) },
             None => &mut [],
         }
@@ -341,10 +366,12 @@ impl Device {
     }
 
     pub fn buffer(&self, id: BufferId) -> &[u8] {
+        assert!(self.in_flight.is_none(), "cannot read DMA buffer while plan is in flight");
         self.buffers[id.0].as_slice()
     }
 
     pub fn buffer_mut(&mut self, id: BufferId) -> &mut [u8] {
+        assert!(self.in_flight.is_none(), "cannot write DMA buffer while plan is in flight");
         self.buffers[id.0].as_mut_slice()
     }
 
@@ -366,6 +393,7 @@ impl Device {
 
     /// REGISTER_BUFFER for a whole owned buffer.
     pub fn register(&mut self, id: BufferId, bytes: usize, dir: Direction) -> io::Result<()> {
+        self.ensure_idle()?;
         let addr = self.address(Host::Buffer(id, 0), bytes)?;
         let mut reg = Registration { addr, size: bytes as u64, dir, reserved: 0 };
         // SAFETY: the driver reads the record and pins the owned buffer until close.
@@ -380,18 +408,21 @@ impl Device {
 
     /// WRITE_MEM from owned host memory to device memory.
     pub fn write_mem(&mut self, host: Host, base: u64, offset: u32, size: u32) -> io::Result<()> {
+        self.ensure_idle()?;
         let data = self.address(host, size as usize)?;
         self.transfer(Command::WriteMem, data, base, offset, size)
     }
 
     /// READ_MEM from device memory into owned host memory.
     pub fn read_mem(&mut self, host: Host, base: u64, offset: u32, size: u32) -> io::Result<()> {
+        self.ensure_idle()?;
         let data = self.address(host, size as usize)?;
         self.transfer(Command::ReadMem, data, base, offset, size)
     }
 
     /// WRITE_MEM from a borrowed slice (the driver only reads it).
     pub fn write_mem_from(&mut self, src: &[u8], base: u64, offset: u32) -> io::Result<()> {
+        self.ensure_idle()?;
         let size = u32::try_from(src.len()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let data = src.as_ptr().expose_provenance() as u64;
         self.transfer(Command::WriteMem, data, base, offset, size)
@@ -413,6 +444,7 @@ impl Device {
         if !matches!(cmd, Command::WriteInputDmaCh0 | Command::NpuRunReq) {
             return Err((cmd, io::Error::from(io::ErrorKind::InvalidInput)));
         }
+        self.ensure_idle().map_err(|e| (cmd, e))?;
         let mut r = *request;
         r.input.data = self.address(input, r.input.size as usize).map_err(|e| (cmd, e))?;
         r.output.data = self.address(output, r.output.size as usize).map_err(|e| (cmd, e))?;
@@ -429,6 +461,7 @@ impl Device {
     /// FAST_PLAN. With `io`, the plan copies from and to owned buffers; otherwise it
     /// uses the mapping.
     pub fn install_plan(&mut self, plan: &Plan, io: Option<(Host, Host)>) -> io::Result<()> {
+        self.ensure_idle()?;
         let mut p = *plan;
         p.input_va = 0;
         p.output_va = 0;
@@ -446,6 +479,7 @@ impl Device {
     /// EXEC_SYNC or EXEC_BATCH for an installed plan slot. Writes the mapping and,
     /// for buffer plans, the plan's owned output range.
     pub fn exec(&mut self, slot: u32, batch: bool) -> io::Result<()> {
+        self.ensure_idle()?;
         let cmd = if batch { DXRT_IOCTL_EXEC_BATCH } else { DXRT_IOCTL_EXEC_SYNC };
         // SAFETY: the argument is a plain integer slot.
         check(unsafe { libc::ioctl(self.fd(), cmd as _, slot as libc::c_ulong) })
@@ -454,6 +488,7 @@ impl Device {
     /// EXEC_CHAIN (dxm1-open 3.2): run installed plans in order, each reading the previous
     /// output on the device. Writes the mapping and the last plan's output range.
     pub fn exec_chain(&mut self, chain: &Chain) -> io::Result<()> {
+        self.ensure_idle()?;
         let mut c = *chain;
         // SAFETY: the driver reads one Chain record.
         check(unsafe { libc::ioctl(self.fd(), DXRT_IOCTL_EXEC_CHAIN as _, &mut c as *mut Chain) })
@@ -470,20 +505,35 @@ impl Device {
     }
 
     /// EXEC_SUBMIT for an installed plan slot (dxm1-open 3.2+ async execution).
+    /// Marks `slot` as in-flight; all host DMA window/buffer access and new submissions
+    /// are rejected until [`Device::exec_wait`] completes (and [`Drop`] drains the slot).
     pub fn exec_submit(&mut self, slot: u32) -> io::Result<()> {
-        self.submit_slot(slot)
+        self.ensure_idle()?;
+        self.submit_slot(slot)?;
+        self.in_flight = Some(slot);
+        Ok(())
     }
 
     /// EXEC_WAIT for the in-flight plan slot (dxm1-open 3.2+ async execution).
+    /// Clears the in-flight guard once the driver confirms completion.
     pub fn exec_wait(&mut self, slot: u32) -> io::Result<()> {
-        self.wait_slot(slot)
+        if self.in_flight != Some(slot) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no matching in-flight plan"));
+        }
+        let res = self.wait_slot(slot);
+        if res.is_ok() {
+            self.in_flight = None;
+        }
+        res
     }
 
     /// EXEC_SUBMIT (dxm1-open 3.2): start an installed plan and return while it runs. The
     /// device writes the mapping and the plan's output range until `EXEC_WAIT` returns, so
-    /// the returned guard keeps the device borrowed until then.
+    /// the returned guard keeps the device borrowed and marked in-flight until then.
     pub fn submit(&mut self, slot: u32) -> io::Result<Submitted<'_>> {
+        self.ensure_idle()?;
         self.submit_slot(slot)?;
+        self.in_flight = Some(slot);
         Ok(Submitted { device: self, slot, waited: false })
     }
 
@@ -491,6 +541,7 @@ impl Device {
     /// The driver flushes on close and drains the plan when the mapping releases the file;
     /// the buffers stay owned until the device is dropped.
     pub fn submit_and_close(&mut self, slot: u32) -> io::Result<()> {
+        self.ensure_idle()?;
         let submitted = self.submit_slot(slot);
         self.file = None;
         self.window = None;
@@ -512,7 +563,11 @@ impl Submitted<'_> {
     /// Wait for the plan (`EXEC_WAIT`).
     pub fn wait(mut self) -> io::Result<()> {
         self.waited = true;
-        self.device.wait_slot(self.slot)
+        let res = self.device.wait_slot(self.slot);
+        if res.is_ok() {
+            self.device.in_flight = None;
+        }
+        res
     }
 }
 
@@ -520,6 +575,7 @@ impl Drop for Submitted<'_> {
     fn drop(&mut self) {
         if !self.waited {
             let _ = self.device.wait_slot(self.slot);
+            self.device.in_flight = None;
         }
     }
 }
@@ -649,5 +705,49 @@ mod tests {
             let (s, c) = sincosf(x);
             assert!((s - x.sin()).abs() <= f32::EPSILON && (c - x.cos()).abs() <= f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn in_flight_guard_blocks_overlapping_submit_and_mismatched_wait() {
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(3) };
+        assert_eq!(dev.in_flight(), Some(3));
+        assert_eq!(dev.exec_submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(dev.exec(3, false).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(dev.submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(dev.exec_wait(4).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Mismatched wait must not clear the in-flight guard.
+        assert_eq!(dev.in_flight(), Some(3));
+        // Wait on closed test fd fails with EBADF and preserves in_flight until completion.
+        assert!(dev.exec_wait(3).is_err());
+        assert_eq!(dev.in_flight(), Some(3));
+    }
+
+    #[test]
+    #[should_panic(expected = "in flight")]
+    fn in_flight_guard_blocks_window_read() {
+        let dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(1) };
+        let _ = dev.window();
+    }
+
+    #[test]
+    #[should_panic(expected = "in flight")]
+    fn in_flight_guard_blocks_window_write() {
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(1) };
+        let _ = dev.window_mut();
+    }
+
+    #[test]
+    #[should_panic(expected = "in flight")]
+    fn in_flight_guard_blocks_buffer_read() {
+        let dev = Device { window: None, file: None, buffers: vec![DmaBuffer::new(4096).unwrap()], in_flight: Some(1) };
+        let _ = dev.buffer(BufferId(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "in flight")]
+    fn in_flight_guard_blocks_buffer_write() {
+        let mut dev =
+            Device { window: None, file: None, buffers: vec![DmaBuffer::new(4096).unwrap()], in_flight: Some(1) };
+        let _ = dev.buffer_mut(BufferId(0));
     }
 }
