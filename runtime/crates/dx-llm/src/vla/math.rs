@@ -3,6 +3,7 @@
 
 use super::Image;
 use super::pack::{Config, Heads, Model};
+use super::profile::{Measure, Off, Phase};
 use crate::kernels::{axpy, dot};
 use crate::sample::Mt19937_64;
 use crate::vlm::math::Rope;
@@ -202,6 +203,17 @@ pub(super) enum Mask {
 }
 
 pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask: Mask) -> Vec<f32> {
+    attend_with(q, heads, prefix, kv, mask, &Off)
+}
+
+pub(super) fn attend_with(
+    q: &[f32],
+    heads: Heads,
+    prefix: Option<&Kv>,
+    kv: &Kv,
+    mask: Mask,
+    p: &impl Measure,
+) -> Vec<f32> {
     let dim = heads.dim;
     let mut result = vec![0.0; q.len()];
     let prefix_rows = prefix.map_or(0, |p| p.rows);
@@ -209,6 +221,7 @@ pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask
     result.par_chunks_exact_mut(heads.query()).zip(q.par_chunks_exact(heads.query())).enumerate().for_each_init(
         || vec![0.0f32; prefix_rows + kv.rows],
         |scratch, (row, (out, query))| {
+            let (mut qk, mut softmax, mut av) = (0, 0, 0);
             let visible = match mask {
                 Mask::Full => kv.rows,
                 Mask::StateLast => kv.rows - usize::from(row + 1 < kv.rows),
@@ -219,9 +232,12 @@ pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask
                 let group = h / (heads.q / heads.kv);
                 let (pk, pv) = prefix.map_or((&[][..], &[][..]), |p| p.head(group, dim, prefix_rows));
                 let (sk, sv) = kv.head(group, dim, visible);
-                for (p, k) in probabilities.iter_mut().zip(pk.chunks_exact(dim).chain(sk.chunks_exact(dim))) {
-                    *p = dot(q, k) * scale;
+                let start = p.start();
+                for (score, k) in probabilities.iter_mut().zip(pk.chunks_exact(dim).chain(sk.chunks_exact(dim))) {
+                    *score = dot(q, k) * scale;
                 }
+                qk += p.elapsed(start);
+                let start = p.start();
                 let peak = probabilities.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut total = 0.0f64;
                 for p in &mut *probabilities {
@@ -229,10 +245,16 @@ pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask
                     total += f64::from(*p);
                 }
                 let gain = total.recip() as f32;
+                softmax += p.elapsed(start);
+                let start = p.start();
                 for (&p, v) in probabilities.iter().zip(pv.chunks_exact(dim).chain(sv.chunks_exact(dim))) {
                     axpy(p * gain, v, out);
                 }
+                av += p.elapsed(start);
             }
+            p.add(Phase::Qk, qk);
+            p.add(Phase::Softmax, softmax);
+            p.add(Phase::Av, av);
         },
     );
     result
