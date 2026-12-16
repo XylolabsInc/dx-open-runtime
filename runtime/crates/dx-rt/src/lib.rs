@@ -11,7 +11,7 @@ mod runtime;
 mod session;
 
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
-pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor};
+pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
 pub use session::{ChainResult, DEFAULT_SPIN_US, Residency, Session, Submission};
@@ -44,6 +44,11 @@ pub fn inspect(model: &Path) -> Result<Model> {
 /// Inspect an FP32 row graph and its internal INT8 input conversion without opening the device.
 pub fn inspect_row_conversion(model: &Path) -> Result<(Model, RowInputConversion)> {
     Ok(dxnn::inspect_row_conversion(model)?)
+}
+
+/// Inspect a VLA row graph and its FORMATTED input encoder, if any.
+pub fn inspect_vla_row(model: &Path, logical_input: usize) -> Result<(Model, Option<VlaRowInput>)> {
+    Ok(dxnn::inspect_vla_row(model, logical_input)?)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

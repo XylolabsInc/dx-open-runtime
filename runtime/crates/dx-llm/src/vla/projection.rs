@@ -4,8 +4,9 @@
 
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
+use crate::quant::{device_input_block_on_grid, device_input_q_on_grid};
 use crate::{Error, Result, Timing, kernels, ms};
-use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor};
+use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor, VlaRowInput};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -89,6 +90,7 @@ struct Graph {
     scale_at: Option<usize>,
     /// One conversion per tile for a two-plane projection.
     conversions: Vec<RowInputConversion>,
+    encoded: Vec<VlaRowInput>,
     transfer_bytes: Option<(usize, usize)>,
 }
 
@@ -232,21 +234,29 @@ impl Manifest {
             let mut shared_input = None;
             let twoplane = self.twoplane.contains(&id);
             for tile in &g.tiles {
-                let model = if twoplane {
+                let (model, encoder) = dx_rt::inspect_vla_row(&tile.path, op.input)?;
+                let model = if twoplane && encoder.is_none() {
                     let (model, conversion) = dx_rt::inspect_row_conversion(&tile.path).map_err(|e| {
                         Error::new(e.kind, format!("twoplane.txt op {} ({}): {e}", op.name, tile.path.display()))
                     })?;
                     g.conversions.push(conversion);
                     model
                 } else {
-                    dx_rt::inspect(&tile.path)?
+                    model
                 };
+                let input_ok = match &encoder {
+                    Some(VlaRowInput::Single(_)) => !op.fused && !twoplane,
+                    Some(VlaRowInput::Projection2 { .. }) => !op.fused && twoplane,
+                    None => matches!(model.inputs.as_slice(), [t] if t.dtype == DType::F32
+                        && t.batch == 1 && t.rows == g.rows && t.channels == op.input),
+                };
+                if let Some(encoder) = encoder {
+                    g.encoded.push(encoder);
+                }
                 let matches = |t: &Tensor, channels| {
                     t.dtype == DType::F32 && t.batch == 1 && t.rows == g.rows && t.channels == channels
                 };
-                if !matches!(model.inputs.as_slice(), [t] if matches(t, op.input))
-                    || !matches!(model.outputs.as_slice(), [t] if matches(t, tile.padded))
-                {
+                if !input_ok || !matches!(model.outputs.as_slice(), [t] if matches(t, tile.padded)) {
                     return Err(Error::invalid(format!("unexpected row graph I/O in {}", tile.path.display())));
                 }
                 input_bytes = model.input_bytes;
@@ -262,7 +272,7 @@ impl Manifest {
             }
             arena = arena.max(u64::from(input_bytes) + outputs);
             g.transfer_bytes = Some((input_bytes as usize, output_extent as usize));
-            if g.tiles.len() > 1 {
+            if g.tiles.len() > 1 && (g.encoded.is_empty() || g.encoded.windows(2).all(|w| w[0] == w[1])) {
                 g.group = Some(groups.len());
                 groups.push((g.first, g.tiles.len()));
             }
@@ -278,6 +288,16 @@ impl Manifest {
 trait RowDevice: Debug + Send {
     /// Execute all tiles as usual, or one tile for a tile-specific residual.
     fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64>;
+
+    fn encoded_rows(
+        &mut self,
+        _graph: &Graph,
+        _tile: Option<usize>,
+        _input: &[u8],
+        _output: &mut [f32],
+    ) -> Result<u64> {
+        Err(Error::invalid("FORMATTED INT8 row graphs require an encoded device input"))
+    }
 }
 
 impl RowDevice for Session {
@@ -286,6 +306,30 @@ impl RowDevice for Session {
             (None, Some(group)) => self.run_group_f32_rows(group, input, output),
             _ => Ok(u64::from(self.run_f32_rows(graph.first + tile.unwrap_or(0), input, output)?.inf_time)),
         }
+    }
+
+    fn encoded_rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[u8], output: &mut [f32]) -> Result<u64> {
+        let fill = |_: &dx_rt::Model, dma: &mut [u8]| {
+            dma.copy_from_slice(input);
+            Ok(())
+        };
+        let mut output = bytemuck::cast_slice_mut(output);
+        if let (None, Some(group)) = (tile, graph.group) {
+            let (us, ()) = self.run_group_with(group, fill, |models, dma, offsets| {
+                for (m, &at) in models.iter().zip(offsets) {
+                    let (tile, rest) = output.split_at_mut(m.output_bytes as usize);
+                    tile.copy_from_slice(&dma[at..at + tile.len()]);
+                    output = rest;
+                }
+                Ok(())
+            })?;
+            return Ok(us);
+        }
+        let (response, ()) = self.run_raw_with(graph.first + tile.unwrap_or(0), fill, |_, dma| {
+            output.copy_from_slice(dma);
+            Ok(())
+        })?;
+        Ok(u64::from(response.inf_time))
     }
 }
 
@@ -357,6 +401,7 @@ struct RowScratch {
     gains: Vec<f32>,
     residual: Vec<f32>,
     residual_gains: Vec<f32>,
+    encoded: Vec<u8>,
 }
 
 fn normalize_batch(x: &[f32], dest: &mut [f32], gains: &mut [f32], scale: &[f32]) {
@@ -420,6 +465,9 @@ impl RowScratch {
         t: &mut Timing,
         p: &impl Measure,
     ) -> Result<Vec<f32>> {
+        if !graph.encoded.is_empty() {
+            return self.run_encoded(device, graph, op, scales, x, t, p);
+        }
         let (i, o, rows) = (op.input, op.output, graph.rows);
         // A two-plane projection keeps the first output in graph units until recombination.
         let single_pass_scales = scales.filter(|_| graph.conversions.is_empty());
@@ -466,6 +514,118 @@ impl RowScratch {
                 // The residual pass is one more submission of the same graph (per distinct input conversion).
                 p.graph(input, output);
                 self.correct(device, graph, op, y, out_scales, t)?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn prepare_encoded(&mut self, encoding: &VlaRowInput, width: usize, rows: usize, live: usize) {
+        let blocks = width.div_ceil(64);
+        let planes = encoding.planes();
+        let block = 64 * rows;
+        self.encoded.resize(blocks * block * planes, 0);
+        let fill = |(b, dst): (usize, &mut [u8])| {
+            let start = b * 64;
+            let end = (start + 64).min(width);
+            let len = end - start;
+            let (hi, lo) = dst.split_at_mut(block);
+            let hi = hi.as_chunks_mut::<64>().0;
+            let lo = lo.as_chunks_mut::<64>().0;
+            match encoding {
+                VlaRowInput::Single(grid) | VlaRowInput::Projection2 { grid, .. } => {
+                    let zero = device_input_q_on_grid(0.0, *grid);
+                    for h in &mut hi[live..] {
+                        h.fill(zero);
+                    }
+                    let mut x = [0.0; 64];
+                    for (r, h) in hi[..live].iter_mut().enumerate() {
+                        x[..len].copy_from_slice(&self.input[r * width + start..r * width + end]);
+                        device_input_block_on_grid(*grid, &x, h);
+                    }
+                    if let VlaRowInput::Projection2 { low_gain, .. } = encoding {
+                        let residual = |x, q: u8| {
+                            let back = (f32::from(q as i8) - grid.off) / grid.inv;
+                            (x - back) / *low_gain
+                        };
+                        for l in &mut lo[live..] {
+                            l.fill(device_input_q_on_grid(residual(0.0, zero), *grid));
+                        }
+                        for (r, (h, l)) in hi[..live].iter().zip(&mut lo[..live]).enumerate() {
+                            let row = &self.input[r * width + start..r * width + end];
+                            for (j, v) in x.iter_mut().enumerate() {
+                                *v = residual(row.get(j).copied().unwrap_or(0.0), h[j]);
+                            }
+                            device_input_block_on_grid(*grid, &x, l);
+                        }
+                    }
+                }
+            }
+        };
+        if self.encoded.len() >= 256 * 1024 {
+            self.encoded.par_chunks_exact_mut(block * planes).enumerate().for_each(fill);
+        } else {
+            self.encoded.chunks_exact_mut(block * planes).enumerate().for_each(fill);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_encoded(
+        &mut self,
+        device: &mut impl RowDevice,
+        graph: &Graph,
+        op: &Op,
+        scales: Option<&[f32]>,
+        x: &[f32],
+        t: &mut Timing,
+        p: &impl Measure,
+    ) -> Result<Vec<f32>> {
+        let (i, o, rows) = (op.input, op.output, graph.rows);
+        let mut result = p.measure(Phase::Copy, || {
+            self.input.resize(i * rows, 0.0);
+            self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
+            self.gains.resize(rows, 1.0);
+            vec![0.0; x.len() / i * o]
+        });
+        let shared = graph.group.is_some() || graph.tiles.len() == 1;
+        for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
+            let live = x.len() / i;
+            if let Some(scales) = scales {
+                p.measure(Phase::Normalize, || normalize_batch(x, &mut self.input, &mut self.gains, &scales[..i]));
+            } else {
+                p.measure(Phase::Copy, || self.input[..x.len()].copy_from_slice(x));
+            }
+            let mut submit = |tile, input: &[u8], output: &mut [f32], extent| {
+                p.graph(input.len(), extent);
+                let start = Instant::now();
+                t.device += device.encoded_rows(graph, tile, input, output)? as f64 / 1000.0;
+                t.runtime += ms(start);
+                Ok::<_, Error>(())
+            };
+            if shared {
+                p.measure(Phase::Copy, || self.prepare_encoded(&graph.encoded[0], i, rows, live));
+                let extent = graph.transfer_bytes.map_or(self.output.len() * 4, |(_, o)| o);
+                submit(None, &self.encoded, &mut self.output, extent)?;
+            }
+            let (mut offset, mut channel) = (0, 0);
+            for (index, tile) in graph.tiles.iter().enumerate() {
+                let end = offset + rows * tile.padded;
+                if !shared {
+                    p.measure(Phase::Copy, || self.prepare_encoded(&graph.encoded[index], i, rows, live));
+                    submit(Some(index), &self.encoded, &mut self.output[offset..end], (end - offset) * 4)?;
+                }
+                p.measure(if scales.is_some() { Phase::Scale } else { Phase::Copy }, || {
+                    collect_tile(
+                        y,
+                        &self.output[offset..end],
+                        tile,
+                        o,
+                        channel,
+                        &self.gains,
+                        scales.map(|s| &s[i + channel..]),
+                    );
+                });
+                offset = end;
+                channel += tile.output;
             }
         }
         Ok(result)
@@ -853,6 +1013,127 @@ mod tests {
         assert_eq!(calls.len(), 4);
         assert_eq!(calls[1].1, [0.0; 4]);
         assert!(calls[3].1.iter().any(|&x| x != 0.0));
+
+        let grid = conversion(f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00));
+        let mut graphs = projections.graphs;
+        graphs[id].conversions.clear();
+        graphs[id].encoded = vec![VlaRowInput::Projection2 { grid, low_gain: 33.0 / 8192.0 }];
+        let mut projections = DeviceProjections {
+            device: FormattedRows { grid, calls: 0 },
+            graphs,
+            scales: projections.scales,
+            small: projections.small,
+            scratch: projections.scratch,
+        };
+        let mut runner = Runner {
+            c: &c,
+            layout: &layout,
+            host: &host,
+            token_embed: None,
+            projections: &mut projections,
+            exact: false,
+        };
+        let y = runner.project(id, &x, &mut Timing::default()).unwrap();
+        for ((&y, expected), bias) in y.iter().zip(reference(&x, &scales)).zip(bias.into_iter().cycle()) {
+            assert!((y - (expected + bias)).abs() < 1e-4);
+        }
+        assert_eq!(projections.device.calls, 2);
+    }
+
+    #[derive(Debug)]
+    struct FormattedRows {
+        grid: RowInputConversion,
+        calls: usize,
+    }
+
+    impl FormattedRows {
+        fn fp24(&self, input: [i8; 4], weights: [f32; 4]) -> f32 {
+            let acc: i32 = input.into_iter().zip(weights).map(|(x, w)| i32::from(x) * (8.0 * w) as i32).sum();
+            let s = kernels::fp24_trunc(1.0 / (8.0 * self.grid.inv));
+            let b = kernels::fp24_trunc(-s * self.grid.off * weights.iter().map(|w| 8.0 * w).sum::<f32>());
+            let product = kernels::fp24_mul(s, kernels::fp24_round_wide(f64::from(acc)));
+            kernels::fp24_round_wide(f64::from(product) + f64::from(b))
+        }
+    }
+
+    impl RowDevice for FormattedRows {
+        fn rows(&mut self, _graph: &Graph, _tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64> {
+            self.calls += 1;
+            for (x, out) in input.as_chunks::<4>().0.iter().zip(output.as_chunks_mut::<4>().0) {
+                let q = x.map(|v| {
+                    (mock_dequantize(v, self.grid) * f64::from(self.grid.inv) + f64::from(self.grid.off))
+                        .round_ties_even() as i8
+                });
+                *out = WEIGHTS.map(|w| self.fp24(q, w));
+            }
+            Ok(10)
+        }
+
+        fn encoded_rows(
+            &mut self,
+            graph: &Graph,
+            tile: Option<usize>,
+            input: &[u8],
+            output: &mut [f32],
+        ) -> Result<u64> {
+            assert_eq!(tile, None);
+            self.calls += 1;
+            let mode = &graph.encoded[0];
+            assert_eq!(input.len(), graph.rows * 64 * mode.planes());
+            let code = |r| std::array::from_fn(|i| input[r * 64 + i] as i8);
+            for (r, out) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *out = WEIGHTS.map(|w| {
+                    let hi = self.fp24(code(r), w);
+                    if let VlaRowInput::Projection2 { low_gain, .. } = mode {
+                        let correction = kernels::fp24_mul(self.fp24(code(r + graph.rows), w), *low_gain);
+                        kernels::fp24_round_wide(f64::from(hi) + f64::from(correction))
+                    } else {
+                        hi
+                    }
+                });
+            }
+            Ok(10)
+        }
+    }
+
+    #[test]
+    fn formatted_op_matches_fp32_and_two_planes_submit_once_per_batch() {
+        let grid = conversion(f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00));
+        let (mut op, _) = tiled_projection(Vec::new());
+        op.rows = 64;
+        let mut graph = Graph {
+            rows: op.rows,
+            tiles: vec![Tile { path: "test.dxnn".into(), output: 4, padded: 4 }],
+            ..Graph::default()
+        };
+        let x =
+            (0..50).flat_map(|r| [1.0, -0.91 + 0.03 * r as f32, (0.42 * r as f32).sin(), -0.21]).collect::<Vec<_>>();
+        let scales = [1.0; 8];
+        let mut device = FormattedRows { grid, calls: 0 };
+        let mut scratch = RowScratch::default();
+        let mut timing = Timing::default();
+        let legacy = scratch.run(&mut device, &graph, &op, Some(&scales), &x, &mut timing, &Off).unwrap();
+        graph.encoded = vec![VlaRowInput::Single(grid)];
+        let encoded = scratch.run(&mut device, &graph, &op, Some(&scales), &x, &mut timing, &Off).unwrap();
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&legacy), bytemuck::cast_slice::<_, u8>(&encoded));
+        assert_eq!(device.calls, 2);
+        let low_gain = 33.0 / 8192.0;
+        graph.encoded = vec![VlaRowInput::Projection2 { grid, low_gain }];
+        let two = scratch.run(&mut device, &graph, &op, Some(&scales), &x, &mut timing, &Off).unwrap();
+        assert_eq!(device.calls, 3);
+        assert!((timing.device - 0.03).abs() < 1e-12);
+        let expected = reference(&x, &scales);
+        assert!(relative_error(&two, &expected) < 5e-5, "{}", relative_error(&two, &expected));
+        let reconstruct = (0..50)
+            .flat_map(|r| {
+                let input = &scratch.encoded;
+                (0..4).map(move |i| {
+                    let back = |offset| (f32::from(input[offset] as i8) - grid.off) / grid.inv;
+                    back(r * 64 + i) + low_gain * back((r + 64) * 64 + i)
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(relative_error(&reconstruct, &x) <= 2f64.powi(-15));
     }
 
     #[test]

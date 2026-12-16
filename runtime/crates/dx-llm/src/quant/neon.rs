@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #![allow(unsafe_code)]
 
-use super::{FP24_F64_MASK, FP24_F64_SHIFT, INPUT_INV, INPUT_OFF, TwoPlane};
+use super::{FP24_F64_MASK, FP24_F64_SHIFT, INPUT_INV, INPUT_OFF, RowInputConversion, TwoPlane};
 use std::arch::aarch64::*;
 
 #[inline]
@@ -14,12 +14,18 @@ fn load(x: &[f32; 4]) -> float32x4_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn mul_pair(x: float32x2_t, inv: float64x2_t) -> float32x2_t {
-    let bits = vreinterpretq_u64_f64(vmulq_f64(vcvt_f64_f32(x), inv));
+fn wide_round(x: float64x2_t) -> float32x2_t {
+    let bits = vreinterpretq_u64_f64(x);
     let tie = vandq_u64(vshrq_n_u64::<FP24_F64_SHIFT>(bits), vdupq_n_u64(1));
     let bias = vaddq_u64(vdupq_n_u64(FP24_F64_MASK >> 1), tie);
     let rounded = vandq_u64(vaddq_u64(bits, bias), vdupq_n_u64(!FP24_F64_MASK));
     vcvt_f32_f64(vreinterpretq_f64_u64(rounded))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn mul_pair(x: float32x2_t, inv: float64x2_t) -> float32x2_t {
+    wide_round(vmulq_f64(vcvt_f64_f32(x), inv))
 }
 
 #[inline]
@@ -53,6 +59,19 @@ pub(crate) fn single(x: &[f32; 64], dst: &mut [u8; 64]) {
     unsafe {
         for (x, d) in x.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
             *d = bytes(fp24(vaddq_f32(product(load(x), INPUT_INV), vdupq_n_f32(INPUT_OFF))));
+        }
+    }
+}
+
+pub(crate) fn on_grid(grid: RowInputConversion, x: &[f32; 64], dst: &mut [u8; 64]) {
+    // SAFETY: this module is built only when neon is enabled.
+    unsafe {
+        let off = vdupq_n_f64(f64::from(grid.off));
+        for (x, d) in x.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+            let p = product(load(x), grid.inv);
+            let lo = wide_round(vaddq_f64(vcvt_f64_f32(vget_low_f32(p)), off));
+            let hi = wide_round(vaddq_f64(vcvt_f64_f32(vget_high_f32(p)), off));
+            *d = bytes(vcombine_f32(lo, hi));
         }
     }
 }

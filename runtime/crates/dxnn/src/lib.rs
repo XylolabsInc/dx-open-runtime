@@ -65,6 +65,10 @@ pub struct Model {
 
 /// Parse the model description of an opened container.
 pub fn parse(file: &mut Container) -> Result<Model> {
+    Ok(parse_with_info(file)?.0)
+}
+
+fn parse_with_info(file: &mut Container) -> Result<(Model, Json)> {
     let header = file.header()?;
     let data = header.get("data")?;
     let graph = file.metadata(data.get("graph_info")?)?;
@@ -147,7 +151,7 @@ pub fn parse(file: &mut Container) -> Result<Model> {
     m.inputs = tensors("inputs", "INPUT", m.input_bytes)?;
     m.outputs = tensors("outputs", "OUTPUT", m.output_arena)?;
     m.output_bytes = m.outputs.iter().map(|t| t.offset + t.bytes).max().unwrap_or(0);
-    Ok(m)
+    Ok((m, info))
 }
 
 /// Open and parse a model file.
@@ -162,6 +166,103 @@ pub struct RowInputConversion {
     pub off: f32,
     /// Radius of the largest symmetric interval inside the representable input range.
     pub radius: f32,
+}
+
+impl RowInputConversion {
+    fn checked(inv: f32, off: f32) -> Result<Self> {
+        let lo = (-128.0 - off) / inv;
+        let hi = (127.0 - off) / inv;
+        require(
+            inv.is_finite() && inv > 0.0 && off.is_finite() && lo.is_finite() && hi.is_finite() && lo < 0.0 && hi > 0.0,
+            "invalid INT8 input conversion",
+        )?;
+        Ok(Self { inv, off, radius: (-lo).min(hi) })
+    }
+}
+
+/// Host encoder for a VLA FORMATTED row tensor. Values in rmap_info.vla_input are FP32 bit patterns.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VlaRowInput {
+    Single(RowInputConversion),
+    Projection2 { grid: RowInputConversion, low_gain: f32 },
+}
+
+impl VlaRowInput {
+    pub fn planes(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Projection2 { .. } => 2,
+        }
+    }
+}
+
+/// Inspect the VLA INT8 encoder contract and its tensor without opening a device.
+/// Legacy FP32 row graphs have no host encoder metadata.
+pub fn inspect_vla_row(path: &Path, logical_input: usize) -> Result<(Model, Option<VlaRowInput>)> {
+    let mut file = Container::open(path)?;
+    let (model, info) = parse_with_info(&mut file)?;
+    let meta = info.field("vla_input");
+    if !model.inputs.iter().any(|t| t.dtype == DType::I8) {
+        require(meta.is_null(), "VLA host encoder requires a FORMATTED INT8 input")?;
+        return Ok((model, None));
+    }
+    let ([t], [out]) = (model.inputs.as_slice(), model.outputs.as_slice()) else {
+        return Err(Error::new("VLA FORMATTED graphs require one input and one output"));
+    };
+    require(
+        meta.get("version")?.u32()? == 1 && meta.get("logical_input")?.u32()? as usize == logical_input,
+        "VLA input metadata version or logical width",
+    )?;
+    let word = |key| meta.get(key)?.u32().map(f32::from_bits);
+    let inv = word("inv_bits")?;
+    let encoding = match meta.get("kind")?.str()? {
+        "single" => VlaRowInput::Single(RowInputConversion::checked(inv, word("off_bits")?)?),
+        "projection2" => {
+            let grid = RowInputConversion::checked(inv, word("off_bits")?)?;
+            let low_gain = word("low_gain_bits")?;
+            require(
+                grid.radius >= 1.0 && grid.inv * grid.radius >= 126.0 && low_gain == 33.0 / 8192.0,
+                "invalid VLA projection plane grid or low-plane gain",
+            )?;
+            VlaRowInput::Projection2 { grid, low_gain }
+        }
+        _ => return Err(Error::new("unknown VLA input encoder kind")),
+    };
+    let planes = encoding.planes();
+    require(
+        t.dtype == DType::I8
+            && t.blocked
+            && t.transpose
+            && t.batch == 1
+            && t.channels == logical_input.next_multiple_of(64)
+            && t.shape == [1, t.channels as u32, planes as u32, out.rows as u32]
+            && t.rows == planes * out.rows
+            && t.stride == t.channels
+            && t.offset == 0
+            && t.bytes == model.input_bytes
+            && out.dtype == DType::F32
+            && out.batch == 1
+            && out.offset == 0
+            && out.stride == out.channels * 4,
+        "invalid VLA FORMATTED row tensor or FP32 output",
+    )?;
+    // The first command of each supported host-encoded graph is a blocked linear
+    // reading the INPUT region at offset zero. Refuse an internal FP32 converter.
+    let mut bytes = [0; COMMAND_BYTES as usize];
+    file.read(Blob { offset: model.rmap.offset, size: COMMAND_BYTES }, &mut bytes)?;
+    let words = bytes.as_chunks::<4>().0;
+    let get = |i| u32::from_le_bytes(words[i]);
+    require(
+        get(0) == 0x2008
+            && get(2) == 0
+            && get(136) == 0
+            && get(134) >> 30 == 1
+            && words[..237].iter().fold(0, |sum, b| sum ^ u32::from_le_bytes(*b)) == get(237)
+            && get(238) == 0
+            && get(239) == 0,
+        "invalid VLA FORMATTED input command",
+    )?;
+    Ok((model, Some(encoding)))
 }
 
 /// Inspect an FP32 row graph and read its internal conversion. The caller supplies a graph
