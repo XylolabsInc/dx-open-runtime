@@ -48,6 +48,8 @@ pub(crate) fn require(ok: bool, what: &str) -> Result<()> {
     if ok { Ok(()) } else { Err(Error::new(what)) }
 }
 
+const COMMAND_BYTES: u32 = 960;
+
 /// One compiled NPU graph: command and weight sections plus activation layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Model {
@@ -93,7 +95,10 @@ pub fn parse(file: &mut Container) -> Result<Model> {
         commands: info.get("counts")?.get("cmd")?.u32()?,
         ..Model::default()
     };
-    require(m.commands != 0 && u64::from(m.commands) * 960 == u64::from(m.rmap.size), "command count")?;
+    require(
+        m.commands != 0 && u64::from(m.commands) * u64::from(COMMAND_BYTES) == u64::from(m.rmap.size),
+        "command count",
+    )?;
     let mut sizes = BTreeMap::new();
     for mem in info.get("memory")?.list()? {
         require(
@@ -148,4 +153,38 @@ pub fn parse(file: &mut Container) -> Result<Model> {
 /// Open and parse a model file.
 pub fn inspect(path: &Path) -> Result<Model> {
     parse(&mut Container::open(path)?)
+}
+
+/// The internal INT8 conversion of a DX-COM 2.5.1 FP32 row graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowInputConversion {
+    pub inv: f32,
+    pub off: f32,
+    /// Radius of the largest symmetric interval inside the representable input range.
+    pub radius: f32,
+}
+
+/// Inspect an FP32 row graph and read its internal conversion. The caller supplies a graph
+/// compiled for the row projection contract, with input conversion in rmap command zero.
+pub fn inspect_row_conversion(path: &Path) -> Result<(Model, RowInputConversion)> {
+    let mut file = Container::open(path)?;
+    let model = parse(&mut file)?;
+    // `parse` only accepts an FP32 output with FLOAT32 encoding and null scale/bias.
+    let fp32 = |tensors: &[Tensor]| matches!(tensors, [t] if t.dtype == DType::F32);
+    require(fp32(&model.inputs) && fp32(&model.outputs), "expected one unquantized FP32 input and output")?;
+
+    // M1A commands are 960 bytes each. Words 17 and 18 of command zero (zero-based)
+    // are little-endian FP32 INV and OFF, at byte offsets 68 and 72 in the rmap.
+    const INV_WORD: u64 = 17;
+    let mut words = [0; 8];
+    file.read(Blob { offset: model.rmap.offset + 4 * INV_WORD, size: 8 }, &mut words)?;
+    let (words, _) = words.as_chunks::<4>();
+    let (inv, off) = (f32::from_le_bytes(words[0]), f32::from_le_bytes(words[1]));
+    let lo = (-128.0 - off) / inv;
+    let hi = (127.0 - off) / inv;
+    require(
+        inv.is_finite() && inv > 0.0 && off.is_finite() && lo.is_finite() && hi.is_finite() && lo < 0.0 && hi > 0.0,
+        "invalid INT8 input conversion in rmap command 0 words 17/18",
+    )?;
+    Ok((model, RowInputConversion { inv, off, radius: (-lo).min(hi) }))
 }

@@ -13,10 +13,15 @@ struct Section {
 
 /// Build a DXNN v9 file for `x[1,k] -> y[1,n]` with the given output alignment.
 fn linear(k: u32, n: u32, out_align: u32) -> Vec<u8> {
+    linear_with_output_encoding(k, n, out_align, ("FLOAT32", "null"))
+}
+
+fn linear_with_output_encoding(k: u32, n: u32, out_align: u32, output_encoding: (&str, &str)) -> Vec<u8> {
     let out_stride = n.div_ceil(out_align) * out_align * 4;
     let tensor = |name: &str, region: &str, ch: u32, align: u32, size: u32, transpose: &str| {
+        let (dtype_encoded, scale) = if region == "OUTPUT" { output_encoding } else { ("FLOAT32", "null") };
         format!(
-            r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":{align},"scale":null,"bias":null,"transpose":"{transpose}","memory":{{"name":"{region}","type":"DRAM","offset":0,"size":{size}}},"shape":[1,{ch},1,1],"shape_encoded":[1,1,1,{ch}]}}"#
+            r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"{dtype_encoded}","layout":"ALIGNED","align_unit":{align},"scale":{scale},"bias":null,"transpose":"{transpose}","memory":{{"name":"{region}","type":"DRAM","offset":0,"size":{size}}},"shape":[1,{ch},1,1],"shape_encoded":[1,1,1,{ch}]}}"#
         )
     };
     let input_bytes = k.div_ceil(64) * 64 * 4;
@@ -115,6 +120,56 @@ fn corrupted_header_is_rejected() {
     bytes.push(0);
     let e = dxnn::inspect(&write("bad_extent.dxnn", &bytes)).unwrap_err();
     assert_eq!(e.to_string(), "DXNN v9: invalid version or payload extent");
+}
+
+#[test]
+fn row_conversion_reads_only_command_zero_and_validates_the_range() {
+    let mut bytes = linear(128, 64, 16);
+    let path = write("conversion.dxnn", &bytes);
+    let model = dxnn::inspect(&path).unwrap();
+    let rmap = model.rmap.offset as usize;
+    let set = |bytes: &mut [u8], command: usize, inv: f32, off: f32| {
+        let start = rmap + 960 * command;
+        bytes[start + 68..start + 72].copy_from_slice(&inv.to_le_bytes());
+        bytes[start + 72..start + 76].copy_from_slice(&off.to_le_bytes());
+    };
+    set(&mut bytes, 1, 127.498_05, -0.501_937_87);
+    let (inv, off) = (151.847_66, -24.851_563);
+    set(&mut bytes, 0, inv, off);
+    std::fs::write(&path, &bytes).unwrap();
+    let (parsed, conversion) = dxnn::inspect_row_conversion(&path).unwrap();
+    assert_eq!(parsed, model);
+    assert_eq!((conversion.inv, conversion.off), (inv, off));
+    assert!((0.678..0.680).contains(&conversion.radius));
+
+    for (inv, off) in [
+        (0.0, 0.0),
+        (-128.0, 0.0),
+        (f32::NAN, 0.0),
+        (f32::INFINITY, 0.0),
+        (128.0, f32::NAN),
+        (128.0, 127.0),
+        (128.0, -128.0),
+        (f32::MIN_POSITIVE / 2.0, 0.0),
+    ] {
+        set(&mut bytes, 0, inv, off);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(dxnn::inspect_row_conversion(&path).unwrap_err().message.contains("rmap command 0"));
+    }
+
+    let count = bytes.windows(7).position(|w| w == b"\"cmd\":2").unwrap();
+    bytes[count + 6] = b'1';
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(dxnn::inspect_row_conversion(&path).unwrap_err().message, "command count");
+}
+
+#[test]
+fn row_conversion_refuses_quantized_outputs() {
+    for (i, encoding) in [("INT8", "null"), ("FLOAT32", "0.5")].into_iter().enumerate() {
+        let bytes = linear_with_output_encoding(128, 64, 16, encoding);
+        let path = write(&format!("quantized_output_{i}.dxnn"), &bytes);
+        assert_eq!(dxnn::inspect_row_conversion(&path).unwrap_err().message, "encoding y");
+    }
 }
 
 #[test]

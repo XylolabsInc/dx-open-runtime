@@ -183,6 +183,7 @@ impl Runner<'_> {
         let op = &self.layout.ops[id];
         debug_assert!(!x.is_empty() && x.len().is_multiple_of(op.input));
         let mut output = self.projections.run(id, op, x, timing)?;
+        // Unfused row graphs are bias-free on both passes. Add the host bias once to the combined result.
         if let Some(id) = op.bias {
             add_rows(&mut output, &self.host[id]);
         }
