@@ -23,7 +23,8 @@ use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, pre
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::spinkv::SpinKvPool;
 use crate::{
-    Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, fused_ffn as run_fused_ffn, ms, scaled_input,
+    Engine, Error, KvDtype, Numerics, Result, RowSink, Timing, add_residual, flag, fused_ffn as run_fused_ffn, ms,
+    scaled_input,
 };
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use dx_uapi::PAGE;
@@ -674,6 +675,10 @@ pub struct Decoder {
     batch: bool,
     /// Reordered sums and a polynomial `exp` (not bit-identical; see [`Numerics::Fast`]).
     fast: bool,
+    /// KV-cache storage precision (defaults to [`KvDtype::Fp32`], independent of `fast`).
+    kv_dtype: KvDtype,
+    /// Opt-in async submit+reap on dxm1-open 3.2+ (defaults to `false`).
+    async_reap: bool,
     pool: Option<rayon::ThreadPool>,
     spin_kv: Option<SpinKvPool>,
     threads: usize,
@@ -903,6 +908,8 @@ impl Decoder {
             prefill,
             batch,
             fast: false,
+            kv_dtype: KvDtype::Fp32,
+            async_reap: dx_rt::DEFAULT_ASYNC_REAP,
             pool: None,
             spin_kv: None,
             threads: 1,
@@ -1103,7 +1110,8 @@ impl Decoder {
         let start = Instant::now();
         self.session = None;
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
-        let session = Session::new(paths, self.submission, self.spin_us)?;
+        let mut session = Session::new(paths, self.submission, self.spin_us)?;
+        session.set_async_reap(self.async_reap);
         let r = session.residency();
         if decode {
             eprintln!(
@@ -1188,7 +1196,7 @@ impl Decoder {
         let (cos, sin) = row.split_at(hd / 2);
         let (queries, rest) = qkv.split_at_mut(qw);
         let (keys, values) = rest.split_at_mut(kw);
-        if self.fast
+        if self.kv_dtype == KvDtype::Int8
             && let Some(skv) = self.spin_kv.as_mut()
         {
             skv.step_attend_rope(index, position, queries, keys, &values[..kw], cos, sin, &mut self.attention[..qw]);
@@ -1215,7 +1223,7 @@ impl Decoder {
             rotate(k, cos, sin);
         }
         let block = d.context * hd;
-        if self.fast && !layer.keys_bf16.is_empty() {
+        if self.kv_dtype == KvDtype::Bf16 && !layer.keys_bf16.is_empty() {
             for (h, (k, v)) in keys.chunks_exact(hd).zip(values[..kw].chunks_exact(hd)).enumerate() {
                 let at = h * block + position * hd;
                 for (dst, &src) in layer.keys_bf16[at..at + hd].iter_mut().zip(k) {
@@ -1296,7 +1304,7 @@ impl Decoder {
         rms_mode(self.fast, &self.hidden, &self.norms[..w], &mut self.normalized, self.dims.epsilon);
         let mut scale = 0;
         self.linear(0, In::Normalized, Out::Qkv(n), &mut scale, time)?;
-        let zero_copy = self.fast
+        let zero_copy = self.kv_dtype == KvDtype::Int8
             && !self.decode.split_mega
             && (!self.mega_host_bias || self.qkv_bias.is_empty())
             && self.spin_kv.is_some();
@@ -1704,7 +1712,7 @@ impl Decoder {
         if self.dims.convolution[index] {
             let conv = self.layers[index].conv.as_mut().expect("convolution layer");
             conv.prefill(first, count, &self.prefill.op, max_op, &mut self.prefill.attn, max_out);
-        } else if self.fast && self.spin_kv.is_some() {
+        } else if self.kv_dtype == KvDtype::Int8 && self.spin_kv.is_some() {
             let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
             let qkv_w = d.qkv_width();
             let qkv_undo =
@@ -2033,7 +2041,13 @@ impl Engine for Decoder {
 
     fn kv_bytes(&self) -> u64 {
         let d = &self.dims;
-        ((d.layers - d.conv_layers()) * d.context * d.kv_width() * 2 * 4) as u64
+        let elems = (d.layers - d.conv_layers()) * d.context * d.kv_width() * 2;
+        let elem_bytes = match self.kv_dtype {
+            KvDtype::Fp32 => 4,
+            KvDtype::Bf16 => 2,
+            KvDtype::Int8 => 1,
+        };
+        (elems * elem_bytes) as u64
     }
 
     fn head_shards(&self) -> usize {
@@ -2050,53 +2064,85 @@ impl Engine for Decoder {
 
     fn set_fast_math(&mut self, on: bool) {
         self.fast = on;
+    }
+
+    fn set_kv_dtype(&mut self, dtype: KvDtype) -> Result<()> {
+        self.kv_dtype = dtype;
         let kv = self.dims.context * self.dims.kv_width();
-        if on {
-            let qk_norms = self.gather_qk_norms();
-            let o_scales = self.gather_mega_o_scales();
-            let d = &self.dims;
-            self.spin_kv = SpinKvPool::new_with_scales(
-                &d.convolution,
-                d.context,
-                d.kv_heads,
-                d.heads,
-                d.head_dim,
-                self.threads,
-                qk_norms,
-                d.epsilon,
-                o_scales,
-            );
-            let use_spin = self.spin_kv.is_some();
-            for layer in &mut self.layers {
-                if layer.conv.is_none() && kv > 0 {
-                    layer.keys = Vec::new();
-                    layer.values = Vec::new();
-                    if use_spin {
-                        layer.keys_bf16 = Vec::new();
-                        layer.values_bf16 = Vec::new();
-                    } else if layer.keys_bf16.is_empty() {
-                        layer.keys_bf16.resize(kv, 0);
-                        layer.values_bf16.resize(kv, 0);
+        match dtype {
+            KvDtype::Fp32 => {
+                self.spin_kv = None;
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 && layer.keys.is_empty() {
+                        layer.keys.resize(kv, 0.0);
+                        layer.values.resize(kv, 0.0);
+                    }
+                    layer.keys_bf16 = Vec::new();
+                    layer.values_bf16 = Vec::new();
+                }
+            }
+            KvDtype::Bf16 => {
+                self.spin_kv = None;
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 {
+                        layer.keys = Vec::new();
+                        layer.values = Vec::new();
+                        if layer.keys_bf16.is_empty() {
+                            layer.keys_bf16.resize(kv, 0);
+                            layer.values_bf16.resize(kv, 0);
+                        }
                     }
                 }
             }
-        } else {
-            self.spin_kv = None;
-            for layer in &mut self.layers {
-                if layer.conv.is_none() && kv > 0 && layer.keys.is_empty() {
-                    layer.keys.resize(kv, 0.0);
-                    layer.values.resize(kv, 0.0);
+            KvDtype::Int8 => {
+                let qk_norms = self.gather_qk_norms();
+                let o_scales = self.gather_mega_o_scales();
+                let d = &self.dims;
+                let pool = SpinKvPool::new_with_scales(
+                    &d.convolution,
+                    d.context,
+                    d.kv_heads,
+                    d.heads,
+                    d.head_dim,
+                    self.threads,
+                    qk_norms,
+                    d.epsilon,
+                    o_scales,
+                );
+                if pool.is_none() && d.layers > d.conv_layers() {
+                    return Err(Error::invalid(
+                        "--kv-dtype int8 requires attention head_dim to be a positive multiple of 4",
+                    ));
                 }
-                layer.keys_bf16 = Vec::new();
-                layer.values_bf16 = Vec::new();
+                self.spin_kv = pool;
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 {
+                        layer.keys = Vec::new();
+                        layer.values = Vec::new();
+                        layer.keys_bf16 = Vec::new();
+                        layer.values_bf16 = Vec::new();
+                    }
+                }
             }
+        }
+        Ok(())
+    }
+
+    fn kv_dtype(&self) -> KvDtype {
+        self.kv_dtype
+    }
+
+    fn set_async_reap(&mut self, on: bool) {
+        self.async_reap = on;
+        if let Some(session) = self.session.as_mut() {
+            session.set_async_reap(on);
         }
     }
 
     fn set_threads(&mut self, threads: usize) -> Result<()> {
         self.threads = threads.max(1);
         self.pool = crate::pool(threads)?;
-        if self.fast {
+        if self.kv_dtype == KvDtype::Int8 {
             let qk_norms = self.gather_qk_norms();
             let o_scales = self.gather_mega_o_scales();
             let d = &self.dims;
@@ -2111,19 +2157,6 @@ impl Engine for Decoder {
                 d.epsilon,
                 o_scales,
             );
-            let kv = self.dims.context * self.dims.kv_width();
-            let use_spin = self.spin_kv.is_some();
-            for layer in &mut self.layers {
-                if layer.conv.is_none() && kv > 0 {
-                    if use_spin {
-                        layer.keys_bf16 = Vec::new();
-                        layer.values_bf16 = Vec::new();
-                    } else if layer.keys_bf16.is_empty() {
-                        layer.keys_bf16.resize(kv, 0);
-                        layer.values_bf16.resize(kv, 0);
-                    }
-                }
-            }
         }
         Ok(())
     }

@@ -40,6 +40,12 @@ pub enum Submission {
 /// Default completion spin budget in microseconds.
 pub const DEFAULT_SPIN_US: u32 = 250;
 
+/// Default setting for async submit+reap on dxm1-open 3.2+ (`false` = synchronous `EXEC_SYNC`/`EXEC_BATCH`).
+pub const DEFAULT_ASYNC_REAP: bool = false;
+
+const DEFAULT_ASYNC_MARGIN_US: u32 = 1600;
+const DEFAULT_ASYNC_SPIN_CAP_US: u32 = 2500;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Residency {
     pub graphs: usize,
@@ -235,10 +241,6 @@ impl Session {
         }
         let device = Device::open()?;
         let n_graphs = graphs.len();
-        let async_reap = std::env::var_os("DX_NO_ASYNC_REAP").is_none();
-        let async_margin_us = std::env::var("DX_ASYNC_MARGIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(1600u32);
-        let async_spin_cap_us =
-            std::env::var("DX_ASYNC_SPIN_CAP_US").ok().and_then(|v| v.parse().ok()).unwrap_or(2500u32);
         let mut s = Session {
             device,
             graphs,
@@ -252,9 +254,9 @@ impl Session {
             pending: false,
             async_ok: false,
             async_slot: None,
-            async_reap,
-            async_margin_us,
-            async_spin_cap_us,
+            async_reap: DEFAULT_ASYNC_REAP,
+            async_margin_us: DEFAULT_ASYNC_MARGIN_US,
+            async_spin_cap_us: DEFAULT_ASYNC_SPIN_CAP_US,
             last_inf_us: vec![0; n_graphs],
             last_batch_wall_us: 0,
             spin: 0,
@@ -573,7 +575,7 @@ impl Session {
         fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
         read: impl FnOnce(&[&Model], &[u8], &[usize]) -> Result<R>,
     ) -> Result<(u64, R)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         let g = self.groups.get(id).ok_or_else(|| Error::range("graph group out of range"))?;
@@ -666,13 +668,29 @@ impl Session {
         self.async_ok
     }
 
+    /// Whether opt-in async submit+reap is enabled on dxm1-open 3.2+ (defaults to `false`).
+    pub fn async_reap(&self) -> bool {
+        self.async_reap
+    }
+
+    /// Enable or disable opt-in async submit+reap on dxm1-open 3.2+ (defaults to `false`).
+    pub fn set_async_reap(&mut self, enabled: bool) {
+        self.async_reap = enabled;
+    }
+
+    /// True while a submission or async plan is in flight and host DMA memory must not be touched.
+    pub fn is_in_flight(&self) -> bool {
+        self.pending || self.async_slot.is_some() || self.device.os.in_flight().is_some()
+    }
+
     /// Submit one graph asynchronously on dxm1-open 3.2+ (`EXEC_SUBMIT`).
-    /// Call [`Session::wait_raw_with`] with the same graph index before any other submission.
+    /// Call [`Session::wait_raw_with`] with the same graph index before any other submission
+    /// or direct buffer access.
     pub fn submit_raw_with(&mut self, graph: usize, fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>) -> Result<()> {
         if !self.async_ok {
             return Err(Error::runtime("async execution requires dxm1-open 3.2+"));
         }
-        if self.pending || self.async_slot.is_some() {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         if graph >= self.fast_count {
@@ -712,6 +730,9 @@ impl Session {
     /// Phase stamps of the last execution-ABI-3 call when the driver records them
     /// (`fast_trace=1` on dxm1-open 3.1), indexed as [`dx_uapi::FAST_TRACE_NAMES`].
     pub fn fast_trace(&self) -> Option<[u64; dx_uapi::FAST_TRACE_SLOTS]> {
+        if self.is_in_flight() {
+            return None;
+        }
         let at = dx_uapi::FAST_TRACE_OFFSET;
         let bytes = self.device.os.window().get(at..at + 8 * dx_uapi::FAST_TRACE_SLOTS)?;
         let slots: [u64; dx_uapi::FAST_TRACE_SLOTS] =
@@ -743,7 +764,7 @@ impl Session {
         outputs: &mut [&mut [u8]],
         rows: bool,
     ) -> Result<Response> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         let g = self.graphs.get(index).ok_or_else(|| Error::range("graph index out of range"))?;
@@ -784,7 +805,7 @@ impl Session {
             let prev = self.last_inf_us[index];
             let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
             if self.async_ok && self.async_reap && self.spin >= 600 && prev > self.spin && margin >= 300 {
-                self.device.submit_async(index as u32)?;
+                let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
                 let wait_us = prev.saturating_sub(margin);
                 if wait_us >= 100 {
                     let dur = Duration::from_micros(u64::from(wait_us));
@@ -796,7 +817,7 @@ impl Session {
                         std::thread::sleep(dur);
                     }
                 }
-                self.device.wait_async(index as u32)?;
+                guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
             } else {
                 self.device.execute(index as u32, false)?;
             }
@@ -893,7 +914,7 @@ impl Session {
         fill: impl FnOnce(&mut [f32]),
         read: impl FnOnce(&[f32]) -> R,
     ) -> Result<(Response, R)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
@@ -926,7 +947,11 @@ impl Session {
     }
 
     /// Borrow the last direct FP32 output slice of `graph` in the transfer area without copying.
+    /// Returns `None` while any request is in flight.
     pub fn direct_output_f32(&self, graph: usize) -> Option<&[f32]> {
+        if self.is_in_flight() {
+            return None;
+        }
         let g = self.graphs.get(graph)?;
         let (_, output) = g.vector.as_ref()?.direct.as_ref()?;
         let dma = host(&self.device.os, g.output, g.request.output.size as usize);
@@ -934,7 +959,11 @@ impl Session {
     }
 
     /// Borrow the direct FP32 input slice of `graph` in the transfer area for in-place filling.
+    /// Returns `None` while any request is in flight.
     pub fn direct_input_f32_mut(&mut self, graph: usize) -> Option<&mut [f32]> {
+        if self.is_in_flight() {
+            return None;
+        }
         let g = self.graphs.get(graph)?;
         let (input, _) = g.vector.as_ref()?.direct.clone()?;
         let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
@@ -944,7 +973,11 @@ impl Session {
 
     /// Simultaneously borrow the direct FP32 output of `prev_graph` and mutable FP32 input of `next_graph`
     /// when both live in non-overlapping ranges of the coherent DMA window (100% safe `split_at_mut`).
+    /// Returns `None` while any request is in flight.
     pub fn direct_handoff_f32_mut(&mut self, prev_graph: usize, next_graph: usize) -> Option<(&[f32], &mut [f32])> {
+        if self.is_in_flight() {
+            return None;
+        }
         let pg = self.graphs.get(prev_graph)?;
         let ng = self.graphs.get(next_graph)?;
         let (_, pout) = pg.vector.as_ref()?.direct.clone()?;
@@ -972,8 +1005,12 @@ impl Session {
 
     /// Execute `graph` whose direct input buffer has already been filled in place.
     pub fn submit_direct(&mut self, graph: usize) -> Result<Response> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
+        }
+        let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
+        if g.vector.as_ref().and_then(|v| v.direct.as_ref()).is_none() {
+            return Err(Error::invalid("graph does not support direct FP32 I/O"));
         }
         self.submit(graph)
     }
@@ -988,7 +1025,7 @@ impl Session {
         fill: impl FnOnce(&mut [f32]),
         read: impl FnOnce(&[f32]) -> R,
     ) -> Result<(Response, Response, R)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         let direct = self.device.os.window_len() != 0
@@ -1100,7 +1137,7 @@ impl Session {
         fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
         read: impl FnOnce(&Model, &[u8]) -> Result<R>,
     ) -> Result<(Response, R)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
@@ -1135,7 +1172,7 @@ impl Session {
         fill: impl FnOnce(&mut [u8]),
         read: impl FnOnce(&[u8]) -> R,
     ) -> Result<(u64, R)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         if count < 2
@@ -1201,7 +1238,7 @@ impl Session {
     /// step goes through the host. Use it only where no host computation sits between the
     /// graphs.
     pub fn run_chain(&mut self, graphs: &[usize], input: &[u8], output: &mut [u8]) -> Result<ChainResult> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         if graphs.is_empty() {
@@ -1305,7 +1342,7 @@ impl Session {
     /// Run `count` consecutive independent FP32 graphs on one shared input. Outputs are
     /// concatenated in graph order. Returns the summed firmware microseconds.
     pub fn run_shared_f32(&mut self, first: usize, count: usize, input: &[f32], output: &mut [f32]) -> Result<u64> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         if count == 0 || first >= self.graphs.len() || count > self.graphs.len() - first {
@@ -1399,7 +1436,7 @@ impl Session {
         input: &[f32],
         vocab: usize,
     ) -> Result<(u64, usize)> {
-        if self.pending {
+        if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
         if count == 0 || first >= self.graphs.len() || count > self.graphs.len() - first {
@@ -1468,7 +1505,7 @@ impl Session {
         let prev_b = self.last_batch_wall_us;
         let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
         if self.async_ok && self.async_reap && self.spin >= 600 && prev_b > self.spin && margin >= 300 {
-            self.device.submit_async(slot)?;
+            let guard = self.device.os.submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
             let wait_us = prev_b.saturating_sub(margin);
             if wait_us >= 100 {
                 let dur = Duration::from_micros(u64::from(wait_us));
@@ -1480,7 +1517,7 @@ impl Session {
                     std::thread::sleep(dur);
                 }
             }
-            self.device.wait_async(slot)?;
+            guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
         } else {
             self.device.execute(slot, true)?;
         }
@@ -1511,6 +1548,15 @@ impl Session {
         }
         self.pending = false;
         Ok((us, best_idx))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(slot) = self.async_slot.take() {
+            let _ = self.device.wait_async(slot as u32);
+            self.pending = false;
+        }
     }
 }
 
@@ -1644,4 +1690,14 @@ fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
         dst.copy_from_slice(&row[..width]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_reap_defaults_off() {
+        const { assert!(!DEFAULT_ASYNC_REAP) };
+    }
 }

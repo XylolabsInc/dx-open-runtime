@@ -14,7 +14,7 @@ pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
-pub use session::{ChainResult, DEFAULT_SPIN_US, Residency, Session, Submission};
+pub use session::{ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, Residency, Session, Submission};
 
 use dx_uapi::{Direction, Host};
 use std::path::Path;
