@@ -149,6 +149,9 @@ starts the trace with the last prompt position, which predicts the first
 continuation token. `--compare-prefill` compares the last prompt row
 against a token-by-token pass.
 
+The [FP32 checkpoint gate](../tools/nemotron_h/README.md) exports the
+reference and checks every prompt and cached decode position.
+
 ## Memory budget
 
 At load, `dx_open_vlm` reports page-aligned device weights and commands,
