@@ -13,6 +13,7 @@ pub(super) enum Phase {
     Patches,
     Norm,
     Normalize,
+    Encode,
     Scale,
     Copy,
     HostLinear,
@@ -26,10 +27,11 @@ pub(super) enum Phase {
     Shuffle,
 }
 
-const PHASES: [(Phase, &str); 14] = [
+const PHASES: [(Phase, &str); 15] = [
     (Phase::Patches, "patches"),
     (Phase::Norm, "layer_norm"),
     (Phase::Normalize, "projection_normalize"),
+    (Phase::Encode, "projection_input_encode"),
     (Phase::Scale, "projection_output_scale"),
     (Phase::Copy, "projection_copies_and_bias"),
     (Phase::HostLinear, "projection_host_linear"),
