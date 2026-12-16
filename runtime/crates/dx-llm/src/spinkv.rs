@@ -11,6 +11,47 @@ use crate::kernels::{attend_lfm3_group_local, attend_q8_slice, quant_row_i8, rms
 
 /// Wall-clock spin window (15 ms) before parking cleanly on the condvar (covers 2.5-10 ms NPU layers & LM head).
 const SPIN_PARK_MS: u64 = 15;
+/// Hard wall-clock bound for worker completion loops so a wedged worker cannot deadlock decode forever.
+const WORKER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Sets a shared panic flag on unwind so the coordinator never deadlocks waiting for a dead worker.
+struct PanicGuard<'a>(&'a AtomicBool);
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Spin until `done >= target`, aborting promptly if any worker panicked or `timeout` elapses.
+fn wait_workers_done(done: &AtomicU32, panicked: &AtomicBool, target: u32, timeout: Duration, label: &str) {
+    let mut spins = 0u32;
+    let mut started: Option<Instant> = None;
+    while done.load(Ordering::Acquire) < target {
+        if panicked.load(Ordering::Acquire) {
+            panic!("{label}: worker thread panicked during attention step");
+        }
+        spins = spins.wrapping_add(1);
+        if (spins & 4095) == 0 {
+            let t0 = *started.get_or_insert_with(Instant::now);
+            if t0.elapsed() >= timeout {
+                panic!(
+                    "{label}: timed out after {:?} waiting for workers ({}/{target} done)",
+                    timeout,
+                    done.load(Ordering::Acquire)
+                );
+            }
+            thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    if panicked.load(Ordering::Acquire) {
+        panic!("{label}: worker thread panicked during attention step");
+    }
+}
 
 #[repr(align(64))]
 #[derive(Debug)]
@@ -54,6 +95,7 @@ struct Shared {
     done: Aligned<AtomicU32>,
     parked: AtomicU32,
     stop: AtomicBool,
+    panicked: AtomicBool,
     layer: AtomicU32,
     pos: AtomicU32,
     do_rope: AtomicBool,
@@ -178,6 +220,7 @@ impl SpinKvPool {
             done: Aligned(AtomicU32::new(0)),
             parked: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             layer: AtomicU32::new(0),
             pos: AtomicU32::new(0),
             do_rope: AtomicBool::new(false),
@@ -348,6 +391,9 @@ impl SpinKvPool {
         let kv_end = self.kv_heads * hd;
 
         if !self.workers.is_empty() {
+            if self.shared.panicked.load(Ordering::Acquire) {
+                panic!("dx-spinkv: worker thread panicked in a previous step");
+            }
             // Publish worker inputs: packed AtomicU64 (f32x2) for queries/pre-RoPE keys,
             // and packed AtomicU32 (i8x4) + scale for quantized values (and non-RoPE keys).
             for (slot, pair) in self.shared.q_buf[q0_end / 2..(self.q_heads * hd) / 2]
@@ -480,9 +526,7 @@ impl SpinKvPool {
             return;
         }
         let target = self.workers.len() as u32;
-        while self.shared.done.0.load(Ordering::Acquire) < target {
-            std::hint::spin_loop();
-        }
+        wait_workers_done(&self.shared.done.0, &self.shared.panicked, target, WORKER_WAIT_TIMEOUT, "dx-spinkv");
         if o_scale.is_empty() || !self.shared.o_scales.is_empty() {
             for (pair, slot) in out[q0_end..self.q_heads * hd]
                 .as_chunks_mut::<2>()
@@ -571,6 +615,7 @@ fn worker_loop(
     block: usize,
     sblock: usize,
 ) {
+    let _panic_guard = PanicGuard(&s.panicked);
     let mut k_cache = vec![0i8; layers * spec.kv_count * block];
     let mut v_cache = vec![0i8; layers * spec.kv_count * block];
     let mut ks_cache = vec![0.0f32; layers * spec.kv_count * sblock];
@@ -717,6 +762,7 @@ struct Lfm3Shared {
     done: AtomicU32,
     parked: AtomicU32,
     stop: AtomicBool,
+    panicked: AtomicBool,
     layer: AtomicU32,
     pos: AtomicU32,
     q_buf: Vec<AtomicU32>,
@@ -789,6 +835,7 @@ impl Lfm3SpinPool {
             done: AtomicU32::new(0),
             parked: AtomicU32::new(0),
             stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
             layer: AtomicU32::new(0),
             pos: AtomicU32::new(0),
             q_buf: (0..q_heads * head_dim).map(|_| AtomicU32::new(0)).collect(),
@@ -847,6 +894,9 @@ impl Lfm3SpinPool {
     ) {
         let layer = self.layer_map[layer_index];
         let s = &self.shared;
+        if s.panicked.load(Ordering::Acquire) {
+            panic!("dx-lfm3spin: worker thread panicked in a previous step");
+        }
         let hd = self.head_dim;
         let q0_end = (self.kv0_start + self.kv0_count) * self.group * hd;
         let k0_end = (self.kv0_start + self.kv0_count) * hd;
@@ -903,9 +953,7 @@ impl Lfm3SpinPool {
         }
 
         let target = self.workers.len() as u32;
-        while s.done.load(Ordering::Acquire) < target {
-            std::hint::spin_loop();
-        }
+        wait_workers_done(&s.done, &s.panicked, target, WORKER_WAIT_TIMEOUT, "dx-lfm3spin");
         for (dst, slot) in out[q0_end..].iter_mut().zip(&s.o_buf[q0_end..]) {
             *dst = f32::from_bits(slot.load(Ordering::Relaxed));
         }
@@ -937,6 +985,7 @@ fn lfm3_worker_loop(
     total_slots: usize,
     max_slots: usize,
 ) {
+    let _panic_guard = PanicGuard(&s.panicked);
     let mut k_cache = vec![0.0f32; kv_count * total_slots * hd];
     let mut v_cache = vec![0.0f32; kv_count * total_slots * hd];
     let mut probs = vec![0.0f32; group * max_slots];
@@ -1198,5 +1247,35 @@ mod tests {
                 assert!(max_err < 1e-5, "pos={pos} layer={layer_idx} max_err={max_err}");
             }
         }
+    }
+
+    #[test]
+    fn worker_wait_exits_promptly_on_worker_panic() {
+        let done = Arc::new(AtomicU32::new(0));
+        let panicked = Arc::new(AtomicBool::new(false));
+        let p = Arc::clone(&panicked);
+        let h = thread::spawn(move || {
+            let _guard = PanicGuard(&p);
+            panic!("simulated worker panic");
+        });
+        let t0 = Instant::now();
+        let res = std::panic::catch_unwind(|| {
+            wait_workers_done(&done, &panicked, 1, Duration::from_secs(5), "dx-spinkv");
+        });
+        assert!(res.is_err(), "coordinator must fail cleanly when a worker panics");
+        assert!(t0.elapsed() < Duration::from_secs(1), "panic detection took {:?}", t0.elapsed());
+        assert!(h.join().is_err());
+    }
+
+    #[test]
+    fn worker_wait_times_out_when_worker_stalls() {
+        let done = AtomicU32::new(0);
+        let panicked = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let res = std::panic::catch_unwind(|| {
+            wait_workers_done(&done, &panicked, 1, Duration::from_millis(25), "dx-lfm3spin");
+        });
+        assert!(res.is_err(), "stalled completion loop must time out instead of hanging");
+        assert!(t0.elapsed() < Duration::from_secs(1), "timeout detection took {:?}", t0.elapsed());
     }
 }

@@ -13,7 +13,8 @@
 //!   assumes nobody truncates the file while it is mapped.
 //!   [`Device::submit`] starts a plan that keeps running after the ioctl returns; the
 //!   [`Submitted`] guard it returns holds `&mut Device` until `EXEC_WAIT` has returned.
-//! * [`thread_cpu_time`] reads `CLOCK_THREAD_CPUTIME_ID`; [`set_cpu_affinity`] and
+//! * [`thread_cpu_time`] reads `CLOCK_THREAD_CPUTIME_ID`; [`process_cpu_time`] reads
+//!   `CLOCK_PROCESS_CPUTIME_ID` (all threads summed); [`set_cpu_affinity`] and
 //!   [`memlock_limit`] wrap `sched_setaffinity` and `getrlimit`.
 //! * [`sincosf`] calls the C library so the result matches C++ code that GCC lowers
 //!   to `sincosf`.
@@ -203,8 +204,10 @@ pub struct Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if let Some(slot) = self.in_flight.take() {
-            let _ = self.wait_slot(slot);
+        if let Some(slot) = self.in_flight
+            && self.wait_slot(slot).is_ok()
+        {
+            self.in_flight = None;
         }
     }
 }
@@ -573,8 +576,7 @@ impl Submitted<'_> {
 
 impl Drop for Submitted<'_> {
     fn drop(&mut self) {
-        if !self.waited {
-            let _ = self.device.wait_slot(self.slot);
+        if !self.waited && self.device.wait_slot(self.slot).is_ok() {
             self.device.in_flight = None;
         }
     }
@@ -628,6 +630,14 @@ pub fn thread_cpu_time() -> io::Result<std::time::Duration> {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: t is a valid timespec.
     check(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) })?;
+    Ok(std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}
+
+/// CPU time consumed across all threads in the process (user + system, including worker pools).
+pub fn process_cpu_time() -> io::Result<std::time::Duration> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: t is a valid timespec.
+    check(unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) })?;
     Ok(std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
 }
 
@@ -749,5 +759,55 @@ mod tests {
         let mut dev =
             Device { window: None, file: None, buffers: vec![DmaBuffer::new(4096).unwrap()], in_flight: Some(1) };
         let _ = dev.buffer_mut(BufferId(0));
+    }
+
+    #[test]
+    fn submitted_drop_keeps_in_flight_on_wait_error() {
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(3) };
+        {
+            // Dropping without wait() invokes wait_slot(3) on closed test fd -> EBADF.
+            let _guard = Submitted { device: &mut dev, slot: 3, waited: false };
+        }
+        // Failed wait inside Drop must leave in_flight set so DMA buffers cannot be reused.
+        assert_eq!(dev.in_flight(), Some(3));
+        assert_eq!(dev.exec_submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(dev.submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn process_cpu_time_counts_worker_threads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let proc0 = process_cpu_time().unwrap();
+        let thr0 = thread_cpu_time().unwrap();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let s = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut acc = 1u64;
+                    while !s.load(Ordering::Relaxed) {
+                        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        std::hint::black_box(acc);
+                    }
+                })
+            })
+            .collect();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        let proc_dt = process_cpu_time().unwrap().saturating_sub(proc0);
+        let thr_dt = thread_cpu_time().unwrap().saturating_sub(thr0);
+        assert!(
+            proc_dt >= Duration::from_millis(25) && proc_dt > thr_dt.saturating_mul(2),
+            "process_cpu_time ({proc_dt:?}) must include spinning worker threads (main thread only: {thr_dt:?})"
+        );
     }
 }
