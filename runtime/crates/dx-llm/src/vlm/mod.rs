@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Text decoders of the VLM packs: Qwen3 (Qwen3-VL text), Qwen3.5 (Gated DeltaNet plus gated
-//! attention) and Gemma-4 (per-layer embeddings, sliding and global attention, KV sharing).
+//! attention), Gemma-4 (per-layer embeddings, sliding and global attention, KV sharing),
+//! and Nemotron-H (Mamba2, grouped-query attention and squared-ReLU MLPs).
 //!
 //! Every linear projection and the vocabulary head run as INT8 graphs on DX-M1 through a
 //! [`Projector`]; embeddings, norms, RoPE, attention, the DeltaNet state, activations and
@@ -31,6 +32,7 @@
 
 mod gemma4;
 pub mod math;
+mod nemotron_h;
 mod prefill;
 #[cfg(test)]
 mod prefill_tests;
@@ -38,8 +40,8 @@ mod project;
 mod qwen3;
 mod qwen35;
 
-use crate::pack::Table16;
-use crate::{Error, Result, Timing, ms};
+use crate::pack::{MappedFloats, Table16};
+use crate::{Error, Result, RowSink, Timing, ms};
 use dx_rt::{Residency, Session, Submission};
 use math::nth_element;
 use std::collections::HashMap;
@@ -67,11 +69,36 @@ fn read_floats(path: &Path) -> Result<Vec<f32>> {
     Ok(values)
 }
 
+fn read_floats_strict(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::metadata(path).map_err(|e| Error::system(&format!("stat {}", path.display()), &e))?.len();
+    if bytes % 4 != 0 {
+        return Err(Error::runtime(format!("unaligned f32 file {}", path.display())));
+    }
+    read_floats(path)
+}
+
 /// Whitespace-separated records of `width` fields, up to the first malformed one.
 fn records(path: &Path, width: usize) -> Result<Vec<Vec<String>>> {
     let text = std::fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
     let words: Vec<&str> = text.split_whitespace().collect();
     Ok(words.chunks_exact(width).map(|r| r.iter().map(|w| (*w).to_owned()).collect()).collect())
+}
+
+/// Strict line-oriented manifest reader for new packs.
+fn strict_records(path: &Path, width: usize) -> Result<Vec<Vec<String>>> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let fields: Vec<String> = line.split('#').next().unwrap_or("").split_whitespace().map(str::to_owned).collect();
+        if fields.is_empty() {
+            continue;
+        }
+        if fields.len() != width {
+            return Err(Error::runtime(format!("invalid {} line {}", path.display(), i + 1)));
+        }
+        out.push(fields);
+    }
+    Ok(out)
 }
 
 fn number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T> {
@@ -147,6 +174,49 @@ pub struct Graph {
     pub raw: bool,
 }
 
+/// Test-only float graph emulator. It exercises the same gain, scaling, row layout and raw
+/// FFN dispatch as a device session without accessing a device or emulating quantization.
+#[cfg(test)]
+struct MockDevice {
+    weights: Vec<f32>,
+    offsets: Vec<usize>,
+    fused: HashMap<usize, (usize, usize)>,
+}
+
+#[cfg(test)]
+impl MockDevice {
+    fn run(&self, id: usize, g: &Graph, scales: &[f32], input: &[f32], output: &mut [f32]) {
+        let mut row = vec![0.0; g.input];
+        output.fill(0.0);
+        for t in 0..g.seq {
+            for i in 0..g.input {
+                row[i] = input[i * g.seq + t] / scales[i];
+            }
+            for r in 0..g.output {
+                let at = self.offsets[id] + r * g.input;
+                output[r * g.seq + t] = math::dot(&row, &self.weights[at..at + g.input]) / scales[g.input + r];
+            }
+        }
+    }
+
+    fn run_fused(&self, id: usize, graphs: &[Graph], input: &[f32], output: &mut [f32]) {
+        let (up, down) = self.fused[&id];
+        let gu = &graphs[up];
+        let mut hidden = vec![0.0; gu.output];
+        for (r, x) in hidden.iter_mut().enumerate() {
+            let at = self.offsets[up] + r * gu.input;
+            let v = math::dot(input, &self.weights[at..at + gu.input]).max(0.0);
+            *x = v * v;
+        }
+        output.fill(0.0);
+        let gd = &graphs[down];
+        for (r, x) in output[..gd.output].iter_mut().enumerate() {
+            let at = self.offsets[down] + r * gd.input;
+            *x = math::dot(&hidden, &self.weights[at..at + gd.input]);
+        }
+    }
+}
+
 /// The pack's projections: resident INT8 graphs with per-token input normalisation, or
 /// (with a `dense.bf16` file) the same matrices in bfloat16 on the host for checking.
 pub struct Projector {
@@ -157,9 +227,13 @@ pub struct Projector {
     session: Option<Session>,
     #[cfg(test)]
     mock: Option<prefill_tests::MockDevice>,
+    #[cfg(test)]
+    nemotron_mock: Option<MockDevice>,
     dense: Option<Table16>,
+    fp32: Option<MappedFloats>,
     embed: Option<Table16>,
     dense_off: Vec<usize>,
+    fp32_off: Vec<usize>,
     head_row: Vec<usize>,
     scaled: Vec<f32>,
     padded: Vec<f32>,
@@ -194,12 +268,16 @@ pub struct ProjectorOptions {
     pub graphs: Option<PathBuf>,
     /// bfloat16 matrices of the body projections, run on the host.
     pub dense: Option<PathBuf>,
+    /// All body and untied head matrices as little-endian f32, in graphs.txt order.
+    pub host_fp32: Option<PathBuf>,
     pub submission: Submission,
     pub spin_us: u32,
     /// Run the head shards as shared-input batches when they fit.
     pub batch: bool,
     /// Load the static prefill graphs.
     pub prefill: bool,
+    /// For nemotron_h, load only this row-graph size when the complete set will not fit.
+    pub prefill_size: Option<usize>,
     /// Apply `outliers.txt`.
     pub outliers: bool,
     /// Use the fused feed-forward graphs `ffn.txt` lists (when the pack has one).
@@ -209,7 +287,7 @@ pub struct ProjectorOptions {
 impl Projector {
     pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
         let (mut p, paths) = Self::plan(pack, vocab, width, o, |path, _| dx_rt::inspect(path))?;
-        if p.dense.is_some() {
+        if p.dense.is_some() || p.fp32.is_some() {
             return Ok(p);
         }
         p.session = Some(if let Some(range) = p.pinned_graphs() {
@@ -254,9 +332,13 @@ impl Projector {
             session: None,
             #[cfg(test)]
             mock: None,
+            #[cfg(test)]
+            nemotron_mock: None,
             dense: None,
+            fp32: None,
             embed: None,
             dense_off: Vec::new(),
+            fp32_off: Vec::new(),
             head_row: Vec::new(),
             scaled: Vec::new(),
             padded: Vec::new(),
@@ -282,9 +364,28 @@ impl Projector {
             sid: Vec::new(),
             ffn_graphs: 0,
         };
-        let (mut max_in, mut max_pad, mut head_rows, mut off) = (0, 0, 0, 0);
-        for r in records(&pack.join("graphs.txt"), 3)? {
-            let (Ok(input), Ok(output)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else { break };
+        let strict = Dims::open(&pack.join("dims.txt")).and_then(|d| d.text("kind")).is_ok_and(|k| k == "nemotron_h");
+        if strict && o.dense.is_some() {
+            return Err(Error::invalid("nemotron_h has an untied head; use --host-fp32 instead of --fp32"));
+        }
+        if o.prefill_size.is_some() && (!strict || !o.prefill || !matches!(o.prefill_size, Some(16 | 128))) {
+            return Err(Error::invalid("--prefill-seq requires --prefill and nemotron_h; use 16 or 128"));
+        }
+        let manifest =
+            if strict { strict_records(&pack.join("graphs.txt"), 3)? } else { records(&pack.join("graphs.txt"), 3)? };
+        let (mut max_in, mut max_pad, mut head_rows, mut off, mut fp32_off) = (0, 0, 0, 0, 0usize);
+        for r in manifest {
+            let (Ok(input), Ok(output)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else {
+                if strict {
+                    return Err(Error::runtime(format!("invalid graph record {}", r[0])));
+                }
+                break;
+            };
+            if strict
+                && (input == 0 || output == 0 || input > (1 << 24) || output > (1 << 24) || p.index.contains_key(&r[0]))
+            {
+                return Err(Error::runtime(format!("invalid or duplicate graph {}", r[0])));
+            }
             let head = r[0].starts_with("head");
             p.index.insert(r[0].clone(), p.graphs.len());
             let padded = align(output as u64, 64) as usize;
@@ -300,6 +401,10 @@ impl Projector {
                 raw: false,
             });
             p.dense_off.push(off);
+            p.fp32_off.push(fp32_off);
+            fp32_off = fp32_off
+                .checked_add(input.checked_mul(output).ok_or_else(|| Error::runtime("graph size overflow"))?)
+                .ok_or_else(|| Error::runtime("graph size overflow"))?;
             p.head_row.push(head_rows);
             if head {
                 head_rows += output;
@@ -322,6 +427,26 @@ impl Projector {
         }
         p.scaled.resize(max_in, 0.0);
         p.padded.resize(max_pad, 0.0);
+        if let Some(fp32) = &o.host_fp32 {
+            if o.dense.is_some() || o.graphs.is_some() || !strict {
+                return Err(Error::invalid("--host-fp32 requires a nemotron_h pack and no other projector"));
+            }
+            fp32_off.checked_mul(4).ok_or_else(|| Error::runtime("FP32 weight size overflow"))?;
+            p.fp32 = Some(MappedFloats::open(fp32, fp32_off)?);
+            if o.prefill {
+                p.prefill_seq = o.prefill_size.unwrap_or(128);
+                for g in 0..p.graphs.len() {
+                    if !p.graphs[g].head {
+                        for seq in [16, 128] {
+                            if o.prefill_size.is_none_or(|selected| selected == seq) {
+                                p.index.insert(format!("{}_p{seq}", p.graphs[g].name), g);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok((p, Vec::new()));
+        }
         if let Some(dense) = &o.dense {
             p.dense = Some(Table16::open(dense, 1, off)?);
             p.embed = Some(Table16::open(&pack.join("embed.bf16"), vocab, width)?);
@@ -337,8 +462,10 @@ impl Projector {
             }
             return Ok((p, Vec::new()));
         }
-        let graph_dir = o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs or --fp32 required"))?;
-        p.scales = read_floats(&pack.join("scales.f32"))?;
+        let graph_dir =
+            o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs, --fp32 or --host-fp32 required"))?;
+        p.scales =
+            if strict { read_floats_strict(&pack.join("scales.f32"))? } else { read_floats(&pack.join("scales.f32"))? };
         let mut so = 0;
         for g in &p.graphs {
             p.scale_off.push(so);
@@ -347,35 +474,12 @@ impl Projector {
         if so != p.scales.len() {
             return Err(Error::runtime("scales.f32 size mismatch"));
         }
-        let mut legacy_rows_hint = None;
         if o.prefill && pack.join("prefill.txt").exists() {
-            // Static S-token prefill copies of the body projections, with their own scale tables.
-            for r in records(&pack.join("prefill.txt"), 4)? {
-                let (Ok(input), Ok(output), Ok(seq)) = (r[1].parse(), r[2].parse(), r[3].parse::<usize>()) else {
-                    break;
-                };
-                legacy_rows_hint.get_or_insert(seq);
-                p.index.insert(r[0].clone(), p.graphs.len());
-                let padded = align(output as u64, 64) as usize;
-                p.graphs.push(Graph {
-                    name: r[0].clone(),
-                    input,
-                    output,
-                    padded,
-                    head: false,
-                    seq,
-                    fused: false,
-                    skip: false,
-                    raw: false,
-                });
-                p.scale_off.push(so);
-                so += input + output;
-            }
-            p.scales.extend(read_floats(&pack.join("scales_prefill.f32"))?);
-            if so != p.scales.len() {
-                return Err(Error::runtime("scales_prefill.f32 size mismatch"));
-            }
+            p.load_prefill(pack, strict, o.prefill_size)?;
+        } else if o.prefill_size.is_some() {
+            return Err(Error::runtime("--prefill-seq requires prefill.txt"));
         }
+        let legacy_rows_hint = p.graphs.iter().find(|g| g.seq > 1).map(|g| g.seq);
         if o.prefill {
             p.pack128 = project::Pack::load(&mut p, pack)?;
         }
@@ -392,7 +496,7 @@ impl Projector {
             for r in records(&pack.join("outliers.txt"), 2)? {
                 let Ok(k) = r[1].parse::<usize>() else { break };
                 let g = p.id(&r[0])?;
-                if k > p.graphs[g].input || (p.graphs[g].fused && k > 0) {
+                if k > p.graphs[g].input || (strict && (p.graphs[g].seq != 1 || p.graphs[g].head)) {
                     return Err(Error::runtime(format!("invalid outlier count for {}", r[0])));
                 }
                 listed.push((g, k));
@@ -406,6 +510,7 @@ impl Projector {
                     p.outlier_k[g] = k;
                     p.outlier_wt[g] = Some(at);
                     at += p.graphs[g].input * p.graphs[g].output;
+                    let twin_rows = if strict { [Some(16), Some(128)] } else { twin_rows };
                     for rows in twin_rows.into_iter().flatten() {
                         if let Some(&twin) = p.index.get(&format!("{}_p{rows}", p.graphs[g].name)) {
                             p.outlier_k[twin] = k;
@@ -417,9 +522,31 @@ impl Projector {
             }
         }
         if o.fused_ffn && pack.join("ffn.txt").exists() {
-            for (name, d) in parse_ffn(&records(&pack.join("ffn.txt"), 3)?) {
+            let rows =
+                if strict { strict_records(&pack.join("ffn.txt"), 3)? } else { records(&pack.join("ffn.txt"), 3)? };
+            if strict {
+                let mut seen = std::collections::HashSet::new();
+                for row in &rows {
+                    let name = &row[0];
+                    let Some(base) = name.strip_suffix("_ffn") else {
+                        return Err(Error::runtime(format!("invalid fused graph {name}")));
+                    };
+                    let (d, f) = (number::<usize>(&row[1], "ffn width")?, number::<usize>(&row[2], "ffn hidden")?);
+                    let up = p.id(&format!("{base}_up"))?;
+                    let down = p.id(&format!("{base}_down"))?;
+                    if !seen.insert(name)
+                        || d == 0
+                        || f == 0
+                        || (p.graphs[up].input, p.graphs[up].output) != (d, f)
+                        || (p.graphs[down].input, p.graphs[down].output) != (f, d)
+                    {
+                        return Err(Error::runtime(format!("invalid fused graph {name}")));
+                    }
+                }
+            }
+            for (name, d) in parse_ffn(&rows) {
                 let layer = &name[..name.len() - 4];
-                for suffix in ["_gate_up", "_down"] {
+                for suffix in ["_gate_up", "_up", "_down"] {
                     if let Some(&g) = p.index.get(&format!("{layer}{suffix}")) {
                         p.graphs[g].skip = true;
                     }
@@ -546,6 +673,87 @@ impl Projector {
         }
     }
 
+    fn load_prefill(&mut self, pack: &Path, strict: bool, selected: Option<usize>) -> Result<()> {
+        let base_count = self.graphs.len();
+        let rows =
+            if strict { strict_records(&pack.join("prefill.txt"), 4)? } else { records(&pack.join("prefill.txt"), 4)? };
+        let mut seen = std::collections::HashSet::new();
+        let mut sizes = std::collections::HashSet::new();
+        let mut so = self.scales.len();
+        for r in rows {
+            let (Ok(input), Ok(output), Ok(seq)) =
+                (r[1].parse::<usize>(), r[2].parse::<usize>(), r[3].parse::<usize>())
+            else {
+                if strict {
+                    return Err(Error::runtime(format!("invalid prefill record {}", r[0])));
+                }
+                break;
+            };
+            if strict {
+                if input == 0 || output == 0 || ![16, 128].contains(&seq) || !seen.insert(r[0].clone()) {
+                    return Err(Error::runtime(format!("invalid or duplicate prefill graph {}", r[0])));
+                }
+                sizes.insert(seq);
+                let suffix = format!("_p{seq}");
+                let base = r[0]
+                    .strip_suffix(&suffix)
+                    .ok_or_else(|| Error::runtime(format!("invalid prefill graph {}", r[0])))?;
+                let original = self.id(base)?;
+                let g = &self.graphs[original];
+                if g.head || g.seq != 1 || (g.input, g.output) != (input, output) {
+                    return Err(Error::runtime(format!("prefill graph shape mismatch {}", r[0])));
+                }
+            }
+            let offset = so;
+            so = so
+                .checked_add(input)
+                .and_then(|v| v.checked_add(output))
+                .ok_or_else(|| Error::runtime("prefill scale size overflow"))?;
+            if selected.is_some_and(|want| want != seq) {
+                continue;
+            }
+            self.index.insert(r[0].clone(), self.graphs.len());
+            let padded = align(output as u64, 64) as usize;
+            self.graphs.push(Graph {
+                name: r[0].clone(),
+                input,
+                output,
+                padded,
+                head: false,
+                seq,
+                fused: false,
+                skip: false,
+                raw: false,
+            });
+            self.scale_off.push(offset);
+        }
+        if strict {
+            if sizes.is_empty() {
+                return Err(Error::runtime("empty prefill graph manifest"));
+            }
+            if selected.is_some_and(|seq| !sizes.contains(&seq)) {
+                return Err(Error::runtime("requested prefill graph size is absent"));
+            }
+            for seq in sizes {
+                for g in &self.graphs[..base_count] {
+                    if !g.head && !seen.contains(&format!("{}_p{seq}", g.name)) {
+                        return Err(Error::runtime(format!("missing prefill graph {}_p{seq}", g.name)));
+                    }
+                }
+            }
+        }
+        let scales = if strict {
+            read_floats_strict(&pack.join("scales_prefill.f32"))?
+        } else {
+            read_floats(&pack.join("scales_prefill.f32"))?
+        };
+        self.scales.extend(scales);
+        if so != self.scales.len() {
+            return Err(Error::runtime("scales_prefill.f32 size mismatch"));
+        }
+        Ok(())
+    }
+
     pub fn residency(&self) -> Residency {
         self.session.as_ref().map(Session::residency).unwrap_or_default()
     }
@@ -656,10 +864,33 @@ impl Projector {
     /// Run `n <= seq` rows (row-major `n x input`) through a static prefill graph laid out
     /// `[1, C, 1, S]`.
     pub fn run_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
+        self.run_batch_on(g, x, n, y, None, t)
+    }
+
+    fn run_batch_on(
+        &mut self,
+        g: usize,
+        x: &[f32],
+        n: usize,
+        y: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+        t: &mut Timing,
+    ) -> Result<()> {
+        if self.fp32.is_some() {
+            let graph = &self.graphs[g];
+            let (input, output) = (graph.input, graph.output);
+            if n == 0 || x.len() != n * input || y.len() != n * output {
+                return Err(Error::runtime(format!("prefill projection shape {}", graph.name)));
+            }
+            for (row, out) in x.chunks_exact(input).zip(y.chunks_exact_mut(output)) {
+                self.run_on(g, row, out, pool, t)?;
+            }
+            return Ok(());
+        }
         if self.pack128.as_ref().is_some_and(|p| p.graphs.contains(&g))
             || matches!(self.row_io.get(g), Some(Some(project::Input::Fixed)))
         {
-            return self.run_qwen_batch(g, x, n, y, None, t);
+            return self.run_qwen_batch(g, x, n, y, pool, t);
         }
         self.run_legacy_batch(g, x, n, y, t)
     }
@@ -703,9 +934,26 @@ impl Projector {
         let start = Instant::now();
         let sg = self.sid[g]
             .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
-        let session = self.session.as_mut().expect("device projector");
-        let r = session.run_f32(sg, &self.batch_in[..input * s], &mut self.batch_out[..padded * s])?;
-        t.device += f64::from(r.inf_time) / 1000.0;
+        #[cfg(test)]
+        let mocked = if let Some(mock) = &self.nemotron_mock {
+            mock.run(
+                g,
+                &self.graphs[g],
+                &self.scales[so..so + input + output],
+                &self.batch_in[..input * s],
+                &mut self.batch_out[..padded * s],
+            );
+            true
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let mocked = false;
+        if !mocked {
+            let session = self.session.as_mut().expect("device projector");
+            let r = session.run_f32(sg, &self.batch_in[..input * s], &mut self.batch_out[..padded * s])?;
+            t.device += f64::from(r.inf_time) / 1000.0;
+        }
         t.runtime += ms(start);
         let m = 1.0 + shift;
         for r in 0..n {
@@ -723,9 +971,25 @@ impl Projector {
 
     /// One token through graph `g` (a `raw.txt` graph goes through [`Self::run_raw`]).
     pub fn run(&mut self, g: usize, x: &[f32], y: &mut [f32], t: &mut Timing) -> Result<()> {
+        self.run_on(g, x, y, None, t)
+    }
+
+    fn run_on(
+        &mut self,
+        g: usize,
+        x: &[f32],
+        y: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+        t: &mut Timing,
+    ) -> Result<()> {
         let (input, output, padded) = (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded);
         if x.len() != input || y.len() != output {
             return Err(Error::runtime(format!("projection shape {}", self.graphs[g].name)));
+        }
+        if let Some(fp32) = &self.fp32 {
+            let w = &fp32.values()[self.fp32_off[g]..];
+            prefill::for_rows(pool, y, 1, |r, out| out[0] = math::dot(x, &w[r * input..(r + 1) * input]));
+            return Ok(());
         }
         if self.graphs[g].raw && self.dense.is_none() {
             return self.run_raw(g, x, y, t);
@@ -767,9 +1031,26 @@ impl Projector {
         let start = Instant::now();
         let sg = self.sid[g]
             .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
-        let session = self.session.as_mut().expect("device projector");
-        let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
-        t.device += f64::from(r.inf_time) / 1000.0;
+        #[cfg(test)]
+        let mocked = if let Some(mock) = &self.nemotron_mock {
+            mock.run(
+                g,
+                &self.graphs[g],
+                &self.scales[so..so + input + output],
+                &self.scaled[..input],
+                &mut self.padded[..padded],
+            );
+            true
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let mocked = false;
+        if !mocked {
+            let session = self.session.as_mut().expect("device projector");
+            let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
+            t.device += f64::from(r.inf_time) / 1000.0;
+        }
         t.runtime += ms(start);
         let m = 1.0 + c;
         for (i, v) in y.iter_mut().enumerate() {
@@ -792,9 +1073,20 @@ impl Projector {
             .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
         self.scaled[..input].copy_from_slice(x);
         let start = Instant::now();
-        let session = self.session.as_mut().expect("device projector");
-        let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
-        t.device += f64::from(r.inf_time) / 1000.0;
+        #[cfg(test)]
+        let mocked = if let Some(mock) = &self.nemotron_mock {
+            mock.run_fused(g, &self.graphs, &self.scaled[..input], &mut self.padded[..padded]);
+            true
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let mocked = false;
+        if !mocked {
+            let session = self.session.as_mut().expect("device projector");
+            let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
+            t.device += f64::from(r.inf_time) / 1000.0;
+        }
         t.runtime += ms(start);
         y.copy_from_slice(&self.padded[..y.len()]);
         Ok(())
@@ -807,14 +1099,24 @@ impl Projector {
 
     /// The vocabulary head: every `head*` shard on `x`, concatenated into `logits`.
     pub fn head(&mut self, x: &[f32], logits: &mut [f32], t: &mut Timing) -> Result<()> {
+        self.head_on(x, logits, None, t)
+    }
+
+    fn head_on(
+        &mut self,
+        x: &[f32],
+        logits: &mut [f32],
+        pool: Option<&rayon::ThreadPool>,
+        t: &mut Timing,
+    ) -> Result<()> {
         let start = Instant::now();
         let (first, count) = (self.head_first, self.head_count);
-        if self.dense.is_some() || !self.batch_head {
+        if self.dense.is_some() || self.fp32.is_some() || !self.batch_head {
             let device = t.device;
             let mut off = 0;
             for g in first..first + count {
                 let out = self.graphs[g].output;
-                self.run(g, x, &mut logits[off..off + out], t)?;
+                self.run_on(g, x, &mut logits[off..off + out], pool, t)?;
                 off += out;
             }
             t.head_wall = ms(start);
@@ -972,18 +1274,38 @@ pub fn fmt_g(v: f64, precision: usize) -> String {
 
 /// Pack values shared by every decoder: dims, the bfloat16 embedding and `host.f32`, read
 /// in order.
+enum Embedding {
+    Bf16(Table16),
+    Fp32(MappedFloats, usize),
+}
+
 struct Common {
     dims: Dims,
-    embed: Table16,
+    embed: Embedding,
     host: Vec<f32>,
     cursor: usize,
 }
 
 impl Common {
     fn open(pack: &Path) -> Result<Self> {
+        Self::open_with_embedding(pack, false)
+    }
+
+    fn open_with_embedding(pack: &Path, host_fp32: bool) -> Result<Self> {
         let dims = Dims::open(&pack.join("dims.txt"))?;
-        let embed = Table16::open(&pack.join("embed.bf16"), dims.usize("vocab")?, dims.usize("width")?)?;
-        let host = read_floats(&pack.join("host.f32"))?;
+        let (vocab, width) = (dims.usize("vocab")?, dims.usize("width")?);
+        let strict = dims.text("kind").is_ok_and(|k| k == "nemotron_h");
+        let fp32 = pack.join("embed.f32");
+        let use_fp32 = host_fp32 && fp32.try_exists().map_err(|e| Error::system("stat embed.f32", &e))?;
+        let elements = vocab.checked_mul(width).ok_or_else(|| Error::runtime("embedding size overflow"))?;
+        elements.checked_mul(if use_fp32 { 4 } else { 2 }).ok_or_else(|| Error::runtime("embedding size overflow"))?;
+        let embed = if use_fp32 {
+            Embedding::Fp32(MappedFloats::open(&fp32, elements)?, width)
+        } else {
+            Embedding::Bf16(Table16::open(&pack.join("embed.bf16"), vocab, width)?)
+        };
+        let host =
+            if strict { read_floats_strict(&pack.join("host.f32"))? } else { read_floats(&pack.join("host.f32"))? };
         if host.len() != dims.usize("host_floats")? {
             return Err(Error::runtime("host.f32 size mismatch"));
         }
@@ -991,8 +1313,9 @@ impl Common {
     }
 
     fn take(&mut self, n: usize) -> Result<Vec<f32>> {
-        let v = self.host.get(self.cursor..self.cursor + n).ok_or_else(|| Error::runtime("host.f32 too small"))?;
-        self.cursor += n;
+        let end = self.cursor.checked_add(n).ok_or_else(|| Error::runtime("host.f32 offset overflow"))?;
+        let v = self.host.get(self.cursor..end).ok_or_else(|| Error::runtime("host.f32 too small"))?;
+        self.cursor = end;
         Ok(v.to_vec())
     }
 
@@ -1003,13 +1326,22 @@ impl Common {
         Ok(())
     }
 
-    /// `out = bf16(embed[id]) * scale`.
+    /// Read a token's embedding into `out` with the model's embedding gain.
     fn lookup(&self, id: usize, out: &mut [f32], scale: f32) -> Result<()> {
-        if id >= self.embed.rows() {
-            return Err(Error::invalid(format!("token id {id} out of range")));
-        }
-        for (o, &b) in out.iter_mut().zip(self.embed.row(id)) {
-            *o = math_bf16(b) * scale;
+        let invalid = || Error::invalid(format!("token id {id} out of range"));
+        match &self.embed {
+            Embedding::Bf16(table) => {
+                if id >= table.rows() {
+                    return Err(invalid());
+                }
+                for (o, &b) in out.iter_mut().zip(table.row(id)) {
+                    *o = math_bf16(b) * scale;
+                }
+            }
+            Embedding::Fp32(map, width) => {
+                let row = map.values().chunks_exact(*width).nth(id).ok_or_else(invalid)?;
+                out.copy_from_slice(row);
+            }
         }
         Ok(())
     }
@@ -1045,6 +1377,7 @@ enum Kind {
     Qwen3(Box<qwen3::Qwen3>),
     Qwen35(Box<qwen35::Qwen35>),
     Gemma4(Box<gemma4::Gemma4>),
+    NemotronH(Box<nemotron_h::NemotronH>),
 }
 
 /// A VLM text decoder with its projector.
@@ -1097,6 +1430,11 @@ impl Vlm {
                 let m = gemma4::Gemma4::open(pack, &mut proj, context)?;
                 let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
                 (Kind::Gemma4(Box::new(m)), e, v, s)
+            }
+            "nemotron_h" => {
+                let m = nemotron_h::NemotronH::open(pack, &mut proj, context)?;
+                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
+                (Kind::NemotronH(Box::new(m)), e, v, s)
             }
             _ => return Err(Error::runtime(format!("unknown model kind {kind}"))),
         };
@@ -1154,6 +1492,7 @@ impl Vlm {
             Kind::Qwen3(m) => m.forward(proj, pool, logits, token, pos, predict, t),
             Kind::Qwen35(m) => m.forward(proj, pool, logits, token, pos, predict, t),
             Kind::Gemma4(m) => m.forward(proj, pool, logits, token, pos, predict, t),
+            Kind::NemotronH(m) => m.forward(proj, logits, pool, token, pos, predict, t),
         }
     }
 
@@ -1164,6 +1503,24 @@ impl Vlm {
     }
 
     fn prefill_at(&mut self, tokens: &[i64], start: usize, t: &mut Timing) -> Result<bool> {
+        self.prefill_inner(tokens, start, None, t)
+    }
+
+    /// Batched Nemotron-H prompt prefill, emitting the logits at every prompt position.
+    pub fn prefill_with_logits(&mut self, tokens: &[i64], sink: RowSink<'_>, t: &mut Timing) -> Result<bool> {
+        if !matches!(self.model, Kind::NemotronH(_)) {
+            return Err(Error::invalid("per-position VLM prefill tracing requires a nemotron_h pack"));
+        }
+        self.prefill_inner(tokens, 0, Some(sink), t)
+    }
+
+    fn prefill_inner(
+        &mut self,
+        tokens: &[i64],
+        start: usize,
+        sink: Option<RowSink<'_>>,
+        t: &mut Timing,
+    ) -> Result<bool> {
         if tokens.is_empty() {
             return Ok(false);
         }
@@ -1185,6 +1542,15 @@ impl Vlm {
             }
             Kind::Gemma4(m) if start == 0 => m.prefill(proj, logits, pool, &ids, t),
             Kind::Gemma4(_) => Err(Error::invalid("Gemma-4 prefill starts at position 0")),
+            Kind::NemotronH(m) if start == 0 => m.prefill(proj, logits, pool, &ids, sink, t),
+            Kind::NemotronH(_) => Err(Error::invalid("Nemotron-H prefill starts at position 0")),
+        }
+    }
+
+    /// Use the sequential Mamba2 prompt recurrence, for numerical comparisons.
+    pub fn set_mamba_naive(&mut self, naive: bool) {
+        if let Kind::NemotronH(m) = &mut self.model {
+            m.naive = naive;
         }
     }
 }

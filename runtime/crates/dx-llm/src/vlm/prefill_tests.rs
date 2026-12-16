@@ -181,6 +181,8 @@ impl Fixture {
         ProjectorOptions {
             graphs: (!dense).then(|| self.dir.clone()),
             dense: dense.then(|| self.dir.join("dense.bf16")),
+            host_fp32: None,
+            prefill_size: None,
             submission: Submission::Automatic,
             spin_us: 0,
             batch: false,
@@ -481,6 +483,8 @@ fn device_mixed_prefill_parity() {
     let options = ProjectorOptions {
         graphs: Some(path("DX_PREFILL_GRAPHS")),
         dense: None,
+        host_fp32: None,
+        prefill_size: None,
         submission: Submission::Automatic,
         spin_us: dx_rt::DEFAULT_SPIN_US,
         batch: true,

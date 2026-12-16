@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Open DX-M1 decoder for Qwen3, Qwen3-VL text, Qwen3.5 hybrid (Gated DeltaNet plus
-//! attention) and Gemma-4 text packs. Projections and the vocabulary head run on DX-M1;
-//! embeddings, norms, RoPE, attention, DeltaNet state, activations and argmax on the host.
+//! Open DX-M1 decoder for Qwen3, Qwen3-VL text, Qwen3.5, Gemma-4 and Nemotron-H packs.
+//! Projections and the vocabulary head run on DX-M1. The host handles embeddings,
+//! norms, attention, recurrent state, activations and token selection.
 
+use dx_llm::sample::{Mt19937_64, sample};
 use dx_llm::vlm::{DEFAULT_PREFILL_SPLIT_ROWS, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, fmt_g, math};
 use dx_llm::{Error, Result, Submission, Timing};
 use std::fs::File;
@@ -12,15 +13,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16) --output DIR --ids FILE [--ids FILE ...]
+const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16 | --host-fp32 weights.f32) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
-        [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]";
+        [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]
+        [--mamba-naive] [--compare-prefill] [--prefill-seq 16|128]
+        [--temperature T] [--seed N]";
 
 struct Options {
     pack: PathBuf,
     graphs: Option<PathBuf>,
     dense: Option<PathBuf>,
+    host_fp32: Option<PathBuf>,
     output: PathBuf,
     reference: Option<PathBuf>,
     stop: Vec<i64>,
@@ -37,8 +41,13 @@ struct Options {
     prefill_reference: bool,
     prefill_chunked: bool,
     prefill_split_rows: usize,
+    prefill_size: Option<usize>,
     outliers: bool,
     fused_ffn: bool,
+    mamba_naive: bool,
+    compare_prefill: bool,
+    temperature: f32,
+    seed: u64,
     submission: Submission,
     spin_us: u32,
 }
@@ -48,6 +57,7 @@ fn parse() -> Result<Options> {
         pack: PathBuf::new(),
         graphs: None,
         dense: None,
+        host_fp32: None,
         output: PathBuf::new(),
         reference: None,
         stop: Vec::new(),
@@ -64,8 +74,13 @@ fn parse() -> Result<Options> {
         prefill_reference: false,
         prefill_chunked: false,
         prefill_split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
+        prefill_size: None,
         outliers: false,
         fused_ffn: true,
+        mamba_naive: false,
+        compare_prefill: false,
+        temperature: 0.0,
+        seed: 0,
         submission: Submission::Automatic,
         spin_us: dx_rt::DEFAULT_SPIN_US,
     };
@@ -83,6 +98,8 @@ fn parse() -> Result<Options> {
             "--prefill-chunked" => o.prefill_chunked = true,
             "--outliers" => o.outliers = true,
             "--no-fused-ffn" => o.fused_ffn = false,
+            "--mamba-naive" => o.mamba_naive = true,
+            "--compare-prefill" => o.compare_prefill = true,
             "--fast" => o.submission = Submission::Fast,
             "--v2" => o.submission = Submission::Combined,
             "--split" => o.submission = Submission::Split,
@@ -92,6 +109,7 @@ fn parse() -> Result<Options> {
                     "--pack" => o.pack = v.into(),
                     "--graphs" => o.graphs = Some(v.into()),
                     "--fp32" => o.dense = Some(v.into()),
+                    "--host-fp32" => o.host_fp32 = Some(v.into()),
                     "--output" => o.output = v.into(),
                     "--ids" => o.ids.push(v.into()),
                     "--ctx" => o.context = number(&v)?,
@@ -107,6 +125,9 @@ fn parse() -> Result<Options> {
                         }
                         o.prefill_split_rows = rows;
                     }
+                    "--prefill-seq" => o.prefill_size = Some(number(&v)?),
+                    "--temperature" => o.temperature = v.parse().map_err(|_| usage())?,
+                    "--seed" => o.seed = v.parse().map_err(|_| usage())?,
                     "--ref" => o.reference = Some(v.into()),
                     "--stop" => {
                         o.stop = v.split(',').map(|t| t.trim().parse().map_err(|_| usage())).collect::<Result<_>>()?;
@@ -120,7 +141,10 @@ fn parse() -> Result<Options> {
     if o.pack.as_os_str().is_empty()
         || o.output.as_os_str().is_empty()
         || o.ids.is_empty()
-        || o.graphs.is_some() == o.dense.is_some()
+        || usize::from(o.graphs.is_some()) + usize::from(o.dense.is_some()) + usize::from(o.host_fp32.is_some()) != 1
+        || (o.compare_prefill && !o.prefill)
+        || !o.temperature.is_finite()
+        || o.temperature < 0.0
     {
         return Err(usage());
     }
@@ -210,12 +234,27 @@ fn io(e: std::io::Error) -> Error {
     Error::system("write output", &e)
 }
 
+fn choose(m: &Vlm, temperature: f32, rng: &mut Mt19937_64) -> i64 {
+    if temperature == 0.0 {
+        return math::argmax(&m.logits) as i64;
+    }
+    if m.softcap > 0.0 {
+        let logits: Vec<f32> = m.logits.iter().map(|&x| (x / m.softcap).tanh() * m.softcap).collect();
+        sample(&logits, temperature, rng) as i64
+    } else {
+        sample(&m.logits, temperature, rng) as i64
+    }
+}
+
 fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
     let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&format!("read {}", ids.display()), &e))?;
     let mut lines = text.lines();
     let mut prompt = token_line(lines.next().unwrap_or(""));
     let truth = token_line(lines.next().unwrap_or(""));
     let first = prompt.len();
+    if first == 0 {
+        return Err(Error::invalid("prompt is empty"));
+    }
     if o.trace {
         prompt.extend_from_slice(&truth[..truth.len().saturating_sub(1)]);
     }
@@ -234,6 +273,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
         _ => None,
     };
     let mut trace = if o.trace && reference.is_none() { Some(create(&format!("{stem}.logits.f32"))?) } else { None };
+    let mut rng = Mt19937_64::new(o.seed);
     writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,host_ms,prediction,head_ms,head_npu_sum_ms").map_err(io)?;
     let row = |csv: &mut BufWriter<File>, pos: usize, stage: &str, t: &Timing, next: i64| {
         writeln!(
@@ -249,10 +289,24 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
         .map_err(io)
     };
     let logits_bytes = |l: &[f32]| -> Vec<u8> { l.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let write_trace = |trace: &mut Option<BufWriter<File>>,
+                       reference: &mut Option<RefScore>,
+                       pos: usize,
+                       logits: &[f32]|
+     -> Result<()> {
+        if let Some(r) = reference {
+            let target = prompt.get(pos + 1).copied().or_else(|| truth.last().copied()).unwrap_or(-1);
+            r.score(logits, target)?;
+        } else if let Some(f) = trace {
+            f.write_all(&logits_bytes(logits)).map_err(io)?;
+        }
+        Ok(())
+    };
     let step = |m: &mut Vlm,
                 csv: &mut BufWriter<File>,
                 trace: &mut Option<BufWriter<File>>,
                 reference: &mut Option<RefScore>,
+                rng: &mut Mt19937_64,
                 tok: i64,
                 pos: usize,
                 predict: bool,
@@ -261,33 +315,59 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
         let mut t = Timing::default();
         let start = Instant::now();
         m.forward(tok, pos, predict, &mut t)?;
-        let next = if predict { math::argmax(&m.logits) as i64 } else { -1 };
+        let next = if predict { choose(m, if o.trace { 0.0 } else { o.temperature }, rng) } else { -1 };
         t.wall = start.elapsed().as_secs_f64() * 1000.0;
         row(csv, pos, stage, &t, next)?;
         if o.trace && predict {
-            if let Some(r) = reference {
-                let target = if pos + 1 < prompt.len() { prompt[pos + 1] } else { truth.last().copied().unwrap_or(-1) };
-                r.score(&m.logits, target)?;
-            } else if let Some(f) = trace {
-                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
-            }
+            write_trace(trace, reference, pos, &m.logits)?;
         }
         Ok(next)
     };
     let mut next = -1;
     let mut begin = 0;
-    if o.prefill && (!o.trace || o.continuation_only) {
+    let trace_prompt = o.trace && !o.continuation_only && m.kind == "nemotron_h";
+    if o.prefill && (!o.trace || o.continuation_only || trace_prompt) {
         // Batched prompt prefill (positions 0 to first - 1), logits for the first new token.
         let mut t = Timing::default();
+        let compare = if o.compare_prefill {
+            for (pos, &token) in prompt[..first].iter().enumerate() {
+                m.forward(token, pos, pos + 1 == first, &mut Timing::default())?;
+            }
+            let logits = m.logits.clone();
+            Some(logits)
+        } else {
+            None
+        };
         let start = Instant::now();
-        if m.prefill(&prompt[..first], &mut t)? {
-            next = math::argmax(&m.logits) as i64;
+        let filled = if trace_prompt {
+            let emit = &mut |pos, logits: &[f32]| {
+                write_trace(&mut trace, &mut reference, pos, logits)?;
+                if pos + 1 < first {
+                    row(&mut csv, pos, "prefill_batch", &Timing::default(), math::argmax(logits) as i64)?;
+                }
+                Ok(())
+            };
+            m.prefill_with_logits(&prompt[..first], emit, &mut t)?
+        } else {
+            m.prefill(&prompt[..first], &mut t)?
+        };
+        if filled {
+            if let Some(reference) = compare {
+                if m.logits.iter().chain(&reference).any(|v| !v.is_finite()) {
+                    return Err(Error::runtime("non-finite logits in prefill comparison"));
+                }
+                let max = m.logits.iter().zip(reference).map(|(&a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                println!("prefill_max_logit_diff={max:.9e} prompt={name}");
+            }
+            next = choose(m, if o.trace { 0.0 } else { o.temperature }, &mut rng);
             t.wall = start.elapsed().as_secs_f64() * 1000.0;
-            row(&mut csv, first.wrapping_sub(1), "prefill_batch", &t, next)?;
-            if let Some(f) = &mut trace {
-                f.write_all(&logits_bytes(&m.logits)).map_err(io)?;
+            row(&mut csv, first - 1, "prefill_batch", &t, next)?;
+            if o.trace && !trace_prompt {
+                write_trace(&mut trace, &mut reference, first - 1, &m.logits)?;
             }
             begin = first;
+        } else if o.compare_prefill {
+            return Err(Error::runtime("--compare-prefill requires prompt graphs"));
         }
     }
     for (i, &token) in prompt.iter().enumerate().skip(begin) {
@@ -299,7 +379,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
             "decode"
         };
         let predict = (o.trace && !o.continuation_only) || i + 1 >= first;
-        next = step(m, &mut csv, &mut trace, &mut reference, token, i, predict, stage)?;
+        next = step(m, &mut csv, &mut trace, &mut reference, &mut rng, token, i, predict, stage)?;
     }
     if !o.trace {
         for i in 0..o.max_new {
@@ -307,7 +387,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, rep: usize) -> Result<()> {
             if (!o.ignore_eos && m.stop(next)) || i + 1 == o.max_new {
                 break;
             }
-            next = step(m, &mut csv, &mut trace, &mut reference, next, prompt.len() + i, true, "decode")?;
+            next = step(m, &mut csv, &mut trace, &mut reference, &mut rng, next, prompt.len() + i, true, "decode")?;
         }
     }
     if let Some(r) = &reference {
@@ -338,10 +418,12 @@ fn run() -> Result<()> {
     let options = ProjectorOptions {
         graphs: o.graphs.clone(),
         dense: o.dense.clone(),
+        host_fp32: o.host_fp32.clone(),
         submission: o.submission,
         spin_us: o.spin_us,
         batch: o.batch,
         prefill: o.prefill,
+        prefill_size: o.prefill_size,
         outliers: o.outliers,
         fused_ffn: o.fused_ffn,
     };
@@ -350,6 +432,10 @@ fn run() -> Result<()> {
     m.set_prefill_reference(o.prefill_reference);
     m.set_prefill_chunked(o.prefill_chunked);
     m.set_prefill_split_rows(o.prefill_split_rows);
+    if (o.mamba_naive || o.compare_prefill) && m.kind != "nemotron_h" {
+        return Err(Error::invalid("Mamba prompt comparison requires a nemotron_h pack"));
+    }
+    m.set_mamba_naive(o.mamba_naive);
     if !o.stop.is_empty() {
         m.eos = o.stop.clone();
     }

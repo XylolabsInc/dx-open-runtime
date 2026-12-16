@@ -1,0 +1,1121 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Nemotron-H: separate Mamba2, grouped-query attention and squared-ReLU blocks.
+//!
+//! The Mamba state is `[head, head_dim, state_dim]`.  The prompt kernel uses
+//! the lower-triangular state-space-duality factorization within each chunk;
+//! each head owns its state and output, including when scheduled on a pool.
+
+use super::math::{attend, rms, silu, softplus};
+use super::{Common, Dims, Projector, for_heads};
+use crate::{Error, Result, RowSink, Timing};
+use rayon::ThreadPool;
+use rayon::prelude::*;
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    d: usize,
+    f: usize,
+    heads: usize,
+    kv: usize,
+    hd: usize,
+    mh: usize,
+    md: usize,
+    state: usize,
+    groups: usize,
+    kernel: usize,
+    chunk_size: usize,
+    inner: usize,
+    conv: usize,
+    eps: f32,
+    context: usize,
+}
+
+impl Shape {
+    fn from_dims(d: &Dims, context: usize) -> Result<Self> {
+        let (width, f, heads, kv, hd) =
+            (d.usize("width")?, d.usize("ffn")?, d.usize("heads")?, d.usize("kv_heads")?, d.usize("head_dim")?);
+        let (mh, md, state, groups, kernel) = (
+            d.usize("mamba_heads")?,
+            d.usize("mamba_head_dim")?,
+            d.usize("state_dim")?,
+            d.usize("mamba_groups")?,
+            d.usize("conv_kernel")?,
+        );
+        let chunk_size = if d.has("chunk_size") { d.usize("chunk_size")? } else { 128 };
+        let eps = d.f32("eps")?;
+        if [width, f, heads, kv, hd, mh, md, state, groups, kernel, chunk_size, context].contains(&0)
+            || [width, f, heads, kv, hd, mh, md, state, groups, kernel, context].iter().any(|&v| v > (1 << 24))
+            || heads % kv != 0
+            || mh % groups != 0
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(Error::runtime("invalid nemotron_h dimensions"));
+        }
+        if d.has("position_encoding") && d.text("position_encoding")? != "none" {
+            return Err(Error::runtime("nemotron_h requires position_encoding none"));
+        }
+        let mul = |a: usize, b: usize| a.checked_mul(b).ok_or_else(|| Error::runtime("nemotron_h dimension overflow"));
+        let inner = mul(mh, md)?;
+        let conv = mul(mul(groups, state)?, 2)?
+            .checked_add(inner)
+            .ok_or_else(|| Error::runtime("nemotron_h dimension overflow"))?;
+        // Check every allocation and projection width before using the shape.
+        let _ = (
+            mul(mul(mh, md)?, state)?,
+            mul(mul(context, kv)?, hd)?,
+            mul(heads, hd)?,
+            mul(heads, context)?,
+            mul(heads.checked_add(mul(kv, 2)?).ok_or_else(|| Error::runtime("nemotron_h dimension overflow"))?, hd)?,
+            mul(conv, kernel)?,
+            inner
+                .checked_add(conv)
+                .and_then(|v| v.checked_add(mh))
+                .ok_or_else(|| Error::runtime("nemotron_h dimension overflow"))?,
+        );
+        Ok(Self { d: width, f, heads, kv, hd, mh, md, state, groups, kernel, chunk_size, inner, conv, eps, context })
+    }
+}
+
+struct Mamba {
+    conv_w: Vec<f32>,
+    conv_b: Vec<f32>,
+    neg_a: Vec<f32>,
+    skip: Vec<f32>,
+    dt_bias: Vec<f32>,
+    gate_norm: Vec<f32>,
+    history: Vec<f32>,
+    state: Vec<f32>,
+}
+
+enum Block {
+    Mamba(Mamba),
+    Attention { k: Vec<f32>, v: Vec<f32> },
+    Mlp,
+}
+
+struct Layer {
+    norm: Vec<f32>,
+    first: usize,
+    second: usize,
+    fused: Option<usize>,
+    block: Block,
+}
+
+pub struct NemotronH {
+    common: Common,
+    s: Shape,
+    layers: Vec<Layer>,
+    final_norm: Vec<f32>,
+    hidden: Vec<f32>,
+    pub vocab: usize,
+    pub eos: Vec<i64>,
+    pub state_bytes: u64,
+    pub naive: bool,
+}
+
+fn graph(proj: &Projector, name: &str, input: usize, output: usize) -> Result<usize> {
+    let id = proj.id(name)?;
+    let g = &proj.graphs[id];
+    if g.head || g.input != input || g.output != output {
+        return Err(Error::runtime(format!("graph {name} shape mismatch")));
+    }
+    Ok(id)
+}
+
+fn layer_types(d: &Dims) -> Result<Vec<u8>> {
+    if d.at("layer_types")?.len() != 1 {
+        return Err(Error::runtime("nemotron_h layer_types must be a single string"));
+    }
+    let types = d.text("layer_types")?.into_bytes();
+    if types.len() != d.usize("layers")? || types.is_empty() || types.iter().any(|c| !matches!(c, b'M' | b'*' | b'-')) {
+        return Err(Error::runtime("nemotron_h layer_types must contain one of M, *, - for every layer"));
+    }
+    Ok(types)
+}
+
+impl NemotronH {
+    pub fn open(pack: &Path, proj: &mut Projector, context: usize) -> Result<Self> {
+        let mut common = Common::open_with_embedding(pack, proj.fp32.is_some())?;
+        let s = Shape::from_dims(&common.dims, context)?;
+        let types = layer_types(&common.dims)?;
+        let vocab = common.dims.usize("vocab")?;
+        let eos = common.dims.list("eos")?;
+        let eos_count = common.dims.usize("eos")?;
+        if vocab == 0 || eos.is_empty() || eos.len() != eos_count || eos.iter().any(|&v| v < 0 || v as usize >= vocab) {
+            return Err(Error::runtime("invalid nemotron_h vocabulary or eos"));
+        }
+        let mut layers = Vec::with_capacity(types.len());
+        let mut state_bytes = 0u64;
+        for (i, kind) in types.into_iter().enumerate() {
+            let norm = common.take(s.d)?;
+            let prefix = format!("l{i:02}");
+            let (first, second, block) = match kind {
+                b'M' => {
+                    let first = graph(proj, &format!("{prefix}_in"), s.d, s.inner + s.conv + s.mh)?;
+                    let second = graph(proj, &format!("{prefix}_out"), s.inner, s.d)?;
+                    let conv_w = common.take(s.conv * s.kernel)?;
+                    let conv_b = common.take(s.conv)?;
+                    let neg_a: Vec<f32> = common.take(s.mh)?.into_iter().map(|v| -v.exp()).collect();
+                    if neg_a.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::runtime("non-finite exp(A_log)"));
+                    }
+                    let skip = common.take(s.mh)?;
+                    let dt_bias = common.take(s.mh)?;
+                    let gate_norm = common.take(s.inner)?;
+                    let history = vec![0.0; s.conv * s.kernel];
+                    let state = vec![0.0; s.inner * s.state];
+                    state_bytes += ((history.len() + state.len()) * 4) as u64;
+                    (
+                        first,
+                        second,
+                        Block::Mamba(Mamba { conv_w, conv_b, neg_a, skip, dt_bias, gate_norm, history, state }),
+                    )
+                }
+                b'*' => {
+                    let first = graph(proj, &format!("{prefix}_qkv"), s.d, (s.heads + 2 * s.kv) * s.hd)?;
+                    let second = graph(proj, &format!("{prefix}_o"), s.heads * s.hd, s.d)?;
+                    let k = vec![0.0; s.context * s.kv * s.hd];
+                    let v = vec![0.0; k.len()];
+                    state_bytes += (2 * k.len() * 4) as u64;
+                    (first, second, Block::Attention { k, v })
+                }
+                b'-' => (
+                    graph(proj, &format!("{prefix}_up"), s.d, s.f)?,
+                    graph(proj, &format!("{prefix}_down"), s.f, s.d)?,
+                    Block::Mlp,
+                ),
+                _ => unreachable!(),
+            };
+            let fused = proj.fused_ffn(i);
+            if fused.is_some() && !matches!(block, Block::Mlp) {
+                return Err(Error::runtime(format!("fused FFN on non-MLP block {prefix}")));
+            }
+            if let Some(g) = fused
+                && (proj.graphs[g].input != s.d || proj.graphs[g].output != s.d)
+            {
+                return Err(Error::runtime(format!("fused FFN shape mismatch {prefix}")));
+            }
+            layers.push(Layer { norm, first, second, fused, block });
+        }
+        let mut expected_head = 0;
+        let mut saw_head = false;
+        let mut rows = 0usize;
+        for g in proj.graphs.iter().filter(|g| g.seq == 1 && !g.fused) {
+            if g.head {
+                saw_head = true;
+                if g.name != format!("head{expected_head:02}") || g.input != s.d {
+                    return Err(Error::runtime("head shards must be consecutive and have width inputs"));
+                }
+                rows = rows.checked_add(g.output).ok_or_else(|| Error::runtime("head size overflow"))?;
+                expected_head += 1;
+            } else if saw_head {
+                return Err(Error::runtime("head shards must be last in graphs.txt"));
+            } else if !layers
+                .iter()
+                .any(|l| proj.graphs[l.first].name == g.name || proj.graphs[l.second].name == g.name)
+            {
+                return Err(Error::runtime(format!("unexpected body graph {}", g.name)));
+            }
+        }
+        if !saw_head || rows != vocab {
+            return Err(Error::runtime("head shards do not cover vocabulary"));
+        }
+        // A size listed for any block must list matching copies of both projections of every block.
+        if proj.prefill_seq > 0 {
+            for seq in [16, 128] {
+                let any = layers.iter().any(|l| proj.has(&format!("{}_p{seq}", proj.graphs[l.first].name)));
+                if any {
+                    for layer in &layers {
+                        for &g in &[layer.first, layer.second] {
+                            let base = &proj.graphs[g];
+                            let id = proj.id(&format!("{}_p{seq}", base.name))?;
+                            let pg = &proj.graphs[id];
+                            if pg.input != base.input
+                                || pg.output != base.output
+                                || (proj.fp32.is_none() && pg.seq != seq)
+                            {
+                                return Err(Error::runtime(format!("prefill graph shape mismatch {}", pg.name)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let final_norm = common.take(s.d)?;
+        common.finish()?;
+        Ok(Self { common, s, layers, final_norm, hidden: vec![0.0; s.d], vocab, eos, state_bytes, naive: false })
+    }
+
+    fn reset(&mut self) {
+        for layer in &mut self.layers {
+            match &mut layer.block {
+                Block::Mamba(m) => {
+                    m.state.fill(0.0);
+                    m.history.fill(0.0);
+                }
+                Block::Attention { k, v } => {
+                    k.fill(0.0);
+                    v.fill(0.0);
+                }
+                Block::Mlp => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        predict: bool,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        if pos == 0 {
+            self.reset();
+        }
+        self.common.lookup(token, &mut self.hidden, 1.0)?;
+        let s = self.s;
+        for layer in &mut self.layers {
+            let mut x = vec![0.0; s.d];
+            rms(&self.hidden, Some(&layer.norm), &mut x, s.eps);
+            let mut o = vec![0.0; s.d];
+            if let Some(g) = layer.fused {
+                proj.run_raw(g, &x, &mut o, timing)?;
+            } else {
+                let mut first = vec![0.0; proj.graphs[layer.first].output];
+                proj.run_on(layer.first, &x, &mut first, pool, timing)?;
+                let core = mix(s, &mut layer.block, &first, 1, pos, false, pool);
+                proj.run_on(layer.second, &core, &mut o, pool, timing)?;
+            }
+            for (h, v) in self.hidden.iter_mut().zip(o) {
+                *h += v;
+            }
+        }
+        if predict {
+            self.predict(proj, pool, &self.hidden, logits, timing)?;
+        }
+        Ok(())
+    }
+
+    fn predict(
+        &self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        hidden: &[f32],
+        logits: &mut [f32],
+        timing: &mut Timing,
+    ) -> Result<()> {
+        let mut x = vec![0.0; self.s.d];
+        rms(hidden, Some(&self.final_norm), &mut x, self.s.eps);
+        proj.head_on(&x, logits, pool, timing)
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        pos: usize,
+        seq: usize,
+        timing: &mut Timing,
+    ) -> Result<Vec<f32>> {
+        let (s, n) = (self.s, tokens.len());
+        let mut hidden = vec![0.0; n * s.d];
+        for (row, &token) in hidden.chunks_exact_mut(s.d).zip(tokens) {
+            self.common.lookup(token, row, 1.0)?;
+        }
+        for layer in &mut self.layers {
+            let mut x = vec![0.0; n * s.d];
+            for (src, dst) in hidden.chunks_exact(s.d).zip(x.chunks_exact_mut(s.d)) {
+                rms(src, Some(&layer.norm), dst, s.eps);
+            }
+            let first = proj.id(&format!("{}_p{seq}", proj.graphs[layer.first].name))?;
+            let second = proj.id(&format!("{}_p{seq}", proj.graphs[layer.second].name))?;
+            let mut input = vec![0.0; n * proj.graphs[first].output];
+            proj.run_batch_on(first, &x, n, &mut input, pool, timing)?;
+            let core = mix(s, &mut layer.block, &input, n, pos, !self.naive, pool);
+            let mut o = vec![0.0; n * s.d];
+            proj.run_batch_on(second, &core, n, &mut o, pool, timing)?;
+            for (h, v) in hidden.iter_mut().zip(o) {
+                *h += v;
+            }
+        }
+        Ok(hidden)
+    }
+
+    pub fn prefill(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        mut sink: Option<RowSink<'_>>,
+        timing: &mut Timing,
+    ) -> Result<bool> {
+        if tokens.is_empty() || tokens.len() > self.s.context {
+            return Err(Error::invalid("invalid prompt length"));
+        }
+        let prefix = &proj.graphs[self.layers[0].first].name;
+        let available: Vec<usize> = [128, 16].into_iter().filter(|s| proj.has(&format!("{prefix}_p{s}"))).collect();
+        if available.is_empty() {
+            return Ok(false);
+        }
+        self.reset();
+        let mut pos = 0;
+        while pos < tokens.len() {
+            let remaining = tokens.len() - pos;
+            let seq = available.iter().copied().find(|&s| s <= remaining).unwrap_or(*available.last().unwrap());
+            let n = remaining.min(seq);
+            let hidden = self.prefill_chunk(proj, pool, &tokens[pos..pos + n], pos, seq, timing)?;
+            if let Some(sink) = &mut sink {
+                for (row, hidden) in hidden.chunks_exact(self.s.d).enumerate() {
+                    self.predict(proj, pool, hidden, logits, timing)?;
+                    sink(pos + row, logits)?;
+                }
+            } else if pos + n == tokens.len() {
+                self.predict(proj, pool, &hidden[(n - 1) * self.s.d..], logits, timing)?;
+            }
+            pos += n;
+        }
+        Ok(true)
+    }
+}
+
+/// Causal depthwise convolution, weight taps ordered oldest to newest as in Conv1d.
+fn convolution(s: Shape, m: &mut Mamba, input: &[f32], n: usize, pos: usize) -> Vec<f32> {
+    let stride = s.inner + s.conv + s.mh;
+    let mut out = vec![0.0; n * s.conv];
+    for t in 0..n {
+        let p = pos + t;
+        let row = &input[t * stride + s.inner..t * stride + s.inner + s.conv];
+        m.history[p % s.kernel * s.conv..(p % s.kernel + 1) * s.conv].copy_from_slice(row);
+        let first = (p + 1).saturating_sub(s.kernel);
+        for ch in 0..s.conv {
+            let mut acc = 0.0;
+            for j in first..=p {
+                acc += m.history[j % s.kernel * s.conv + ch] * m.conv_w[ch * s.kernel + s.kernel - 1 - (p - j)];
+            }
+            out[t * s.conv + ch] = silu(acc + m.conv_b[ch]);
+        }
+    }
+    out
+}
+
+fn gated_norm(core: &mut [f32], z: &[f32], weights: &[f32], group_size: usize, eps: f32) {
+    for (v, &gate) in core.iter_mut().zip(z) {
+        *v *= silu(gate);
+    }
+    for (group, w) in core.chunks_exact_mut(group_size).zip(weights.chunks_exact(group_size)) {
+        super::math::rms_in_place(group, Some(w), eps);
+    }
+}
+
+fn relu2(x: f32) -> f32 {
+    let x = x.max(0.0);
+    x * x
+}
+
+fn mix(
+    s: Shape,
+    block: &mut Block,
+    input: &[f32],
+    n: usize,
+    pos: usize,
+    ssd: bool,
+    pool: Option<&ThreadPool>,
+) -> Vec<f32> {
+    match block {
+        Block::Mamba(m) => {
+            let conv = convolution(s, m, input, n, pos);
+            let mut by_head = vec![0.0; s.mh * n * s.md];
+            // Borrow the immutable parameters separately from the mutable state.
+            let params = MambaParams { neg_a: &m.neg_a, skip: &m.skip, dt_bias: &m.dt_bias };
+            let stride = s.inner + s.conv + s.mh;
+            let run = |h: usize, state: &mut [f32], out: &mut [f32]| {
+                if ssd {
+                    let mut first = 0;
+                    while first < n {
+                        let start = pos + first;
+                        let rows = (n - first).min(s.chunk_size - start % s.chunk_size);
+                        let end = first + rows;
+                        ssd_head_params(
+                            s,
+                            params,
+                            &conv[first * s.conv..end * s.conv],
+                            &input[first * stride..end * stride],
+                            rows,
+                            h,
+                            state,
+                            &mut out[first * s.md..end * s.md],
+                            start == 0,
+                        );
+                        first = end;
+                    }
+                } else {
+                    recurrent_head_params(s, params, &conv, input, n, h, state, out);
+                }
+            };
+            let state_width = s.md * s.state;
+            if let Some(pool) = pool {
+                pool.install(|| {
+                    m.state
+                        .par_chunks_mut(state_width)
+                        .zip(by_head.par_chunks_mut(n * s.md))
+                        .enumerate()
+                        .for_each(|(h, (state, out))| run(h, state, out))
+                });
+            } else {
+                for (h, (state, out)) in m.state.chunks_mut(state_width).zip(by_head.chunks_mut(n * s.md)).enumerate() {
+                    run(h, state, out);
+                }
+            }
+            let mut core = vec![0.0; n * s.inner];
+            for t in 0..n {
+                for h in 0..s.mh {
+                    core[t * s.inner + h * s.md..t * s.inner + (h + 1) * s.md]
+                        .copy_from_slice(&by_head[h * n * s.md + t * s.md..h * n * s.md + (t + 1) * s.md]);
+                }
+                gated_norm(
+                    &mut core[t * s.inner..(t + 1) * s.inner],
+                    &input[t * stride..t * stride + s.inner],
+                    &m.gate_norm,
+                    s.inner / s.groups,
+                    s.eps,
+                );
+            }
+            core
+        }
+        Block::Attention { k, v } => {
+            let (qw, kw) = (s.heads * s.hd, s.kv * s.hd);
+            let stride = qw + 2 * kw;
+            let mut by_head = vec![0.0; n * qw];
+            let mut probs = vec![0.0; s.heads * s.context];
+            for t in 0..n {
+                let row = &input[t * stride..(t + 1) * stride];
+                let p = pos + t;
+                k[p * kw..(p + 1) * kw].copy_from_slice(&row[qw..qw + kw]);
+                v[p * kw..(p + 1) * kw].copy_from_slice(&row[qw + kw..]);
+            }
+            // A single pool dispatch covers the whole chunk; each head has private output
+            // and softmax scratch, and can only read cache positions up to its query.
+            for_heads(pool, &mut by_head, n * s.hd, &mut probs, s.context, |h, out, pbuf| {
+                let g = h / (s.heads / s.kv) * s.hd;
+                for t in 0..n {
+                    let row = &input[t * stride..(t + 1) * stride];
+                    attend(
+                        &row[h * s.hd..(h + 1) * s.hd],
+                        &k[g..],
+                        &v[g..],
+                        kw,
+                        s.context,
+                        pos + t,
+                        s.context,
+                        1.0 / (s.hd as f32).sqrt(),
+                        pbuf,
+                        &mut out[t * s.hd..(t + 1) * s.hd],
+                    );
+                }
+            });
+            let mut core = vec![0.0; n * qw];
+            for t in 0..n {
+                for h in 0..s.heads {
+                    core[t * qw + h * s.hd..t * qw + (h + 1) * s.hd]
+                        .copy_from_slice(&by_head[h * n * s.hd + t * s.hd..h * n * s.hd + (t + 1) * s.hd]);
+                }
+            }
+            core
+        }
+        Block::Mlp => input.iter().map(|&v| relu2(v)).collect(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MambaParams<'a> {
+    neg_a: &'a [f32],
+    skip: &'a [f32],
+    dt_bias: &'a [f32],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recurrent_head_params(
+    s: Shape,
+    m: MambaParams<'_>,
+    conv: &[f32],
+    input: &[f32],
+    n: usize,
+    h: usize,
+    state: &mut [f32],
+    out: &mut [f32],
+) {
+    let stride = s.inner + s.conv + s.mh;
+    let group = h / (s.mh / s.groups);
+    for t in 0..n {
+        let row = &conv[t * s.conv..(t + 1) * s.conv];
+        let b = &row[s.inner + group * s.state..s.inner + (group + 1) * s.state];
+        let c0 = s.inner + s.groups * s.state + group * s.state;
+        let c = &row[c0..c0 + s.state];
+        let dt = softplus(input[t * stride + s.inner + s.conv + h] + m.dt_bias[h]);
+        let a = (m.neg_a[h] * dt).exp();
+        for d in 0..s.md {
+            let x = row[h * s.md + d];
+            let dx = dt * x;
+            let mut y = 0.0;
+            for j in 0..s.state {
+                let v = &mut state[d * s.state + j];
+                *v = a * *v + dx * b[j];
+                y += *v * c[j];
+            }
+            out[t * s.md + d] = y + m.skip[h] * x;
+        }
+    }
+}
+
+/// Intra-chunk lower-triangular C·B and decay, plus the incoming and final states.
+#[allow(clippy::too_many_arguments)]
+fn ssd_head_params(
+    s: Shape,
+    m: MambaParams<'_>,
+    conv: &[f32],
+    input: &[f32],
+    n: usize,
+    h: usize,
+    state: &mut [f32],
+    out: &mut [f32],
+    zero_initial: bool,
+) {
+    let stride = s.inner + s.conv + s.mh;
+    let group = h / (s.mh / s.groups);
+    let (bo, co) = (s.inner + group * s.state, s.inner + s.groups * s.state + group * s.state);
+    let mut dt = vec![0.0; n];
+    let mut a = vec![0.0; n];
+    for t in 0..n {
+        dt[t] = softplus(input[t * stride + s.inner + s.conv + h] + m.dt_bias[h]);
+        a[t] = (m.neg_a[h] * dt[t]).exp();
+    }
+    let mut weights = vec![0.0; n * n];
+    let mut incoming = 1.0;
+    for t in 0..n {
+        incoming *= a[t];
+        let c = &conv[t * s.conv + co..t * s.conv + co + s.state];
+        for d in 0..s.md {
+            let mut initial = 0.0;
+            if !zero_initial {
+                for j in 0..s.state {
+                    initial += state[d * s.state + j] * c[j];
+                }
+            }
+            out[t * s.md + d] = initial * incoming + m.skip[h] * conv[t * s.conv + h * s.md + d];
+        }
+        let mut decay = 1.0;
+        for u in (0..=t).rev() {
+            let b = &conv[u * s.conv + bo..u * s.conv + bo + s.state];
+            let mut cb = 0.0;
+            for j in 0..s.state {
+                cb += c[j] * b[j];
+            }
+            weights[t * n + u] = (cb * decay) * dt[u];
+            decay *= a[u];
+        }
+        for u in 0..=t {
+            let w = weights[t * n + u];
+            for d in 0..s.md {
+                out[t * s.md + d] += w * conv[u * s.conv + h * s.md + d];
+            }
+        }
+    }
+    let mut tail = vec![0.0; n];
+    let mut decay = 1.0;
+    for t in (0..n).rev() {
+        tail[t] = decay * dt[t];
+        decay *= a[t];
+    }
+    for d in 0..s.md {
+        for j in 0..s.state {
+            let mut v = state[d * s.state + j] * decay;
+            for t in 0..n {
+                v += (tail[t] * conv[t * s.conv + h * s.md + d]) * conv[t * s.conv + bo + j];
+            }
+            state[d * s.state + j] = v;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Submission;
+    use crate::vlm::{ProjectorOptions, Vlm};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        path: PathBuf,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.path).unwrap();
+        }
+    }
+    fn floats(path: &Path, values: &[f32]) {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+    fn random(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((*seed >> 8) as f32 / 16_777_216.0 - 0.5) * 2.0
+    }
+    fn shape() -> Shape {
+        Shape {
+            d: 8,
+            f: 12,
+            heads: 4,
+            kv: 2,
+            hd: 2,
+            mh: 4,
+            md: 2,
+            state: 3,
+            groups: 2,
+            kernel: 3,
+            chunk_size: 128,
+            inner: 8,
+            conv: 20,
+            eps: 1e-5,
+            context: 160,
+        }
+    }
+    fn fixture() -> Fixture {
+        let path = std::env::temp_dir().join(format!(
+            "dx-nemotron-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dims = "kind nemotron_h\nlayers 5\nwidth 8\nffn 12\nheads 4\nkv_heads 2\nhead_dim 2\nmamba_heads 4\nmamba_head_dim 2\nstate_dim 3\nmamba_groups 2\nconv_kernel 3\neps 0.00001\nposition_encoding none\nvocab 11\neos 1 2\nlayer_types M*-M-\nhost_floats 248\n";
+        std::fs::write(path.join("dims.txt"), dims).unwrap();
+        let graphs = "l00_in 8 32\nl00_out 8 8\nl01_qkv 8 16\nl01_o 8 8\nl02_up 8 12\nl02_down 12 8\nl03_in 8 32\nl03_out 8 8\nl04_up 8 12\nl04_down 12 8\nhead00 8 5\nhead01 8 6\n";
+        std::fs::write(path.join("graphs.txt"), graphs).unwrap();
+        let mut seed = 0x1234_5678;
+        let mut host = Vec::new();
+        for (l, kind) in "M*-M-".bytes().enumerate() {
+            host.extend((0..8).map(|_| 0.9 + 0.1 * random(&mut seed)));
+            if kind == b'M' {
+                host.extend((0..60).map(|_| 0.35 * random(&mut seed)));
+                host.extend((0..20).map(|_| 0.1 * random(&mut seed)));
+                host.extend((0..4).map(|_| -1.5 + 0.1 * random(&mut seed)));
+                host.extend((0..4).map(|_| 0.7 + 0.1 * random(&mut seed)));
+                host.extend((0..4).map(|_| -1.0 + 0.1 * random(&mut seed)));
+                host.extend((0..8).map(|i| 0.5 + l as f32 * 0.1 + i as f32 * 0.01));
+            }
+        }
+        host.extend((0..8).map(|_| 0.9 + 0.1 * random(&mut seed)));
+        assert_eq!(host.len(), 248);
+        floats(&path.join("host.f32"), &host);
+        let mut embed = Vec::new();
+        for _ in 0..11 * 8 {
+            let value = 0.5 * random(&mut seed);
+            embed.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        std::fs::write(path.join("embed.bf16"), embed).unwrap();
+        let count: usize = graphs
+            .lines()
+            .map(|line| {
+                let v: Vec<&str> = line.split_whitespace().collect();
+                v[1].parse::<usize>().unwrap() * v[2].parse::<usize>().unwrap()
+            })
+            .sum();
+        let weights: Vec<f32> = (0..count).map(|_| 0.12 * random(&mut seed)).collect();
+        floats(&path.join("weights.f32"), &weights);
+        Fixture { path }
+    }
+    fn options(f: &Fixture) -> ProjectorOptions {
+        ProjectorOptions {
+            graphs: None,
+            dense: None,
+            host_fp32: Some(f.path.join("weights.f32")),
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: false,
+        }
+    }
+    fn open(f: &Fixture, threads: usize) -> Result<Vlm> {
+        let proj = Projector::open(&f.path, 11, 8, &options(f))?;
+        Vlm::open(&f.path, proj, 160, threads)
+    }
+
+    fn mock_projector(f: &Fixture) -> Projector {
+        let mut p = Projector::open(&f.path, 11, 8, &options(f)).unwrap();
+        let weights = p.fp32.take().unwrap().values().to_vec();
+        let base_count = p.graphs.len();
+        for g in 0..base_count {
+            if !p.graphs[g].head {
+                for seq in [16, 128] {
+                    let mut copy = p.graphs[g].clone();
+                    copy.name = format!("{}_p{seq}", copy.name);
+                    copy.seq = seq;
+                    p.index.insert(copy.name.clone(), p.graphs.len());
+                    p.graphs.push(copy);
+                    p.fp32_off.push(p.fp32_off[g]);
+                }
+            }
+        }
+        let up = p.id("l02_up").unwrap();
+        let down = p.id("l02_down").unwrap();
+        let fused = p.graphs.len();
+        let mut graph = p.graphs[up].clone();
+        graph.name = "l02_ffn".to_owned();
+        graph.output = graph.input;
+        graph.fused = true;
+        p.index.insert(graph.name.clone(), fused);
+        p.graphs.push(graph);
+        p.fp32_off.push(0);
+        p.scales.clear();
+        for g in &p.graphs {
+            p.scale_off.push(p.scales.len());
+            p.scales.extend((0..g.input).map(|i| 0.6 + 0.1 * (i % 5) as f32));
+            p.scales.extend((0..g.output).map(|i| 0.8 + 0.05 * (i % 7) as f32));
+        }
+        p.outlier_k = vec![0; p.graphs.len()];
+        p.outlier_wt = vec![None; p.graphs.len()];
+        p.sid = (0..p.graphs.len()).map(Some).collect();
+        let max_input = p.graphs.iter().map(|g| g.input * g.seq).max().unwrap();
+        let max_output = p.graphs.iter().map(|g| g.padded * g.seq).max().unwrap();
+        p.batch_in.resize(max_input, 0.0);
+        p.batch_out.resize(max_output, 0.0);
+        p.nemotron_mock = Some(super::super::MockDevice {
+            weights,
+            offsets: p.fp32_off.clone(),
+            fused: [(fused, (up, down))].into_iter().collect(),
+        });
+        p
+    }
+    fn maximum(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(&x, &y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn ssd_matches_recurrence_with_nonzero_incoming_state() {
+        let s = shape();
+        let mut seed = 91;
+        for n in [1, 2, 7, 16, 128] {
+            let conv: Vec<f32> = (0..n * s.conv).map(|_| 0.5 * random(&mut seed)).collect();
+            let input: Vec<f32> = (0..n * (s.inner + s.conv + s.mh)).map(|_| 0.5 * random(&mut seed)).collect();
+            let neg_a = [-0.01, -0.2, -0.8, -1.3];
+            let skip = [0.3, 0.5, 0.9, 1.1];
+            let bias = [-1.0, -0.5, 0.0, 0.5];
+            let p = MambaParams { neg_a: &neg_a, skip: &skip, dt_bias: &bias };
+            for h in 0..s.mh {
+                let mut a: Vec<f32> = (0..s.md * s.state).map(|_| random(&mut seed)).collect();
+                let mut b = a.clone();
+                let mut x = vec![0.0; n * s.md];
+                let mut y = x.clone();
+                recurrent_head_params(s, p, &conv, &input, n, h, &mut a, &mut x);
+                ssd_head_params(s, p, &conv, &input, n, h, &mut b, &mut y, false);
+                let err = maximum(&x, &y).max(maximum(&a, &b));
+                assert!(err < 2e-5, "n={n} h={h} error={err}");
+            }
+        }
+    }
+
+    #[test]
+    fn convolution_ring_matches_scalar_causal_convolution() {
+        let s = shape();
+        let mut seed = 512;
+        let mut m = Mamba {
+            conv_w: (0..s.conv * s.kernel).map(|_| random(&mut seed)).collect(),
+            conv_b: (0..s.conv).map(|_| random(&mut seed)).collect(),
+            neg_a: vec![0.0; s.mh],
+            skip: vec![0.0; s.mh],
+            dt_bias: vec![0.0; s.mh],
+            gate_norm: vec![0.0; s.inner],
+            history: vec![0.0; s.conv * s.kernel],
+            state: vec![0.0; s.inner * s.state],
+        };
+        let stride = s.inner + s.conv + s.mh;
+        let input: Vec<f32> = (0..11 * stride).map(|_| random(&mut seed)).collect();
+        let mut got = Vec::new();
+        for (start, end) in [(0, 2), (2, 7), (7, 10), (10, 11)] {
+            got.extend(convolution(s, &mut m, &input[start * stride..end * stride], end - start, start));
+        }
+        for t in 0..11 {
+            for ch in 0..s.conv {
+                let mut sum = 0.0;
+                for tap in 0..s.kernel {
+                    if t + tap + 1 >= s.kernel {
+                        sum += input[(t + tap + 1 - s.kernel) * stride + s.inner + ch] * m.conv_w[ch * s.kernel + tap];
+                    }
+                }
+                assert!((got[t * s.conv + ch] - silu(sum + m.conv_b[ch])).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn gated_norm_and_relu2_match_scalar_references() {
+        let mut x = [0.5, -1.0, 2.0, 0.3, -0.7, 0.2];
+        let z: [f32; 6] = [0.2, -0.5, 1.5, 0.8, -1.0, 0.7];
+        let w = [1.0, 1.2, 0.5, 0.8, 0.3, 1.1];
+        let mut expected = [0.0; 6];
+        for g in 0..2 {
+            let mut sum = 0.0;
+            for i in g * 3..g * 3 + 3 {
+                expected[i] = x[i] * (z[i] / (1.0 + (-z[i]).exp()));
+                sum += expected[i] * expected[i];
+            }
+            let gain = (sum / 3.0 + 1e-5_f32).sqrt().recip();
+            for i in g * 3..g * 3 + 3 {
+                expected[i] *= gain * w[i];
+            }
+        }
+        gated_norm(&mut x, &z, &w, 3, 1e-5);
+        assert!(maximum(&x, &expected) < 2e-6);
+        for v in [-2.0_f32, -0.0, 0.0, 0.2, 2.0] {
+            assert_eq!(relu2(v), if v > 0.0 { v * v } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn fixture_logits_and_state_carry_across_chunks() {
+        let f = fixture();
+        // Fixed, recorded input: two prompt chunks plus a decode step.
+        let ids: Vec<i64> = vec![
+            1, 4, 7, 3, 9, 5, 2, 8, 1, 10, 6, 4, 3, 2, 5, 9, 7, 0, 8, 1, 6, 3, 4, 10, 2, 1, 9, 4, 6, 7, 3, 8, 1, 5, 2,
+        ];
+        let mut sequential = open(&f, 1).unwrap();
+        let mut naive = open(&f, 1).unwrap();
+        let mut chunked = open(&f, 4).unwrap();
+        let mut t = Timing::default();
+        for (pos, &id) in ids.iter().enumerate() {
+            sequential.forward(id, pos, pos + 1 == ids.len(), &mut t).unwrap();
+        }
+        naive.set_mamba_naive(true);
+        assert!(naive.prefill(&ids, &mut t).unwrap());
+        assert!(chunked.prefill(&ids, &mut t).unwrap());
+        assert_eq!(naive.logits, sequential.logits);
+        let diff = maximum(&chunked.logits, &sequential.logits);
+        eprintln!("recorded 35-token fixture max logit difference = {diff:.9e}");
+        assert!(diff < 1e-5, "prefill logits diff={diff}");
+        for model in [&mut sequential, &mut naive, &mut chunked] {
+            model.forward(7, ids.len(), true, &mut t).unwrap();
+        }
+        assert_eq!(naive.logits, sequential.logits);
+        let diff = maximum(&chunked.logits, &sequential.logits);
+        eprintln!("recorded fixture next decode max logit difference = {diff:.9e}");
+        assert!(diff < 1e-5, "decode logits diff={diff}");
+        let mut serial = open(&f, 1).unwrap();
+        assert!(serial.prefill(&ids, &mut t).unwrap());
+        serial.forward(7, ids.len(), true, &mut t).unwrap();
+        assert_eq!(serial.logits, chunked.logits, "thread count changed results");
+    }
+
+    #[test]
+    fn mock_device_runs_scaled_batch_decode_and_fused_ffn() {
+        let f = fixture();
+        let mut fp32 = open(&f, 1).unwrap();
+        let mut device = Vlm::open(&f.path, mock_projector(&f), 160, 3).unwrap();
+        let ids: Vec<i64> = (0..35).map(|i| (i * 7 % 11) as i64).collect();
+        let mut t = Timing::default();
+        fp32.prefill(&ids, &mut t).unwrap();
+        device.prefill(&ids, &mut t).unwrap();
+        assert!(maximum(&fp32.logits, &device.logits) < 1e-5);
+        fp32.forward(3, ids.len(), true, &mut t).unwrap();
+        device.forward(3, ids.len(), true, &mut t).unwrap();
+        assert!(maximum(&fp32.logits, &device.logits) < 1e-5);
+    }
+
+    #[test]
+    fn fp32_head_is_untied_from_embedding() {
+        let f = fixture();
+        let path = f.path.join("weights.f32");
+        let mut weights = std::fs::read(&path).unwrap();
+        let head_bytes = 11 * 8 * 4;
+        let start = weights.len() - head_bytes;
+        weights[start..].fill(0);
+        std::fs::write(path, weights).unwrap();
+        let mut model = open(&f, 1).unwrap();
+        model.forward(1, 0, true, &mut Timing::default()).unwrap();
+        assert!(model.logits.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn prompt_128_then_16_then_decode_matches_token_steps() {
+        let f = fixture();
+        let ids: Vec<i64> = (0..145).map(|i| (i * 7 % 11) as i64).collect();
+        let mut token_steps = open(&f, 1).unwrap();
+        let mut batch = open(&f, 4).unwrap();
+        let mut t = Timing::default();
+        for (pos, &id) in ids.iter().enumerate() {
+            token_steps.forward(id, pos, pos + 1 == ids.len(), &mut t).unwrap();
+        }
+        batch.prefill(&ids, &mut t).unwrap();
+        assert!(maximum(&batch.logits, &token_steps.logits) < 1e-5);
+        batch.forward(4, ids.len(), true, &mut t).unwrap();
+        token_steps.forward(4, ids.len(), true, &mut t).unwrap();
+        assert!(maximum(&batch.logits, &token_steps.logits) < 1e-5);
+    }
+
+    #[test]
+    fn pack_rejects_bad_types_offsets_and_graphs() {
+        let f = fixture();
+        let mut proj = Projector::open(&f.path, 11, 8, &options(&f)).unwrap();
+        let model = NemotronH::open(&f.path, &mut proj, 160).unwrap();
+        assert_eq!(model.layers.len(), 5);
+        if let Block::Mamba(m) = &model.layers[0].block {
+            assert!((m.gate_norm[0] - 0.5).abs() < 1e-6);
+        } else {
+            panic!("first layer should be Mamba");
+        }
+        let original = std::fs::read_to_string(f.path.join("dims.txt")).unwrap();
+        for bad in [
+            original.replace("M*-M-", "M*xM-"),
+            original.replace("M*-M-", "M*-"),
+            original.replace("host_floats 248", "host_floats 247"),
+        ] {
+            std::fs::write(f.path.join("dims.txt"), bad).unwrap();
+            assert!(open(&f, 1).is_err());
+        }
+        std::fs::write(f.path.join("dims.txt"), original).unwrap();
+        let graphs = std::fs::read_to_string(f.path.join("graphs.txt")).unwrap();
+        for bad in [
+            graphs.replace("l01_qkv", "l01_bad"),
+            graphs.replace("l00_in 8 32", "l00_in 8 31"),
+            graphs.replace("head01 8 6", "head03 8 6"),
+            format!("{graphs}l00_in 8 32\n"),
+            format!("{graphs}broken\n"),
+        ] {
+            std::fs::write(f.path.join("graphs.txt"), bad).unwrap();
+            assert!(open(&f, 1).is_err());
+        }
+        std::fs::write(f.path.join("graphs.txt"), graphs).unwrap();
+        let mut host = std::fs::read(f.path.join("host.f32")).unwrap();
+        host.push(0);
+        std::fs::write(f.path.join("host.f32"), host).unwrap();
+        assert!(open(&f, 1).is_err());
+    }
+
+    #[test]
+    fn device_manifests_reject_bad_row_graphs_and_fused_shapes_before_opening_device() {
+        let f = fixture();
+        let graphs = std::fs::read_to_string(f.path.join("graphs.txt")).unwrap();
+        let scale_count: usize = graphs
+            .lines()
+            .map(|line| {
+                let v: Vec<&str> = line.split_whitespace().collect();
+                v[1].parse::<usize>().unwrap() + v[2].parse::<usize>().unwrap()
+            })
+            .sum();
+        floats(&f.path.join("scales.f32"), &vec![1.0; scale_count]);
+        let mut opts = options(&f);
+        opts.host_fp32 = None;
+        opts.graphs = Some(f.path.clone());
+        for row in [
+            "",
+            "l00_in_p16 8 32 128\n",
+            "l00_in_p16 8 31 16\n",
+            "missing_p16 8 32 16\n",
+            "l00_in_p16 8 32 16\nl00_in_p16 8 32 16\n",
+        ] {
+            std::fs::write(f.path.join("prefill.txt"), row).unwrap();
+            let error = Projector::open(&f.path, 11, 8, &opts).unwrap_err().to_string();
+            assert!(error.contains("graph"), "{error}");
+        }
+        std::fs::remove_file(f.path.join("prefill.txt")).unwrap();
+        opts.fused_ffn = true;
+        for row in ["l02_ffn 8 11\n", "l02_ffn 8 wrong\n", "l01_ffn 8 12\n", "l02_ffn 8 12\nl02_ffn 8 12\n"] {
+            std::fs::write(f.path.join("ffn.txt"), row).unwrap();
+            assert!(Projector::open(&f.path, 11, 8, &opts).is_err());
+        }
+    }
+
+    #[test]
+    fn prefill_size_selection_preserves_scale_offsets() {
+        let f = fixture();
+        let mut opts = options(&f);
+        opts.prefill = false;
+        let mut p = Projector::open(&f.path, 11, 8, &opts).unwrap();
+        let mut rows = String::new();
+        let mut scales = Vec::new();
+        for graph in &p.graphs {
+            p.scale_off.push(p.scales.len());
+            p.scales.extend(vec![1.0; graph.input + graph.output]);
+            if !graph.head {
+                for seq in [16, 128] {
+                    rows.push_str(&format!("{}_p{seq} {} {} {seq}\n", graph.name, graph.input, graph.output));
+                    scales.extend(vec![seq as f32; graph.input + graph.output]);
+                }
+            }
+        }
+        std::fs::write(f.path.join("prefill.txt"), rows).unwrap();
+        floats(&f.path.join("scales_prefill.f32"), &scales);
+        p.load_prefill(&f.path, true, Some(128)).unwrap();
+        assert!(!p.has("l00_in_p16"));
+        let selected = p.id("l00_in_p128").unwrap();
+        assert_eq!(p.graphs[selected].seq, 128);
+        assert_eq!(p.scales[p.scale_off[selected]], 128.0);
+        assert_eq!(p.graphs.iter().filter(|g| g.seq == 128).count(), 10);
+        opts.prefill = true;
+        opts.prefill_size = Some(16);
+        let p = Projector::open(&f.path, 11, 8, &opts).unwrap();
+        assert!(p.has("l00_in_p16") && !p.has("l00_in_p128"));
+    }
+
+    #[test]
+    #[ignore = "manual full-shape host timing"]
+    fn benchmark_mamba_host() {
+        let s = Shape {
+            d: 3136,
+            f: 12544,
+            heads: 40,
+            kv: 8,
+            hd: 128,
+            mh: 96,
+            md: 80,
+            state: 128,
+            groups: 8,
+            kernel: 4,
+            chunk_size: 128,
+            inner: 7680,
+            conv: 9728,
+            eps: 1e-5,
+            context: 256,
+        };
+        let m = Mamba {
+            conv_w: vec![0.1; s.conv * s.kernel],
+            conv_b: vec![0.01; s.conv],
+            neg_a: vec![-0.1; s.mh],
+            skip: vec![0.5; s.mh],
+            dt_bias: vec![-1.0; s.mh],
+            gate_norm: vec![1.0; s.inner],
+            history: vec![0.0; s.conv * s.kernel],
+            state: vec![0.0; s.inner * s.state],
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap();
+        let stride = s.inner + s.conv + s.mh;
+        let input = vec![0.2; stride * 128];
+        let mut block = Block::Mamba(m);
+        let start = std::time::Instant::now();
+        for pos in 0..8 {
+            std::hint::black_box(mix(s, &mut block, &input[..stride], 1, pos, false, Some(&pool)));
+        }
+        let decode = start.elapsed().as_secs_f64() * 1000.0 / 8.0;
+        if let Block::Mamba(m) = &mut block {
+            m.state.fill(0.0);
+            m.history.fill(0.0);
+        }
+        let start = std::time::Instant::now();
+        std::hint::black_box(mix(s, &mut block, &input, 128, 0, true, Some(&pool)));
+        let prompt = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("full-shape Mamba layer, six threads: decode={decode:.3} ms, prompt128={prompt:.3} ms");
+    }
+}
