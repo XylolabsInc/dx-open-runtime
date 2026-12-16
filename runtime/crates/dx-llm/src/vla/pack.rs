@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Model geometry, projection names and host tensors of a VLA pack.
 
 use super::{ACTION_ROWS, CHUNK_ROWS};

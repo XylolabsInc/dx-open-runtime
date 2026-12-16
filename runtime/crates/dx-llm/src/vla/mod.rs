@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! SmolVLA and Pi05 flow policies with resident DX-M1 row projections and host attention.
 //! Prefix keys and values belong to a single observation and are immutable while denoising.
 

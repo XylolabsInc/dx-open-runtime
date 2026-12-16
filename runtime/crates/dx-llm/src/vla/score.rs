@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Fixed-episode comparison with FP32 and group-128 RTN4 action chunks.
 
 use super::observation::{fingerprint, float_bytes};
