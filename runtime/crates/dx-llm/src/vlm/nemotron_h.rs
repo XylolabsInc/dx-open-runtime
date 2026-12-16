@@ -6,7 +6,7 @@
 //! the lower-triangular state-space-duality factorization within each chunk;
 //! each head owns its state and output, including when scheduled on a pool.
 
-use super::math::{attend, rms, silu, softplus};
+use super::math::{KvValue, attend_cached, rms, silu, softplus};
 use super::{Common, Dims, Projector, for_heads};
 use crate::{Error, Result, RowSink, Timing};
 use rayon::ThreadPool;
@@ -90,9 +90,34 @@ struct Mamba {
     state: Vec<f32>,
 }
 
+struct Kv<T> {
+    keys: Vec<T>,
+    values: Vec<T>,
+}
+
+impl<T: KvValue> Kv<T> {
+    fn new(elements: usize) -> Self {
+        Self { keys: vec![T::default(); elements], values: vec![T::default(); elements] }
+    }
+
+    fn bytes(&self) -> u64 {
+        (2 * self.keys.len() * size_of::<T>()) as u64
+    }
+
+    fn clear(&mut self) {
+        self.keys.fill(T::default());
+        self.values.fill(T::default());
+    }
+}
+
+enum KvCache {
+    Fp32(Kv<f32>),
+    Bf16(Kv<u16>),
+}
+
 enum Block {
     Mamba(Mamba),
-    Attention { k: Vec<f32>, v: Vec<f32> },
+    Attention(KvCache),
     Mlp,
 }
 
@@ -112,7 +137,10 @@ pub struct NemotronH {
     hidden: Vec<f32>,
     pub vocab: usize,
     pub eos: Vec<i64>,
-    pub state_bytes: u64,
+    pub kv_bytes: u64,
+    pub mamba_state_bytes: u64,
+    pub embedding_bytes: u64,
+    pub host_bytes: u64,
     pub naive: bool,
 }
 
@@ -148,7 +176,7 @@ impl NemotronH {
             return Err(Error::runtime("invalid nemotron_h vocabulary or eos"));
         }
         let mut layers = Vec::with_capacity(types.len());
-        let mut state_bytes = 0u64;
+        let (mut kv_bytes, mut mamba_state_bytes) = (0, 0);
         for (i, kind) in types.into_iter().enumerate() {
             let norm = common.take(s.d)?;
             let prefix = format!("l{i:02}");
@@ -165,9 +193,9 @@ impl NemotronH {
                     let skip = common.take(s.mh)?;
                     let dt_bias = common.take(s.mh)?;
                     let gate_norm = common.take(s.inner)?;
-                    let history = vec![0.0; s.conv * s.kernel];
+                    let history = vec![0.0; s.conv * (s.kernel - 1)];
                     let state = vec![0.0; s.inner * s.state];
-                    state_bytes += ((history.len() + state.len()) * 4) as u64;
+                    mamba_state_bytes += (size_of_val(history.as_slice()) + size_of_val(state.as_slice())) as u64;
                     (
                         first,
                         second,
@@ -177,10 +205,17 @@ impl NemotronH {
                 b'*' => {
                     let first = graph(proj, &format!("{prefix}_qkv"), s.d, (s.heads + 2 * s.kv) * s.hd)?;
                     let second = graph(proj, &format!("{prefix}_o"), s.heads * s.hd, s.d)?;
-                    let k = vec![0.0; s.context * s.kv * s.hd];
-                    let v = vec![0.0; k.len()];
-                    state_bytes += (2 * k.len() * 4) as u64;
-                    (first, second, Block::Attention { k, v })
+                    let elements = s.context * s.kv * s.hd;
+                    let cache = if proj.fp32.is_some() {
+                        let cache = Kv::new(elements);
+                        kv_bytes += cache.bytes();
+                        KvCache::Fp32(cache)
+                    } else {
+                        let cache = Kv::new(elements);
+                        kv_bytes += cache.bytes();
+                        KvCache::Bf16(cache)
+                    };
+                    (first, second, Block::Attention(cache))
                 }
                 b'-' => (
                     graph(proj, &format!("{prefix}_up"), s.d, s.f)?,
@@ -233,10 +268,7 @@ impl NemotronH {
                             let base = &proj.graphs[g];
                             let id = proj.id(&format!("{}_p{seq}", base.name))?;
                             let pg = &proj.graphs[id];
-                            if pg.input != base.input
-                                || pg.output != base.output
-                                || (proj.fp32.is_none() && pg.seq != seq)
-                            {
+                            if pg.input != base.input || pg.output != base.output || pg.seq != seq {
                                 return Err(Error::runtime(format!("prefill graph shape mismatch {}", pg.name)));
                             }
                         }
@@ -246,7 +278,23 @@ impl NemotronH {
         }
         let final_norm = common.take(s.d)?;
         common.finish()?;
-        Ok(Self { common, s, layers, final_norm, hidden: vec![0.0; s.d], vocab, eos, state_bytes, naive: false })
+        let host_bytes = size_of_val(common.host.as_slice()) as u64;
+        common.host = Vec::new();
+        let embedding_bytes = common.embedding_bytes();
+        Ok(Self {
+            common,
+            s,
+            layers,
+            final_norm,
+            hidden: vec![0.0; s.d],
+            vocab,
+            eos,
+            kv_bytes,
+            mamba_state_bytes,
+            embedding_bytes,
+            host_bytes,
+            naive: false,
+        })
     }
 
     fn reset(&mut self) {
@@ -256,10 +304,8 @@ impl NemotronH {
                     m.state.fill(0.0);
                     m.history.fill(0.0);
                 }
-                Block::Attention { k, v } => {
-                    k.fill(0.0);
-                    v.fill(0.0);
-                }
+                Block::Attention(KvCache::Fp32(cache)) => cache.clear(),
+                Block::Attention(KvCache::Bf16(cache)) => cache.clear(),
                 Block::Mlp => {}
             }
         }
@@ -390,18 +436,23 @@ impl NemotronH {
 /// Causal depthwise convolution, weight taps ordered oldest to newest as in Conv1d.
 fn convolution(s: Shape, m: &mut Mamba, input: &[f32], n: usize, pos: usize) -> Vec<f32> {
     let stride = s.inner + s.conv + s.mh;
+    let history = s.kernel - 1;
     let mut out = vec![0.0; n * s.conv];
     for t in 0..n {
         let p = pos + t;
         let row = &input[t * stride + s.inner..t * stride + s.inner + s.conv];
-        m.history[p % s.kernel * s.conv..(p % s.kernel + 1) * s.conv].copy_from_slice(row);
-        let first = (p + 1).saturating_sub(s.kernel);
+        let first = p.saturating_sub(history);
         for ch in 0..s.conv {
             let mut acc = 0.0;
-            for j in first..=p {
-                acc += m.history[j % s.kernel * s.conv + ch] * m.conv_w[ch * s.kernel + s.kernel - 1 - (p - j)];
+            for j in first..p {
+                acc += m.history[j % history * s.conv + ch] * m.conv_w[ch * s.kernel + history - (p - j)];
             }
+            acc += row[ch] * m.conv_w[ch * s.kernel + history];
             out[t * s.conv + ch] = silu(acc + m.conv_b[ch]);
+        }
+        if history > 0 {
+            let offset = p % history * s.conv;
+            m.history[offset..offset + s.conv].copy_from_slice(row);
         }
     }
     out
@@ -491,48 +542,60 @@ fn mix(
             }
             core
         }
-        Block::Attention { k, v } => {
-            let (qw, kw) = (s.heads * s.hd, s.kv * s.hd);
-            let stride = qw + 2 * kw;
-            let mut by_head = vec![0.0; n * qw];
-            let mut probs = vec![0.0; s.heads * s.context];
-            for t in 0..n {
-                let row = &input[t * stride..(t + 1) * stride];
-                let p = pos + t;
-                k[p * kw..(p + 1) * kw].copy_from_slice(&row[qw..qw + kw]);
-                v[p * kw..(p + 1) * kw].copy_from_slice(&row[qw + kw..]);
-            }
-            // A single pool dispatch covers the whole chunk; each head has private output
-            // and softmax scratch, and can only read cache positions up to its query.
-            for_heads(pool, &mut by_head, n * s.hd, &mut probs, s.context, |h, out, pbuf| {
-                let g = h / (s.heads / s.kv) * s.hd;
-                for t in 0..n {
-                    let row = &input[t * stride..(t + 1) * stride];
-                    attend(
-                        &row[h * s.hd..(h + 1) * s.hd],
-                        &k[g..],
-                        &v[g..],
-                        kw,
-                        s.context,
-                        pos + t,
-                        s.context,
-                        1.0 / (s.hd as f32).sqrt(),
-                        pbuf,
-                        &mut out[t * s.hd..(t + 1) * s.hd],
-                    );
-                }
-            });
-            let mut core = vec![0.0; n * qw];
-            for t in 0..n {
-                for h in 0..s.heads {
-                    core[t * qw + h * s.hd..t * qw + (h + 1) * s.hd]
-                        .copy_from_slice(&by_head[h * n * s.hd + t * s.hd..h * n * s.hd + (t + 1) * s.hd]);
-                }
-            }
-            core
-        }
+        Block::Attention(KvCache::Fp32(cache)) => attention(s, cache, input, n, pos, pool),
+        Block::Attention(KvCache::Bf16(cache)) => attention(s, cache, input, n, pos, pool),
         Block::Mlp => input.iter().map(|&v| relu2(v)).collect(),
     }
+}
+
+fn attention<T: KvValue>(
+    s: Shape,
+    cache: &mut Kv<T>,
+    input: &[f32],
+    n: usize,
+    pos: usize,
+    pool: Option<&ThreadPool>,
+) -> Vec<f32> {
+    let (qw, kw) = (s.heads * s.hd, s.kv * s.hd);
+    let stride = qw + 2 * kw;
+    let mut by_head = vec![0.0; n * qw];
+    let mut probs = vec![0.0; s.heads * (pos + n)];
+    for (t, row) in input.chunks_exact(stride).enumerate() {
+        let p = pos + t;
+        let (k, v) = row[qw..].split_at(kw);
+        for (dst, &x) in cache.keys[p * kw..(p + 1) * kw].iter_mut().zip(k) {
+            *dst = T::encode(x);
+        }
+        for (dst, &x) in cache.values[p * kw..(p + 1) * kw].iter_mut().zip(v) {
+            *dst = T::encode(x);
+        }
+    }
+    // Each head has private scratch and reads cache positions up to its query.
+    let scale = 1.0 / (s.hd as f32).sqrt();
+    for_heads(pool, &mut by_head, n * s.hd, &mut probs, pos + n, |h, out, pbuf| {
+        let g = h / (s.heads / s.kv) * s.hd;
+        for (t, (row, dst)) in input.chunks_exact(stride).zip(out.chunks_exact_mut(s.hd)).enumerate() {
+            attend_cached(
+                &row[h * s.hd..(h + 1) * s.hd],
+                &cache.keys[g..],
+                &cache.values[g..],
+                kw,
+                s.context,
+                pos + t,
+                s.context,
+                scale,
+                pbuf,
+                dst,
+            );
+        }
+    });
+    let mut core = vec![0.0; n * qw];
+    for (h, rows) in by_head.chunks_exact(n * s.hd).enumerate() {
+        for (row, dst) in rows.chunks_exact(s.hd).zip(core.chunks_exact_mut(qw)) {
+            dst[h * s.hd..(h + 1) * s.hd].copy_from_slice(row);
+        }
+    }
+    core
 }
 
 #[derive(Clone, Copy)]
@@ -818,33 +881,36 @@ mod tests {
 
     #[test]
     fn convolution_ring_matches_scalar_causal_convolution() {
-        let s = shape();
-        let mut seed = 512;
-        let mut m = Mamba {
-            conv_w: (0..s.conv * s.kernel).map(|_| random(&mut seed)).collect(),
-            conv_b: (0..s.conv).map(|_| random(&mut seed)).collect(),
-            neg_a: vec![0.0; s.mh],
-            skip: vec![0.0; s.mh],
-            dt_bias: vec![0.0; s.mh],
-            gate_norm: vec![0.0; s.inner],
-            history: vec![0.0; s.conv * s.kernel],
-            state: vec![0.0; s.inner * s.state],
-        };
-        let stride = s.inner + s.conv + s.mh;
-        let input: Vec<f32> = (0..11 * stride).map(|_| random(&mut seed)).collect();
-        let mut got = Vec::new();
-        for (start, end) in [(0, 2), (2, 7), (7, 10), (10, 11)] {
-            got.extend(convolution(s, &mut m, &input[start * stride..end * stride], end - start, start));
-        }
-        for t in 0..11 {
-            for ch in 0..s.conv {
-                let mut sum = 0.0;
-                for tap in 0..s.kernel {
-                    if t + tap + 1 >= s.kernel {
-                        sum += input[(t + tap + 1 - s.kernel) * stride + s.inner + ch] * m.conv_w[ch * s.kernel + tap];
+        for kernel in [1, shape().kernel] {
+            let s = Shape { kernel, ..shape() };
+            let mut seed = 512;
+            let mut m = Mamba {
+                conv_w: (0..s.conv * s.kernel).map(|_| random(&mut seed)).collect(),
+                conv_b: (0..s.conv).map(|_| random(&mut seed)).collect(),
+                neg_a: vec![0.0; s.mh],
+                skip: vec![0.0; s.mh],
+                dt_bias: vec![0.0; s.mh],
+                gate_norm: vec![0.0; s.inner],
+                history: vec![0.0; s.conv * (s.kernel - 1)],
+                state: vec![0.0; s.inner * s.state],
+            };
+            let stride = s.inner + s.conv + s.mh;
+            let input: Vec<f32> = (0..11 * stride).map(|_| random(&mut seed)).collect();
+            let mut got = Vec::new();
+            for (start, end) in [(0, 2), (2, 7), (7, 10), (10, 11)] {
+                got.extend(convolution(s, &mut m, &input[start * stride..end * stride], end - start, start));
+            }
+            for t in 0..11 {
+                for ch in 0..s.conv {
+                    let mut sum = 0.0;
+                    for tap in 0..s.kernel {
+                        if t + tap + 1 >= s.kernel {
+                            sum +=
+                                input[(t + tap + 1 - s.kernel) * stride + s.inner + ch] * m.conv_w[ch * s.kernel + tap];
+                        }
                     }
+                    assert!((got[t * s.conv + ch] - silu(sum + m.conv_b[ch])).abs() < 1e-6);
                 }
-                assert!((got[t * s.conv + ch] - silu(sum + m.conv_b[ch])).abs() < 1e-6);
             }
         }
     }
@@ -912,6 +978,14 @@ mod tests {
         let f = fixture();
         let mut fp32 = open(&f, 1).unwrap();
         let mut device = Vlm::open(&f.path, mock_projector(&f), 160, 3).unwrap();
+        assert_eq!(fp32.nemotron_budget().unwrap().host_kv, 2 * device.nemotron_budget().unwrap().host_kv);
+        // Match cache precision to isolate differences in projection dispatch.
+        let super::super::Kind::NemotronH(model) = &mut fp32.model else { unreachable!() };
+        for layer in &mut model.layers {
+            if let Block::Attention(KvCache::Fp32(cache)) = &layer.block {
+                layer.block = Block::Attention(KvCache::Bf16(Kv::new(cache.keys.len())));
+            }
+        }
         let ids: Vec<i64> = (0..35).map(|i| (i * 7 % 11) as i64).collect();
         let mut t = Timing::default();
         fp32.prefill(&ids, &mut t).unwrap();
@@ -920,6 +994,25 @@ mod tests {
         fp32.forward(3, ids.len(), true, &mut t).unwrap();
         device.forward(3, ids.len(), true, &mut t).unwrap();
         assert!(maximum(&fp32.logits, &device.logits) < 1e-5);
+    }
+
+    #[test]
+    fn bf16_attention_cache_preserves_causal_grouped_attention() {
+        let s = shape();
+        let n = 11;
+        let stride = (s.heads + 2 * s.kv) * s.hd;
+        let input: Vec<f32> = (0..n * stride).map(|i| ((i * 31 % 129) as f32 - 64.0) / 32.0).collect();
+        let mut full = Kv::<f32>::new(s.context * s.kv * s.hd);
+        let mut compact = Kv::<u16>::new(s.context * s.kv * s.hd);
+        let expected = attention(s, &mut full, &input, n, 0, None);
+        let mut actual = attention(s, &mut compact, &input[..7 * stride], 7, 0, None);
+        for pos in 7..n {
+            actual.extend(attention(s, &mut compact, &input[pos * stride..(pos + 1) * stride], 1, pos, None));
+        }
+        assert!(maximum(&actual, &expected) < 1e-6);
+        assert_eq!(u16::encode(f32::from_bits(0x3f80_8000)), 0x3f80);
+        assert_eq!(u16::encode(f32::from_bits(0x3f81_8000)), 0x3f82);
+        assert_eq!(u16::encode(f32::from_bits(0xbf81_8000)), 0xbf82);
     }
 
     #[test]
@@ -1034,6 +1127,64 @@ mod tests {
                 }
             }
         }
+
+        // Verify the same manifests using DXNN metadata, without opening a session.
+        let model = |graph: &super::super::Graph| {
+            let tensor = |channels| dx_rt::Tensor {
+                name: String::new(),
+                shape: vec![],
+                offset: 0,
+                bytes: (4 * graph.seq * channels) as u32,
+                batch: 1,
+                rows: graph.seq,
+                channels,
+                stride: 4 * channels,
+                dtype: dx_rt::DType::F32,
+                transpose: graph.seq > 1,
+                blocked: false,
+            };
+            let (input, output) = (tensor(graph.input), tensor(graph.output));
+            let mut model = dx_rt::Model {
+                input_bytes: input.bytes + 64,
+                output_bytes: output.bytes,
+                output_arena: output.bytes + 4096,
+                inputs: vec![input],
+                outputs: vec![output],
+                ..dx_rt::Model::default()
+            };
+            model.weight.size = 4097;
+            model.rmap.size = 100;
+            model
+        };
+        std::fs::write(f.path.join("ffn.txt"), "l02_ffn 8 12\nl04_ffn 8 12\n").unwrap();
+        std::fs::write(f.path.join("graph_map.txt"), "l04_ffn weights/fused.dxnn\n").unwrap();
+        opts.host_fp32 = None;
+        opts.graphs = Some(f.path.clone());
+        opts.fused_ffn = true;
+        let (device, paths) = Projector::plan(&f.path, 11, 8, &opts, |_, g| Ok(model(g))).unwrap();
+        assert_eq!(device.fused_ffn(2), None);
+        assert!(paths.contains(&f.path.join("l02_down.dxnn")));
+        assert!(paths.contains(&f.path.join("weights/fused.dxnn")));
+        assert!(!paths.contains(&f.path.join("l04_down.dxnn")));
+        assert!(paths.contains(&f.path.join("l04_down_p128.dxnn")));
+        let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap();
+        assert_eq!(paths.len(), 31);
+        assert_eq!(budget.device_graphs, 31 * 12288);
+        assert_eq!(budget.device_io, 28672);
+        assert_eq!(budget.device_total, budget.device_graphs + budget.device_io + 4096);
+        assert_eq!(budget.device_total + budget.device_margin, budget.device_limit);
+        assert_eq!(budget.host_kv, 2 * 160 * 2 * 2 * 2);
+
+        let error = Projector::plan(&f.path, 11, 8, &opts, |_, g| {
+            let mut m = model(g);
+            if g.name == "l02_down" {
+                m.inputs[0].dtype = dx_rt::DType::I8;
+                m.inputs[0].blocked = true;
+            }
+            Ok(m)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unexpected DXNN I/O"));
     }
 
     #[test]
@@ -1185,7 +1336,7 @@ mod tests {
             skip: vec![0.5; s.mh],
             dt_bias: vec![-1.0; s.mh],
             gate_norm: vec![1.0; s.inner],
-            history: vec![0.0; s.conv * s.kernel],
+            history: vec![0.0; s.conv * (s.kernel - 1)],
             state: vec![0.0; s.inner * s.state],
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap();

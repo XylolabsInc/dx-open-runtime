@@ -148,3 +148,13 @@ emits all prompt rows from the batched path. `--continuation-only`
 starts the trace with the last prompt position, which predicts the first
 continuation token. `--compare-prefill` compares the last prompt row
 against a token-by-token pass.
+
+## Memory budget
+
+At load, `dx_open_vlm` reports page-aligned device weights and commands,
+the shared I/O arena, the reserved page and the remaining bytes below
+3.5 GiB. The host counters cover the embedding table, `host.f32`, and the
+live caches at `--ctx`. Device-backed execution stores cached keys and
+values in BF16. `--host-fp32` keeps them in FP32 for reference comparisons.
+Each Mamba block stores FP32 SSM state and `conv_kernel - 1` FP32 history
+rows. The convolution uses the current input directly for the newest tap.

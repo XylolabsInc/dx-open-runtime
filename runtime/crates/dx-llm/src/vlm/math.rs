@@ -149,6 +149,63 @@ pub fn attend(
     probs: &mut [f32],
     out: &mut [f32],
 ) {
+    attend_cached(q, keys, values, stride, slots, pos, window, scale, probs, out);
+}
+
+pub(super) trait KvValue: Copy + Default + Send + Sync {
+    fn encode(x: f32) -> Self;
+    fn score(query: &[f32], key: &[Self]) -> f32;
+    fn accumulate(gain: f32, value: &[Self], out: &mut [f32]);
+}
+
+impl KvValue for f32 {
+    fn encode(x: f32) -> Self {
+        x
+    }
+
+    fn score(query: &[f32], key: &[Self]) -> f32 {
+        dot(query, key)
+    }
+
+    fn accumulate(gain: f32, value: &[Self], out: &mut [f32]) {
+        kernels::axpy(gain, value, out);
+    }
+}
+
+impl KvValue for u16 {
+    fn encode(x: f32) -> Self {
+        let bits = x.to_bits();
+        if x.is_nan() {
+            return (bits >> 16) as u16 | 0x0040;
+        }
+        // Round bfloat16 to nearest, breaking ties toward the even mantissa.
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
+
+    fn score(query: &[f32], key: &[Self]) -> f32 {
+        dot_bf(query, key)
+    }
+
+    fn accumulate(gain: f32, value: &[Self], out: &mut [f32]) {
+        for (o, &v) in out.iter_mut().zip(value) {
+            *o = gain.mul_add(kernels::bf16(v), *o);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attend_cached<T: KvValue>(
+    q: &[f32],
+    keys: &[T],
+    values: &[T],
+    stride: usize,
+    slots: usize,
+    pos: usize,
+    window: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
     let hd = q.len();
     let count = (pos + 1).min(window);
     let start = pos + 1 - count;
@@ -156,7 +213,7 @@ pub fn attend(
     let mut peak = f32::NEG_INFINITY;
     for (j, p) in probs.iter_mut().enumerate() {
         let slot = (start + j) % slots * stride;
-        *p = dot(q, &keys[slot..slot + hd]) * scale;
+        *p = T::score(q, &keys[slot..slot + hd]) * scale;
         peak = if peak < *p { *p } else { peak };
     }
     let mut total = 0.0f64;
@@ -168,7 +225,7 @@ pub fn attend(
     out.fill(0.0);
     for (j, &p) in probs.iter().enumerate() {
         let slot = (start + j) % slots * stride;
-        kernels::axpy(p * inv, &values[slot..slot + hd], out);
+        T::accumulate(p * inv, &values[slot..slot + hd], out);
     }
 }
 

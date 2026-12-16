@@ -225,6 +225,7 @@ pub struct Projector {
     scales: Vec<f32>,
     scale_off: Vec<usize>,
     session: Option<Session>,
+    device_storage: Option<DeviceStorage>,
     #[cfg(test)]
     mock: Option<prefill_tests::MockDevice>,
     #[cfg(test)]
@@ -284,6 +285,12 @@ pub struct ProjectorOptions {
     pub fused_ffn: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DeviceStorage {
+    graphs: u64,
+    io: u64,
+}
+
 impl Projector {
     pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
         let (mut p, paths) = Self::plan(pack, vocab, width, o, |path, _| dx_rt::inspect(path))?;
@@ -330,6 +337,7 @@ impl Projector {
             scales: Vec::new(),
             scale_off: Vec::new(),
             session: None,
+            device_storage: None,
             #[cfg(test)]
             mock: None,
             #[cfg(test)]
@@ -595,11 +603,15 @@ impl Projector {
             arena = arena.max(u64::from(m.input_bytes) + u64::from(m.output_arena));
             paths.push(path);
         }
-        let resident = PAGE + align(arena, PAGE) + weights;
-        eprintln!("planned_device_bytes={resident}");
-        if resident >= RESIDENT_LIMIT {
-            return Err(Error::runtime("graph set exceeds the 3.5 GiB residency limit"));
+        let io = align(arena, PAGE);
+        let resident = PAGE + io + weights;
+        if !strict {
+            eprintln!("planned_device_bytes={resident}");
         }
+        if resident >= RESIDENT_LIMIT {
+            return Err(Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({resident} bytes)")));
+        }
+        p.device_storage = Some(DeviceStorage { graphs: weights, io });
         p.batch_in = prefill::prefault(batch_in, 0.0);
         p.batch_out = prefill::prefault(batch_out, 0.0);
         p.gains = prefill::prefault(p.prefill_seq, 0.0);
@@ -1399,6 +1411,13 @@ impl Common {
         Ok(())
     }
 
+    fn embedding_bytes(&self) -> u64 {
+        match &self.embed {
+            Embedding::Bf16(table) => size_of_val(table.all()) as u64,
+            Embedding::Fp32(map, _) => size_of_val(map.values()) as u64,
+        }
+    }
+
     /// Read a token's embedding into `out` with the model's embedding gain.
     fn lookup(&self, id: usize, out: &mut [f32], scale: f32) -> Result<()> {
         let invalid = || Error::invalid(format!("token id {id} out of range"));
@@ -1413,7 +1432,9 @@ impl Common {
             }
             Embedding::Fp32(map, width) => {
                 let row = map.values().chunks_exact(*width).nth(id).ok_or_else(invalid)?;
-                out.copy_from_slice(row);
+                for (o, &v) in out.iter_mut().zip(row) {
+                    *o = v * scale;
+                }
             }
         }
         Ok(())
@@ -1451,6 +1472,21 @@ enum Kind {
     Qwen35(Box<qwen35::Qwen35>),
     Gemma4(Box<gemma4::Gemma4>),
     NemotronH(Box<nemotron_h::NemotronH>),
+}
+
+/// Device and host memory for a loaded Nemotron-H pack, in bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NemotronBudget {
+    pub device_graphs: u64,
+    pub device_io: u64,
+    pub device_reserved: u64,
+    pub device_total: u64,
+    pub device_margin: u64,
+    pub device_limit: u64,
+    pub host_kv: u64,
+    pub host_mamba_state: u64,
+    pub host_embedding: u64,
+    pub host_weights: u64,
 }
 
 /// A VLM text decoder with its projector.
@@ -1506,7 +1542,7 @@ impl Vlm {
             }
             "nemotron_h" => {
                 let m = nemotron_h::NemotronH::open(pack, &mut proj, context)?;
-                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
+                let (e, v, s) = (m.eos.clone(), m.vocab, m.kv_bytes + m.mamba_state_bytes);
                 (Kind::NemotronH(Box::new(m)), e, v, s)
             }
             _ => return Err(Error::runtime(format!("unknown model kind {kind}"))),
@@ -1526,6 +1562,24 @@ impl Vlm {
             prefill_reference: false,
             prefill_chunked: false,
             prefill_split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
+        })
+    }
+
+    pub fn nemotron_budget(&self) -> Option<NemotronBudget> {
+        let Kind::NemotronH(model) = &self.model else { return None };
+        let (graphs, io, reserved) = self.proj.device_storage.map_or((0, 0, 0), |d| (d.graphs, d.io, PAGE));
+        let total = graphs + io + reserved;
+        Some(NemotronBudget {
+            device_graphs: graphs,
+            device_io: io,
+            device_reserved: reserved,
+            device_total: total,
+            device_margin: RESIDENT_LIMIT - total,
+            device_limit: RESIDENT_LIMIT,
+            host_kv: model.kv_bytes,
+            host_mamba_state: model.mamba_state_bytes,
+            host_embedding: model.embedding_bytes,
+            host_weights: model.host_bytes,
         })
     }
 
