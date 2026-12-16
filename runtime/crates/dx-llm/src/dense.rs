@@ -217,7 +217,8 @@ fn body_kinds(ffn2: bool) -> &'static [&'static str] {
 
 /// Whether `folder` holds fused feed-forward graphs (`l00_ffn2.dxnn` or `l00_ffn.dxnn`).
 pub fn fused_ffn_graphs(folder: &Path) -> bool {
-    folder.join("l00_ffn2.dxnn").is_file() || (folder.join("l00_ffn.dxnn").is_file() && !flag("DENSE_NO_FUSED"))
+    folder.join("l00_ffn2.dxnn").is_file()
+        || (folder.join("l00_ffn.dxnn").is_file() && std::env::var_os("DENSE_NO_FUSED").is_none())
 }
 
 /// Per layer, whether its feed-forward block runs as one fused graph: `l00_ffn2.dxnn` is
@@ -226,7 +227,7 @@ pub fn fused_layers(folder: &Path, d: &Dimensions) -> Vec<bool> {
     if folder.join("l00_ffn2.dxnn").is_file() {
         return vec![true; d.layers];
     }
-    let enabled = !flag("DENSE_NO_FUSED");
+    let enabled = std::env::var_os("DENSE_NO_FUSED").is_none();
     (0..d.layers).map(|layer| enabled && folder.join(format!("l{layer:02}_ffn.dxnn")).is_file()).collect()
 }
 
@@ -287,7 +288,7 @@ impl DecodePlan {
         let mega =
             split_mega || (allow_mega && !d.convolution.iter().any(|&c| c) && folder.join("l00_mega.dxnn").is_file());
         let all_ffn2 = !mega && !hybrid_mega && folder.join("l00_ffn2.dxnn").is_file();
-        let allow_fused_ffn = !mega && !hybrid_mega && !all_ffn2 && !flag("DENSE_NO_FUSED");
+        let allow_fused_ffn = !mega && !hybrid_mega && !all_ffn2 && std::env::var_os("DENSE_NO_FUSED").is_none();
         let head_paths: Vec<PathBuf> = (0..d.head_shards()).map(|s| folder.join(format!("head{s:02}.dxnn"))).collect();
         let allow_fused_head = !flag("DX_NO_FUSED_HEAD");
         let mut paths = Vec::new();
@@ -1213,12 +1214,6 @@ impl Decoder {
             }
             rotate(k, cos, sin);
         }
-        if self.fast
-            && let Some(skv) = self.spin_kv.as_mut()
-        {
-            skv.step_attend(index, position, queries, keys, &values[..kw], &mut self.attention[..qw]);
-            return;
-        }
         let block = d.context * hd;
         if self.fast && !layer.keys_bf16.is_empty() {
             for (h, (k, v)) in keys.chunks_exact(hd).zip(values[..kw].chunks_exact(hd)).enumerate() {
@@ -2116,10 +2111,17 @@ impl Engine for Decoder {
                 d.epsilon,
                 o_scales,
             );
-            if self.spin_kv.is_some() {
-                for layer in &mut self.layers {
-                    layer.keys_bf16 = Vec::new();
-                    layer.values_bf16 = Vec::new();
+            let kv = self.dims.context * self.dims.kv_width();
+            let use_spin = self.spin_kv.is_some();
+            for layer in &mut self.layers {
+                if layer.conv.is_none() && kv > 0 {
+                    if use_spin {
+                        layer.keys_bf16 = Vec::new();
+                        layer.values_bf16 = Vec::new();
+                    } else if layer.keys_bf16.is_empty() {
+                        layer.keys_bf16.resize(kv, 0);
+                        layer.values_bf16.resize(kv, 0);
+                    }
                 }
             }
         }

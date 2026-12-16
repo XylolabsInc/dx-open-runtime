@@ -67,10 +67,13 @@ unsafe impl Send for DmaBuffer {}
 impl DmaBuffer {
     pub fn new(bytes: usize) -> io::Result<Self> {
         let size = bytes.max(1);
+        let layout =
+            Layout::from_size_align(size, host_page()?).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         const HP: usize = 2 << 20;
-        if size >= (1 << 20) {
-            let rounded = (size + HP - 1) & !(HP - 1);
-            let total = rounded + HP;
+        if size >= (1 << 20)
+            && let Some(rounded) = size.checked_add(HP - 1).map(|n| n & !(HP - 1))
+            && let Some(total) = rounded.checked_add(HP)
+        {
             // SAFETY: fresh private anonymous mapping.
             let raw = unsafe {
                 libc::mmap(
@@ -99,15 +102,10 @@ impl DmaBuffer {
                     libc::madvise(aligned as *mut c_void, rounded, libc::MADV_HUGEPAGE);
                     core::ptr::write_bytes(aligned as *mut u8, 0, size);
                 }
-                let ptr =
-                    NonNull::new(aligned as *mut u8).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                let layout = Layout::from_size_align(size, host_page()?)
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                let ptr = NonNull::new(aligned as *mut u8).expect("aligned mmap address is non-null");
                 return Ok(Self { ptr, layout, mmap_len: rounded });
             }
         }
-        let layout =
-            Layout::from_size_align(size, host_page()?).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: the layout has a non-zero size.
         let ptr = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(ptr).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
@@ -212,6 +210,7 @@ impl Device {
     /// Open the device node read-write with close-on-exec.
     #[cfg(target_os = "linux")]
     pub fn open(path: &Path) -> io::Result<Self> {
+        // SAFETY: `PR_SET_TIMERSLACK` takes scalar arguments only (sets 1 ns slack on the current thread).
         unsafe {
             libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
         }
