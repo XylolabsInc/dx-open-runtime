@@ -700,6 +700,7 @@ mod tests {
         let op =
             Op { name: "test".into(), input: 4, output: 4, rows: 4, bias: None, fused: false, host_allowed: false };
         let graph = Graph {
+            rows: op.rows,
             group: Some(0),
             tiles: vec![
                 Tile { path: "a.dxnn".into(), output: 1, padded: 2 },
@@ -744,7 +745,7 @@ mod tests {
         let mut mock = QuantizedRows { conversions: vec![grid; 2], calls: Vec::new() };
         let mut scratch = RowScratch::default();
         let mut timing = Timing::default();
-        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing).unwrap();
+        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing, &Off).unwrap();
         assert!(relative_error(&two, &expected) <= 2.0f64.powi(-15), "{}", relative_error(&two, &expected));
         assert_eq!(mock.calls.len(), 6);
         assert!(mock.calls.iter().all(|(tile, _)| tile.is_none()));
@@ -754,7 +755,7 @@ mod tests {
 
         graph.conversions.clear();
         mock.calls.clear();
-        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default()).unwrap();
+        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default(), &Off).unwrap();
         let error = relative_error(&one, &expected);
         assert!((2.0f64.powi(-9)..2.0f64.powi(-7)).contains(&error), "{error}");
         assert_eq!(mock.calls.len(), 3);
@@ -786,7 +787,7 @@ mod tests {
         let mut mock = QuantizedRows { conversions: graph.conversions.clone(), calls: Vec::new() };
         let mut scratch = RowScratch::default();
         let mut timing = Timing::default();
-        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing).unwrap();
+        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing, &Off).unwrap();
         // Clipping leaves a residual of about 0.32 and a second-pass input step of about 0.0031.
         let error = relative_error(&two, &expected);
         assert!(error < 0.003, "{error}");
@@ -796,7 +797,7 @@ mod tests {
         assert_eq!(timing.device, 4.0);
 
         graph.conversions.clear();
-        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default()).unwrap();
+        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default(), &Off).unwrap();
         assert!(relative_error(&one, &expected) > 0.15);
     }
 
@@ -821,6 +822,7 @@ mod tests {
         let grid = conversion(128.0, 0.0);
         let mut graphs: Vec<_> = layout.ops.iter().map(|_| Graph::default()).collect();
         graphs[id] = Graph {
+            rows: layout.ops[id].rows,
             tiles: vec![Tile { path: "state.dxnn".into(), output: 4, padded: 4 }],
             scale_at: Some(0),
             conversions: vec![grid],
@@ -835,7 +837,7 @@ mod tests {
             scratch: RowScratch::default(),
         };
         let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];
-        let mut runner = Runner { c: &c, layout: &layout, host: &host, projections: &mut projections };
+        let mut runner = Runner { c: &c, layout: &layout, host: &host, projections: &mut projections, exact: false };
         let y = runner.project(id, &x, &mut Timing::default()).unwrap();
         for ((&y, expected), bias) in y.iter().zip(reference(&x, &scales)).zip(bias.into_iter().cycle()) {
             assert!((y - (expected + bias)).abs() < 1e-4);
@@ -917,7 +919,7 @@ mod tests {
                 writeln!(text, "{} {} {} {} {} {}", op.name, op.name, op.rows, op.input, op.output, op.output).unwrap();
             }
             let dir = Path::new("graphs");
-            let base = Manifest::parse(&layout, dir, &text, "", "").unwrap();
+            let base = Manifest::parse(&layout, dir, &text, "", "", "").unwrap();
             text.push_str("vision_patch patch512 512 3 4 4\nvision_patch patch256 256 3 4 4\n");
             let connector = &layout.ops[layout.connector];
             writeln!(
@@ -926,12 +928,12 @@ mod tests {
                 connector.input, connector.output, connector.output
             )
             .unwrap();
-            let plan = Manifest::parse(&layout, dir, &text, "", "").unwrap();
+            let plan = Manifest::parse(&layout, dir, &text, "", "", "").unwrap();
             assert_eq!(plan.scale_count, base.scale_count);
             assert_eq!(plan.graphs[layout.patches].scale_at, base.graphs[layout.patches].scale_at);
             assert_eq!(plan.graphs[layout.connector].rows, 64);
             assert!(
-                Manifest::parse(&layout, dir, &text.replace("patch512 512 3 4 4", "patch512 512 3 3 4"), "", "")
+                Manifest::parse(&layout, dir, &text.replace("patch512 512 3 4 4", "patch512 512 3 3 4"), "", "", "")
                     .is_err()
             );
             plan.graphs[layout.patches].rows
