@@ -40,10 +40,12 @@ use crate::kernels::{
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{Rows, check_rows, each_row, project};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
+use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use dx_uapi::PAGE;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Contents of `dims.txt` (and `zoo.txt`).
@@ -473,6 +475,10 @@ pub struct Decoder {
     /// Reordered sums and a polynomial `exp` (not bit-identical; see [`Numerics::Fast`]).
     fast: bool,
     pool: Option<rayon::ThreadPool>,
+    profiler: Option<Arc<Profiler>>,
+    /// Graph stems indexed by active session graph ID (populated only when profiler is attached).
+    graph_names: Vec<String>,
+    cur_pos: Option<u32>,
 }
 
 /// Batched prefill graphs and their row buffers.
@@ -482,6 +488,8 @@ struct Prefill {
     rows: usize,
     /// Session index of `p00_qkv`.
     first: usize,
+    /// All prefill graph paths (used for profiler metadata naming).
+    paths: Vec<PathBuf>,
     /// The prefill graphs followed by the LM-head shards when they do not fit beside the decode
     /// graphs, else empty.
     bank: Vec<PathBuf>,
@@ -511,6 +519,7 @@ impl Prefill {
         Self {
             rows,
             first: 0,
+            paths: Vec::new(),
             bank: Vec::new(),
             scales: None,
             op_width,
@@ -644,6 +653,7 @@ impl Decoder {
                 }
                 let rows = models[0].inputs[0].rows;
                 let mut p = Prefill::new(&d, rows, outliers.is_some());
+                p.paths = paths.clone();
                 p.scales = prefill_scales(pack, &d)?;
                 if resident_bytes(&all) <= CO_RESIDENT_LIMIT {
                     p.first = decode_paths.len();
@@ -689,6 +699,9 @@ impl Decoder {
             first_graph,
             fast: false,
             pool: None,
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
             dims: d,
         };
         decoder.init_layers();
@@ -731,6 +744,57 @@ impl Decoder {
         Ok(())
     }
 
+    /// Register active session graphs and resident footprint with the attached profiler.
+    fn sync_profiler_graphs(&mut self) {
+        let Some(prof) = self.profiler.as_deref() else {
+            self.graph_names.clear();
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let stem =
+            |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "graph".to_owned());
+        let mut names = Vec::new();
+        if self.decode_resident {
+            names.extend(self.decode_paths.iter().map(|p| stem(p)));
+            if let Some(p) = self.prefill.as_ref().filter(|p| p.bank.is_empty()) {
+                names.extend(p.paths.iter().map(|p| stem(p)));
+            }
+        } else if let Some(p) = self.prefill.as_ref() {
+            names.extend(p.bank.iter().map(|p| stem(p)));
+        }
+        for (i, name) in names.iter().enumerate() {
+            if let Ok(m) = session.model(i) {
+                prof.register_graph(GraphMeta::from_model(name.as_str(), m));
+            }
+        }
+        // Aggregate LM-head shard bytes so batched `EXEC_BATCH` head calls report exact DRAM traffic.
+        let shards = self.dims.head_shards();
+        if shards > 0 {
+            let mut meta = GraphMeta {
+                name: "head_batch".into(),
+                is_batch: true,
+                batch_graphs: shards as u32,
+                ..GraphMeta::default()
+            };
+            for s in 0..shards {
+                if let Ok(m) = session.model(self.head + s) {
+                    meta.weight_bytes = meta.weight_bytes.saturating_add(u64::from(m.weight.size));
+                    meta.rmap_bytes = meta.rmap_bytes.saturating_add(u64::from(m.rmap.size));
+                    if s == 0 {
+                        meta.input_bytes = u64::from(m.input_bytes);
+                    }
+                    meta.output_bytes = meta.output_bytes.saturating_add(u64::from(m.output_bytes));
+                    meta.commands = meta.commands.saturating_add(m.commands);
+                }
+            }
+            prof.register_graph(meta);
+        }
+        prof.set_resident_bytes(session.residency().device_bytes);
+        self.graph_names = names;
+    }
+
     /// Load the decode graphs, or the prefill bank, in place of the other.
     fn swap_bank(&mut self, decode: bool) -> Result<()> {
         let Some(p) = self.prefill.as_ref().filter(|p| !p.bank.is_empty()) else {
@@ -739,6 +803,8 @@ impl Decoder {
         if decode == self.decode_resident && self.session.is_some() {
             return Ok(());
         }
+        let swap_start = self.profiler.as_deref().map(Profiler::now_us);
+        let wall = Instant::now();
         // Free the device memory of one bank before loading the other.
         self.session = None;
         let (paths, head) = if decode {
@@ -749,7 +815,21 @@ impl Decoder {
         self.session = Some(Session::new(paths, self.submission, self.spin_us)?);
         self.decode_resident = decode;
         self.head = head;
-        self.check_session()
+        self.check_session()?;
+        if let (Some(prof), Some(s_us)) = (self.profiler.as_deref(), swap_start) {
+            prof.record_host_op(
+                HostOpKind::BankSwap,
+                if decode { "bank_swap_decode" } else { "bank_swap_prefill" },
+                s_us,
+                wall.elapsed().as_secs_f64() * 1_000_000.0,
+                None,
+                self.cur_pos,
+            );
+        }
+        if self.profiler.is_some() {
+            self.sync_profiler_graphs();
+        }
+        Ok(())
     }
 
     fn init_layers(&mut self) {
@@ -795,6 +875,7 @@ impl Decoder {
         let (n, m) = (src.len(), out.len());
         let (in_scale, out_scale) = self.scales[*scale..*scale + n + m].split_at(n);
         let gain = Cell::new(0.0f32);
+        let prof_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         let (r, ()) = active(&mut self.session)?.run_f32_with(
             graph,
@@ -806,8 +887,14 @@ impl Decoder {
                 }
             },
         )?;
-        timing.runtime += ms(start);
-        timing.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        timing.runtime += wall_ms;
+        timing.device += fw_us / 1000.0;
+        if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+            let name = self.graph_names.get(graph).map_or("linear", String::as_str);
+            p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_us, false, 1, self.cur_pos);
+        }
         *scale += n + m;
         Ok(())
     }
@@ -817,6 +904,7 @@ impl Decoder {
     fn fused_ffn(&mut self, graph: usize, scale: usize, timing: &mut Timing) -> Result<()> {
         let w = self.dims.width;
         let (src, in_scale, out) = (&self.normalized, &self.scales[scale..scale + w], &mut self.projected);
+        let prof_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         let (r, ()) = active(&mut self.session)?.run_f32_with(
             graph,
@@ -827,8 +915,14 @@ impl Decoder {
             },
             |y| out.copy_from_slice(&y[..w]),
         )?;
-        timing.runtime += ms(start);
-        timing.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        timing.runtime += wall_ms;
+        timing.device += fw_us / 1000.0;
+        if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+            let name = self.graph_names.get(graph).map_or("fused_ffn", String::as_str);
+            p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_us, false, 1, self.cur_pos);
+        }
         Ok(())
     }
 
@@ -860,26 +954,42 @@ impl Decoder {
         let (cos, sin) = row.split_at(hd / 2);
         let (queries, rest) = qkv.split_at_mut(qw);
         let (keys, values) = rest.split_at_mut(kw);
-        for q in queries.chunks_exact_mut(hd) {
-            if d.qk_norm {
-                if self.fast {
-                    rms_in_place_fast(q, &norms[..hd], d.epsilon)
-                } else {
-                    rms_in_place(q, &norms[..hd], d.epsilon)
+        {
+            let _rope = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::Rope,
+                "qk_norm_rope",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            for q in queries.chunks_exact_mut(hd) {
+                if d.qk_norm {
+                    if self.fast {
+                        rms_in_place_fast(q, &norms[..hd], d.epsilon)
+                    } else {
+                        rms_in_place(q, &norms[..hd], d.epsilon)
+                    }
                 }
+                rotate(q, cos, sin);
             }
-            rotate(q, cos, sin);
-        }
-        for k in keys.chunks_exact_mut(hd) {
-            if d.qk_norm {
-                if self.fast {
-                    rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
-                } else {
-                    rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
+            for k in keys.chunks_exact_mut(hd) {
+                if d.qk_norm {
+                    if self.fast {
+                        rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
+                    } else {
+                        rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
+                    }
                 }
+                rotate(k, cos, sin);
             }
-            rotate(k, cos, sin);
         }
+        let _attn = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::Attention,
+            "attention",
+            Some(index as u32),
+            Some(position as u32),
+        );
         // Head-major cache: one run of `context` rows per KV head.
         let block = d.context * hd;
         for (h, (k, v)) in keys.chunks_exact(hd).zip(values[..kw].chunks_exact(hd)).enumerate() {
@@ -914,6 +1024,13 @@ impl Decoder {
     }
 
     fn short_conv(&mut self, index: usize, position: usize) {
+        let _g = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::ShortConv,
+            "short_conv",
+            Some(index as u32),
+            Some(position as u32),
+        );
         let (width, filter) = (self.dims.width, self.dims.filter);
         let layer = &mut self.layers[index];
         let taps = &self.conv_filters[layer.kernel.expect("convolution layer")..][..width * filter];
@@ -924,7 +1041,16 @@ impl Decoder {
         let (w, eps) = (self.dims.width, self.dims.epsilon);
         let graph = self.first_graph[index];
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
-        rms_mode(self.fast, &self.hidden, &self.norms[norm..norm + w], &mut self.normalized, eps);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[norm..norm + w], &mut self.normalized, eps);
+        }
         let op_in = self.dims.operator_in(index);
         self.linear(graph, In::Normalized, Out::Qkv(op_in), &mut scale, timing)?;
         if self.dims.convolution[index] {
@@ -937,29 +1063,53 @@ impl Decoder {
         for (h, &p) in self.hidden.iter_mut().zip(&self.projected) {
             *h += p;
         }
-        rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
+        }
         if self.fused[index] {
             self.fused_ffn(graph + 2, scale, timing)?;
         } else {
             self.linear(graph + 2, In::Normalized, Out::GateUp, &mut scale, timing)?;
-            let (gate, up) = self.gate_up.split_at(self.dims.ffn);
-            if self.fast {
-                swiglu_lfm3(gate, up, &mut self.product)
-            } else {
-                swiglu(gate, up, &mut self.product)
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::SwiGlu,
+                    "swiglu",
+                    Some(index as u32),
+                    Some(position as u32),
+                );
+                let (gate, up) = self.gate_up.split_at(self.dims.ffn);
+                if self.fast { swiglu_lfm3(gate, up, &mut self.product) } else { swiglu(gate, up, &mut self.product) }
             }
             if let Some(o) = &self.outliers {
+                {
+                    let _g = Profiler::scope_host(
+                        self.profiler.as_deref(),
+                        HostOpKind::OutlierMatvec,
+                        "outlier_k",
+                        Some(index as u32),
+                        Some(position as u32),
+                    );
+                    let ffn = self.dims.ffn;
+                    let (product, masked) = (&self.product, &mut self.scaled[..ffn]);
+                    split_outliers(
+                        product,
+                        &self.scales[scale..scale + ffn],
+                        o.k,
+                        &o.weights,
+                        index * ffn,
+                        masked,
+                        &mut self.extra,
+                    );
+                }
                 let ffn = self.dims.ffn;
-                let (product, masked) = (&self.product, &mut self.scaled[..ffn]);
-                split_outliers(
-                    product,
-                    &self.scales[scale..scale + ffn],
-                    o.k,
-                    &o.weights,
-                    index * ffn,
-                    masked,
-                    &mut self.extra,
-                );
                 self.linear(graph + 3, In::Scaled(ffn), Out::Projected, &mut scale, timing)?;
                 for (p, &e) in self.projected.iter_mut().zip(&self.extra) {
                     *p += e;
@@ -989,13 +1139,34 @@ impl Decoder {
         let (ow, aw) = (p.op_width, p.attn_width);
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
         let graph = p.first + index * GRAPHS_PER_LAYER;
-        for r in 0..count {
-            let row = r * w..(r + 1) * w;
-            rms_mode(fast, &p.h[row.clone()], &self.norms[norm..norm + w], &mut p.n[row], eps);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
+            for r in 0..count {
+                let row = r * w..(r + 1) * w;
+                rms_mode(fast, &p.h[row.clone()], &self.norms[norm..norm + w], &mut p.n[row], eps);
+            }
         }
         let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.op, ys: ow, n: op_in };
         let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + w + op_in];
-        project(active(&mut self.session)?, self.pool.as_ref(), graph, scales, &mut p.gain, io, count, timing)?;
+        project(
+            active(&mut self.session)?,
+            self.pool.as_ref(),
+            graph,
+            self.graph_names.get(graph).map(String::as_str),
+            self.profiler.as_deref(),
+            Some(first as u32),
+            scales,
+            &mut p.gain,
+            io,
+            count,
+            timing,
+        )?;
         scale += w + op_in;
         for r in 0..count {
             self.qkv[..op_in].copy_from_slice(&p.op[r * ow..r * ow + op_in]);
@@ -1008,31 +1179,80 @@ impl Decoder {
         }
         let io = Rows { x: &p.attn, xs: aw, k: op_out, y: &mut p.proj, ys: w, n: w };
         let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + op_out + w];
-        project(active(&mut self.session)?, self.pool.as_ref(), graph + 1, scales, &mut p.gain, io, count, timing)?;
+        project(
+            active(&mut self.session)?,
+            self.pool.as_ref(),
+            graph + 1,
+            self.graph_names.get(graph + 1).map(String::as_str),
+            self.profiler.as_deref(),
+            Some(first as u32),
+            scales,
+            &mut p.gain,
+            io,
+            count,
+            timing,
+        )?;
         scale += op_out + w;
-        for r in 0..count {
-            let row = r * w..(r + 1) * w;
-            for (h, &x) in p.h[row.clone()].iter_mut().zip(&p.proj[row.clone()]) {
-                *h += x;
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
+            for r in 0..count {
+                let row = r * w..(r + 1) * w;
+                for (h, &x) in p.h[row.clone()].iter_mut().zip(&p.proj[row.clone()]) {
+                    *h += x;
+                }
+                rms_mode(fast, &p.h[row.clone()], &self.norms[norm + w..norm + 2 * w], &mut p.n[row], eps);
             }
-            rms_mode(fast, &p.h[row.clone()], &self.norms[norm + w..norm + 2 * w], &mut p.n[row], eps);
         }
         let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
         let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + w + 2 * ffn];
-        project(active(&mut self.session)?, self.pool.as_ref(), graph + 2, scales, &mut p.gain, io, count, timing)?;
+        project(
+            active(&mut self.session)?,
+            self.pool.as_ref(),
+            graph + 2,
+            self.graph_names.get(graph + 2).map(String::as_str),
+            self.profiler.as_deref(),
+            Some(first as u32),
+            scales,
+            &mut p.gain,
+            io,
+            count,
+            timing,
+        )?;
         scale += w + 2 * ffn;
-        let gate_up = &p.gu;
-        each_row(self.pool.as_ref(), &mut p.pr, ffn, count, |r, product| {
-            let (gate, up) = gate_up[r * 2 * ffn..(r + 1) * 2 * ffn].split_at(ffn);
-            if fast {
-                swiglu_lfm3(gate, up, product);
-            } else {
-                swiglu(gate, up, product);
-            }
-            Ok(())
-        })?;
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::SwiGlu,
+                "swiglu_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
+            let gate_up = &p.gu;
+            each_row(self.pool.as_ref(), &mut p.pr, ffn, count, |r, product| {
+                let (gate, up) = gate_up[r * 2 * ffn..(r + 1) * 2 * ffn].split_at(ffn);
+                if fast {
+                    swiglu_lfm3(gate, up, product);
+                } else {
+                    swiglu(gate, up, product);
+                }
+                Ok(())
+            })?;
+        }
         let scales = &p.scales.as_deref().unwrap_or(&self.scales)[scale..scale + ffn + w];
         let x = if let Some(o) = &self.outliers {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::OutlierMatvec,
+                "outlier_k_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
             for r in 0..count {
                 let (rf, rw) = (r * ffn..(r + 1) * ffn, r * w..(r + 1) * w);
                 let first = index * ffn;
@@ -1051,7 +1271,19 @@ impl Decoder {
             &p.pr
         };
         let io = Rows { x, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
-        project(active(&mut self.session)?, self.pool.as_ref(), graph + 3, scales, &mut p.gain, io, count, timing)?;
+        project(
+            active(&mut self.session)?,
+            self.pool.as_ref(),
+            graph + 3,
+            self.graph_names.get(graph + 3).map(String::as_str),
+            self.profiler.as_deref(),
+            Some(first as u32),
+            scales,
+            &mut p.gain,
+            io,
+            count,
+            timing,
+        )?;
         if self.outliers.is_some() {
             for (x, &e) in p.proj[..count * w].iter_mut().zip(&p.extra[..count * w]) {
                 *x += e;
@@ -1076,9 +1308,19 @@ impl Decoder {
         let (w, n) = (self.dims.width, tokens.len());
         for c0 in (0..n).step_by(p.rows) {
             let count = p.rows.min(n - c0);
-            for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
-                for (h, &bits) in p.h[r * w..(r + 1) * w].iter_mut().zip(self.embedding.row(token as usize)) {
-                    *h = f16(bits);
+            self.cur_pos = Some((start + c0) as u32);
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::Embed,
+                    "embed_prefill",
+                    None,
+                    self.cur_pos,
+                );
+                for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
+                    for (h, &bits) in p.h[r * w..(r + 1) * w].iter_mut().zip(self.embedding.row(token as usize)) {
+                        *h = f16(bits);
+                    }
                 }
             }
             for index in 0..self.dims.layers {
@@ -1101,30 +1343,58 @@ impl Decoder {
     fn predict_next(&mut self, timing: &mut Timing) -> Result<()> {
         let w = self.dims.width;
         let final_norm = self.norms.len() - w;
-        rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "final_rms_norm",
+                None,
+                self.cur_pos,
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        }
         let gain = if self.head_scale.is_empty() {
             self.scaled[..w].copy_from_slice(&self.normalized);
             1.0
         } else {
             normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
         };
+        let prof_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         let body_device = timing.device;
         let head = self.head;
         let input = &self.scaled[..w];
         if self.head_batched() {
-            let us =
-                active(&mut self.session)?.run_shared_f32(head, self.dims.head_shards(), input, &mut self.logits)?;
+            let shards = self.dims.head_shards();
+            let us = active(&mut self.session)?.run_shared_f32(head, shards, input, &mut self.logits)?;
             timing.head_wall = ms(start);
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
             timing.device += timing.head_device;
+            if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                p.record_npu_call(
+                    "head_batch",
+                    s_us,
+                    timing.head_wall * 1000.0,
+                    us as f64,
+                    true,
+                    shards as u32,
+                    self.cur_pos,
+                );
+            }
         } else {
             for (s, shard) in self.logits.chunks_mut(self.dims.shard).enumerate() {
+                let s_start = self.profiler.as_deref().map(Profiler::now_us);
                 let t = Instant::now();
                 let r = active(&mut self.session)?.run_f32(head + s, input, shard)?;
-                timing.runtime += ms(t);
-                timing.device += f64::from(r.inf_time) / 1000.0;
+                let wall_ms = ms(t);
+                let fw_us = f64::from(r.inf_time);
+                timing.runtime += wall_ms;
+                timing.device += fw_us / 1000.0;
+                if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), s_start) {
+                    let name = self.graph_names.get(head + s).map_or("head", String::as_str);
+                    p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_us, false, 1, self.cur_pos);
+                }
             }
             timing.head_wall = ms(start);
             timing.head_device = timing.device - body_device;
@@ -1228,14 +1498,24 @@ impl Engine for Decoder {
         self.swap_bank(true)
     }
 
+    fn set_profiler(&mut self, profiler: Option<Arc<Profiler>>) {
+        self.profiler = profiler;
+        self.sync_profiler_graphs();
+    }
+
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.cur_pos = u32::try_from(position).ok();
         self.swap_bank(true)?;
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
         let (token, position) = (token as usize, position as usize);
-        for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-            *h = f16(bits);
+        {
+            let _g =
+                Profiler::scope_host(self.profiler.as_deref(), HostOpKind::Embed, "embed", None, Some(position as u32));
+            for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
+                *h = f16(bits);
+            }
         }
         for index in 0..self.dims.layers {
             self.forward_layer(index, position, timing)?;

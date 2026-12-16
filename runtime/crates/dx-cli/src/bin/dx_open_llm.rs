@@ -4,10 +4,11 @@
 
 use dx_llm::driver::{Options as RunOptions, number, run_prompt};
 use dx_llm::sample::Mt19937_64;
-use dx_llm::{Engine, Error, Numerics, Result, Submission, dense, lfm3};
+use dx_llm::{Engine, Error, Numerics, Profiler, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
@@ -15,6 +16,7 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
+            [--profile TRACE.json] [--profile-summary] [--profile-json SUMMARY.json] [--peak-bw-gbs GB/s]
 ";
 
 #[derive(Debug)]
@@ -41,6 +43,10 @@ struct Options {
     submission: Submission,
     spin_us: u32,
     batch: bool,
+    profile_trace: Option<PathBuf>,
+    profile_summary: bool,
+    profile_json: Option<PathBuf>,
+    peak_bw_gbs: Option<f64>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -67,6 +73,10 @@ fn parse(args: &[String]) -> Result<Options> {
         submission: Submission::Automatic,
         spin_us: dx_rt_default_spin(),
         batch: true,
+        profile_trace: None,
+        profile_summary: false,
+        profile_json: None,
+        peak_bw_gbs: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +94,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--v2" => o.submission = Submission::Combined,
             "--no-batch" => o.batch = false,
             "--split" => o.submission = Submission::Split,
+            "--profile-summary" => o.profile_summary = true,
             _ => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| Error::invalid(format!("missing value for {option}")))?;
@@ -104,6 +115,15 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--profile" => o.profile_trace = Some(value.into()),
+                    "--profile-json" => o.profile_json = Some(value.into()),
+                    "--peak-bw-gbs" => {
+                        let v = number::<f64>(value)?;
+                        if !v.is_finite() || v <= 0.0 {
+                            return Err(Error::invalid("--peak-bw-gbs must be finite and positive"));
+                        }
+                        o.peak_bw_gbs = Some(v);
+                    }
                     _ => return Err(Error::invalid(format!("unknown option: {option}"))),
                 }
             }
@@ -146,6 +166,23 @@ fn dx_rt_default_spin() -> u32 {
 fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
+    let profiling = o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some();
+    let profiler = if profiling {
+        let model_label = o
+            .pack
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if o.lfm3 { "lfm3".into() } else { "dense".into() });
+        let p = Arc::new(Profiler::new(model_label));
+        p.set_peak_bw_gbs(o.peak_bw_gbs);
+        engine.set_profiler(Some(Arc::clone(&p)));
+        Some(p)
+    } else {
+        engine.set_profiler(None);
+        None
+    };
     let r = engine.residency();
     println!(
         "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} head_shards={} batch_capacity={} ctx={} fp32_kv_bytes={}",
@@ -170,12 +207,24 @@ fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
         fixed_length: o.fixed_length,
         prefill: o.prefill,
         reference: o.reference.clone(),
+        profiler: profiler.clone(),
     };
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_prompt(engine, &options, ids, &mut rng)?;
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
+    }
+    if let Some(p) = profiler {
+        if let Some(path) = &o.profile_trace {
+            p.write_perfetto_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if let Some(path) = &o.profile_json {
+            p.write_summary_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if o.profile_summary {
+            print!("{}", p.analyze().format_table());
+        }
     }
     Ok(())
 }
@@ -227,5 +276,75 @@ fn main() -> ExitCode {
             eprintln!("dx_open_llm: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_profile_flags_without_breaking_defaults() {
+        let base = parse(&argv(&[
+            "dx_open_llm",
+            "--pack",
+            "/tmp/pack",
+            "--graphs",
+            "/tmp/graphs",
+            "--output",
+            "/tmp/out",
+            "--ids",
+            "/tmp/p0.ids",
+        ]))
+        .unwrap();
+        assert!(base.profile_trace.is_none());
+        assert!(!base.profile_summary);
+        assert!(base.profile_json.is_none());
+        assert!(base.peak_bw_gbs.is_none());
+
+        let prof = parse(&argv(&[
+            "dx_open_llm",
+            "--pack",
+            "/tmp/pack",
+            "--graphs",
+            "/tmp/graphs",
+            "--output",
+            "/tmp/out",
+            "--ids",
+            "/tmp/p0.ids",
+            "--profile",
+            "/tmp/trace.json",
+            "--profile-summary",
+            "--profile-json",
+            "/tmp/summary.json",
+            "--peak-bw-gbs",
+            "50.0",
+        ]))
+        .unwrap();
+        assert_eq!(prof.profile_trace.as_deref(), Some(std::path::Path::new("/tmp/trace.json")));
+        assert!(prof.profile_summary);
+        assert_eq!(prof.profile_json.as_deref(), Some(std::path::Path::new("/tmp/summary.json")));
+        assert_eq!(prof.peak_bw_gbs, Some(50.0));
+
+        assert!(
+            parse(&argv(&[
+                "dx_open_llm",
+                "--pack",
+                "/tmp/pack",
+                "--graphs",
+                "/tmp/graphs",
+                "--output",
+                "/tmp/out",
+                "--ids",
+                "/tmp/p0.ids",
+                "--peak-bw-gbs",
+                "0",
+            ]))
+            .is_err()
+        );
     }
 }
