@@ -201,6 +201,7 @@ Runs SmolVLA action chunks (`vla.txt`: `model smolvla`) with the projections as 
 - Each `DXVLAOB1` `.obs` file holds RGB camera frames at native size, prompt token IDs, the raw joint state and optional initial noise ([`observation.rs`](crates/dx-llm/src/vla/observation.rs)). Output: `NAME.actions.f32` (50 actions in dataset units), `NAME.run.txt` and `NAME.timings.csv`.
 - `twoplane.txt` in the pack (one op name per line) runs those projections twice, on the INT8 input and its residual, and sums the results.
 - `token_embed.bf16` (vocabulary x prefix width, BF16), when present, replaces the FP32 `token_embed` table, which `host.f32` then holds empty.
+- Graphs re-emitted by `dxcc vla-row` take FORMATTED INT8 rows, which the host encodes with each graph's own input constants (`rmap_info.vla_input`); a two-plane graph takes a coarse and a residual plane in one call. FP32-input graphs in the same folder keep working, and the runtime picks the input form per graph.
 - `--score REF_DIR` compares against `REF_DIR/score.json` (`first_k`, per-joint tolerances); `--host-fp32 FILE` runs every projection in host FP32; `--vision-profile` writes per-kernel vision timings; `--stop-file PATH` ends a run between observations.
 - x86-64 builds without AVX2 and FMA refuse to run unless `--allow-generic-build` or `DX_ALLOW_GENERIC_BUILD=1` is given.
 
