@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Host encoders for the NPU's FORMATTED INT8 inputs.
 
+use dx_rt::RowInputConversion;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
@@ -45,6 +46,17 @@ pub(crate) fn device_input_q(v: f32) -> u8 {
 
 pub(crate) use block::single as device_input_block;
 
+/// Row graphs can carry a different grid. Use a wide sum for the second rounding,
+/// since an FP32 sum can itself round to an FP24 tie.
+pub(crate) use block::on_grid as device_input_block_on_grid;
+
+pub(crate) fn device_input_q_on_grid(v: f32, grid: RowInputConversion) -> u8 {
+    let product = fp24_mul(fp24_trunc(v), grid.inv);
+    let bits = (f64::from(product) + f64::from(grid.off)).to_bits();
+    let bias = (FP24_F64_MASK >> 1) + ((bits >> FP24_F64_SHIFT) & 1);
+    encode_byte(f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32)
+}
+
 /// Static two-plane grid. The high plane is the integer part, and the low plane
 /// represents its residual multiplied by `low_scale`.
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +81,12 @@ mod block {
     pub(crate) fn single(x: &[f32; 64], dst: &mut [u8; 64]) {
         for (d, &v) in dst.iter_mut().zip(x) {
             *d = device_input_q(v);
+        }
+    }
+
+    pub(crate) fn on_grid(grid: RowInputConversion, x: &[f32; 64], dst: &mut [u8; 64]) {
+        for (d, &v) in dst.iter_mut().zip(x) {
+            *d = device_input_q_on_grid(v, grid);
         }
     }
 
@@ -197,5 +215,48 @@ mod tests {
                 assert_eq!((hi[i], lo[i]), (old_byte(h), old_byte(l)));
             }
         }
+    }
+
+    #[test]
+    fn row_grids_match_the_conversion_model() {
+        let mut state = 0x3210_abcd_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 16_777_216.0
+        };
+        let round = |x: f64| {
+            let exponent = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            let step = 2.0f64.powi(exponent.max(-126) - 15);
+            (x / step).round_ties_even() * step
+        };
+        let zx = (f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00));
+        let fixed = [zx, (1.0, 0.0), (1.0, 0.5), (151.847_66, -24.851_563)];
+        for b in 0..1024 {
+            let (inv, off) =
+                fixed.get(b).copied().unwrap_or_else(|| (2.0 + random() * 250.0, 200.0 * random() - 100.0));
+            let grid = RowInputConversion { inv, off, radius: (128.0 + off).min(127.0 - off) / inv };
+            let even = (b % 256) as f32 - 128.0;
+            let tie = (even + 0.5 - off) / inv;
+            let x = std::array::from_fn(|i| match i {
+                0 => 0.0,
+                1 => -0.0,
+                2 => tie,
+                3..19 => f32::from_bits(tie.to_bits().wrapping_add(i as u32).wrapping_sub(11)),
+                _ => 4.0 * random() - 2.0,
+            });
+            let mut encoded = [0; 64];
+            device_input_block_on_grid(grid, &x, &mut encoded);
+            for (&x, byte) in x.iter().zip(encoded) {
+                let truncated = f64::from(f32::from_bits(x.to_bits() & !0xff));
+                let q = round(round(truncated * f64::from(inv)) + f64::from(off)).round_ties_even();
+                let expected = q.clamp(-128.0, 127.0) as i8 as u8;
+                assert_eq!(byte, expected, "{x} on {inv} / {off}");
+                assert_eq!(device_input_q_on_grid(x, grid), expected);
+            }
+        }
+        let grid = RowInputConversion { inv: 1.0, off: 0.0, radius: 127.0 };
+        let mut ties = [0; 64];
+        device_input_block_on_grid(grid, &std::array::from_fn(|i| i as f32 - 31.5), &mut ties);
+        assert_eq!(ties[31..35], [0, 0, 2, 2]);
     }
 }

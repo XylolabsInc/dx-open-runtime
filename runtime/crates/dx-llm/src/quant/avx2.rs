@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #![allow(unsafe_code)]
 
-use super::{FP24_F64_MASK, FP24_F64_SHIFT, INPUT_INV, INPUT_OFF, TwoPlane};
+use super::{FP24_F64_MASK, FP24_F64_SHIFT, INPUT_INV, INPUT_OFF, RowInputConversion, TwoPlane};
 use std::arch::x86_64::*;
 
 #[inline]
@@ -14,12 +14,18 @@ fn load(x: &[f32; 8]) -> __m256 {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn mul_half(x: __m128, inv: __m256d) -> __m128 {
-    let bits = _mm256_castpd_si256(_mm256_mul_pd(_mm256_cvtps_pd(x), inv));
+fn wide_round(x: __m256d) -> __m128 {
+    let bits = _mm256_castpd_si256(x);
     let tie = _mm256_and_si256(_mm256_srli_epi64::<FP24_F64_SHIFT>(bits), _mm256_set1_epi64x(1));
     let bias = _mm256_add_epi64(_mm256_set1_epi64x((FP24_F64_MASK >> 1) as i64), tie);
     let rounded = _mm256_and_si256(_mm256_add_epi64(bits, bias), _mm256_set1_epi64x(!FP24_F64_MASK as i64));
     _mm256_cvtpd_ps(_mm256_castsi256_pd(rounded))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn mul_half(x: __m128, inv: __m256d) -> __m128 {
+    wide_round(_mm256_mul_pd(_mm256_cvtps_pd(x), inv))
 }
 
 #[inline]
@@ -62,6 +68,19 @@ pub(crate) fn single(x: &[f32; 64], dst: &mut [u8; 64]) {
     unsafe {
         for (x, d) in x.as_chunks::<8>().0.iter().zip(dst.as_chunks_mut::<8>().0) {
             *d = bytes(fp24(_mm256_add_ps(product(load(x), INPUT_INV), _mm256_set1_ps(INPUT_OFF))));
+        }
+    }
+}
+
+pub(crate) fn on_grid(grid: RowInputConversion, x: &[f32; 64], dst: &mut [u8; 64]) {
+    // SAFETY: this module is built only when avx2 is enabled.
+    unsafe {
+        let off = _mm256_set1_pd(f64::from(grid.off));
+        for (x, d) in x.as_chunks::<8>().0.iter().zip(dst.as_chunks_mut::<8>().0) {
+            let p = product(load(x), grid.inv);
+            let lo = wide_round(_mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(p)), off));
+            let hi = wide_round(_mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps::<1>(p)), off));
+            *d = bytes(_mm256_insertf128_ps::<1>(_mm256_castps128_ps256(lo), hi));
         }
     }
 }
