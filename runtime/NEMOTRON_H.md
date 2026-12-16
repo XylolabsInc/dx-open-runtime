@@ -88,6 +88,22 @@ It applies its own scale handling and leaves residual addition to the
 host. Prefill still uses the separate projections. `--no-fused-ffn`
 selects split decode projections.
 
+## Per-token outliers
+
+With `--outliers`, `outliers.txt` lists `NAME K` for each scaled body
+projection to correct, including `lLL_down` and `lLL_out`. In manifest
+order, `outliers_wt.bf16` stores each listed projection's little-endian
+BF16 weights transposed to `[INPUT, OUTPUT]`. A zero `K` still occupies
+its matrix in this file. Each prefill copy shares the base graph's `K`
+and weight columns.
+
+For each live row the runtime selects the `K` largest `abs(x * in_scale)`
+values and zeroes them before computing the device input gain. After
+rescales it adds the original input values times those BF16 weight
+columns with FP32 arithmetic. An MLP with active outliers uses its split
+decode graphs even when `ffn.txt` lists a fused replacement. `raw.txt`
+requires zero outliers for the corresponding graph.
+
 ## Host tensors
 
 `embed.bf16` is a little-endian row-major `[vocab, D]` BF16 embedding
@@ -122,7 +138,11 @@ fixtures. Real checkpoint weights widen directly from BF16 to FP32.
 
 `--prefill` emulates the row projections on the host. `--prefill-seq`
 selects their row count and `--mamba-naive` uses the step recurrence
-inside the prompt batches. Full `--trace` emits one little-endian FP32
+inside the prompt batches. With `--outliers`, the FP32 backend reads
+the same input scales for ranking and multiplies the remaining inputs
+by the FP32 weights. It uses the prefill scales when the row manifest
+is present, and otherwise emulates the row copies with the decode scales.
+Full `--trace` emits one little-endian FP32
 logit row per prompt or cached continuation input. With `--prefill` it
 emits all prompt rows from the batched path. `--continuation-only`
 starts the trace with the last prompt position, which predicts the first
