@@ -4,7 +4,6 @@
 
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
-use crate::quant::{device_input_block_on_grid, device_input_q_on_grid};
 use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor, VlaRowInput};
 use dx_uapi::PAGE;
@@ -14,6 +13,8 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod host_encoding;
+pub(super) mod hostenc_bench;
 mod mock;
 pub(super) use mock::mock_projections;
 
@@ -402,6 +403,7 @@ struct RowScratch {
     residual: Vec<f32>,
     residual_gains: Vec<f32>,
     encoded: Vec<u8>,
+    row_band: Vec<u8>,
 }
 
 fn normalize_batch(x: &[f32], dest: &mut [f32], gains: &mut [f32], scale: &[f32]) {
@@ -519,55 +521,6 @@ impl RowScratch {
         Ok(result)
     }
 
-    fn prepare_encoded(&mut self, encoding: &VlaRowInput, width: usize, rows: usize, live: usize) {
-        let blocks = width.div_ceil(64);
-        let planes = encoding.planes();
-        let block = 64 * rows;
-        self.encoded.resize(blocks * block * planes, 0);
-        let fill = |(b, dst): (usize, &mut [u8])| {
-            let start = b * 64;
-            let end = (start + 64).min(width);
-            let len = end - start;
-            let (hi, lo) = dst.split_at_mut(block);
-            let hi = hi.as_chunks_mut::<64>().0;
-            let lo = lo.as_chunks_mut::<64>().0;
-            match encoding {
-                VlaRowInput::Single(grid) | VlaRowInput::Projection2 { grid, .. } => {
-                    let zero = device_input_q_on_grid(0.0, *grid);
-                    for h in &mut hi[live..] {
-                        h.fill(zero);
-                    }
-                    let mut x = [0.0; 64];
-                    for (r, h) in hi[..live].iter_mut().enumerate() {
-                        x[..len].copy_from_slice(&self.input[r * width + start..r * width + end]);
-                        device_input_block_on_grid(*grid, &x, h);
-                    }
-                    if let VlaRowInput::Projection2 { low_gain, .. } = encoding {
-                        let residual = |x, q: u8| {
-                            let back = (f32::from(q as i8) - grid.off) / grid.inv;
-                            (x - back) / *low_gain
-                        };
-                        for l in &mut lo[live..] {
-                            l.fill(device_input_q_on_grid(residual(0.0, zero), *grid));
-                        }
-                        for (r, (h, l)) in hi[..live].iter().zip(&mut lo[..live]).enumerate() {
-                            let row = &self.input[r * width + start..r * width + end];
-                            for (j, v) in x.iter_mut().enumerate() {
-                                *v = residual(row.get(j).copied().unwrap_or(0.0), h[j]);
-                            }
-                            device_input_block_on_grid(*grid, &x, l);
-                        }
-                    }
-                }
-            }
-        };
-        if self.encoded.len() >= 256 * 1024 {
-            self.encoded.par_chunks_exact_mut(block * planes).enumerate().for_each(fill);
-        } else {
-            self.encoded.chunks_exact_mut(block * planes).enumerate().for_each(fill);
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn run_encoded(
         &mut self,
@@ -581,19 +534,12 @@ impl RowScratch {
     ) -> Result<Vec<f32>> {
         let (i, o, rows) = (op.input, op.output, graph.rows);
         let mut result = p.measure(Phase::Copy, || {
-            self.input.resize(i * rows, 0.0);
             self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
-            self.gains.resize(rows, 1.0);
             vec![0.0; x.len() / i * o]
         });
         let shared = graph.group.is_some() || graph.tiles.len() == 1;
+        let input_scale = scales.map(|s| &s[..i]);
         for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
-            let live = x.len() / i;
-            if let Some(scales) = scales {
-                p.measure(Phase::Normalize, || normalize_batch(x, &mut self.input, &mut self.gains, &scales[..i]));
-            } else {
-                p.measure(Phase::Copy, || self.input[..x.len()].copy_from_slice(x));
-            }
             let mut submit = |tile, input: &[u8], output: &mut [f32], extent| {
                 p.graph(input.len(), extent);
                 let start = Instant::now();
@@ -602,7 +548,7 @@ impl RowScratch {
                 Ok::<_, Error>(())
             };
             if shared {
-                p.measure(Phase::Copy, || self.prepare_encoded(&graph.encoded[0], i, rows, live));
+                p.measure(Phase::Encode, || self.prepare_encoded(&graph.encoded[0], x, i, rows, input_scale, false));
                 let extent = graph.transfer_bytes.map_or(self.output.len() * 4, |(_, o)| o);
                 submit(None, &self.encoded, &mut self.output, extent)?;
             }
@@ -610,7 +556,9 @@ impl RowScratch {
             for (index, tile) in graph.tiles.iter().enumerate() {
                 let end = offset + rows * tile.padded;
                 if !shared {
-                    p.measure(Phase::Copy, || self.prepare_encoded(&graph.encoded[index], i, rows, live));
+                    p.measure(Phase::Encode, || {
+                        self.prepare_encoded(&graph.encoded[index], x, i, rows, input_scale, index != 0);
+                    });
                     submit(Some(index), &self.encoded, &mut self.output[offset..end], (end - offset) * 4)?;
                 }
                 p.measure(if scales.is_some() { Phase::Scale } else { Phase::Copy }, || {
@@ -1134,6 +1082,58 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(relative_error(&reconstruct, &x) <= 2f64.powi(-15));
+    }
+
+    #[test]
+    fn formatted_input_bytes_match_the_previous_encoder_at_vla_shapes() {
+        let mut state = 0x1234_abcd_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / 16_777_216.0
+        };
+        let (mut previous, mut current) = (RowScratch::default(), RowScratch::default());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            for width in [3072, 32, 720, 768, 960, 1440, 2048, 2560] {
+                let mut scale = (0..width).map(|_| 0.25 + random()).collect::<Vec<_>>();
+                scale[..16].fill(1.0);
+                for (live, rows) in [(128, 128), (1, 1), (64, 64), (50, 64), (16, 16)] {
+                    let mut x = (0..live * width).map(|_| 2.0 * random() - 1.0).collect::<Vec<_>>();
+                    let grids = [
+                        conversion(f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00)),
+                        conversion(127.498_05, -0.501_937_87),
+                        conversion(1.0, 0.5),
+                        conversion(4.0 + 250.0 * random(), 240.0 * random() - 120.0),
+                        conversion(4.0 + 250.0 * random(), 240.0 * random() - 120.0),
+                    ];
+                    for (case, grid) in grids.into_iter().enumerate() {
+                        let norm = (case != 2).then_some(scale.as_slice());
+                        x[..width].fill(0.0);
+                        let tie = (0.5 - grid.off) / grid.inv;
+                        for (i, v) in x[..16].iter_mut().enumerate() {
+                            *v = f32::from_bits(tie.to_bits().wrapping_add((i as u32) * 32).wrapping_sub(256));
+                        }
+                        x[16..21].copy_from_slice(&[1.0, -1.0, -0.0, f32::NAN, f32::MIN_POSITIVE]);
+                        if norm.is_none() {
+                            x[21..25].copy_from_slice(&[1e6, -1e6, f32::INFINITY, f32::NEG_INFINITY]);
+                        }
+                        for encoding in
+                            [VlaRowInput::Single(grid), VlaRowInput::Projection2 { grid, low_gain: 33.0 / 8192.0 }]
+                        {
+                            previous.prepare_previous(&encoding, &x, width, rows, norm);
+                            let reuse = matches!(encoding, VlaRowInput::Projection2 { .. });
+                            current.prepare_encoded(&encoding, &x, width, rows, norm, reuse);
+                            assert_eq!(previous.encoded.len(), current.encoded.len());
+                            let mismatch = previous.encoded.iter().zip(&current.encoded).position(|(a, b)| a != b);
+                            assert_eq!(mismatch, None, "{live}/{rows} rows, width {width}, {encoding:?}");
+                            if norm.is_some() {
+                                assert_eq!(&previous.gains[..live], current.gains.as_slice());
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]

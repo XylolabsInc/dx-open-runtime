@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+pub use super::projection::hostenc_bench::HostEncodingBench;
 use super::*;
 use std::fs::{File, create_dir, remove_dir_all};
 use std::io::{BufWriter, Seek, SeekFrom, Write};

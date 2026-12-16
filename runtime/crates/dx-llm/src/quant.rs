@@ -18,6 +18,19 @@ const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
 const FP24_F64_SHIFT: i32 = 37;
 const FP24_F64_MASK: u64 = (1u64 << FP24_F64_SHIFT) - 1;
 
+// When the unrounded sum is within [-127.75, 127.75], the product has
+// magnitude <256 because the offset is in (-128, 127). Rounding the product
+// to FP24 moves the sum by at most 2^-9 and keeps it within (-128, 128).
+// Rounding the sum to FP24 adds at most 2^-10 (plus the FP64 addition's
+// rounding). The ±2^-8 estimates bracket this error even after their FP32
+// rounding. Beyond ±127.75, monotonicity gives the saturated endpoint.
+// Use the wide sequence when the two estimates give different integers.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "avx2")
+))]
+const GRID_MARGIN: f32 = 1.0 / 256.0;
+
 fn fp24_trunc(v: f32) -> f32 {
     f32::from_bits(v.to_bits() & !0xff)
 }
@@ -57,6 +70,44 @@ pub(crate) fn device_input_q_on_grid(v: f32, grid: RowInputConversion) -> u8 {
     encode_byte(f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowEncoder {
+    pub grid: RowInputConversion,
+    pub low_gain: Option<f32>,
+}
+
+impl RowEncoder {
+    pub(crate) fn encode(self, x: &[f32], norm: Option<(&[f32], f32)>, hi: &mut [u8], lo: &mut [u8]) {
+        block::row(self, x, norm, hi, lo);
+    }
+
+    pub(crate) fn zero(self) -> (u8, u8) {
+        let hi = device_input_q_on_grid(0.0, self.grid);
+        let lo = self.low_gain.map_or(0, |gain| self.residual(0.0, hi, gain));
+        (hi, lo)
+    }
+
+    fn residual(self, u: f32, hi: u8, low_gain: f32) -> u8 {
+        let back = (f32::from(hi as i8) - self.grid.off) / self.grid.inv;
+        device_input_q_on_grid((u - back) / low_gain, self.grid)
+    }
+
+    fn scalar(self, x: &[f32], norm: Option<(&[f32], f32)>, hi: &mut [u8], lo: &mut [u8]) {
+        let normalized = |i, v| norm.map_or(v, |(scale, inverse)| (v * scale[i]) * inverse);
+        if let Some(low_gain) = self.low_gain {
+            for (i, ((&v, h), l)) in x.iter().zip(hi).zip(lo).enumerate() {
+                let u = normalized(i, v);
+                *h = device_input_q_on_grid(u, self.grid);
+                *l = self.residual(u, *h, low_gain);
+            }
+        } else {
+            for (i, (&v, h)) in x.iter().zip(hi).enumerate() {
+                *h = device_input_q_on_grid(normalized(i, v), self.grid);
+            }
+        }
+    }
+}
+
 /// Static two-plane grid. The high plane is the integer part, and the low plane
 /// represents its residual multiplied by `low_scale`.
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +139,10 @@ mod block {
         for (d, &v) in dst.iter_mut().zip(x) {
             *d = device_input_q_on_grid(v, grid);
         }
+    }
+
+    pub(super) fn row(encoder: RowEncoder, x: &[f32], norm: Option<(&[f32], f32)>, hi: &mut [u8], lo: &mut [u8]) {
+        encoder.scalar(x, norm, hi, lo);
     }
 
     pub(super) fn two_plane(grid: TwoPlane, x: &[f32; 64], scale: &[f32; 64], hi: &mut [u8; 64], lo: &mut [u8; 64]) {
@@ -258,5 +313,54 @@ mod tests {
         let mut ties = [0; 64];
         device_input_block_on_grid(grid, &std::array::from_fn(|i| i as f32 - 31.5), &mut ties);
         assert_eq!(ties[31..35], [0, 0, 2, 2]);
+    }
+
+    #[test]
+    fn fused_row_codes_match_the_wide_scalar_reference() {
+        let mut state = 0x235a_71d9_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let fixed = [
+            (f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00)),
+            (INPUT_INV, INPUT_OFF),
+            (1.0, 0.0),
+            (1.0, 0.5),
+            (151.847_66, -24.851_563),
+            (f32::MAX, 126.75),
+            (f32::from_bits(0x0380_0000), -127.75),
+        ];
+        let special = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX, f32::from_bits(1)];
+        for b in 0..4096 {
+            let (inv, off) = fixed.get(b).copied().unwrap_or_else(|| {
+                let inv = if b % 2 == 0 {
+                    1.0 + (random() >> 16) as f32 * (1.0 / 256.0)
+                } else {
+                    f32::from_bits(0x0380_0000 + random() % 0x7c00_0000)
+                };
+                let off = (random() >> 16) as f32 * (1.0 / 256.0) - 128.0;
+                (inv, off.clamp(-127.99, 126.99))
+            });
+            let grid = RowInputConversion { inv, off, radius: (128.0 + off).min(127.0 - off) / inv };
+            let tie = ((b % 255) as f32 - 127.5 - off) / inv;
+            let x: [f32; 103] = std::array::from_fn(|i| match i {
+                i if i < special.len() => special[i],
+                7..48 => f32::from_bits(tie.to_bits().wrapping_add((i as u32 - 7) * 32).wrapping_sub(640)),
+                48..68 => (random() >> 16) as f32 * (1.0 / 8192.0) - 4.0,
+                _ => f32::from_bits(random()),
+            });
+            let scale = x.map(|_| 0.25 + (random() >> 16) as f32 * (1.0 / 65536.0));
+            for low_gain in [None, Some(33.0 / 8192.0)] {
+                let encoder = RowEncoder { grid, low_gain };
+                for norm in [None, Some((scale.as_slice(), 0.713_112_4))] {
+                    let (mut hi, mut lo, mut want_hi, mut want_lo) = ([0; 103], [0; 103], [0; 103], [0; 103]);
+                    let low_len = if low_gain.is_some() { x.len() } else { 0 };
+                    encoder.encode(&x, norm, &mut hi, &mut lo[..low_len]);
+                    encoder.scalar(&x, norm, &mut want_hi, &mut want_lo[..low_len]);
+                    assert_eq!((hi, lo), (want_hi, want_lo), "grid {inv} / {off}, gain {low_gain:?}, case {b}");
+                }
+            }
+        }
     }
 }
