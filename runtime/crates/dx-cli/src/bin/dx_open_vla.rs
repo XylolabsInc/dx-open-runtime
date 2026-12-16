@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile]
-dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile]
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
+dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
 
 #[derive(Default)]
@@ -25,6 +25,7 @@ struct Args {
     seed: Option<u64>,
     score: Option<PathBuf>,
     vision_profile: bool,
+    exact_host_math: bool,
 }
 
 impl Args {
@@ -32,8 +33,13 @@ impl Args {
         let mut options = Self::default();
         let mut args = std::env::args().skip(1).peekable();
         while let Some(flag) = args.next() {
-            if flag == "--vision-profile" {
-                if std::mem::replace(&mut options.vision_profile, true) {
+            let switch = match flag.as_str() {
+                "--vision-profile" => Some(&mut options.vision_profile),
+                "--exact-host-math" => Some(&mut options.exact_host_math),
+                _ => None,
+            };
+            if let Some(value) = switch {
+                if std::mem::replace(value, true) {
                     return Err(Error::invalid(format!("duplicate option {flag}")));
                 }
                 continue;
@@ -115,6 +121,7 @@ fn run() -> Result<bool> {
             || a.steps.is_some()
             || a.seed.is_some()
             || a.vision_profile
+            || a.exact_host_math
         {
             return Err(usage());
         }
@@ -150,6 +157,7 @@ fn run() -> Result<bool> {
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
     let mut model = Vla::open(&pack, weights)?;
+    model.set_exact_host_math(a.exact_host_math);
     for (path, stem) in a.observations.iter().zip(inputs) {
         let (obs, observation) = Observation::open(path)?;
         let chunk = if a.vision_profile {

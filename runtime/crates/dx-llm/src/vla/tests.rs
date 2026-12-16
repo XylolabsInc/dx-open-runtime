@@ -96,6 +96,16 @@ fn observation(noise: Option<Vec<f32>>) -> Observation {
 }
 
 #[test]
+fn large_residual_adds_match_scalar() {
+    let src = seeded_noise(10, 768 * 1024);
+    let delta = seeded_noise(11, src.len());
+    let want: Vec<_> = src.iter().zip(&delta).map(|(x, d)| (x + d).to_bits()).collect();
+    let mut got = src;
+    add_residual(&mut got, &delta, None);
+    assert!(got.iter().map(|x| x.to_bits()).eq(want));
+}
+
+#[test]
 fn config_checks_checkpoint_geometry_and_limits() {
     let config = Config::parse(BASE).unwrap();
     assert_eq!(config.max_prefix(), 241);
@@ -195,10 +205,10 @@ fn seeded_noise_restarts_and_preserves_odd_prefixes() {
 fn state_mask_and_joint_causal_mask_match_scalar_attention() {
     let h = Heads { q: 1, kv: 1, dim: 1 };
     let prefix = Kv::new(&[0.0; 3], &[1.0, 3.0, 8.0], h);
-    assert_eq!(attend(&[0.0; 3], h, None, &prefix, Mask::StateLast), [2.0, 2.0, 4.0]);
+    assert_eq!(attend(&[0.0; 3], h, None, &prefix, Mask::StateLast, false), [2.0, 2.0, 4.0]);
     let suffix = Kv::new(&[0.0; 2], &[4.0, 14.0], h);
-    assert_eq!(attend(&[0.0; 2], h, Some(&prefix), &suffix, Mask::Causal), [4.0, 6.0]);
-    assert_eq!(attend(&[0.0; 2], h, Some(&prefix), &suffix, Mask::Full), [6.0, 6.0]);
+    assert_eq!(attend(&[0.0; 2], h, Some(&prefix), &suffix, Mask::Causal, false), [4.0, 6.0]);
+    assert_eq!(attend(&[0.0; 2], h, Some(&prefix), &suffix, Mask::Full, false), [6.0, 6.0]);
 }
 
 #[test]
@@ -246,6 +256,7 @@ fn prefix_and_cross_kv_are_computed_once_per_observation() {
         layout,
         host,
         projections: Box::new(MockProjections { calls: Arc::clone(&calls) }),
+        exact_host_math: false,
     };
     let obs = observation(None);
     let first = model.infer(&obs, InferenceOptions::default()).unwrap();
@@ -290,9 +301,10 @@ fn host_fp32_and_pi05_run_without_graph_files() {
         let mut model = Vla::open(&dir.0, Weights::HostFp32(&file)).unwrap();
         let noise = seeded_noise(1, 4 * CHUNK_ROWS);
         let obs = observation(Some(noise.clone()));
-        let chunk = model.infer(&obs, InferenceOptions { seed: 42, steps: Some(3) }).unwrap();
+        let (chunk, profile) = model.infer_profiled(&obs, InferenceOptions { seed: 42, steps: Some(3) }).unwrap();
         let expected: Vec<_> = noise.as_chunks::<4>().0.iter().flat_map(|r| r[..2].iter().copied()).collect();
         assert_eq!(chunk.actions, expected);
+        assert!(profile.to_string().ends_with("graph_rows,,,0,0,0\n"));
         assert_eq!(
             chunk.timings.iter().map(|t| t.stage).collect::<Vec<_>>(),
             [Stage::Vision, Stage::Prefix, Stage::Denoise(1), Stage::Denoise(2), Stage::Denoise(3), Stage::Total]

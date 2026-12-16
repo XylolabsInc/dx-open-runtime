@@ -197,7 +197,7 @@ impl Config {
             || !heads.dim.is_multiple_of(2)
             || !self.expert.width.is_multiple_of(2)
             || !matches!(self.prefix_rows, 64 | 128)
-            || !matches!(self.vision_rows, 64 | 128)
+            || !matches!(self.vision_rows, 64 | 128 | 256 | 512)
         {
             return Err(Error::invalid("invalid VLA image, row or attention geometry"));
         }
@@ -341,6 +341,8 @@ pub(super) struct Layout {
     pub action_out: OpId,
     pub action_scale: TensorId,
     pub action_offset: TensorId,
+    vision_tokens: usize,
+    connector_tokens: usize,
 }
 
 #[derive(Default)]
@@ -478,6 +480,16 @@ impl Layout {
             action_out,
             action_scale,
             action_offset,
+            vision_tokens: c.grid().pow(2),
+            connector_tokens: (c.grid() / c.shuffle).pow(2),
+        }
+    }
+
+    pub fn vision_live_rows(&self, id: OpId) -> Option<usize> {
+        if id == self.connector {
+            Some(self.connector_tokens)
+        } else {
+            self.ops[id].name.starts_with("vision_").then_some(self.vision_tokens)
         }
     }
 }

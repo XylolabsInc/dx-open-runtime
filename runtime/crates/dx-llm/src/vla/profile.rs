@@ -44,7 +44,7 @@ const PHASES: [(Phase, &str); 14] = [
 ];
 
 /// Optional vision measurements. Attention subphases sum time across workers.
-/// Graph byte counts describe FP32 row tensors at the submission boundary.
+/// Graph counts are submissions. Byte counts include DXNN layout padding on a device.
 #[derive(Debug, Default)]
 pub struct VisionProfile {
     nanos: [AtomicU64; PHASES.len()],
@@ -131,8 +131,8 @@ impl Measure for VisionProfile {
     #[inline]
     fn graph(&self, input: usize, output: usize) {
         self.calls.fetch_add(1, Relaxed);
-        self.input.fetch_add(4 * input as u64, Relaxed);
-        self.output.fetch_add(4 * output as u64, Relaxed);
+        self.input.fetch_add(input as u64, Relaxed);
+        self.output.fetch_add(output as u64, Relaxed);
     }
     #[inline]
     fn project(&self, device: &mut dyn Projections, id: OpId, op: &Op, x: &[f32], t: &mut Timing) -> Result<Vec<f32>> {

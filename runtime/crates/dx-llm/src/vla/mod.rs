@@ -3,6 +3,7 @@
 //! SmolVLA and Pi05 flow policies with resident DX-M1 row projections and host attention.
 //! Prefix keys and values belong to a single observation and are immutable while denoising.
 
+mod attention;
 #[doc(hidden)]
 pub mod benchmark;
 mod math;
@@ -13,10 +14,14 @@ mod projection;
 pub mod score;
 #[cfg(test)]
 mod tests;
+mod vector;
 
 use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
-use math::{Kv, Mask, attend, euler, layer_norm, patches, rope_table, rotate, shuffle, split_qkv, time_embedding};
+use math::{
+    Kv, Mask, attend, euler, layer_norm, layer_norm_into, patches, rope_table, rotate, shuffle, split_qkv,
+    time_embedding,
+};
 use pack::{Config, ExpertAttention, ExpertNorm, Ffn, Heads, Layer, Layout, Model, Norm, OpId, Tensors};
 use profile::{Measure, Off, Phase};
 use projection::{DeviceProjections, Matrices, Projections};
@@ -77,6 +82,7 @@ pub struct Vla {
     layout: Layout,
     host: Tensors,
     projections: Box<dyn Projections>,
+    exact_host_math: bool,
 }
 
 impl Vla {
@@ -94,7 +100,12 @@ impl Vla {
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
             Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout, |_, op| !op.fused)?),
         };
-        Ok(Self { config, layout, host, projections })
+        Ok(Self { config, layout, host, projections, exact_host_math: false })
+    }
+
+    /// Use the original dot reduction order and scalar exp and tanh for host math.
+    pub fn set_exact_host_math(&mut self, exact: bool) {
+        self.exact_host_math = exact;
     }
 
     fn validate(&self, obs: &Observation, steps: usize) -> Result<()> {
@@ -147,7 +158,13 @@ impl Vla {
         let start = Instant::now();
         let mut t = Timing::default();
         let mut timings = Vec::with_capacity(steps + 3);
-        let mut runner = Runner { c, layout: &self.layout, host: &self.host, projections: self.projections.as_mut() };
+        let mut runner = Runner {
+            c,
+            layout: &self.layout,
+            host: &self.host,
+            projections: self.projections.as_mut(),
+            exact: self.exact_host_math,
+        };
         let stage = Instant::now();
         let mut prefix = runner.vision_cameras(&obs.cameras, &mut t, profile)?;
         t.wall = ms(stage);
@@ -198,6 +215,7 @@ struct Runner<'a> {
     layout: &'a Layout,
     host: &'a Tensors,
     projections: &'a mut dyn Projections,
+    exact: bool,
 }
 
 impl Runner<'_> {
@@ -226,6 +244,23 @@ impl Runner<'_> {
         }
     }
 
+    fn norm_into(&self, x: &[f32], out: &mut [f32], norm: &Norm, eps: f32, p: &impl Measure) {
+        if let Some(id) = norm.bias {
+            let w = &self.host[norm.weight];
+            let b = &self.host[id];
+            p.measure(Phase::Norm, || {
+                out.par_chunks_exact_mut(w.len()).zip(x.par_chunks_exact(w.len())).with_min_len(8).for_each(
+                    |(out, row)| {
+                        layer_norm_into(row, out, w, b, eps);
+                    },
+                );
+            });
+        } else {
+            p.measure(Phase::Copy, || out.copy_from_slice(x));
+            p.measure(Phase::Norm, || self.norm(out, norm, eps));
+        }
+    }
+
     fn ffn(&mut self, ffn: &Ffn, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
         self.ffn_with(ffn, x, timing, &Off)
     }
@@ -236,7 +271,7 @@ impl Runner<'_> {
         }
         let mut up = self.project_with(ffn.up, x, timing, p)?;
         if ffn.split == 0 {
-            p.measure(Phase::Gelu, || up.par_iter_mut().for_each(|v| *v = gelu_tanh(*v)));
+            p.measure(Phase::Gelu, || vector::gelu(&mut up, self.exact));
             return self.project_with(ffn.down, &up, timing, p);
         }
         let f = ffn.split;
@@ -265,8 +300,7 @@ impl Runner<'_> {
     ) -> Result<()> {
         let mut residual = self.project_with(layer.out, attention, t, p)?;
         p.measure(Phase::Residual, || add_residual(x, &residual, None));
-        p.measure(Phase::Copy, || residual.copy_from_slice(x));
-        p.measure(Phase::Norm, || self.norm(&mut residual, &layer.ffn_norm, eps));
+        self.norm_into(x, &mut residual, &layer.ffn_norm, eps, p);
         let delta = self.ffn_with(&layer.ffn, &residual, t, p)?;
         p.measure(Phase::Residual, || add_residual(x, &delta, None));
         Ok(())
@@ -288,16 +322,12 @@ impl Runner<'_> {
         drop(input);
         p.measure(Phase::Residual, || add_residual(&mut x, &self.host[layout.vision_pos], None));
         let heads = Heads { q: c.vision_heads, kv: c.vision_heads, dim: c.vision.width / c.vision_heads };
+        let mut normed = p.measure(Phase::Copy, || vec![0.0; x.len()]);
         for layer in &layout.vision {
-            let mut normed = p.measure(Phase::Copy, || x.clone());
-            p.measure(Phase::Norm, || self.norm(&mut normed, &layer.attn_norm, c.vision.eps));
+            self.norm_into(&x, &mut normed, &layer.attn_norm, c.vision.eps, p);
             let qkv = self.project_with(layer.qkv, &normed, t, p)?;
-            let (q, kv) = p.measure(Phase::PackAttention, || {
-                let (q, k, v) = split_qkv(&qkv, heads);
-                (q, Kv::new(&k, &v, heads))
-            });
+            let att = math::attend_vision(&qkv, heads, self.exact, p);
             drop(qkv);
-            let att = p.measure(Phase::Attention, || math::attend_with(&q, heads, None, &kv, Mask::Full, p));
             self.finish_layer(&mut x, layer, &att, c.vision.eps, t, p)?;
         }
         p.measure(Phase::Norm, || self.norm(&mut x, &layout.vision_norm, c.vision.eps));
@@ -343,7 +373,7 @@ impl Runner<'_> {
             rotate(&mut q, h.query(), h.dim, rope);
             rotate(&mut k, h.key_value(), h.dim, rope);
             let kv = Kv::new(&k, &v, h);
-            let att = attend(&q, h, None, &kv, mask);
+            let att = attend(&q, h, None, &kv, mask, self.exact);
             self.finish_layer(&mut x, layer, &att, c.prefix.eps, t, &Off)?;
             if cache.len() < layout.expert.len() && c.prefix_layer(cache.len()) == i {
                 match layout.expert[cache.len()].attention {
@@ -431,13 +461,13 @@ impl Runner<'_> {
                     let mut q = self.project(query, &normed, t)?;
                     // Cross-attention uses positions relative to the start of the suffix.
                     rotate(&mut q, h.query(), h.dim, rope);
-                    attend(&q, h, None, prefix, Mask::Full)
+                    attend(&q, h, None, prefix, Mask::Full, self.exact)
                 }
                 ExpertAttention::Joint(qkv) => {
                     let (mut q, mut k, v) = split_qkv(&self.project(qkv, &normed, t)?, h);
                     rotate(&mut q, h.query(), h.dim, &rope[prefix_rows..]);
                     rotate(&mut k, h.key_value(), h.dim, &rope[prefix_rows..]);
-                    attend(&q, h, Some(prefix), &Kv::new(&k, &v, h), mask)
+                    attend(&q, h, Some(prefix), &Kv::new(&k, &v, h), mask, self.exact)
                 }
             };
             let mut delta = self.project(layer.out, &att, t)?;
@@ -459,8 +489,12 @@ impl Runner<'_> {
 }
 
 fn add_rows(x: &mut [f32], broadcast: &[f32]) {
-    for row in x.chunks_exact_mut(broadcast.len()) {
-        add_residual(row, broadcast, None);
+    if x.len() >= 256 * 1024 {
+        x.par_chunks_exact_mut(broadcast.len()).with_min_len(16).for_each(|row| add(row, broadcast));
+    } else {
+        for row in x.chunks_exact_mut(broadcast.len()) {
+            add(row, broadcast);
+        }
     }
 }
 
@@ -469,9 +503,16 @@ fn add_residual(x: &mut [f32], delta: &[f32], gate: Option<&[f32]>) {
         for ((x, &d), &g) in x.iter_mut().zip(delta).zip(gate.iter().cycle()) {
             *x += d * g;
         }
+    } else if x.len().min(delta.len()) >= 256 * 1024 {
+        x.par_chunks_mut(16 * 1024).zip(delta.par_chunks(16 * 1024)).for_each(|(x, delta)| add(x, delta));
     } else {
-        for (x, &d) in x.iter_mut().zip(delta) {
-            *x += d;
-        }
+        add(x, delta);
+    }
+}
+
+#[inline]
+fn add(x: &mut [f32], delta: &[f32]) {
+    for (x, &d) in x.iter_mut().zip(delta) {
+        *x += d;
     }
 }

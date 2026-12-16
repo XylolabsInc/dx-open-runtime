@@ -8,7 +8,7 @@ use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -82,12 +82,14 @@ struct Tile {
 
 #[derive(Debug, Default)]
 struct Graph {
+    rows: usize,
     first: usize,
     group: Option<usize>,
     tiles: Vec<Tile>,
     scale_at: Option<usize>,
     /// One conversion per tile for a two-plane projection.
     conversions: Vec<RowInputConversion>,
+    transfer_bytes: Option<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -117,6 +119,8 @@ impl Manifest {
             twoplane: HashSet::new(),
         };
         let mut names = HashSet::new();
+        let mut variants: Vec<BTreeMap<usize, Graph>> = (0..layout.ops.len()).map(|_| BTreeMap::new()).collect();
+        let mut scale_at = vec![None; layout.ops.len()];
         for (text, fused, file) in [(linear, false, "prefill.txt"), (fused, true, "ffn.txt")] {
             for (line, row) in records(text) {
                 let invalid = || Error::invalid(format!("invalid {file} line {line}"));
@@ -127,9 +131,9 @@ impl Manifest {
                 let input = number(input, "graph input")?;
                 let output: usize = number(output, "tile output")?;
                 let padded = number(padded, "padded tile output")?;
-                let g = &mut plan.graphs[id];
+                let g = variants[id].entry(rows).or_insert_with(|| Graph { rows, ..Graph::default() });
                 if spec.fused != fused
-                    || spec.rows != rows
+                    || (spec.rows != rows && !(layout.vision_live_rows(id).is_some() && matches!(rows, 256 | 512)))
                     || spec.input != input
                     || output == 0
                     || output > spec.output
@@ -141,8 +145,8 @@ impl Manifest {
                 {
                     return Err(invalid());
                 }
-                if g.tiles.is_empty() && !fused {
-                    g.scale_at = Some(plan.scale_count);
+                if scale_at[id].is_none() && !fused {
+                    scale_at[id] = Some(plan.scale_count);
                     plan.scale_count += spec.input + spec.output;
                 }
                 let path = match remap.remove(graph) {
@@ -155,9 +159,21 @@ impl Manifest {
         if !remap.is_empty() {
             return Err(Error::invalid("graph_map.txt refers to an undeclared graph"));
         }
-        for (g, op) in plan.graphs.iter().zip(&layout.ops) {
-            if !g.tiles.is_empty() && g.tiles.iter().map(|tile| tile.output).sum::<usize>() != op.output {
-                return Err(Error::invalid(format!("wrong output tile coverage for {}", op.name)));
+        for (id, mut variants) in variants.into_iter().enumerate() {
+            let op = &layout.ops[id];
+            for graph in variants.values() {
+                if graph.tiles.iter().map(|tile| tile.output).sum::<usize>() != op.output {
+                    return Err(Error::invalid(format!(
+                        "wrong output tile coverage for {} at {} rows",
+                        op.name, graph.rows
+                    )));
+                }
+            }
+            let live = layout.vision_live_rows(id).unwrap_or(op.rows);
+            let rows = variants.range(..=live).next_back().map_or(op.rows, |(&rows, _)| rows);
+            if let Some(mut graph) = variants.remove(&rows) {
+                graph.scale_at = scale_at[id];
+                plan.graphs[id] = graph;
             }
         }
         let mut replaced = HashSet::new();
@@ -212,6 +228,7 @@ impl Manifest {
         for (id, (g, op)) in self.graphs.iter_mut().zip(&layout.ops).enumerate() {
             g.first = paths.len();
             let (mut input_bytes, mut outputs) = (0, 0u64);
+            let mut output_extent = 0;
             let mut shared_input = None;
             let twoplane = self.twoplane.contains(&id);
             for tile in &g.tiles {
@@ -225,7 +242,7 @@ impl Manifest {
                     dx_rt::inspect(&tile.path)?
                 };
                 let matches = |t: &Tensor, channels| {
-                    t.dtype == DType::F32 && t.batch == 1 && t.rows == op.rows && t.channels == channels
+                    t.dtype == DType::F32 && t.batch == 1 && t.rows == g.rows && t.channels == channels
                 };
                 if !matches!(model.inputs.as_slice(), [t] if matches(t, op.input))
                     || !matches!(model.outputs.as_slice(), [t] if matches(t, tile.padded))
@@ -238,11 +255,13 @@ impl Manifest {
                     return Err(Error::invalid(format!("tiles for {} must share identical input encoding", op.name)));
                 }
                 shared_input = Some(input);
+                output_extent = outputs + u64::from(model.output_bytes);
                 outputs += u64::from(model.output_arena);
                 contents += align(u64::from(model.weight.size)) + align(u64::from(model.rmap.size));
                 paths.push(tile.path.as_path());
             }
             arena = arena.max(u64::from(input_bytes) + outputs);
+            g.transfer_bytes = Some((input_bytes as usize, output_extent as usize));
             if g.tiles.len() > 1 {
                 g.group = Some(groups.len());
                 groups.push((g.first, g.tiles.len()));
@@ -340,6 +359,55 @@ struct RowScratch {
     residual_gains: Vec<f32>,
 }
 
+fn normalize_batch(x: &[f32], dest: &mut [f32], gains: &mut [f32], scale: &[f32]) {
+    let width = scale.len();
+    let normalize = |((row, out), gain): ((&[f32], &mut [f32]), &mut f32)| {
+        *gain = kernels::normalize(row, scale, out);
+    };
+    if x.len() >= 256 * 1024 {
+        let live = x.len() / width;
+        x.par_chunks_exact(width)
+            .zip(dest[..x.len()].par_chunks_exact_mut(width))
+            .zip(gains[..live].par_iter_mut())
+            .with_min_len(16)
+            .for_each(normalize);
+    } else {
+        x.chunks_exact(width).zip(dest.chunks_exact_mut(width)).zip(gains).for_each(normalize);
+    }
+}
+
+fn collect_tile(
+    y: &mut [f32],
+    src: &[f32],
+    tile: &Tile,
+    width: usize,
+    channel: usize,
+    gain: &[f32],
+    scale: Option<&[f32]>,
+) {
+    let collect = |((dest, row), &gain): ((&mut [f32], &[f32]), &f32)| {
+        let dest = &mut dest[channel..channel + tile.output];
+        let row = &row[..tile.output];
+        if let Some(scale) = scale {
+            for ((v, &q), &s) in dest.iter_mut().zip(row).zip(scale) {
+                *v = q * (s * gain);
+            }
+        } else {
+            dest.copy_from_slice(row);
+        }
+    };
+    if y.len() >= 1024 * 1024 {
+        let rows = y.len() / width;
+        y.par_chunks_exact_mut(width)
+            .zip(src[..rows * tile.padded].par_chunks_exact(tile.padded))
+            .zip(&gain[..rows])
+            .with_min_len(16)
+            .for_each(collect);
+    } else {
+        y.chunks_exact_mut(width).zip(src.chunks_exact(tile.padded)).zip(gain).for_each(collect);
+    }
+}
+
 impl RowScratch {
     #[allow(clippy::too_many_arguments)]
     fn run(
@@ -352,7 +420,7 @@ impl RowScratch {
         t: &mut Timing,
         p: &impl Measure,
     ) -> Result<Vec<f32>> {
-        let (i, o, rows) = (op.input, op.output, op.rows);
+        let (i, o, rows) = (op.input, op.output, graph.rows);
         // A two-plane projection keeps the first output in graph units until recombination.
         let single_pass_scales = scales.filter(|_| graph.conversions.is_empty());
         let mut result = p.measure(Phase::Copy, || {
@@ -364,34 +432,31 @@ impl RowScratch {
         for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
             if let Some(scales) = scales {
                 p.measure(Phase::Normalize, || {
-                    for ((row, dest), gain) in
-                        x.chunks_exact(i).zip(self.input.chunks_exact_mut(i)).zip(&mut self.gains)
-                    {
-                        *gain = kernels::normalize(row, &scales[..i], dest);
-                    }
+                    normalize_batch(x, &mut self.input, &mut self.gains, &scales[..i]);
                 });
             } else {
                 p.measure(Phase::Copy, || self.input[..x.len()].copy_from_slice(x));
             }
             p.measure(Phase::Copy, || self.input[x.len()..].fill(0.0));
-            p.graph(self.input.len(), self.output.len());
+            let (input, output) = graph.transfer_bytes.unwrap_or((
+                std::mem::size_of_val(self.input.as_slice()),
+                std::mem::size_of_val(self.output.as_slice()),
+            ));
+            p.graph(input, output);
             submit_rows(device, graph, None, &self.input, &mut self.output, t)?;
             p.measure(if single_pass_scales.is_some() { Phase::Scale } else { Phase::Copy }, || {
                 let (mut offset, mut channel) = (0, 0);
                 for tile in &graph.tiles {
                     let end = offset + rows * tile.padded;
-                    let src = self.output[offset..end].chunks_exact(tile.padded);
-                    for ((dest, row), &gain) in y.chunks_exact_mut(o).zip(src).zip(&self.gains) {
-                        let dest = &mut dest[channel..channel + tile.output];
-                        let row = &row[..tile.output];
-                        if let Some(scales) = single_pass_scales {
-                            for ((v, &q), &s) in dest.iter_mut().zip(row).zip(&scales[i + channel..]) {
-                                *v = q * (s * gain);
-                            }
-                        } else {
-                            dest.copy_from_slice(row);
-                        }
-                    }
+                    collect_tile(
+                        y,
+                        &self.output[offset..end],
+                        tile,
+                        o,
+                        channel,
+                        &self.gains,
+                        single_pass_scales.map(|s| &s[i + channel..]),
+                    );
                     offset = end;
                     channel += tile.output;
                 }
@@ -399,7 +464,7 @@ impl RowScratch {
             if !graph.conversions.is_empty() {
                 let out_scales = &scales.expect("two-plane ops have projection scales")[i..];
                 // The residual pass is one more submission of the same graph (per distinct input conversion).
-                p.graph(self.input.len(), self.output.len());
+                p.graph(input, output);
                 self.correct(device, graph, op, y, out_scales, t)?;
             }
         }
@@ -451,7 +516,8 @@ impl RowScratch {
         }
         let (mut offset, mut channel) = (0, 0);
         for (index, tile) in graph.tiles.iter().enumerate() {
-            let end = offset + op.rows * tile.padded;
+            // The chosen row graph may be a larger copy than the op's declared rows.
+            let end = offset + graph.rows * tile.padded;
             if !shared {
                 self.prepare_residual(graph.conversions[index], op.input, live_rows);
                 submit_rows(device, graph, Some(index), &self.residual, &mut self.output[offset..end], t)?;
@@ -517,6 +583,7 @@ mod tests {
             host_allowed: false,
         };
         let graph = Graph {
+            rows: op.rows,
             tiles: vec![
                 Tile { path: "a.dxnn".into(), output: 1, padded: 4 },
                 Tile { path: "b.dxnn".into(), output: 1, padded: 4 },
@@ -551,8 +618,11 @@ mod tests {
             fused: false,
             host_allowed: false,
         };
-        let graph =
-            Graph { tiles: vec![Tile { path: "prefix.dxnn".into(), output: 1, padded: 1 }], ..Graph::default() };
+        let graph = Graph {
+            rows: op.rows,
+            tiles: vec![Tile { path: "prefix.dxnn".into(), output: 1, padded: 1 }],
+            ..Graph::default()
+        };
         let x = (0..241).flat_map(|i| [i as f32, -1.0]).collect::<Vec<_>>();
         let y = scratch.run(&mut mock, &graph, &op, None, &x, &mut Timing::default(), &Off).unwrap();
         assert_eq!(mock.inputs.len(), 2);
@@ -835,5 +905,39 @@ mod tests {
             let error = Manifest::open(&pack.0, dir, &layout).unwrap_err().to_string();
             assert!(error.starts_with("twoplane.txt line 2") && error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn vision_variants_use_largest_live_shape_and_share_scales() {
+        let manifest = |size, shuffle| {
+            let config = Config::parse(&TINY.replace("image 4 1 2 1", &format!("image {size} 1 {shuffle} 1"))).unwrap();
+            let layout = Layout::new(&config);
+            let mut text = String::new();
+            for op in layout.ops.iter().filter(|op| !op.fused && !op.host_allowed) {
+                writeln!(text, "{} {} {} {} {} {}", op.name, op.name, op.rows, op.input, op.output, op.output).unwrap();
+            }
+            let dir = Path::new("graphs");
+            let base = Manifest::parse(&layout, dir, &text, "", "").unwrap();
+            text.push_str("vision_patch patch512 512 3 4 4\nvision_patch patch256 256 3 4 4\n");
+            let connector = &layout.ops[layout.connector];
+            writeln!(
+                text,
+                "vision_connector connector512 512 {} {} {}",
+                connector.input, connector.output, connector.output
+            )
+            .unwrap();
+            let plan = Manifest::parse(&layout, dir, &text, "", "").unwrap();
+            assert_eq!(plan.scale_count, base.scale_count);
+            assert_eq!(plan.graphs[layout.patches].scale_at, base.graphs[layout.patches].scale_at);
+            assert_eq!(plan.graphs[layout.connector].rows, 64);
+            assert!(
+                Manifest::parse(&layout, dir, &text.replace("patch512 512 3 4 4", "patch512 512 3 3 4"), "", "")
+                    .is_err()
+            );
+            plan.graphs[layout.patches].rows
+        };
+        assert_eq!(manifest(4, 2), 64);
+        assert_eq!(manifest(16, 2), 256);
+        assert_eq!(manifest(32, 4), 512);
     }
 }

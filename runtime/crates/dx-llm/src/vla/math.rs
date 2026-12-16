@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
 use super::Image;
+use super::attention::{self, KEY_LANES, KeyTile};
 use super::pack::{Config, Heads, Model};
 use super::profile::{Measure, Off, Phase};
 use crate::kernels::{axpy, dot};
@@ -66,13 +67,35 @@ pub(super) fn euler(
 }
 
 pub(super) fn layer_norm(row: &mut [f32], weight: &[f32], bias: &[f32], eps: f32) {
-    let n = row.len() as f32;
-    let mean = row.iter().sum::<f32>() / n;
-    let variance = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / n;
-    let gain = (variance + eps).sqrt().recip();
+    let (mean, gain) = layer_norm_stats(row, eps);
     for ((x, w), b) in row.iter_mut().zip(weight).zip(bias) {
         *x = ((*x - mean) * gain) * w + b;
     }
+}
+
+pub(super) fn layer_norm_into(row: &[f32], out: &mut [f32], weight: &[f32], bias: &[f32], eps: f32) {
+    let (mean, gain) = layer_norm_stats(row, eps);
+    for (((y, x), w), b) in out.iter_mut().zip(row).zip(weight).zip(bias) {
+        *y = ((*x - mean) * gain) * w + b;
+    }
+}
+
+#[inline]
+fn layer_norm_stats(row: &[f32], eps: f32) -> (f32, f32) {
+    let n = row.len() as f32;
+    let mean = row.iter().sum::<f32>() / n;
+    let (blocks, tail) = row.as_chunks::<8>();
+    let mut squares = 0.0f32;
+    for block in blocks {
+        for square in block.map(|x| (x - mean) * (x - mean)) {
+            squares += square;
+        }
+    }
+    for &x in tail {
+        squares += (x - mean) * (x - mean);
+    }
+    let variance = squares / n;
+    (mean, (variance + eps).sqrt().recip())
 }
 
 fn bilinear_axis(output: usize, from: usize, to: usize) -> (usize, usize, f32) {
@@ -169,12 +192,22 @@ pub(super) fn split_qkv(x: &[f32], heads: Heads) -> (Vec<f32>, Vec<f32>, Vec<f32
 #[derive(Debug)]
 pub(super) struct Kv {
     keys: Vec<f32>,
+    packed: Vec<KeyTile>,
     values: Vec<f32>,
-    rows: usize,
+    pub(super) rows: usize,
 }
 
 impl Kv {
     pub fn new(keys: &[f32], values: &[f32], heads: Heads) -> Self {
+        let rows = keys.len() / heads.key_value();
+        if rows != 0 && matches!(heads.dim, 64 | 256) {
+            Self::pack(keys, values, rows, heads.key_value(), heads)
+        } else {
+            Self::rows(keys, values, heads)
+        }
+    }
+
+    fn rows(keys: &[f32], values: &[f32], heads: Heads) -> Self {
         let rows = keys.len() / heads.key_value();
         let transpose = |x: &[f32]| {
             let mut out = Vec::with_capacity(x.len());
@@ -186,12 +219,23 @@ impl Kv {
             }
             out
         };
-        Self { keys: transpose(keys), values: transpose(values), rows }
+        Self { keys: transpose(keys), packed: Vec::new(), values: transpose(values), rows }
+    }
+
+    fn pack(keys: &[f32], values: &[f32], rows: usize, width: usize, heads: Heads) -> Self {
+        let (packed, values) = attention::pack_kv(keys, values, rows, width, heads);
+        Self { keys: Vec::new(), packed, values, rows }
     }
 
     fn head(&self, group: usize, dim: usize, rows: usize) -> (&[f32], &[f32]) {
         let at = group * self.rows * dim;
         (&self.keys[at..at + rows * dim], &self.values[at..at + rows * dim])
+    }
+
+    pub(super) fn packed_head(&self, group: usize, dim: usize) -> (&[KeyTile], &[f32]) {
+        let tiles = self.rows.div_ceil(KEY_LANES) * dim;
+        let values = self.rows * dim;
+        (&self.packed[group * tiles..][..tiles], &self.values[group * values..][..values])
     }
 }
 
@@ -202,18 +246,61 @@ pub(super) enum Mask {
     Causal,
 }
 
-pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask: Mask) -> Vec<f32> {
-    attend_with(q, heads, prefix, kv, mask, &Off)
+impl Mask {
+    pub(super) fn visible(self, row: usize, rows: usize) -> usize {
+        match self {
+            Self::Full => rows,
+            Self::StateLast => rows - usize::from(row + 1 < rows),
+            Self::Causal => row + 1,
+        }
+    }
 }
 
-pub(super) fn attend_with(
+pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask: Mask, exact: bool) -> Vec<f32> {
+    if kv.packed.is_empty() {
+        attend_reference(q, heads, prefix, kv, mask, &Off)
+    } else {
+        attend_packed(q, heads.query(), heads, prefix, kv, mask, exact, &Off)
+    }
+}
+
+pub(super) fn attend_vision(qkv: &[f32], heads: Heads, exact: bool, p: &impl Measure) -> Vec<f32> {
+    if matches!(heads.dim, 64 | 256) {
+        let query = heads.query();
+        let values = query + heads.key_value();
+        let stride = values + heads.key_value();
+        let kv = p.measure(Phase::PackAttention, || {
+            Kv::pack(&qkv[query..], &qkv[values..], qkv.len() / stride, stride, heads)
+        });
+        p.measure(Phase::Attention, || attend_packed(qkv, stride, heads, None, &kv, Mask::Full, exact, p))
+    } else {
+        let (q, kv) = p.measure(Phase::PackAttention, || {
+            let (q, k, v) = split_qkv(qkv, heads);
+            (q, Kv::rows(&k, &v, heads))
+        });
+        p.measure(Phase::Attention, || attend_reference(&q, heads, None, &kv, Mask::Full, p))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_packed(
     q: &[f32],
+    stride: usize,
     heads: Heads,
     prefix: Option<&Kv>,
     kv: &Kv,
     mask: Mask,
+    exact: bool,
     p: &impl Measure,
 ) -> Vec<f32> {
+    match heads.dim {
+        64 => attention::attend::<64>(q, stride, heads, prefix, kv, mask, exact, p),
+        256 => attention::attend::<256>(q, stride, heads, prefix, kv, mask, exact, p),
+        _ => unreachable!(),
+    }
+}
+
+fn attend_reference(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask: Mask, p: &impl Measure) -> Vec<f32> {
     let dim = heads.dim;
     let mut result = vec![0.0; q.len()];
     let prefix_rows = prefix.map_or(0, |p| p.rows);
@@ -222,11 +309,7 @@ pub(super) fn attend_with(
         || vec![0.0f32; prefix_rows + kv.rows],
         |scratch, (row, (out, query))| {
             let (mut qk, mut softmax, mut av) = (0, 0, 0);
-            let visible = match mask {
-                Mask::Full => kv.rows,
-                Mask::StateLast => kv.rows - usize::from(row + 1 < kv.rows),
-                Mask::Causal => row + 1,
-            };
+            let visible = mask.visible(row, kv.rows);
             let probabilities = &mut scratch[..prefix_rows + visible];
             for (h, (out, q)) in out.chunks_exact_mut(dim).zip(query.chunks_exact(dim)).enumerate() {
                 let group = h / (heads.q / heads.kv);
@@ -258,4 +341,76 @@ pub(super) fn attend_with(
         },
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bits_equal(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| a.to_bits() == b.to_bits())
+    }
+
+    fn check_attention(heads: Heads, rows: usize, cached: usize, keys: usize, mask: Mask) {
+        let q = seeded_noise(1, rows * heads.query());
+        let k = seeded_noise(2, keys * heads.key_value());
+        let v = seeded_noise(3, keys * heads.key_value());
+        let pk = seeded_noise(4, cached * heads.key_value());
+        let pv = seeded_noise(5, cached * heads.key_value());
+        let old = Kv::rows(&k, &v, heads);
+        let old_prefix = (cached > 0).then(|| Kv::rows(&pk, &pv, heads));
+        let packed = Kv::new(&k, &v, heads);
+        let packed_prefix = (cached > 0).then(|| Kv::new(&pk, &pv, heads));
+        let pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap();
+        let compare = |exact| attend(&q, heads, packed_prefix.as_ref(), &packed, mask, exact);
+        let eight = pool(8);
+        let reference = eight.install(|| attend_reference(&q, heads, old_prefix.as_ref(), &old, mask, &Off));
+        let exact = eight.install(|| compare(true));
+        assert!(bits_equal(&exact, &reference), "exact blocked attention changed the result");
+        let fast = eight.install(|| compare(false));
+        assert!(fast.iter().chain(&reference).all(|x| x.is_finite()));
+        for n in [1, 4] {
+            assert!(bits_equal(&fast, &pool(n).install(|| compare(false))), "different output with {n} threads");
+        }
+        let max = fast.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("attention {}x{}+{}x{}x{} max_abs={max:.9e}", rows, keys, cached, heads.q, heads.dim);
+        assert!(max <= 2.0e-6, "max |difference| {max}");
+    }
+
+    #[test]
+    fn blocked_attention_preserves_masks_and_grouped_keys() {
+        let h = Heads { q: 6, kv: 3, dim: 64 };
+        check_attention(h, 29, 0, 29, Mask::StateLast);
+        check_attention(h, 13, 0, 97, Mask::Full);
+        check_attention(h, 13, 71, 13, Mask::Causal);
+        check_attention(Heads { dim: 256, ..h }, 23, 65, 23, Mask::Full);
+    }
+
+    #[test]
+    #[ignore = "real-shape scalar reference; run in release mode"]
+    fn blocked_attention_real_shapes() {
+        check_attention(Heads { q: 12, kv: 12, dim: 64 }, 1024, 0, 1024, Mask::Full);
+        let h = Heads { q: 15, kv: 5, dim: 64 };
+        check_attention(h, 177, 0, 177, Mask::StateLast);
+        check_attention(h, 50, 177, 50, Mask::Causal);
+        check_attention(h, 50, 0, 177, Mask::Full);
+    }
+
+    #[test]
+    fn layer_norm_matches_original_fp32_reductions() {
+        for n in [7, 73, 768] {
+            let mut values = seeded_noise(11, n);
+            let (w, b) = (seeded_noise(12, n), seeded_noise(13, n));
+            let mean = values.iter().sum::<f32>() / n as f32;
+            let var = values.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / n as f32;
+            let gain = (var + 1e-6).sqrt().recip();
+            let want: Vec<_> =
+                values.iter().zip(&w).zip(&b).map(|((&x, &w), &b)| ((x - mean) * gain) * w + b).collect();
+            let mut out = vec![0.0; n];
+            layer_norm_into(&values, &mut out, &w, &b, 1e-6);
+            assert!(bits_equal(&out, &want));
+            layer_norm(&mut values, &w, &b, 1e-6);
+            assert!(bits_equal(&values, &want));
+        }
+    }
 }

@@ -37,6 +37,7 @@ pub(in crate::vla) fn mock_projections(layout: &Layout) -> Result<Box<dyn Projec
             }
             let graph = Graph {
                 first: weights.len(),
+                rows: op.rows,
                 tiles: vec![Tile { path: PathBuf::new(), output: op.output, padded: op.output }],
                 scale_at: Some(scales.len()),
                 ..Graph::default()
