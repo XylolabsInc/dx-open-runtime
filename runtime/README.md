@@ -3,7 +3,7 @@
 
 # Runtime
 
-Rust workspace running DXNN v9 models on DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_pack`, `libdx_open`, and Python `dx_open`.
+Rust workspace running DXNN v9 models on DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `libdx_open`, and Python `dx_open`.
 
 ## Build
 
@@ -14,7 +14,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
 /tmp/dx-build/release/dx_open_rt --caps
 ```
 
-`/tmp/dx-build/release/` holds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_pack`, `libdx_open.so`, and `libdx_open.a`; C header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). x86-64 builds target `x86-64-v3` (AVX2/FMA, [`.cargo/config.toml`](../.cargo/config.toml)); set `RUSTFLAGS="-C target-cpu=native"` for local ISA (equivalent to C++ `DX_OPEN_NATIVE=ON`, same logits; on Ryzen 5 9600X AVX-512: -5 ms LFM3 prefill, -0.3 ms SmolLM2 TPOT). Raspberry Pi 5: `--target aarch64-unknown-linux-gnu`.
+`/tmp/dx-build/release/` holds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `libdx_open.so`, and `libdx_open.a`; C header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). x86-64 builds target `x86-64-v3` (AVX2/FMA, [`.cargo/config.toml`](../.cargo/config.toml)); set `RUSTFLAGS="-C target-cpu=native"` for local ISA (equivalent to C++ `DX_OPEN_NATIVE=ON`, same logits; on Ryzen 5 9600X AVX-512: -5 ms LFM3 prefill, -0.3 ms SmolLM2 TPOT). Raspberry Pi 5: `--target aarch64-unknown-linux-gnu`.
 
 Python module (Python 3.11+):
 
@@ -37,7 +37,7 @@ cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 | `dx-rt` | `Session` (resident multi-graph arena; 1 MiB coherent DMA window when I/O fits, registered buffers otherwise; `run_f32_with`, `run_raw_with`, `run_shared_f32`, `run_batch_raw_with`) and `Runtime` (single model, named buffers). |
 | `dx-pack` | Zero-copy `mmap` `.dxpack` (`DXPK` v1) loader, `.dxnn` `xylo_ext` reader, single-copy LPDDR5 `SharedWeightPlanner`, ABI 4 `ExecChainScheduler`, declarative `PrePostProcessor`, `HybridGraphExecutor`, `DeclarativeModelConfig`. |
 | `dx-llm` | Decoders, host math, sampling, prompt driver. |
-| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_pack`. |
+| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`. |
 | `dx-capi` | C ABI (`libdx_open`, cbindgen header). |
 | `dx-python` | Python `dx_open` module (pyo3). |
 
@@ -188,6 +188,20 @@ Runs VLM text decoders (`dims.txt`: `kind qwen3`, `qwen35`, `gemma4`) with proje
 At `17cf5df` (`dxm1-open 3.2.2`), logits and greedy tokens matched C++ `dx_open_vlm` (`cpp-runtime-3.2.2`, GCC 15.2 `-O3 -march=native -fopenmp`, Zen 5) on Qwen3.5-0.8B (decode and `--prefill`), Qwen3-VL-2B text (with/without `--outliers`), and Gemma-4-E2B.
 
 Driver probes `chain_test`, `map_probe`, and `dispatch_bench` ([tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark)) call `dxm1-open 3.2` ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) via `dx_uapi::Device`; `Session` stays synchronous at `FAST_CAPS.max_mapping`.
+
+## `dx_open_vla`
+
+Runs SmolVLA action chunks (`vla.txt`: `model smolvla`) with the projections as DX-M1 row graphs (`prefill.txt`) and image resizing, attention, norms, activations, state normalization and the flow-matching loop on host.
+
+```sh
+/tmp/dx-build/release/dx_open_vla --pack smolvla/pack --graphs smolvla/graphs --obs obs/*.obs --out actions
+/tmp/dx-build/release/dx_open_vla --score smolvla/eval --out actions
+```
+
+- Each `DXVLAOB1` `.obs` file holds RGB camera frames at native size, prompt token IDs, the raw joint state and optional initial noise ([`observation.rs`](crates/dx-llm/src/vla/observation.rs)). Output: `NAME.actions.f32` (50 actions in dataset units), `NAME.run.txt` and `NAME.timings.csv`.
+- `twoplane.txt` in the pack (one op name per line) runs those projections twice, on the INT8 input and its residual, and sums the results.
+- `--score REF_DIR` compares against `REF_DIR/score.json` (`first_k`, per-joint tolerances); `--host-fp32 FILE` runs every projection in host FP32; `--vision-profile` writes per-kernel vision timings; `--stop-file PATH` ends a run between observations.
+- x86-64 builds without AVX2 and FMA refuse to run unless `--allow-generic-build` or `DX_ALLOW_GENERIC_BUILD=1` is given.
 
 ## Parity with 3.0
 
