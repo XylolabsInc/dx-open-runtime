@@ -10,6 +10,27 @@
 
 use std::hint::black_box;
 
+pub(crate) fn fp24_trunc(v: f32) -> f32 {
+    f32::from_bits(v.to_bits() & !0xff)
+}
+
+/// Round a wide intermediate to 16 significant bits, ties to even. Forming the product
+/// of two FP32 values in f64 is exact and avoids rounding it first to f32.
+pub(crate) fn fp24_round_wide(v: f64) -> f32 {
+    let u = v.to_bits();
+    let (drop, half) = (1u64 << 37, 1u64 << 36);
+    let rest = u & (drop - 1);
+    let mut rounded = u - rest;
+    if rest > half || (rest == half && rounded & drop != 0) {
+        rounded += drop;
+    }
+    f64::from_bits(rounded) as f32
+}
+
+pub(crate) fn fp24_mul(a: f32, b: f32) -> f32 {
+    fp24_round_wide(f64::from(a) * f64::from(b))
+}
+
 /// Lanes of every vectorised reduction.
 pub const LANES: usize = 16;
 

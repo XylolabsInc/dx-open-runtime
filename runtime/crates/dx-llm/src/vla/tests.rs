@@ -34,10 +34,10 @@ embedding 30.98386677 30.98386677
 flow 10 0.004 4
 ";
 
-struct TestDir(PathBuf);
+pub(super) struct TestDir(pub(super) PathBuf);
 
 impl TestDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "dx-vla-{}-{}",
@@ -55,7 +55,7 @@ impl Drop for TestDir {
     }
 }
 
-fn tensor_file(path: &Path, blocks: &[(String, Vec<f32>)]) {
+pub(super) fn tensor_file(path: &Path, blocks: &[(String, Vec<f32>)]) {
     let mut bytes = b"DXVLAF32".to_vec();
     bytes.extend_from_slice(&(blocks.len() as u64).to_le_bytes());
     for (id, data) in blocks {

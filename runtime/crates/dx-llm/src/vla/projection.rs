@@ -4,7 +4,7 @@
 
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
 use crate::{Error, Result, Timing, kernels, ms};
-use dx_rt::{DType, Session, Submission, Tensor};
+use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -78,6 +78,8 @@ struct Graph {
     group: Option<usize>,
     tiles: Vec<Tile>,
     scale_at: Option<usize>,
+    /// One conversion per tile for a two-plane projection.
+    conversions: Vec<RowInputConversion>,
 }
 
 #[derive(Debug)]
@@ -85,10 +87,11 @@ struct Manifest {
     graphs: Vec<Graph>,
     small: Vec<bool>,
     scale_count: usize,
+    twoplane: HashSet<OpId>,
 }
 
 impl Manifest {
-    fn parse(layout: &Layout, dir: &Path, linear: &str, fused: &str, map: &str) -> Result<Self> {
+    fn parse(layout: &Layout, dir: &Path, linear: &str, fused: &str, map: &str, twoplane: &str) -> Result<Self> {
         let ids: HashMap<_, _> = layout.ops.iter().enumerate().map(|(i, op)| (op.name.as_str(), i)).collect();
         let mut remap = HashMap::new();
         for (line, row) in records(map) {
@@ -103,6 +106,7 @@ impl Manifest {
             graphs: (0..layout.ops.len()).map(|_| Graph::default()).collect(),
             small: vec![false; layout.ops.len()],
             scale_count: 0,
+            twoplane: HashSet::new(),
         };
         let mut names = HashSet::new();
         for (text, fused, file) in [(linear, false, "prefill.txt"), (fused, true, "ffn.txt")] {
@@ -170,6 +174,15 @@ impl Manifest {
                 plan.small[id] = true;
             }
         }
+        for (line, row) in records(twoplane) {
+            let invalid = |reason: &str| Error::invalid(format!("twoplane.txt line {line}: {reason}"));
+            let [name] = row[..] else { return Err(invalid("expected one op name")) };
+            let id = *ids.get(name).ok_or_else(|| invalid(&format!("unknown op {name}")))?;
+            if layout.ops[id].fused || plan.graphs[id].tiles.is_empty() {
+                return Err(invalid(&format!("{name} must be an unfused NPU projection")));
+            }
+            plan.twoplane.insert(id);
+        }
         Ok(plan)
     }
 
@@ -180,19 +193,29 @@ impl Manifest {
             &read_text(&pack.join("prefill.txt"))?,
             &optional_text(&pack.join("ffn.txt"))?,
             &optional_text(&pack.join("graph_map.txt"))?,
+            &optional_text(&pack.join("twoplane.txt"))?,
         )
     }
 
-    fn load(&mut self, layout: &Layout) -> Result<Session> {
+    fn load(mut self, layout: &Layout) -> Result<(Session, Vec<Graph>)> {
         let (mut paths, mut groups) = (Vec::new(), Vec::new());
         let (mut contents, mut arena) = (0u64, 0u64);
         let align = |n: u64| n.div_ceil(PAGE) * PAGE;
-        for (g, op) in self.graphs.iter_mut().zip(&layout.ops) {
+        for (id, (g, op)) in self.graphs.iter_mut().zip(&layout.ops).enumerate() {
             g.first = paths.len();
             let (mut input_bytes, mut outputs) = (0, 0u64);
             let mut shared_input = None;
+            let twoplane = self.twoplane.contains(&id);
             for tile in &g.tiles {
-                let model = dx_rt::inspect(&tile.path)?;
+                let model = if twoplane {
+                    let (model, conversion) = dx_rt::inspect_row_conversion(&tile.path).map_err(|e| {
+                        Error::new(e.kind, format!("twoplane.txt op {} ({}): {e}", op.name, tile.path.display()))
+                    })?;
+                    g.conversions.push(conversion);
+                    model
+                } else {
+                    dx_rt::inspect(&tile.path)?
+                };
                 let matches = |t: &Tensor, channels| {
                     t.dtype == DType::F32 && t.batch == 1 && t.rows == op.rows && t.channels == channels
                 };
@@ -220,21 +243,37 @@ impl Manifest {
         if PAGE + align(arena) + contents >= 7 << 29 {
             return Err(Error::invalid("VLA graph set exceeds the 3.5 GiB residency limit"));
         }
-        Session::with_groups(&paths, Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)
+        let device = Session::with_groups(&paths, Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)?;
+        Ok((device, self.graphs))
     }
 }
 
 trait RowDevice: Debug + Send {
-    fn rows(&mut self, graph: &Graph, input: &[f32], output: &mut [f32]) -> Result<u64>;
+    /// Execute all tiles as usual, or one tile for a tile-specific residual.
+    fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64>;
 }
 
 impl RowDevice for Session {
-    fn rows(&mut self, graph: &Graph, input: &[f32], output: &mut [f32]) -> Result<u64> {
-        match graph.group {
-            Some(group) => self.run_group_f32_rows(group, input, output),
-            None => Ok(u64::from(self.run_f32_rows(graph.first, input, output)?.inf_time)),
+    fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64> {
+        match (tile, graph.group) {
+            (None, Some(group)) => self.run_group_f32_rows(group, input, output),
+            _ => Ok(u64::from(self.run_f32_rows(graph.first + tile.unwrap_or(0), input, output)?.inf_time)),
         }
     }
+}
+
+fn submit_rows(
+    device: &mut impl RowDevice,
+    graph: &Graph,
+    tile: Option<usize>,
+    input: &[f32],
+    output: &mut [f32],
+    timing: &mut Timing,
+) -> Result<()> {
+    let start = Instant::now();
+    timing.device += device.rows(graph, tile, input, output)? as f64 / 1000.0;
+    timing.runtime += ms(start);
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -248,11 +287,11 @@ pub(super) struct DeviceProjections<D = Session> {
 
 impl DeviceProjections {
     pub fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
-        let mut plan = Manifest::open(pack, dir, layout)?;
+        let plan = Manifest::open(pack, dir, layout)?;
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
         let small = Matrices::open(&pack.join("small.f32"), layout, |id, _| plan.small[id])?;
-        let device = plan.load(layout)?;
-        Ok(Self { device, graphs: plan.graphs, scales, small, scratch: RowScratch::default() })
+        let (device, graphs) = plan.load(layout)?;
+        Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
     }
 }
 
@@ -276,6 +315,8 @@ struct RowScratch {
     input: Vec<f32>,
     output: Vec<f32>,
     gains: Vec<f32>,
+    residual: Vec<f32>,
+    residual_gains: Vec<f32>,
 }
 
 impl RowScratch {
@@ -292,6 +333,8 @@ impl RowScratch {
         self.input.resize(i * rows, 0.0);
         self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
         self.gains.resize(rows, 1.0);
+        // A two-plane projection keeps the first output in graph units until recombination.
+        let single_pass_scales = scales.filter(|_| graph.conversions.is_empty());
         let mut result = vec![0.0; x.len() / i * o];
         for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
             if let Some(scales) = scales {
@@ -302,9 +345,7 @@ impl RowScratch {
                 self.input[..x.len()].copy_from_slice(x);
             }
             self.input[x.len()..].fill(0.0);
-            let start = Instant::now();
-            t.device += device.rows(graph, &self.input, &mut self.output)? as f64 / 1000.0;
-            t.runtime += ms(start);
+            submit_rows(device, graph, None, &self.input, &mut self.output, t)?;
             let (mut offset, mut channel) = (0, 0);
             for tile in &graph.tiles {
                 let end = offset + rows * tile.padded;
@@ -312,7 +353,7 @@ impl RowScratch {
                 for ((dest, row), &gain) in y.chunks_exact_mut(o).zip(src).zip(&self.gains) {
                     let dest = &mut dest[channel..channel + tile.output];
                     let row = &row[..tile.output];
-                    if let Some(scales) = scales {
+                    if let Some(scales) = single_pass_scales {
                         for ((v, &q), &s) in dest.iter_mut().zip(row).zip(&scales[i + channel..]) {
                             *v = q * (s * gain);
                         }
@@ -323,16 +364,87 @@ impl RowScratch {
                 offset = end;
                 channel += tile.output;
             }
+            if !graph.conversions.is_empty() {
+                let out_scales = &scales.expect("two-plane ops have projection scales")[i..];
+                self.correct(device, graph, op, y, out_scales, t)?;
+            }
         }
         Ok(result)
+    }
+
+    fn prepare_residual(&mut self, conversion: RowInputConversion, input: usize, live_rows: usize) {
+        let RowInputConversion { inv, off, radius } = conversion;
+        self.residual.resize(self.input.len(), 0.0);
+        self.residual_gains.resize(live_rows, 0.0);
+        let (live, pad) = self.residual.split_at_mut(live_rows * input);
+        pad.fill(0.0);
+        for ((row, dest), gain) in
+            self.input.chunks_exact(input).zip(live.chunks_exact_mut(input)).zip(&mut self.residual_gains)
+        {
+            let mut peak = 0.0f32;
+            for (r, &u) in dest.iter_mut().zip(row) {
+                let product = kernels::fp24_mul(kernels::fp24_trunc(u), inv);
+                let q = kernels::fp24_round_wide(f64::from(product) + f64::from(off))
+                    .round_ties_even()
+                    .clamp(-128.0, 127.0);
+                *r = u - (q - off) / inv;
+                peak = peak.max(r.abs());
+            }
+            *gain = peak / radius;
+            if *gain != 0.0 {
+                for r in dest {
+                    *r = (*r / *gain).clamp(-radius, radius);
+                }
+            }
+        }
+    }
+
+    fn correct(
+        &mut self,
+        device: &mut impl RowDevice,
+        graph: &Graph,
+        op: &Op,
+        y: &mut [f32],
+        out_scales: &[f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let live_rows = y.len() / op.output;
+        let conversion = graph.conversions[0];
+        let shared = graph.conversions[1..].iter().all(|&q| q == conversion);
+        if shared {
+            self.prepare_residual(conversion, op.input, live_rows);
+            submit_rows(device, graph, None, &self.residual, &mut self.output, t)?;
+        }
+        let (mut offset, mut channel) = (0, 0);
+        for (index, tile) in graph.tiles.iter().enumerate() {
+            let end = offset + op.rows * tile.padded;
+            if !shared {
+                self.prepare_residual(graph.conversions[index], op.input, live_rows);
+                submit_rows(device, graph, Some(index), &self.residual, &mut self.output[offset..end], t)?;
+            }
+            let src = self.output[offset..end].chunks_exact(tile.padded);
+            let scales = &out_scales[channel..channel + tile.output];
+            for (((dest, row), &gain), &g2) in
+                y.chunks_exact_mut(op.output).zip(src).zip(&self.gains).zip(&self.residual_gains)
+            {
+                let dest = &mut dest[channel..channel + tile.output];
+                for ((v, &correction), &scale) in dest.iter_mut().zip(row).zip(scales) {
+                    *v = (*v + g2 * correction) * (scale * gain);
+                }
+            }
+            offset = end;
+            channel += tile.output;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vla::Runner;
     use crate::vla::pack::Config;
-    use crate::vla::tests::TINY;
+    use crate::vla::tests::{TINY, TestDir, tensor_file};
     use std::fmt::Write as _;
 
     #[derive(Debug, Default)]
@@ -341,7 +453,8 @@ mod tests {
     }
 
     impl RowDevice for MockRows {
-        fn rows(&mut self, graph: &Graph, input: &[f32], output: &mut [f32]) -> Result<u64> {
+        fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64> {
+            assert!(tile.is_none());
             self.inputs.push(input.to_vec());
             let mut at = 0;
             for (i, tile) in graph.tiles.iter().enumerate() {
@@ -415,6 +528,220 @@ mod tests {
         assert_eq!(y, (0..241).map(|i| i as f32).collect::<Vec<_>>());
     }
 
+    const WEIGHTS: [[f32; 4]; 4] =
+        [[1.25, -0.75, 0.5, 1.5], [-0.5, 0.25, 1.75, -1.0], [0.875, 1.25, -0.25, 0.5], [0.25, -1.0, 0.75, 0.5]];
+
+    fn conversion(inv: f32, off: f32) -> RowInputConversion {
+        let radius = ((128.0 + off) / inv).min((127.0 - off) / inv);
+        RowInputConversion { inv, off, radius }
+    }
+
+    fn mock_dequantize(x: f32, conversion: RowInputConversion) -> f64 {
+        // Model the FP24 grid independently of the runtime's bitwise rounding helpers.
+        let step = |x: f64| {
+            let exponent = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+            2.0f64.powi(exponent.max(-126) - 15)
+        };
+        let round = |x: f64| (x / step(x)).round_ties_even() * step(x);
+        let (inv, off) = (f64::from(conversion.inv), f64::from(conversion.off));
+        let x = f64::from(x);
+        let truncated = (x / step(x)).trunc() * step(x);
+        let q = round(round(truncated * inv) + off).round_ties_even().clamp(-128.0, 127.0);
+        (q - off) / inv
+    }
+
+    fn dot(x: [f64; 4], weights: [f32; 4]) -> f64 {
+        x.into_iter().zip(weights).map(|(x, w)| x * f64::from(w)).sum()
+    }
+
+    #[derive(Debug)]
+    struct QuantizedRows {
+        conversions: Vec<RowInputConversion>,
+        calls: Vec<(Option<usize>, Vec<f32>)>,
+    }
+
+    impl RowDevice for QuantizedRows {
+        fn rows(
+            &mut self,
+            graph: &Graph,
+            selected: Option<usize>,
+            input: &[f32],
+            mut output: &mut [f32],
+        ) -> Result<u64> {
+            self.calls.push((selected, input.to_vec()));
+            let (mut channel, mut us) = (0, 0);
+            for (i, tile) in graph.tiles.iter().enumerate() {
+                let weights = &WEIGHTS[channel..channel + tile.output];
+                channel += tile.output;
+                if selected.is_some_and(|s| s != i) {
+                    continue;
+                }
+                let (tile_out, rest) = output.split_at_mut(input.len() / 4 * tile.padded);
+                output = rest;
+                for (x, y) in input.as_chunks::<4>().0.iter().zip(tile_out.chunks_exact_mut(tile.padded)) {
+                    let dequantized = x.map(|x| mock_dequantize(x, self.conversions[i]));
+                    y.fill(999.0);
+                    for (dst, &w) in y.iter_mut().zip(weights) {
+                        *dst = dot(dequantized, w) as f32;
+                    }
+                }
+                us += 1000;
+            }
+            assert!(output.is_empty());
+            Ok(us)
+        }
+    }
+
+    fn tiled_projection(conversions: Vec<RowInputConversion>) -> (Op, Graph) {
+        let op =
+            Op { name: "test".into(), input: 4, output: 4, rows: 4, bias: None, fused: false, host_allowed: false };
+        let graph = Graph {
+            group: Some(0),
+            tiles: vec![
+                Tile { path: "a.dxnn".into(), output: 1, padded: 2 },
+                Tile { path: "b.dxnn".into(), output: 3, padded: 4 },
+            ],
+            conversions,
+            ..Graph::default()
+        };
+        (op, graph)
+    }
+
+    fn reference(x: &[f32], scales: &[f32; 8]) -> Vec<f32> {
+        x.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|row| {
+                let scaled = std::array::from_fn(|i| f64::from(row[i]) * f64::from(scales[i]));
+                std::array::from_fn::<_, 4, _>(|i| (dot(scaled, WEIGHTS[i]) * f64::from(scales[4 + i])) as f32)
+            })
+            .collect()
+    }
+
+    fn relative_error(result: &[f32], expected: &[f32]) -> f64 {
+        let norm = |x: f32| f64::from(x).powi(2);
+        (result.iter().zip(expected).map(|(&y, &x)| norm(y - x)).sum::<f64>()
+            / expected.iter().map(|&x| norm(x)).sum::<f64>())
+        .sqrt()
+    }
+
+    #[test]
+    fn two_plane_reconstructs_fp32_and_keeps_unlisted_output_bits() {
+        let grid = conversion(127.498_05, -0.501_937_87);
+        let (op, mut graph) = tiled_projection(vec![grid; 2]);
+        let scales = [1.0, 0.5, 1.125, 0.875, 0.75, 0.8, 1.5, 2.0];
+        // The second value of the first row is a code tie after FP24 rounding.
+        let mut x = vec![1.0, 2.0 * 2.354_564_7e-2, -0.38, 0.113];
+        for i in 1..9 {
+            let gain = 0.75 + i as f32 / 4.0;
+            x.extend([gain, (0.303 * i as f32 - 1.1) * gain, -0.683 * gain, (0.82 - 0.164 * i as f32) * gain]);
+        }
+        let expected = reference(&x, &scales);
+        let mut mock = QuantizedRows { conversions: vec![grid; 2], calls: Vec::new() };
+        let mut scratch = RowScratch::default();
+        let mut timing = Timing::default();
+        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing).unwrap();
+        assert!(relative_error(&two, &expected) <= 2.0f64.powi(-15), "{}", relative_error(&two, &expected));
+        assert_eq!(mock.calls.len(), 6);
+        assert!(mock.calls.iter().all(|(tile, _)| tile.is_none()));
+        assert_eq!(mock.calls[5].1[4..], [0.0; 12]);
+        assert_eq!(timing.device, 12.0);
+        assert!(timing.runtime > 0.0);
+
+        graph.conversions.clear();
+        mock.calls.clear();
+        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default()).unwrap();
+        let error = relative_error(&one, &expected);
+        assert!((2.0f64.powi(-9)..2.0f64.powi(-7)).contains(&error), "{error}");
+        assert_eq!(mock.calls.len(), 3);
+        let legacy_bits: Vec<_> = x
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|row| {
+                let mut normalized = [0.0; 4];
+                let gain = kernels::normalize(row, &scales[..4], &mut normalized);
+                let decoded = normalized.map(|x| mock_dequantize(x, grid));
+                std::array::from_fn::<_, 4, _>(|i| {
+                    let q = dot(decoded, WEIGHTS[i]) as f32;
+                    (q * (scales[4 + i] * gain)).to_bits()
+                })
+            })
+            .collect();
+        assert_eq!(one.into_iter().map(f32::to_bits).collect::<Vec<_>>(), legacy_bits);
+    }
+
+    #[test]
+    fn two_plane_recovers_asymmetric_clipping_per_tile() {
+        let symmetric = conversion(127.498_05, -0.501_937_87);
+        let asymmetric = conversion(151.847_66, -24.851_563);
+        let (op, mut graph) = tiled_projection(vec![symmetric, asymmetric]);
+        let x = [-1.0, 0.23, -0.675, 0.59];
+        let scales = [1.0; 8];
+        let expected = reference(&x, &scales);
+        let mut mock = QuantizedRows { conversions: graph.conversions.clone(), calls: Vec::new() };
+        let mut scratch = RowScratch::default();
+        let mut timing = Timing::default();
+        let two = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut timing).unwrap();
+        // Clipping leaves a residual of about 0.32 and a second-pass input step of about 0.0031.
+        let error = relative_error(&two, &expected);
+        assert!(error < 0.003, "{error}");
+        assert_eq!(mock.calls.iter().map(|(tile, _)| *tile).collect::<Vec<_>>(), [None, Some(0), Some(1)]);
+        assert_eq!(mock.calls[0].1[..4], x);
+        assert!((mock.calls[2].1[0] + asymmetric.radius).abs() <= f32::EPSILON);
+        assert_eq!(timing.device, 4.0);
+
+        graph.conversions.clear();
+        let one = scratch.run(&mut mock, &graph, &op, Some(&scales), &x, &mut Timing::default()).unwrap();
+        assert!(relative_error(&one, &expected) > 0.15);
+    }
+
+    #[test]
+    fn two_plane_adds_host_bias_once_and_guards_zero_residual() {
+        let c = Config::parse(TINY).unwrap();
+        let layout = Layout::new(&c);
+        let id = layout.state.as_ref().unwrap().op;
+        let bias_id = layout.ops[id].bias.unwrap();
+        let bias = [2.0, -0.25, 4.0, -1.25];
+        let dir = TestDir::new();
+        let host_path = dir.0.join("host.f32");
+        let blocks: Vec<_> = layout
+            .host
+            .iter()
+            .enumerate()
+            .map(|(i, (name, len))| (name.clone(), if i == bias_id { bias.to_vec() } else { vec![0.0; *len] }))
+            .collect();
+        tensor_file(&host_path, &blocks);
+        let host = Tensors::open(&host_path, layout.host.iter().map(|(name, len)| (name.as_str(), *len))).unwrap();
+
+        let grid = conversion(128.0, 0.0);
+        let mut graphs: Vec<_> = layout.ops.iter().map(|_| Graph::default()).collect();
+        graphs[id] = Graph {
+            tiles: vec![Tile { path: "state.dxnn".into(), output: 4, padded: 4 }],
+            scale_at: Some(0),
+            conversions: vec![grid],
+            ..Graph::default()
+        };
+        let scales = [1.0; 8];
+        let mut projections = DeviceProjections {
+            device: QuantizedRows { conversions: vec![grid], calls: Vec::new() },
+            graphs,
+            scales: scales.to_vec(),
+            small: Matrices::open(&dir.0.join("small.f32"), &layout, |_, _| false).unwrap(),
+            scratch: RowScratch::default(),
+        };
+        let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];
+        let mut runner = Runner { c: &c, layout: &layout, host: &host, projections: &mut projections };
+        let y = runner.project(id, &x, &mut Timing::default()).unwrap();
+        for ((&y, expected), bias) in y.iter().zip(reference(&x, &scales)).zip(bias.into_iter().cycle()) {
+            assert!((y - (expected + bias)).abs() < 1e-4);
+        }
+        let calls = &projections.device.calls;
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[1].1, [0.0; 4]);
+        assert!(calls[3].1.iter().any(|&x| x != 0.0));
+    }
+
     #[test]
     fn graph_manifest_checks_shapes_coverage_and_fused_replacements() {
         let layout = Layout::new(&Config::parse(TINY).unwrap());
@@ -432,7 +759,7 @@ mod tests {
         }
         let dir = Path::new("graphs");
         let fused = "prefix_00_ffn prefix_ffn 64 4 4 4 # raw\n";
-        let plan = Manifest::parse(&layout, dir, &linear, fused, "prefix_qkv_a custom.dxnn 8").unwrap();
+        let plan = Manifest::parse(&layout, dir, &linear, fused, "prefix_qkv_a custom.dxnn 8", "").unwrap();
         let prefix = &layout.prefix[0];
         assert_eq!(plan.graphs[prefix.qkv].tiles.len(), 2);
         assert_eq!(plan.graphs[prefix.qkv].tiles[0].path, dir.join("custom.dxnn"));
@@ -440,18 +767,39 @@ mod tests {
         assert!(plan.graphs[prefix.ffn.up].tiles.is_empty());
         assert!(plan.graphs[prefix.ffn.down].tiles.is_empty());
         assert!(plan.small[layout.action_in]);
+        assert!(plan.twoplane.is_empty());
         assert_eq!(
             plan.scale_count,
             layout.ops.iter().filter(|op| !op.fused && !op.host_allowed).map(|op| op.input + op.output).sum::<usize>()
         );
         assert!(
-            Manifest::parse(&layout, dir, &linear.replace("prefix_qkv_a 64", "prefix_qkv_a 50"), fused, "").is_err()
-        );
-        assert!(
-            Manifest::parse(&layout, dir, &linear.replace("prefix_qkv_a 64 4 3", "prefix_qkv_a 64 4 4"), fused, "")
+            Manifest::parse(&layout, dir, &linear.replace("prefix_qkv_a 64", "prefix_qkv_a 50"), fused, "", "")
                 .is_err()
         );
-        assert!(Manifest::parse(&layout, dir, "", fused, "").is_err());
-        assert!(Manifest::parse(&layout, dir, &linear, fused, "absent nope.dxnn").is_err());
+        assert!(
+            Manifest::parse(&layout, dir, &linear.replace("prefix_qkv_a 64 4 3", "prefix_qkv_a 64 4 4"), fused, "", "")
+                .is_err()
+        );
+        assert!(Manifest::parse(&layout, dir, "", fused, "", "").is_err());
+        assert!(Manifest::parse(&layout, dir, &linear, fused, "absent nope.dxnn", "").is_err());
+
+        let pack = TestDir::new();
+        std::fs::write(pack.0.join("prefill.txt"), &linear).unwrap();
+        std::fs::write(pack.0.join("ffn.txt"), fused).unwrap();
+        assert!(Manifest::open(&pack.0, dir, &layout).unwrap().twoplane.is_empty());
+        let manifest = pack.0.join("twoplane.txt");
+        std::fs::write(&manifest, "# correction ops\n\n  prefix_00_qkv # both tiles\n").unwrap();
+        assert_eq!(Manifest::open(&pack.0, dir, &layout).unwrap().twoplane, [prefix.qkv].into());
+        for (text, reason) in [
+            ("absent_op", "unknown op absent_op"),
+            ("action_in", "must be an unfused NPU projection"),
+            ("prefix_00_ffn", "must be an unfused NPU projection"),
+            ("prefix_00_up", "must be an unfused NPU projection"),
+            ("prefix_00_qkv vision_patch", "expected one op name"),
+        ] {
+            std::fs::write(&manifest, format!("# comment\n{text}\n")).unwrap();
+            let error = Manifest::open(&pack.0, dir, &layout).unwrap_err().to_string();
+            assert!(error.starts_with("twoplane.txt line 2") && error.contains(reason), "{error}");
+        }
     }
 }
