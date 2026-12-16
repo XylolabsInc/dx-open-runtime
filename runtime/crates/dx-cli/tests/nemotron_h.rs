@@ -177,6 +177,15 @@ fn native_nemotron_h_fixture() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
+        let text = String::from_utf8(result.stdout).unwrap();
+        let budgets: Vec<_> = text.lines().filter(|line| line.starts_with("nemotron_h_budget ")).collect();
+        assert_eq!(budgets.len(), 1);
+        assert_eq!(
+            budgets[0],
+            "nemotron_h_budget ctx=64 device_graph_bytes=0 device_io_bytes=0 device_reserved_bytes=0 \
+            device_total_bytes=0 device_margin_bytes=3758096384 device_limit_bytes=3758096384 host_kv_bytes=65536 \
+            host_mamba_state_bytes=31488 host_embedding_bytes=131072 host_f32_bytes=17440"
+        );
         let actual = little_endian(&fs::read(output.join("sequence.logits.f32")).unwrap(), f32::from_le_bytes);
         assert_eq!(actual.len(), cached.len(), "{name}");
         let csv = fs::read_to_string(output.join("sequence.csv")).unwrap();
