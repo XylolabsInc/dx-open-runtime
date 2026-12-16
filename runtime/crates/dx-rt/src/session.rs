@@ -10,8 +10,9 @@
 //! transfer through registered host buffers. Both kinds share one file descriptor.
 //!
 //! Shared-input groups ([`Session::with_groups`]) run several graphs that read the same input
-//! (output-channel tiles of one projection) as one `EXEC_BATCH`, which the driver spreads over
-//! the three NPU channels.
+//! (output-channel tiles of one projection) as one `EXEC_BATCH`, keeping up to three requests in
+//! flight across the three firmware response channels (firmware assigns each response channel;
+//! the channel-to-core mapping is unknown).
 
 use crate::device::{Device, MapOutcome};
 use crate::{Error, Result};

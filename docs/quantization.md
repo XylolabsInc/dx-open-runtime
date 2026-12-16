@@ -12,7 +12,7 @@ Per-projection host scales: scaled paths multiply inputs by channel scales, divi
 
 ## INT8 input and outliers
 
-`device_input_q` (scalar/AVX2/NEON) matches DX-M1's fixed `FORMATTED` INT8 grid including zero offset. Two-plane prompts use static `inv_x` and `k` to encode a coarse INT8 plane plus a scaled residual INT8 plane (FP24 product, ties-to-even, clamped per plane) inside each 64-channel block ([`quant.rs`](../runtime/crates/dx-llm/src/quant.rs), [`vlm/project.rs`](../runtime/crates/dx-llm/src/vlm/project.rs)).
+`FORMATTED` INT8 inputs bypass device-side conversion (the host writes INT8 codes directly; [compiler FORMAT.md](https://github.com/XylolabsInc/dx-open-compiler/blob/main/FORMAT.md#4c-many-pixels)). `device_input_q` (scalar/AVX2/NEON) reproduces DX-M1's fixed `[-1, 1]` input conversion grid (`INV = 127.498046875`, `OFF = -0.5019378662`), where exact zero maps to code `-1` rather than `0`. Two-plane prompts use static `inv_x` and `k` to encode a coarse INT8 plane plus a scaled residual INT8 plane (FP24 product, ties-to-even, clamped per plane) inside each 64-channel block ([`quant.rs`](../runtime/crates/dx-llm/src/quant.rs), [`vlm/project.rs`](../runtime/crates/dx-llm/src/vlm/project.rs)).
 
 Split down projections handle input spikes by ranking channels by `abs(x * scale)` per token, zeroing top-`k` channels before NPU gain, and adding BF16 weight columns in host FP32 (`outlier_k.txt` + `down_wt.bf16` for dense; `--outliers` with `outliers.txt` + `outliers_wt.bf16` for VLM and matching scaled prefill twins). Fused FFNs cannot apply per-token host outliers because intermediates stay on device.
 
@@ -31,4 +31,4 @@ Silicon parity: LFM3 `gate_up`/`down` packed tiles, 114 LFM3 W4/W6 graphs, and 4
 
 LFM3 emulator sweep (per-channel GPTQ, INT8 activations, two-plane FFNs, chat calib): WikiText/chat KL was 0.016/0.0075 (W8), 0.046/0.040 (W6), 0.308/0.314 (W4), and 0.080/0.081 for a 5.22-bit mix (41% W4). Silicon W6 accuracy: [vlm-and-prefill.md](vlm-and-prefill.md#accuracy-checks).
 
-In DX-COM 2.5.1 output tests, `wbit=4` reduced quantization levels while still storing 8 bits/weight; use `dxcc pack` for actual packed tile storage ([dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler), [weight probe](../tools/README.md#weight-layout-probe)).
+In DX-COM 2.5.1, `wbit` changes no command word and models store INT8 weights (the local weight probe in `tools/README.md` covers INT8 only); use `dxcc pack` for packed 6-, 4-, and 2-bit tile storage ([dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler), [weight probe](../tools/README.md#weight-layout-probe)).

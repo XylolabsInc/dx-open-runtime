@@ -20,9 +20,9 @@ Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe
 
 | Workload | Metric | Stock DX-RT | Open runtime | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | Decode (tokens/s) | 12.45 | 17.77 | 1.43× |
-| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DX-M1) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55× |
-| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DX-M1) | Decode (tokens/s) | 35.94 | 63.69 | 1.77× |
+| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | Decode (tokens/s) | 12.45 | 17.77 (`3.0.0`, INT8) | 1.43× |
+| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DX-M1) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55× (`3.0.0`) / 1.80× (`3.2.2`) |
+| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DX-M1) | Decode (tokens/s) | 35.94 | 63.69 (`3.0.0`) / ~85 (`3.2.2`, 11.74 ms) | 1.77× (`3.0.0`) |
 | Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14× |
 | ResNet-50 / MobileNetV2 / YOLO11n | FPS (1 stream) | 415.7 / 987.0 / 73.7 | 464.0 / 1,234.3 / 96.0 | 1.12 to 1.30× |
 | openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24× |
@@ -33,7 +33,7 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 
 | Model | Driver / Runtime | LPDDR5 | TTFT (ms) | Decode (tokens/s) |
 | --- | --- | ---: | ---: | ---: |
-| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DX-M1) | `3.0.0` C++20 | 132 MiB | - | 63.69 |
+| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DX-M1) | `3.0.0` C++20 / `3.2.2` Rust | 132 MiB | - | 63.69 (`3.0.0`) / ~85 (`3.2.2`, 11.74 ms) |
 | [Qwen2.5-0.5B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-0.5B-Instruct-DX-M1) | `3.2.2` Rust | 0.80 GiB | 155.2 | 51.28 |
 | [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DX-M1) | `3.2.2` Rust | 0.97 GiB | 308.6 | 42.26 |
 | [Qwen3.5-0.8B](https://huggingface.co/Xylolabs/Qwen3.5-0.8B-DX-M1) | `3.1.0` C++20 | 1.18 GiB | 518.6 | 32.79 |
@@ -43,7 +43,8 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 | [Llama-3.2-1B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DX-M1) | `3.2.2` Rust | 2.07 GiB | 266.3 | 24.83 |
 | [Qwen2.5-1.5B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-1.5B-Instruct-DX-M1) | `3.2.2` Rust | 2.67 GiB | 422.6 | 18.91 |
 | [Qwen3-1.7B](https://huggingface.co/Xylolabs/Qwen3-1.7B-DX-M1) | `3.2.2` Rust | 2.93 GiB | 638.1 | 18.67 |
-| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) | `3.0.0` C++20 | 1.62 GiB | - | 17.77 |
+| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) (INT8) | `3.0.0` C++20 | 1.62 GiB | - | 17.77 |
+| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1) (W6 packed) | `3.2.2` Rust | - | 278.4 | 24.94 (40.09 ms TPOT; [performance.md](docs/performance.md)) |
 | [Qwen3.5-2B](https://huggingface.co/Xylolabs/Qwen3.5-2B-DX-M1) | `3.1.0` C++20 | 3.05 GiB | 800.7 | 16.45 |
 | [MiniCPM5-2B](https://huggingface.co/Xylolabs/MiniCPM5-2B-DX-M1) | `3.2.2` Rust | 2.11 GiB* | 875.9 | 14.06 |
 | [LFM2.5-2.6B](https://huggingface.co/Xylolabs/LFM2.5-2.6B-DX-M1) | `3.2.2` Rust | 2.52 GiB* | 1,005.3 | 11.52 |
