@@ -4,6 +4,7 @@
 //! NPU; embeddings, norms, RoPE, attention, ShortConv, SwiGLU and sampling run on the
 //! host in a fixed evaluation order (see [`kernels`]).
 
+pub mod build_info;
 pub mod dense;
 pub mod driver;
 pub mod kernels;
