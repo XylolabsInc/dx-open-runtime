@@ -3,7 +3,10 @@
 //! `/dev/dxrt0` with the checks and error reporting the session layer relies on.
 
 use crate::{Error, Result};
-use dx_uapi::{BufferId, Capabilities, Command, DeviceInfo, Direction, DmaBuffer, Host, PAGE, Plan, Response};
+use dx_uapi::{
+    BufferId, Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, DmaBuffer, Host, PAGE, Plan,
+    Response,
+};
 use dxnn::{Blob, Container};
 use std::path::Path;
 
@@ -133,6 +136,18 @@ impl Device {
         Ok(if usable { caps } else { Capabilities::default() })
     }
 
+    /// Execution ABI 3.2 extensions, or all zero on older drivers.
+    pub fn extensions(&self) -> Result<CapabilitiesV2> {
+        let caps = match self.os.fast_caps_v2() {
+            Ok(c) => c,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTTY | libc::EOPNOTSUPP)) => {
+                return Ok(CapabilitiesV2::default());
+            }
+            Err(e) => return Err(Error::system("FAST_CAPS_V2", &e)),
+        };
+        Ok(if caps.version == dx_uapi::EXTENSION_VERSION { caps } else { CapabilitiesV2::default() })
+    }
+
     /// Map the execution window; `false` when the driver cannot provide one.
     pub fn map(&mut self, bytes: usize) -> Result<MapOutcome> {
         match self.os.map_window(bytes) {
@@ -149,6 +164,19 @@ impl Device {
 
     pub fn execute(&mut self, slot: u32, batch: bool) -> Result<()> {
         self.os.exec(slot, batch).map_err(|e| Error::system(if batch { "EXEC_BATCH" } else { "EXEC_SYNC" }, &e))
+    }
+
+    pub fn submit_async(&mut self, slot: u32) -> Result<()> {
+        self.os.exec_submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))
+    }
+
+    pub fn wait_async(&mut self, slot: u32) -> Result<()> {
+        self.os.exec_wait(slot).map_err(|e| Error::system("EXEC_WAIT", &e))
+    }
+
+    #[allow(dead_code)]
+    pub fn exec_chain(&mut self, chain: &Chain) -> Result<()> {
+        self.os.exec_chain(chain).map_err(|e| Error::system("EXEC_CHAIN", &e))
     }
 
     /// Completion record `index` from the first mapped page: a nonzero request id, status 0,
