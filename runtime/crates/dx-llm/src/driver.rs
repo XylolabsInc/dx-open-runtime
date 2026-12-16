@@ -139,8 +139,8 @@ fn write_err(path: &Path) -> impl Fn(std::io::Error) -> Error + '_ {
     move |e| Error::system(&format!("cannot write {}", path.display()), &e)
 }
 
-fn thread_cpu_ms() -> Result<f64> {
-    let t = dx_uapi::thread_cpu_time().map_err(|e| Error::system("read thread CPU time", &e))?;
+fn process_cpu_ms() -> Result<f64> {
+    let t = dx_uapi::process_cpu_time().map_err(|e| Error::system("read process CPU time", &e))?;
     Ok(t.as_secs_f64() * 1000.0)
 }
 
@@ -206,7 +206,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
     };
     if batched {
         let mut t = Timing::default();
-        let cpu = thread_cpu_ms()?;
+        let cpu = process_cpu_ms()?;
         let start = Instant::now();
         if split {
             engine.prefill(&prompt[..prefilled], 0, true, &mut t, None)?;
@@ -231,7 +231,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
             next = sample(engine.output(), options.temperature, rng) as i64;
         }
         t.wall = ms(start);
-        let (elapsed, cpu) = (ms(prompt_start), thread_cpu_ms()? - cpu);
+        let (elapsed, cpu) = (ms(prompt_start), process_cpu_ms()? - cpu);
         writeln!(
             csv,
             "{},first,{:.7},{:.7},{:.7},{next},{:.7},{:.7},{cpu:.7},{elapsed:.7}",
@@ -250,7 +250,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
     }
     let mut step = |engine: &mut E, token: i64, position: usize, predict: bool, stage: &str| -> Result<i64> {
         let mut t = Timing::default();
-        let cpu = thread_cpu_ms()?;
+        let cpu = process_cpu_ms()?;
         let start = Instant::now();
         let temperature = if options.trace { 0.0 } else { options.temperature };
         let next = if predict && !options.trace && temperature == 0.0 {
@@ -261,7 +261,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
         };
         t.wall = ms(start);
         let elapsed = ms(prompt_start);
-        let cpu = thread_cpu_ms()? - cpu;
+        let cpu = process_cpu_ms()? - cpu;
         writeln!(
             csv,
             "{position},{stage},{:.7},{:.7},{:.7},{next},{:.7},{:.7},{cpu:.7},{elapsed:.7}",
