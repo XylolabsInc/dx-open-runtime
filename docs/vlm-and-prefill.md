@@ -15,8 +15,8 @@ Pack tables ([`vlm/mod.rs`](../runtime/crates/dx-llm/src/vlm/mod.rs)): `graphs.t
 
 ## Standalone vision encoders
 
-- [Qwen3-VL-2B-Vision-DX-M1](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DX-M1): C++ runner, 448 × 448 input, four FP32 outputs of 196 × 2,048 (image embeddings + 3 DeepStack features).
-- [LFM3-VL-2B-Vision-DX-M1](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DX-M1): C++ runner, 384 × 384 input, 144 × 2,048 embeddings post-projector.
+- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): C++ runner, 448 × 448 input, four FP32 outputs of 196 × 2,048 (image embeddings + 3 DeepStack features).
+- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): C++ runner, 384 × 384 input, 144 × 2,048 embeddings post-projector.
 
 Rust text CLIs accept token IDs only; image-feature injection and end-to-end image-to-token runs remain open.
 

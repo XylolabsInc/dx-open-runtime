@@ -68,7 +68,7 @@ python3 examples/vision.py prepare yolo sample.jpg inputs/images_0.bin
 /tmp/dx-build/release/dx_open_rt --model yolo11n.dxnn --inputs inputs --outputs outputs
 python3 examples/vision.py detect sample.jpg outputs/head8_0.bin outputs/head16_0.bin outputs/head32_0.bin
 
-# openpilot (models from https://huggingface.co/Xylolabs/openpilot-DX-M1)
+# openpilot (models from https://huggingface.co/Xylolabs/openpilot-DEEPX)
 python3 examples/openpilot.py prepare driving driving.npz inputs --frames 5
 /tmp/dx-build/release/dx_open_rt --model driving_supercombo.dxnn --inputs inputs --outputs outputs --frames 5
 python3 examples/openpilot.py decode driving outputs/outputs_0.bin
@@ -79,7 +79,7 @@ python3 examples/openpilot.py decode driving outputs/outputs_0.bin
 Projections and LM-head shards stay resident in DX-M1 LPDDR5 (`NPU 1 / CPU 0`); embeddings, norms, RoPE, FP32 KV-cache attention, ShortConv, SwiGLU, and sampling run on host CPU.
 
 ```sh
-# LiquidAI/LFM3-1.7B (weights: https://huggingface.co/Xylolabs/LFM3-1.7B-DX-M1)
+# LiquidAI/LFM3-1.7B (weights: https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX)
 /tmp/dx-build/release/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --prefill --spin-us 2000 --output results
 
