@@ -265,14 +265,27 @@ pub fn attend(
 ) {
     let positions = probs.len();
     let heads = queries.len() / head_dim;
+    if fast && heads > kv_heads && kv_heads > 0 {
+        let group = heads / kv_heads;
+        let block = keys.len() / kv_heads;
+        let mut gprobs = vec![0.0f32; group * positions];
+        for g in 0..kv_heads {
+            let k = &keys[g * block..g * block + positions * head_dim];
+            let v = &values[g * block..g * block + positions * head_dim];
+            let qs = &queries[g * group * head_dim..(g + 1) * group * head_dim];
+            let os = &mut out[g * group * head_dim..(g + 1) * group * head_dim];
+            attend_group_fast(qs, k, v, positions, head_dim, &mut gprobs, os);
+        }
+        return;
+    }
     for (head, result) in out[..heads * head_dim].chunks_exact_mut(head_dim).enumerate() {
         let (k, v) = head_kv(keys, values, heads, kv_heads, head_dim, positions, head);
         attend_head(&queries[head * head_dim..(head + 1) * head_dim], k, v, probs, result, fast);
     }
 }
 
-/// [`attend`] with the heads spread over `pool`; `probs` holds one row of `positions`
-/// scores per head. Each head computes exactly as in [`attend`].
+/// [`attend`] with the KV groups (when `fast` and `kv_heads >= 2`) or heads spread over `pool`;
+/// `probs` holds one row of `positions` scores per head.
 #[allow(clippy::too_many_arguments)]
 pub fn attend_on(
     pool: &rayon::ThreadPool,
@@ -288,6 +301,23 @@ pub fn attend_on(
 ) {
     use rayon::prelude::*;
     let heads = queries.len() / head_dim;
+    if fast && heads > kv_heads && kv_heads >= 2 {
+        let group = heads / kv_heads;
+        let block = keys.len() / kv_heads;
+        pool.install(|| {
+            out[..heads * head_dim]
+                .par_chunks_mut(group * head_dim)
+                .zip(probs[..heads * positions].par_chunks_mut(group * positions))
+                .enumerate()
+                .for_each(|(g, (os, gp))| {
+                    let k = &keys[g * block..g * block + positions * head_dim];
+                    let v = &values[g * block..g * block + positions * head_dim];
+                    let qs = &queries[g * group * head_dim..(g + 1) * group * head_dim];
+                    attend_group_fast(qs, k, v, positions, head_dim, gp, os);
+                });
+        });
+        return;
+    }
     pool.install(|| {
         out[..heads * head_dim]
             .par_chunks_mut(head_dim)
@@ -298,6 +328,799 @@ pub fn attend_on(
                 attend_head(&queries[head * head_dim..(head + 1) * head_dim], k, v, p, result, fast);
             });
     });
+}
+
+/// GQA-grouped fast attention: reads each cached K and V row once across all `group` Q heads,
+/// cutting KV memory traffic by `group`x (2x-8x) with identical dot/softmax math.
+fn attend_group_fast(
+    qs: &[f32],
+    k: &[f32],
+    v: &[f32],
+    positions: usize,
+    head_dim: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let group = qs.len() / head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    for (pos, krow) in k.chunks_exact(head_dim).enumerate() {
+        for qh in 0..group {
+            let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+            probs[qh * positions + pos] = dot_fast(q, krow) * scale;
+        }
+    }
+    for qh in 0..group {
+        let p = &mut probs[qh * positions..(qh + 1) * positions];
+        let high = max(p);
+        let mut total = 0.0f32;
+        for x in p.iter_mut() {
+            *x = exp_cephes(*x - high);
+            total += *x;
+        }
+        let inv = 1.0 / total;
+        for x in p.iter_mut() {
+            *x *= inv;
+        }
+    }
+    out.fill(0.0);
+    for (pos, vrow) in v.chunks_exact(head_dim).enumerate() {
+        for qh in 0..group {
+            let w = probs[qh * positions + pos];
+            axpy(w, vrow, &mut out[qh * head_dim..(qh + 1) * head_dim]);
+        }
+    }
+}
+
+/// Round f32 to IEEE-754 bfloat16 (round-to-nearest-even).
+#[inline]
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let u = x.to_bits();
+    let r = u.wrapping_add(0x7fff + ((u >> 16) & 1));
+    (r >> 16) as u16
+}
+
+#[inline]
+fn softmax_cephes_fast(p: &mut [f32]) {
+    let high = max(p);
+    let (chunks, tail) = p.as_chunks_mut::<LANES>();
+    let mut sum_lanes = [0.0f32; LANES];
+    for ch in chunks {
+        for l in 0..LANES {
+            let e = exp_cephes(ch[l] - high);
+            ch[l] = e;
+            sum_lanes[l] += e;
+        }
+    }
+    let mut half = [0.0f32; 8];
+    for l in 0..8 {
+        half[l] = sum_lanes[l] + sum_lanes[l + 8];
+    }
+    let mut total = hsum8(half);
+    for x in tail {
+        let e = exp_cephes(*x - high);
+        *x = e;
+        total += e;
+    }
+    let inv = 1.0 / total;
+    for x in p.iter_mut() {
+        *x *= inv;
+    }
+}
+
+#[inline(always)]
+fn dot1_bf16(q: &[f32], k0: &[u16]) -> f32 {
+    let n = q.len();
+    let (qs, qt) = q.as_chunks::<LANES>();
+    let (k0s, k0t) = k0[..n].as_chunks::<LANES>();
+    let mut a0 = [0.0f32; LANES];
+    for (qc, c0) in qs.iter().zip(k0s) {
+        for l in 0..LANES {
+            a0[l] = qc[l].mul_add(f32::from_bits(u32::from(c0[l]) << 16), a0[l]);
+        }
+    }
+    let mut h0 = [0.0f32; 8];
+    for l in 0..8 {
+        h0[l] = a0[l] + a0[l + 8];
+    }
+    let mut sum = hsum8(h0);
+    for (&qv, &kv) in qt.iter().zip(k0t) {
+        sum = qv.mul_add(f32::from_bits(u32::from(kv) << 16), sum);
+    }
+    sum
+}
+
+#[inline(always)]
+fn dot4_bf16(q: &[f32], k0: &[u16], k1: &[u16], k2: &[u16], k3: &[u16]) -> [f32; 4] {
+    let n = q.len();
+    let (qs, qt) = q.as_chunks::<LANES>();
+    let (k0s, k0t) = k0[..n].as_chunks::<LANES>();
+    let (k1s, k1t) = k1[..n].as_chunks::<LANES>();
+    let (k2s, k2t) = k2[..n].as_chunks::<LANES>();
+    let (k3s, k3t) = k3[..n].as_chunks::<LANES>();
+    let mut a0 = [0.0f32; LANES];
+    let mut a1 = [0.0f32; LANES];
+    let mut a2 = [0.0f32; LANES];
+    let mut a3 = [0.0f32; LANES];
+    for c in 0..qs.len() {
+        let qc = &qs[c];
+        let (c0, c1, c2, c3) = (&k0s[c], &k1s[c], &k2s[c], &k3s[c]);
+        for l in 0..LANES {
+            let qv = qc[l];
+            a0[l] = qv.mul_add(f32::from_bits(u32::from(c0[l]) << 16), a0[l]);
+            a1[l] = qv.mul_add(f32::from_bits(u32::from(c1[l]) << 16), a1[l]);
+            a2[l] = qv.mul_add(f32::from_bits(u32::from(c2[l]) << 16), a2[l]);
+            a3[l] = qv.mul_add(f32::from_bits(u32::from(c3[l]) << 16), a3[l]);
+        }
+    }
+    let (mut h0, mut h1, mut h2, mut h3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+    for l in 0..8 {
+        h0[l] = a0[l] + a0[l + 8];
+        h1[l] = a1[l] + a1[l + 8];
+        h2[l] = a2[l] + a2[l + 8];
+        h3[l] = a3[l] + a3[l + 8];
+    }
+    let mut out = [hsum8(h0), hsum8(h1), hsum8(h2), hsum8(h3)];
+    for i in 0..qt.len() {
+        let qv = qt[i];
+        out[0] = qv.mul_add(f32::from_bits(u32::from(k0t[i]) << 16), out[0]);
+        out[1] = qv.mul_add(f32::from_bits(u32::from(k1t[i]) << 16), out[1]);
+        out[2] = qv.mul_add(f32::from_bits(u32::from(k2t[i]) << 16), out[2]);
+        out[3] = qv.mul_add(f32::from_bits(u32::from(k3t[i]) << 16), out[3]);
+    }
+    out
+}
+
+#[inline(always)]
+fn axpy1_bf16(w: f32, v0: &[u16], r: &mut [f32]) {
+    let n = r.len();
+    let (rs, rt) = r.as_chunks_mut::<LANES>();
+    let (v0s, v0t) = v0[..n].as_chunks::<LANES>();
+    for (rc, c0) in rs.iter_mut().zip(v0s) {
+        for l in 0..LANES {
+            rc[l] = w.mul_add(f32::from_bits(u32::from(c0[l]) << 16), rc[l]);
+        }
+    }
+    for (rv, &vv) in rt.iter_mut().zip(v0t) {
+        *rv = w.mul_add(f32::from_bits(u32::from(vv) << 16), *rv);
+    }
+}
+
+#[inline(always)]
+fn axpy4_bf16(w: [f32; 4], v0: &[u16], v1: &[u16], v2: &[u16], v3: &[u16], r: &mut [f32]) {
+    let n = r.len();
+    let (rs, rt) = r.as_chunks_mut::<LANES>();
+    let (v0s, v0t) = v0[..n].as_chunks::<LANES>();
+    let (v1s, v1t) = v1[..n].as_chunks::<LANES>();
+    let (v2s, v2t) = v2[..n].as_chunks::<LANES>();
+    let (v3s, v3t) = v3[..n].as_chunks::<LANES>();
+    for c in 0..rs.len() {
+        let rc = &mut rs[c];
+        let (c0, c1, c2, c3) = (&v0s[c], &v1s[c], &v2s[c], &v3s[c]);
+        for l in 0..LANES {
+            let mut acc = rc[l];
+            acc = w[0].mul_add(f32::from_bits(u32::from(c0[l]) << 16), acc);
+            acc = w[1].mul_add(f32::from_bits(u32::from(c1[l]) << 16), acc);
+            acc = w[2].mul_add(f32::from_bits(u32::from(c2[l]) << 16), acc);
+            acc = w[3].mul_add(f32::from_bits(u32::from(c3[l]) << 16), acc);
+            rc[l] = acc;
+        }
+    }
+    for i in 0..rt.len() {
+        let mut acc = rt[i];
+        acc = w[0].mul_add(f32::from_bits(u32::from(v0t[i]) << 16), acc);
+        acc = w[1].mul_add(f32::from_bits(u32::from(v1t[i]) << 16), acc);
+        acc = w[2].mul_add(f32::from_bits(u32::from(v2t[i]) << 16), acc);
+        acc = w[3].mul_add(f32::from_bits(u32::from(v3t[i]) << 16), acc);
+        rt[i] = acc;
+    }
+}
+
+#[inline(always)]
+fn unpack_bf16_slice(src: &[u16], dst: &mut [f32]) {
+    let (sc, st) = src.as_chunks::<LANES>();
+    let (dc, dt) = dst.as_chunks_mut::<LANES>();
+    for (s, d) in sc.iter().zip(dc.iter_mut()) {
+        for l in 0..LANES {
+            d[l] = f32::from_bits(u32::from(s[l]) << 16);
+        }
+    }
+    for (&s, d) in st.iter().zip(dt.iter_mut()) {
+        *d = f32::from_bits(u32::from(s) << 16);
+    }
+}
+
+#[inline(always)]
+fn dot1_f32(q: &[f32], k0: &[f32]) -> f32 {
+    let n = q.len();
+    let (qs, qt) = q.as_chunks::<LANES>();
+    let (k0s, k0t) = k0[..n].as_chunks::<LANES>();
+    let mut a0 = [0.0f32; LANES];
+    for (qc, c0) in qs.iter().zip(k0s) {
+        for l in 0..LANES {
+            a0[l] = qc[l].mul_add(c0[l], a0[l]);
+        }
+    }
+    let mut h0 = [0.0f32; 8];
+    for l in 0..8 {
+        h0[l] = a0[l] + a0[l + 8];
+    }
+    let mut sum = hsum8(h0);
+    for (&qv, &kv) in qt.iter().zip(k0t) {
+        sum = qv.mul_add(kv, sum);
+    }
+    sum
+}
+
+#[inline(always)]
+fn dot4_f32(q: &[f32], k0: &[f32], k1: &[f32], k2: &[f32], k3: &[f32]) -> [f32; 4] {
+    let n = q.len();
+    let (qs, qt) = q.as_chunks::<LANES>();
+    let (k0s, k0t) = k0[..n].as_chunks::<LANES>();
+    let (k1s, k1t) = k1[..n].as_chunks::<LANES>();
+    let (k2s, k2t) = k2[..n].as_chunks::<LANES>();
+    let (k3s, k3t) = k3[..n].as_chunks::<LANES>();
+    let mut a0 = [0.0f32; LANES];
+    let mut a1 = [0.0f32; LANES];
+    let mut a2 = [0.0f32; LANES];
+    let mut a3 = [0.0f32; LANES];
+    for c in 0..qs.len() {
+        let qc = &qs[c];
+        let (c0, c1, c2, c3) = (&k0s[c], &k1s[c], &k2s[c], &k3s[c]);
+        for l in 0..LANES {
+            let qv = qc[l];
+            a0[l] = qv.mul_add(c0[l], a0[l]);
+            a1[l] = qv.mul_add(c1[l], a1[l]);
+            a2[l] = qv.mul_add(c2[l], a2[l]);
+            a3[l] = qv.mul_add(c3[l], a3[l]);
+        }
+    }
+    let (mut h0, mut h1, mut h2, mut h3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+    for l in 0..8 {
+        h0[l] = a0[l] + a0[l + 8];
+        h1[l] = a1[l] + a1[l + 8];
+        h2[l] = a2[l] + a2[l + 8];
+        h3[l] = a3[l] + a3[l + 8];
+    }
+    let mut out = [hsum8(h0), hsum8(h1), hsum8(h2), hsum8(h3)];
+    for i in 0..qt.len() {
+        let qv = qt[i];
+        out[0] = qv.mul_add(k0t[i], out[0]);
+        out[1] = qv.mul_add(k1t[i], out[1]);
+        out[2] = qv.mul_add(k2t[i], out[2]);
+        out[3] = qv.mul_add(k3t[i], out[3]);
+    }
+    out
+}
+
+#[inline(always)]
+fn axpy1_f32(w: f32, v0: &[f32], r: &mut [f32]) {
+    let n = r.len();
+    let (rs, rt) = r.as_chunks_mut::<LANES>();
+    let (v0s, v0t) = v0[..n].as_chunks::<LANES>();
+    for (rc, c0) in rs.iter_mut().zip(v0s) {
+        for l in 0..LANES {
+            rc[l] = w.mul_add(c0[l], rc[l]);
+        }
+    }
+    for (rv, &vv) in rt.iter_mut().zip(v0t) {
+        *rv = w.mul_add(vv, *rv);
+    }
+}
+
+#[inline(always)]
+fn axpy4_f32(w: [f32; 4], v0: &[f32], v1: &[f32], v2: &[f32], v3: &[f32], r: &mut [f32]) {
+    let n = r.len();
+    let (rs, rt) = r.as_chunks_mut::<LANES>();
+    let (v0s, v0t) = v0[..n].as_chunks::<LANES>();
+    let (v1s, v1t) = v1[..n].as_chunks::<LANES>();
+    let (v2s, v2t) = v2[..n].as_chunks::<LANES>();
+    let (v3s, v3t) = v3[..n].as_chunks::<LANES>();
+    for c in 0..rs.len() {
+        let rc = &mut rs[c];
+        let (c0, c1, c2, c3) = (&v0s[c], &v1s[c], &v2s[c], &v3s[c]);
+        for l in 0..LANES {
+            let mut acc = rc[l];
+            acc = w[0].mul_add(c0[l], acc);
+            acc = w[1].mul_add(c1[l], acc);
+            acc = w[2].mul_add(c2[l], acc);
+            acc = w[3].mul_add(c3[l], acc);
+            rc[l] = acc;
+        }
+    }
+    for i in 0..rt.len() {
+        let mut acc = rt[i];
+        acc = w[0].mul_add(v0t[i], acc);
+        acc = w[1].mul_add(v1t[i], acc);
+        acc = w[2].mul_add(v2t[i], acc);
+        acc = w[3].mul_add(v3t[i], acc);
+        rt[i] = acc;
+    }
+}
+
+/// One KV group of BF16-KV attention in safe AVX-512 Rust:
+/// - For GQA groups >= 2 with head_dim <= 256, unpack 4 BF16 rows once into L1 and reuse
+///   across all queries in the group with 4-way unrolled dot4_f32 + axpy4_f32.
+/// - Otherwise fall back to direct BF16 dot4_bf16 / axpy4_bf16.
+fn attend_group_bf16(
+    qs: &[f32],
+    k: &[u16],
+    v: &[u16],
+    positions: usize,
+    head_dim: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let group = qs.len() / head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    out.fill(0.0);
+    if group >= 2 && head_dim <= 256 {
+        let mut b0 = [0.0f32; 256];
+        let mut b1 = [0.0f32; 256];
+        let mut b2 = [0.0f32; 256];
+        let mut b3 = [0.0f32; 256];
+        let mut i = 0;
+        while i + 4 <= positions {
+            unpack_bf16_slice(&k[i * head_dim..(i + 1) * head_dim], &mut b0[..head_dim]);
+            unpack_bf16_slice(&k[(i + 1) * head_dim..(i + 2) * head_dim], &mut b1[..head_dim]);
+            unpack_bf16_slice(&k[(i + 2) * head_dim..(i + 3) * head_dim], &mut b2[..head_dim]);
+            unpack_bf16_slice(&k[(i + 3) * head_dim..(i + 4) * head_dim], &mut b3[..head_dim]);
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                let d = dot4_f32(q, &b0[..head_dim], &b1[..head_dim], &b2[..head_dim], &b3[..head_dim]);
+                let p = &mut probs[qh * positions + i..qh * positions + i + 4];
+                p[0] = d[0] * scale;
+                p[1] = d[1] * scale;
+                p[2] = d[2] * scale;
+                p[3] = d[3] * scale;
+            }
+            i += 4;
+        }
+        while i < positions {
+            unpack_bf16_slice(&k[i * head_dim..(i + 1) * head_dim], &mut b0[..head_dim]);
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                probs[qh * positions + i] = dot1_f32(q, &b0[..head_dim]) * scale;
+            }
+            i += 1;
+        }
+        for qh in 0..group {
+            softmax_cephes_fast(&mut probs[qh * positions..(qh + 1) * positions]);
+        }
+        let mut i = 0;
+        while i + 4 <= positions {
+            unpack_bf16_slice(&v[i * head_dim..(i + 1) * head_dim], &mut b0[..head_dim]);
+            unpack_bf16_slice(&v[(i + 1) * head_dim..(i + 2) * head_dim], &mut b1[..head_dim]);
+            unpack_bf16_slice(&v[(i + 2) * head_dim..(i + 3) * head_dim], &mut b2[..head_dim]);
+            unpack_bf16_slice(&v[(i + 3) * head_dim..(i + 4) * head_dim], &mut b3[..head_dim]);
+            for qh in 0..group {
+                let base = qh * positions + i;
+                let w = [probs[base], probs[base + 1], probs[base + 2], probs[base + 3]];
+                axpy4_f32(
+                    w,
+                    &b0[..head_dim],
+                    &b1[..head_dim],
+                    &b2[..head_dim],
+                    &b3[..head_dim],
+                    &mut out[qh * head_dim..(qh + 1) * head_dim],
+                );
+            }
+            i += 4;
+        }
+        while i < positions {
+            unpack_bf16_slice(&v[i * head_dim..(i + 1) * head_dim], &mut b0[..head_dim]);
+            for qh in 0..group {
+                let w = probs[qh * positions + i];
+                axpy1_f32(w, &b0[..head_dim], &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            i += 1;
+        }
+        return;
+    }
+    for qh in 0..group {
+        let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+        let p = &mut probs[qh * positions..(qh + 1) * positions];
+        let mut i = 0;
+        while i + 4 <= positions {
+            let d = dot4_bf16(
+                q,
+                &k[i * head_dim..(i + 1) * head_dim],
+                &k[(i + 1) * head_dim..(i + 2) * head_dim],
+                &k[(i + 2) * head_dim..(i + 3) * head_dim],
+                &k[(i + 3) * head_dim..(i + 4) * head_dim],
+            );
+            p[i] = d[0] * scale;
+            p[i + 1] = d[1] * scale;
+            p[i + 2] = d[2] * scale;
+            p[i + 3] = d[3] * scale;
+            i += 4;
+        }
+        while i < positions {
+            p[i] = dot1_bf16(q, &k[i * head_dim..(i + 1) * head_dim]) * scale;
+            i += 1;
+        }
+        softmax_cephes_fast(p);
+        let o = &mut out[qh * head_dim..(qh + 1) * head_dim];
+        let mut i = 0;
+        while i + 4 <= positions {
+            axpy4_bf16(
+                [p[i], p[i + 1], p[i + 2], p[i + 3]],
+                &v[i * head_dim..(i + 1) * head_dim],
+                &v[(i + 1) * head_dim..(i + 2) * head_dim],
+                &v[(i + 2) * head_dim..(i + 3) * head_dim],
+                &v[(i + 3) * head_dim..(i + 4) * head_dim],
+                o,
+            );
+            i += 4;
+        }
+        while i < positions {
+            axpy1_bf16(p[i], &v[i * head_dim..(i + 1) * head_dim], o);
+            i += 1;
+        }
+    }
+}
+
+/// Quantize one FP32 head row symmetrically to INT8 (`[-127, 127]`), returning the dequant scale.
+#[inline]
+pub(crate) fn quant_row_i8(src: &[f32], dst: &mut [i8]) -> f32 {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut mx = 0.0f32;
+    for &x in src {
+        let a = x.abs();
+        if a > mx {
+            mx = a;
+        }
+    }
+    if mx == 0.0 {
+        dst.fill(0);
+        return 0.0;
+    }
+    let scale = mx / 127.0;
+    let inv = 127.0 / mx;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = (x * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+/// Signed INT8 dot product using 16-bit products so LLVM emits AVX-512 VNNI `vpmaddwd`/`vpdpwssd`.
+#[inline(always)]
+fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
+    let mut s = 0i32;
+    for (&x, &y) in a.iter().zip(b) {
+        s += i32::from(i16::from(x) * i16::from(y));
+    }
+    s
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn attend_q8_g3_hd128(
+    qs: &[f32],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    positions: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let scale = 1.0f32 / (128.0f32).sqrt();
+    let mut qi8 = [[0i8; 128]; 3];
+    let mut qsc = [0.0f32; 3];
+    for qi in 0..3 {
+        qsc[qi] = quant_row_i8(&qs[qi * 128..(qi + 1) * 128], &mut qi8[qi]) * scale;
+    }
+    let krows = k[..positions * 128].as_chunks::<128>().0;
+    let mut pos = 0;
+    while pos + 2 <= positions {
+        let (kr0, kr1) = (&krows[pos], &krows[pos + 1]);
+        let (s0, s1) = (ks[pos], ks[pos + 1]);
+        probs[pos] = (dot_i8_vnni(&qi8[0], kr0) as f32) * (qsc[0] * s0);
+        probs[pos + 1] = (dot_i8_vnni(&qi8[0], kr1) as f32) * (qsc[0] * s1);
+        probs[positions + pos] = (dot_i8_vnni(&qi8[1], kr0) as f32) * (qsc[1] * s0);
+        probs[positions + pos + 1] = (dot_i8_vnni(&qi8[1], kr1) as f32) * (qsc[1] * s1);
+        probs[2 * positions + pos] = (dot_i8_vnni(&qi8[2], kr0) as f32) * (qsc[2] * s0);
+        probs[2 * positions + pos + 1] = (dot_i8_vnni(&qi8[2], kr1) as f32) * (qsc[2] * s1);
+        pos += 2;
+    }
+    if pos < positions {
+        let (kr0, s0) = (&krows[pos], ks[pos]);
+        probs[pos] = (dot_i8_vnni(&qi8[0], kr0) as f32) * (qsc[0] * s0);
+        probs[positions + pos] = (dot_i8_vnni(&qi8[1], kr0) as f32) * (qsc[1] * s0);
+        probs[2 * positions + pos] = (dot_i8_vnni(&qi8[2], kr0) as f32) * (qsc[2] * s0);
+    }
+    for qi in 0..3 {
+        let p = &mut probs[qi * positions..(qi + 1) * positions];
+        softmax_cephes_fast(p);
+        for (pv, &sv) in p.iter_mut().zip(&vs[..positions]) {
+            *pv *= sv;
+        }
+    }
+    let mut o0a = [[0.0f32; LANES]; 4];
+    let mut o1a = [[0.0f32; LANES]; 4];
+    let mut o2a = [[0.0f32; LANES]; 4];
+    let mut o0b = [[0.0f32; LANES]; 4];
+    let mut o1b = [[0.0f32; LANES]; 4];
+    let mut o2b = [[0.0f32; LANES]; 4];
+    for pos in 0..positions {
+        let (vc, _) = v[pos * 128..(pos + 1) * 128].as_chunks::<LANES>();
+        let (w0, w1, w2) = (probs[pos], probs[positions + pos], probs[2 * positions + pos]);
+        for c in 0..4 {
+            for l in 0..LANES {
+                let f = f32::from(vc[c][l]);
+                o0a[c][l] = w0.mul_add(f, o0a[c][l]);
+                o1a[c][l] = w1.mul_add(f, o1a[c][l]);
+                o2a[c][l] = w2.mul_add(f, o2a[c][l]);
+            }
+        }
+        for c in 0..4 {
+            for l in 0..LANES {
+                let f = f32::from(vc[4 + c][l]);
+                o0b[c][l] = w0.mul_add(f, o0b[c][l]);
+                o1b[c][l] = w1.mul_add(f, o1b[c][l]);
+                o2b[c][l] = w2.mul_add(f, o2b[c][l]);
+            }
+        }
+    }
+    for c in 0..4 {
+        out[c * 16..(c + 1) * 16].copy_from_slice(&o0a[c]);
+        out[64 + c * 16..64 + (c + 1) * 16].copy_from_slice(&o0b[c]);
+        out[128 + c * 16..128 + (c + 1) * 16].copy_from_slice(&o1a[c]);
+        out[192 + c * 16..192 + (c + 1) * 16].copy_from_slice(&o1b[c]);
+        out[256 + c * 16..256 + (c + 1) * 16].copy_from_slice(&o2a[c]);
+        out[320 + c * 16..320 + (c + 1) * 16].copy_from_slice(&o2b[c]);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn attend_q8_g2_hd128(
+    qs: &[f32],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    positions: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let scale = 1.0f32 / (128.0f32).sqrt();
+    let mut qi8 = [[0i8; 128]; 2];
+    let mut qsc = [0.0f32; 2];
+    for qi in 0..2 {
+        qsc[qi] = quant_row_i8(&qs[qi * 128..(qi + 1) * 128], &mut qi8[qi]) * scale;
+    }
+    for (pos, kr) in k[..positions * 128].as_chunks::<128>().0.iter().enumerate() {
+        let s = ks[pos];
+        probs[pos] = (dot_i8_vnni(&qi8[0], kr) as f32) * (qsc[0] * s);
+        probs[positions + pos] = (dot_i8_vnni(&qi8[1], kr) as f32) * (qsc[1] * s);
+    }
+    for qi in 0..2 {
+        let p = &mut probs[qi * positions..(qi + 1) * positions];
+        softmax_cephes_fast(p);
+        for (pv, &sv) in p.iter_mut().zip(&vs[..positions]) {
+            *pv *= sv;
+        }
+    }
+    let mut o0 = [[0.0f32; LANES]; 8];
+    let mut o1 = [[0.0f32; LANES]; 8];
+    for pos in 0..positions {
+        let (vc, _) = v[pos * 128..(pos + 1) * 128].as_chunks::<LANES>();
+        let (w0, w1) = (probs[pos], probs[positions + pos]);
+        for c in 0..8 {
+            for l in 0..LANES {
+                let f = f32::from(vc[c][l]);
+                o0[c][l] = w0.mul_add(f, o0[c][l]);
+                o1[c][l] = w1.mul_add(f, o1[c][l]);
+            }
+        }
+    }
+    for c in 0..8 {
+        out[c * 16..(c + 1) * 16].copy_from_slice(&o0[c]);
+        out[128 + c * 16..128 + (c + 1) * 16].copy_from_slice(&o1[c]);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn attend_q8_g4_hd64(
+    qs: &[f32],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    positions: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let scale = 1.0f32 / (64.0f32).sqrt();
+    let mut qi8 = [[0i8; 64]; 4];
+    let mut qsc = [0.0f32; 4];
+    for qi in 0..4 {
+        qsc[qi] = quant_row_i8(&qs[qi * 64..(qi + 1) * 64], &mut qi8[qi]) * scale;
+    }
+    for (pos, kr) in k[..positions * 64].as_chunks::<64>().0.iter().enumerate() {
+        let s = ks[pos];
+        probs[pos] = (dot_i8_vnni(&qi8[0], kr) as f32) * (qsc[0] * s);
+        probs[positions + pos] = (dot_i8_vnni(&qi8[1], kr) as f32) * (qsc[1] * s);
+        probs[2 * positions + pos] = (dot_i8_vnni(&qi8[2], kr) as f32) * (qsc[2] * s);
+        probs[3 * positions + pos] = (dot_i8_vnni(&qi8[3], kr) as f32) * (qsc[3] * s);
+    }
+    for qi in 0..4 {
+        let p = &mut probs[qi * positions..(qi + 1) * positions];
+        softmax_cephes_fast(p);
+        for (pv, &sv) in p.iter_mut().zip(&vs[..positions]) {
+            *pv *= sv;
+        }
+    }
+    let mut o = [[[0.0f32; LANES]; 4]; 4];
+    for pos in 0..positions {
+        let (vc, _) = v[pos * 64..(pos + 1) * 64].as_chunks::<LANES>();
+        let w = [probs[pos], probs[positions + pos], probs[2 * positions + pos], probs[3 * positions + pos]];
+        for c in 0..4 {
+            for l in 0..LANES {
+                let f = f32::from(vc[c][l]);
+                o[0][c][l] = w[0].mul_add(f, o[0][c][l]);
+                o[1][c][l] = w[1].mul_add(f, o[1][c][l]);
+                o[2][c][l] = w[2].mul_add(f, o[2][c][l]);
+                o[3][c][l] = w[3].mul_add(f, o[3][c][l]);
+            }
+        }
+    }
+    for qi in 0..4 {
+        for c in 0..4 {
+            out[qi * 64 + c * 16..qi * 64 + (c + 1) * 16].copy_from_slice(&o[qi][c]);
+        }
+    }
+}
+
+/// Direct per-row symmetric INT8-KV attention over a single KV head slice `[positions, head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_q8_slice(
+    qs: &[f32],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    positions: usize,
+    head_dim: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let group = qs.len() / head_dim;
+    if head_dim == 128 && group == 3 {
+        attend_q8_g3_hd128(qs, k, ks, v, vs, positions, probs, out);
+        return;
+    }
+    if head_dim == 128 && group == 2 {
+        attend_q8_g2_hd128(qs, k, ks, v, vs, positions, probs, out);
+        return;
+    }
+    if head_dim == 64 && group == 4 {
+        attend_q8_g4_hd64(qs, k, ks, v, vs, positions, probs, out);
+        return;
+    }
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut q_stack = [0i8; 256 * 16];
+    let mut q_heap = Vec::new();
+    let q_i8: &mut [i8] = if qs.len() <= q_stack.len() {
+        &mut q_stack[..qs.len()]
+    } else {
+        q_heap.resize(qs.len(), 0);
+        &mut q_heap
+    };
+    let mut qsc_stack = [0.0f32; 16];
+    let mut qsc_heap = Vec::new();
+    let qsc: &mut [f32] = if group <= qsc_stack.len() {
+        &mut qsc_stack[..group]
+    } else {
+        qsc_heap.resize(group, 0.0);
+        &mut qsc_heap
+    };
+    for qh in 0..group {
+        qsc[qh] = quant_row_i8(&qs[qh * head_dim..(qh + 1) * head_dim], &mut q_i8[qh * head_dim..(qh + 1) * head_dim])
+            * scale;
+    }
+    for pos in 0..positions {
+        let kr = &k[pos * head_dim..(pos + 1) * head_dim];
+        let s = ks[pos];
+        for qh in 0..group {
+            let qr = &q_i8[qh * head_dim..(qh + 1) * head_dim];
+            probs[qh * positions + pos] = (dot_i8_vnni(qr, kr) as f32) * (qsc[qh] * s);
+        }
+    }
+    for qh in 0..group {
+        let p = &mut probs[qh * positions..(qh + 1) * positions];
+        softmax_cephes_fast(p);
+        for (pv, &sv) in p.iter_mut().zip(&vs[..positions]) {
+            *pv *= sv;
+        }
+    }
+    out.fill(0.0);
+    for pos in 0..positions {
+        let vr = &v[pos * head_dim..(pos + 1) * head_dim];
+        let (vcs, vtail) = vr.as_chunks::<LANES>();
+        for qh in 0..group {
+            let w = probs[qh * positions + pos];
+            let (ocs, otail) = out[qh * head_dim..(qh + 1) * head_dim].as_chunks_mut::<LANES>();
+            for (oc, vc) in ocs.iter_mut().zip(vcs) {
+                for l in 0..LANES {
+                    oc[l] = w.mul_add(f32::from(vc[l]), oc[l]);
+                }
+            }
+            for (o, &vv) in otail.iter_mut().zip(vtail) {
+                *o = w.mul_add(f32::from(vv), *o);
+            }
+        }
+    }
+}
+
+/// Single-threaded BF16-KV attention over `[kv_heads, context, head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_bf16(
+    queries: &[f32],
+    keys: &[u16],
+    values: &[u16],
+    probs: &mut [f32],
+    out: &mut [f32],
+    kv_heads: usize,
+    head_dim: usize,
+) {
+    let positions = probs.len();
+    let heads = queries.len() / head_dim;
+    let group = heads / kv_heads;
+    let block = keys.len() / kv_heads;
+    let need = group * positions;
+    let mut stack = [0.0f32; 4096];
+    let mut heap = Vec::new();
+    let gprobs: &mut [f32] = if need <= stack.len() {
+        &mut stack[..need]
+    } else {
+        heap.resize(need, 0.0);
+        &mut heap[..need]
+    };
+    for g in 0..kv_heads {
+        let k = &keys[g * block..g * block + positions * head_dim];
+        let v = &values[g * block..g * block + positions * head_dim];
+        let qs = &queries[g * group * head_dim..(g + 1) * group * head_dim];
+        let os = &mut out[g * group * head_dim..(g + 1) * group * head_dim];
+        attend_group_bf16(qs, k, v, positions, head_dim, gprobs, os);
+    }
+}
+
+/// Parallel BF16-KV attention over `[kv_heads, context, head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_bf16_on(
+    pool: &rayon::ThreadPool,
+    queries: &[f32],
+    keys: &[u16],
+    values: &[u16],
+    positions: usize,
+    probs: &mut [f32],
+    out: &mut [f32],
+    kv_heads: usize,
+    head_dim: usize,
+) {
+    use rayon::prelude::*;
+    let heads = queries.len() / head_dim;
+    let group = heads / kv_heads;
+    let block = keys.len() / kv_heads;
+    if kv_heads >= 2 {
+        pool.install(|| {
+            out[..heads * head_dim]
+                .par_chunks_mut(group * head_dim)
+                .zip(probs[..heads * positions].par_chunks_mut(group * positions))
+                .enumerate()
+                .for_each(|(g, (os, gp))| {
+                    let k = &keys[g * block..g * block + positions * head_dim];
+                    let v = &values[g * block..g * block + positions * head_dim];
+                    let qs = &queries[g * group * head_dim..(g + 1) * group * head_dim];
+                    attend_group_bf16(qs, k, v, positions, head_dim, gp, os);
+                });
+        });
+    } else {
+        attend_bf16(queries, keys, values, &mut probs[..positions], out, kv_heads, head_dim);
+    }
 }
 
 /// The live key and value rows that query head `head` reads.
@@ -519,35 +1342,34 @@ fn lfm3_group(queries: &[f32], kv_heads: usize) -> usize {
     group
 }
 
-/// The query heads of KV head `g`: scores, softmax and gated values into `out`.
 /// Query heads per KV head in LFM3-1.7B.
 const LFM3_GROUP: usize = 4;
 
-/// Rows `start..start + count` of KV head `g` in a head-major ring of `slots` rows: at most
-/// two contiguous runs, so the loops below need neither `%` nor per-row bounds checks.
-fn ring_rows(m: &[f32], g: usize, slots: usize, start: usize, count: usize) -> (&[[f32; LFM3_HD]], &[[f32; LFM3_HD]]) {
-    let rows = m[g * slots * LFM3_HD..(g + 1) * slots * LFM3_HD].as_chunks::<LFM3_HD>().0;
+/// Rows `start..start + count` of a local `[slots * 128]` ring slice: at most two contiguous
+/// runs, so the loops below need neither `%` nor per-row bounds checks.
+fn ring_rows_local(m: &[f32], slots: usize, start: usize, count: usize) -> (&[[f32; LFM3_HD]], &[[f32; LFM3_HD]]) {
+    let rows = m[..slots * LFM3_HD].as_chunks::<LFM3_HD>().0;
     let first = count.min(slots - start);
     (&rows[start..start + first], &rows[..count - first])
 }
 
+/// Single KV-head group attention for LFM3 using local `[slots * 128]` K/V ring slices.
 #[allow(clippy::too_many_arguments)]
-fn attend_lfm3_group(
-    queries: &[f32],
+pub(crate) fn attend_lfm3_group_local(
+    qs: &[f32],
     keys: &[f32],
     values: &[f32],
     gates: &[f32],
     probs: &mut [f32],
     out: &mut [f32],
-    g: usize,
     slots: usize,
     start: usize,
     count: usize,
 ) {
     if out.len() == LFM3_GROUP * LFM3_HD {
-        attend_group::<LFM3_GROUP>(queries, keys, values, gates, probs, out, g, slots, start, count);
+        attend_group_local::<LFM3_GROUP>(qs, keys, values, gates, probs, out, slots, start, count);
     } else {
-        attend_group_any(queries, keys, values, gates, probs, out, g, slots, start, count);
+        attend_group_any_local(qs, keys, values, gates, probs, out, slots, start, count);
     }
 }
 
@@ -556,24 +1378,22 @@ fn attend_lfm3_group(
 /// tail; values summed over positions in order with fused multiply-adds. The fixed sizes let
 /// the compiler keep the accumulators in vector registers.
 #[allow(clippy::too_many_arguments)]
-fn attend_group<const G: usize>(
-    queries: &[f32],
+fn attend_group_local<const G: usize>(
+    qs: &[f32],
     keys: &[f32],
     values: &[f32],
     gates: &[f32],
     probs: &mut [f32],
     out: &mut [f32],
-    g: usize,
     slots: usize,
     start: usize,
     count: usize,
 ) {
     const HD: usize = LFM3_HD;
     let scale = 1.0 / (HD as f32).sqrt();
-    let q: [&[[f32; 8]]; G] =
-        std::array::from_fn(|h| queries[(g * G + h) * HD..(g * G + h + 1) * HD].as_chunks::<8>().0);
-    let (k1, k2) = ring_rows(keys, g, slots, start, count);
-    let (v1, v2) = ring_rows(values, g, slots, start, count);
+    let q: [&[[f32; 8]]; G] = std::array::from_fn(|h| qs[h * HD..(h + 1) * HD].as_chunks::<8>().0);
+    let (k1, k2) = ring_rows_local(keys, slots, start, count);
+    let (v1, v2) = ring_rows_local(values, slots, start, count);
     let probs = &mut probs[..G * count];
     for (j, k) in k1.iter().chain(k2).enumerate() {
         let k = k.as_chunks::<8>().0;
@@ -600,7 +1420,7 @@ fn attend_group<const G: usize>(
         }
     }
     for (h, (a, o)) in acc.iter().zip(out.as_chunks_mut::<HD>().0).enumerate() {
-        let gate = sigmoid(gates[g * G + h]);
+        let gate = sigmoid(gates[h]);
         for (o, &s) in o.iter_mut().zip(a) {
             *o = s * gate;
         }
@@ -635,16 +1455,15 @@ fn softmax_cephes(p: &mut [f32]) {
     }
 }
 
-/// [`attend_group`] for any number of query heads per KV head.
+/// [`attend_group_local`] for any number of query heads per KV head.
 #[allow(clippy::too_many_arguments)]
-fn attend_group_any(
-    queries: &[f32],
+fn attend_group_any_local(
+    qs: &[f32],
     keys: &[f32],
     values: &[f32],
     gates: &[f32],
     probs: &mut [f32],
     out: &mut [f32],
-    g: usize,
     slots: usize,
     start: usize,
     count: usize,
@@ -652,9 +1471,8 @@ fn attend_group_any(
     const HD: usize = LFM3_HD;
     let group = out.len() / HD;
     let scale = 1.0 / (HD as f32).sqrt();
-    let qs = &queries[g * group * HD..(g + 1) * group * HD];
-    let (k1, k2) = ring_rows(keys, g, slots, start, count);
-    let (v1, v2) = ring_rows(values, g, slots, start, count);
+    let (k1, k2) = ring_rows_local(keys, slots, start, count);
+    let (v1, v2) = ring_rows_local(values, slots, start, count);
     let probs = &mut probs[..group * count];
     for (j, k) in k1.iter().chain(k2).enumerate() {
         for (h, q) in qs.as_chunks::<HD>().0.iter().enumerate() {
@@ -676,11 +1494,41 @@ fn attend_group_any(
                 *s = p.mul_add(x, *s);
             }
         }
-        let gate = sigmoid(gates[g * group + h]);
+        let gate = sigmoid(gates[h]);
         for (o, &s) in o.iter_mut().zip(&acc) {
             *o = s * gate;
         }
     }
+}
+
+/// The query heads of KV head `g`: scores, softmax and gated values into `out`.
+#[allow(clippy::too_many_arguments)]
+fn attend_lfm3_group(
+    queries: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    gates: &[f32],
+    probs: &mut [f32],
+    out: &mut [f32],
+    g: usize,
+    slots: usize,
+    start: usize,
+    count: usize,
+) {
+    const HD: usize = LFM3_HD;
+    let group = out.len() / HD;
+    let base = g * slots * HD;
+    attend_lfm3_group_local(
+        &queries[g * group * HD..(g + 1) * group * HD],
+        &keys[base..base + slots * HD],
+        &values[base..base + slots * HD],
+        &gates[g * group..(g + 1) * group],
+        probs,
+        out,
+        slots,
+        start,
+        count,
+    );
 }
 
 /// LFM3 dot product: 16 f64 lanes of exact products, tail into lane 0, lanes summed in

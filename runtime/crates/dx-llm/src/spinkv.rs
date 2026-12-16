@@ -1,0 +1,1202 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Zero-futex spinning worker pool for short-context per-row symmetric INT8-KV attention in 100% safe Rust.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::kernels::{attend_lfm3_group_local, attend_q8_slice, quant_row_i8, rms_in_place_fast, rotate};
+
+/// Wall-clock spin window (15 ms) before parking cleanly on the condvar (covers 2.5-10 ms NPU layers & LM head).
+const SPIN_PARK_MS: u64 = 15;
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct Aligned<T>(T);
+
+#[inline(always)]
+fn pack_f32x2(a: f32, b: f32) -> u64 {
+    u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32)
+}
+
+#[inline(always)]
+fn unpack_f32x2(u: u64) -> (f32, f32) {
+    (f32::from_bits(u as u32), f32::from_bits((u >> 32) as u32))
+}
+
+#[inline(always)]
+fn pack_i8x4(q: &[i8; 4]) -> u32 {
+    u32::from_le_bytes([q[0] as u8, q[1] as u8, q[2] as u8, q[3] as u8])
+}
+
+#[inline(always)]
+fn unpack_i8x4(u: u32) -> [i8; 4] {
+    let b = u.to_le_bytes();
+    [b[0] as i8, b[1] as i8, b[2] as i8, b[3] as i8]
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShardSpec {
+    kv_start: usize,
+    kv_count: usize,
+    q_start: usize,
+    q_count: usize,
+    /// When a single KV head is split across multiple workers, `split_kv` selects the
+    /// query subrange within that KV group.
+    split_kv: bool,
+}
+
+#[derive(Debug)]
+struct Shared {
+    epoch: Aligned<AtomicU64>,
+    done: Aligned<AtomicU32>,
+    parked: AtomicU32,
+    stop: AtomicBool,
+    layer: AtomicU32,
+    pos: AtomicU32,
+    do_rope: AtomicBool,
+    use_o_scale: AtomicBool,
+    /// Packed f32 pairs for worker queries, pre-RoPE keys, outputs, and rotary cos/sin.
+    q_buf: Vec<AtomicU64>,
+    k_buf: Vec<AtomicU64>,
+    /// Packed i8 quads (4 per AtomicU32) + per-head scale for pre-quantized keys and values.
+    k_i8_buf: Vec<AtomicU32>,
+    ks_buf: Vec<AtomicU32>,
+    v_buf: Vec<AtomicU64>,
+    o_buf: Vec<AtomicU64>,
+    rot_buf: Vec<AtomicU64>,
+    /// Optional per-attention-layer `[q_norm (hd), k_norm (hd)]` weights (immutable after init).
+    qk_norms: Vec<f32>,
+    qk_eps: f32,
+    /// Optional per-attention-layer mega `o_proj` input scales (`q_heads * hd` per attention layer, immutable).
+    o_scales: Vec<f32>,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+/// Persistent per-row INT8-KV attention pool with sub-microsecond atomic wakeup and zero `unsafe`.
+#[derive(Debug)]
+pub struct SpinKvPool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    epoch: u64,
+    last_rot_pos: usize,
+    block: usize,
+    sblock: usize,
+    layers: usize,
+    context: usize,
+    kv_heads: usize,
+    q_heads: usize,
+    head_dim: usize,
+    shard0: ShardSpec,
+    worker_kv_start: usize,
+    k0: Vec<i8>,
+    v0: Vec<i8>,
+    ks0: Vec<f32>,
+    vs0: Vec<f32>,
+    probs0: Vec<f32>,
+    q0_rot: Vec<f32>,
+    k0_rot: Vec<f32>,
+    q_tmp: Vec<i8>,
+    q0_off: usize,
+    q0_len: usize,
+    /// Maps global layer index -> compact attention-layer index (`usize::MAX` for conv layers).
+    layer_map: Vec<usize>,
+}
+
+impl SpinKvPool {
+    /// Build a pool with `threads` total participants (main thread + `threads - 1` workers).
+    /// Returns `None` if fewer than 2 threads are requested or there are no attention layers.
+    #[cfg(test)]
+    pub fn new(
+        convolution: &[bool],
+        context: usize,
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+    ) -> Option<Self> {
+        Self::new_with_qknorm(convolution, context, kv_heads, q_heads, head_dim, threads, Vec::new(), 0.0)
+    }
+
+    /// Build a pool with optional per-attention-layer Q/K RMSNorm weights (`2 * head_dim` per attention layer).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_qknorm(
+        convolution: &[bool],
+        context: usize,
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+        qk_norms: Vec<f32>,
+        qk_eps: f32,
+    ) -> Option<Self> {
+        Self::new_with_scales(convolution, context, kv_heads, q_heads, head_dim, threads, qk_norms, qk_eps, Vec::new())
+    }
+
+    /// Build a pool with optional per-attention-layer Q/K RMSNorm weights and mega `o_proj` input scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_scales(
+        convolution: &[bool],
+        context: usize,
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+        qk_norms: Vec<f32>,
+        qk_eps: f32,
+        o_scales: Vec<f32>,
+    ) -> Option<Self> {
+        let mut layer_map = vec![usize::MAX; convolution.len()];
+        let mut attn_layers = 0usize;
+        for (i, &is_conv) in convolution.iter().enumerate() {
+            if !is_conv {
+                layer_map[i] = attn_layers;
+                attn_layers += 1;
+            }
+        }
+        if threads == 0
+            || attn_layers == 0
+            || kv_heads == 0
+            || q_heads == 0
+            || head_dim == 0
+            || !head_dim.is_multiple_of(4)
+        {
+            return None;
+        }
+        let group = q_heads / kv_heads;
+        let specs = plan_shards(kv_heads, q_heads, threads);
+        if specs.is_empty() {
+            return None;
+        }
+        let num_workers = specs.len() - 1;
+        let shared = Arc::new(Shared {
+            epoch: Aligned(AtomicU64::new(0)),
+            done: Aligned(AtomicU32::new(0)),
+            parked: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            layer: AtomicU32::new(0),
+            pos: AtomicU32::new(0),
+            do_rope: AtomicBool::new(false),
+            use_o_scale: AtomicBool::new(false),
+            q_buf: (0..(q_heads * head_dim) / 2).map(|_| AtomicU64::new(0)).collect(),
+            k_buf: (0..(kv_heads * head_dim) / 2).map(|_| AtomicU64::new(0)).collect(),
+            k_i8_buf: (0..(kv_heads * head_dim) / 4).map(|_| AtomicU32::new(0)).collect(),
+            ks_buf: (0..kv_heads).map(|_| AtomicU32::new(0)).collect(),
+            v_buf: (0..(kv_heads * head_dim) / 2).map(|_| AtomicU64::new(0)).collect(),
+            o_buf: (0..(q_heads * head_dim) / 2).map(|_| AtomicU64::new(0)).collect(),
+            rot_buf: (0..head_dim / 2).map(|_| AtomicU64::new(0)).collect(),
+            qk_norms,
+            qk_eps,
+            o_scales,
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+
+        let block = context * head_dim + 64;
+        let sblock = context + 16;
+        let mut workers = Vec::with_capacity(num_workers);
+        for &spec in &specs[1..] {
+            let s = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("dx-spinkv".into())
+                .spawn(move || worker_loop(s, spec, attn_layers, context, head_dim, group, block, sblock))
+                .ok()?;
+            workers.push(handle);
+        }
+
+        let shard0 = specs[0];
+        let worker_kv_start = if shard0.split_kv { 0 } else { shard0.kv_count };
+        let k0 = vec![0i8; attn_layers * shard0.kv_count * block];
+        let v0 = vec![0i8; attn_layers * shard0.kv_count * block];
+        let ks0 = vec![0.0f32; attn_layers * shard0.kv_count * sblock];
+        let vs0 = vec![0.0f32; attn_layers * shard0.kv_count * sblock];
+        let max_g = if shard0.split_kv { shard0.q_count } else { group };
+        let probs0 = vec![0.0f32; max_g * context];
+        let q0_rot = vec![0.0f32; shard0.q_count * head_dim];
+        let k0_rot = vec![0.0f32; head_dim];
+        let q_tmp = vec![0i8; head_dim];
+
+        Some(Self {
+            shared,
+            workers,
+            epoch: 0,
+            last_rot_pos: usize::MAX,
+            block,
+            sblock,
+            layers: attn_layers,
+            context,
+            kv_heads,
+            q_heads,
+            head_dim,
+            shard0,
+            worker_kv_start,
+            k0,
+            v0,
+            ks0,
+            vs0,
+            probs0,
+            q0_rot,
+            k0_rot,
+            q_tmp,
+            q0_off: shard0.q_start * head_dim,
+            q0_len: shard0.q_count * head_dim,
+            layer_map,
+        })
+    }
+
+    /// Store pre-rotated `(keys, values)` at `(layer_index, position)` and compute causal INT8-KV attention.
+    pub fn step_attend(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        out: &mut [f32],
+    ) {
+        self.step_attend_inner(layer_index, position, queries, keys, values, None, &[], out, None);
+    }
+
+    /// Apply rotary `(cos, sin)` in parallel across main thread and workers, store `(keys, values)` at
+    /// `(layer_index, position)`, and compute causal INT8-KV attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_attend_rope(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        cos: &[f32],
+        sin: &[f32],
+        out: &mut [f32],
+    ) {
+        self.step_attend_inner(layer_index, position, queries, keys, values, Some((cos, sin)), &[], out, None);
+    }
+
+    /// Like [`Self::step_attend_rope`], multiplying the attention output elementwise by `o_scale`
+    /// (when non-empty) directly as it is written to `out` (eliminating an intermediate copy).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn step_attend_rope_scaled(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        cos: &[f32],
+        sin: &[f32],
+        o_scale: &[f32],
+        out: &mut [f32],
+    ) {
+        self.step_attend_inner(layer_index, position, queries, keys, values, Some((cos, sin)), o_scale, out, None);
+    }
+
+    /// Like [`Self::step_attend_rope_scaled`], also copying `h_src` into `h_dst` right after waking
+    /// worker threads so the residual copy overlaps with worker attention.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_attend_rope_scaled_with_copy(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        cos: &[f32],
+        sin: &[f32],
+        o_scale: &[f32],
+        out: &mut [f32],
+        h_src: &[f32],
+        h_dst: &mut [f32],
+    ) {
+        self.step_attend_inner(
+            layer_index,
+            position,
+            queries,
+            keys,
+            values,
+            Some((cos, sin)),
+            o_scale,
+            out,
+            Some((h_src, h_dst)),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_attend_inner(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        rope: Option<(&[f32], &[f32])>,
+        o_scale: &[f32],
+        out: &mut [f32],
+        h_copy: Option<(&[f32], &mut [f32])>,
+    ) {
+        let al = self.layer_map[layer_index];
+        debug_assert!(al < self.layers && position < self.context);
+        let hd = self.head_dim;
+        let q0_end = self.q0_off + self.q0_len;
+        let kv_start = self.worker_kv_start;
+        let kv_off = kv_start * hd;
+        let kv_end = self.kv_heads * hd;
+
+        if !self.workers.is_empty() {
+            // Publish worker inputs: packed AtomicU64 (f32x2) for queries/pre-RoPE keys,
+            // and packed AtomicU32 (i8x4) + scale for quantized values (and non-RoPE keys).
+            for (slot, pair) in self.shared.q_buf[q0_end / 2..(self.q_heads * hd) / 2]
+                .iter()
+                .zip(queries[q0_end..self.q_heads * hd].as_chunks::<2>().0)
+            {
+                slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+            }
+            for (slot, pair) in
+                self.shared.v_buf[kv_off / 2..kv_end / 2].iter().zip(values[kv_off..kv_end].as_chunks::<2>().0)
+            {
+                slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+            }
+            if let Some((cos, sin)) = rope {
+                for (slot, pair) in
+                    self.shared.k_buf[kv_off / 2..kv_end / 2].iter().zip(keys[kv_off..kv_end].as_chunks::<2>().0)
+                {
+                    slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+                }
+                if self.last_rot_pos != position {
+                    let half = hd / 2;
+                    for ((slot, &c), &s) in self.shared.rot_buf[..half].iter().zip(&cos[..half]).zip(&sin[..half]) {
+                        slot.store(pack_f32x2(c, s), Ordering::Relaxed);
+                    }
+                    self.last_rot_pos = position;
+                }
+                self.shared.do_rope.store(true, Ordering::Relaxed);
+            } else {
+                for h in kv_start..self.kv_heads {
+                    let ksc = quant_row_i8(&keys[h * hd..(h + 1) * hd], &mut self.q_tmp[..hd]);
+                    self.shared.ks_buf[h].store(ksc.to_bits(), Ordering::Relaxed);
+                    for (slot, quad) in self.shared.k_i8_buf[(h * hd) / 4..((h + 1) * hd) / 4]
+                        .iter()
+                        .zip(self.q_tmp[..hd].as_chunks::<4>().0)
+                    {
+                        slot.store(pack_i8x4(quad), Ordering::Relaxed);
+                    }
+                }
+                self.shared.do_rope.store(false, Ordering::Relaxed);
+            }
+
+            let worker_scaled = !o_scale.is_empty() && !self.shared.o_scales.is_empty();
+            self.shared.use_o_scale.store(worker_scaled, Ordering::Relaxed);
+            self.shared.layer.store(al as u32, Ordering::Relaxed);
+            self.shared.pos.store(position as u32, Ordering::Relaxed);
+            self.shared.done.0.store(0, Ordering::Relaxed);
+            self.epoch += 1;
+            self.shared.epoch.0.store(self.epoch, Ordering::Release);
+            if self.shared.parked.load(Ordering::Acquire) > 0 {
+                let _g = self.shared.mu.lock().expect("spinkv mutex");
+                self.shared.cv.notify_all();
+            }
+        }
+
+        if let Some((h_src, h_dst)) = h_copy {
+            h_dst.copy_from_slice(h_src);
+        }
+
+        // Compute shard 0 locally on main thread while workers compute shards 1..T in parallel.
+        let block = self.block;
+        let sblock = self.sblock;
+        let s0 = self.shard0;
+        let group = self.q_heads / self.kv_heads;
+        let positions = position + 1;
+        let has_qkn = !self.shared.qk_norms.is_empty();
+        let qn_base = al * 2 * hd;
+        if let Some((cos, sin)) = rope {
+            self.q0_rot.copy_from_slice(&queries[self.q0_off..q0_end]);
+            for q in self.q0_rot.chunks_exact_mut(hd) {
+                if has_qkn {
+                    rms_in_place_fast(q, &self.shared.qk_norms[qn_base..qn_base + hd], self.shared.qk_eps);
+                }
+                rotate(q, cos, sin);
+            }
+        }
+        for gi in 0..s0.kv_count {
+            let kv_h = s0.kv_start + gi;
+            let idx = al * s0.kv_count + gi;
+            let base = idx * block;
+            let sbase = idx * sblock;
+            let at = base + position * hd;
+            let ksc = if let Some((cos, sin)) = rope {
+                self.k0_rot.copy_from_slice(&keys[kv_h * hd..(kv_h + 1) * hd]);
+                if has_qkn {
+                    rms_in_place_fast(
+                        &mut self.k0_rot,
+                        &self.shared.qk_norms[qn_base + hd..qn_base + 2 * hd],
+                        self.shared.qk_eps,
+                    );
+                }
+                rotate(&mut self.k0_rot, cos, sin);
+                quant_row_i8(&self.k0_rot, &mut self.k0[at..at + hd])
+            } else {
+                quant_row_i8(&keys[kv_h * hd..(kv_h + 1) * hd], &mut self.k0[at..at + hd])
+            };
+            self.ks0[sbase + position] = ksc;
+            self.vs0[sbase + position] = quant_row_i8(&values[kv_h * hd..(kv_h + 1) * hd], &mut self.v0[at..at + hd]);
+            let (qs_slice, os_slice, g_n) = if s0.split_kv {
+                let qs = if rope.is_some() { &self.q0_rot[..] } else { &queries[self.q0_off..q0_end] };
+                (qs, &mut out[self.q0_off..q0_end], s0.q_count)
+            } else {
+                let qh0 = kv_h * group * hd;
+                let qs = if rope.is_some() {
+                    let lo = gi * group * hd;
+                    &self.q0_rot[lo..lo + group * hd]
+                } else {
+                    &queries[qh0..qh0 + group * hd]
+                };
+                (qs, &mut out[qh0..qh0 + group * hd], group)
+            };
+            attend_q8_slice(
+                qs_slice,
+                &self.k0[base..base + positions * hd],
+                &self.ks0[sbase..sbase + positions],
+                &self.v0[base..base + positions * hd],
+                &self.vs0[sbase..sbase + positions],
+                positions,
+                hd,
+                &mut self.probs0[..g_n * positions],
+                os_slice,
+            );
+        }
+
+        if !o_scale.is_empty() {
+            for (o, &s) in out[self.q0_off..q0_end].iter_mut().zip(&o_scale[self.q0_off..q0_end]) {
+                *o *= s;
+            }
+        }
+        if self.workers.is_empty() {
+            return;
+        }
+        let target = self.workers.len() as u32;
+        while self.shared.done.0.load(Ordering::Acquire) < target {
+            std::hint::spin_loop();
+        }
+        if o_scale.is_empty() || !self.shared.o_scales.is_empty() {
+            for (pair, slot) in out[q0_end..self.q_heads * hd]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&self.shared.o_buf[q0_end / 2..(self.q_heads * hd) / 2])
+            {
+                let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                pair[0] = a;
+                pair[1] = b;
+            }
+        } else {
+            for ((pair, sc), slot) in out[q0_end..self.q_heads * hd]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(o_scale[q0_end..self.q_heads * hd].as_chunks::<2>().0)
+                .zip(&self.shared.o_buf[q0_end / 2..(self.q_heads * hd) / 2])
+            {
+                let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                pair[0] = a * sc[0];
+                pair[1] = b * sc[1];
+            }
+        }
+    }
+}
+
+impl Drop for SpinKvPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _g = self.shared.mu.lock().expect("spinkv mutex");
+            self.shared.cv.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn plan_shards(kv_heads: usize, q_heads: usize, threads: usize) -> Vec<ShardSpec> {
+    let group = q_heads / kv_heads;
+    if kv_heads >= threads {
+        let t = threads.min(kv_heads);
+        let mut specs = Vec::with_capacity(t);
+        let base = kv_heads / t;
+        let rem = kv_heads % t;
+        let mut cur = 0usize;
+        for wid in 0..t {
+            // Give main thread (wid == 0) the smaller KV count when uneven since it publishes worker inputs.
+            let cnt = base + usize::from(wid >= t - rem);
+            specs.push(ShardSpec {
+                kv_start: cur,
+                kv_count: cnt,
+                q_start: cur * group,
+                q_count: cnt * group,
+                split_kv: false,
+            });
+            cur += cnt;
+        }
+        return specs;
+    }
+    let per_kv = (threads / kv_heads).min(group).max(1);
+    let mut specs = Vec::with_capacity(kv_heads * per_kv);
+    for kv in 0..kv_heads {
+        let base = group / per_kv;
+        let rem = group % per_kv;
+        let mut qcur = kv * group;
+        for sub in 0..per_kv {
+            let qcnt = base + usize::from(sub < rem);
+            specs.push(ShardSpec { kv_start: kv, kv_count: 1, q_start: qcur, q_count: qcnt, split_kv: per_kv > 1 });
+            qcur += qcnt;
+        }
+    }
+    specs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_loop(
+    s: Arc<Shared>,
+    spec: ShardSpec,
+    layers: usize,
+    context: usize,
+    hd: usize,
+    group: usize,
+    block: usize,
+    sblock: usize,
+) {
+    let mut k_cache = vec![0i8; layers * spec.kv_count * block];
+    let mut v_cache = vec![0i8; layers * spec.kv_count * block];
+    let mut ks_cache = vec![0.0f32; layers * spec.kv_count * sblock];
+    let mut vs_cache = vec![0.0f32; layers * spec.kv_count * sblock];
+    let max_g = if spec.split_kv { spec.q_count } else { group };
+    let mut probs = vec![0.0f32; max_g * context];
+    let mut q_loc = vec![0.0f32; spec.q_count * hd];
+    let mut k_loc = vec![0.0f32; hd];
+    let mut o_loc = vec![0.0f32; spec.q_count * hd];
+    let half = hd / 2;
+    let mut cos_loc = vec![0.0f32; half];
+    let mut sin_loc = vec![0.0f32; half];
+    let mut cached_rot_pos = usize::MAX;
+    let mut seen = 0u64;
+    let q_off = spec.q_start * hd;
+    let q_len = spec.q_count * hd;
+
+    loop {
+        let mut idle_start = Instant::now();
+        let mut spins = 0u32;
+        let g = loop {
+            let cur = s.epoch.0.load(Ordering::Acquire);
+            if cur != seen {
+                break cur;
+            }
+            if s.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 4095) != 0 || idle_start.elapsed() < Duration::from_millis(SPIN_PARK_MS) {
+                std::hint::spin_loop();
+            } else {
+                let guard = s.mu.lock().expect("spinkv mutex");
+                if s.epoch.0.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Relaxed) {
+                    s.parked.fetch_add(1, Ordering::Release);
+                    let _ = s.cv.wait_timeout(guard, Duration::from_millis(5)).expect("spinkv condvar");
+                    s.parked.fetch_sub(1, Ordering::Release);
+                }
+                idle_start = Instant::now();
+                spins = 0;
+            }
+        };
+        seen = g;
+        let al = s.layer.load(Ordering::Relaxed) as usize;
+        let pos = s.pos.load(Ordering::Relaxed) as usize;
+        let do_rope = s.do_rope.load(Ordering::Relaxed);
+        let positions = pos + 1;
+
+        for (pair, slot) in q_loc.as_chunks_mut::<2>().0.iter_mut().zip(&s.q_buf[q_off / 2..(q_off + q_len) / 2]) {
+            let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+            pair[0] = a;
+            pair[1] = b;
+        }
+        let has_qkn = !s.qk_norms.is_empty();
+        let qn_base = al * 2 * hd;
+        if do_rope {
+            if cached_rot_pos != pos {
+                for ((c, sv), slot) in cos_loc.iter_mut().zip(sin_loc.iter_mut()).zip(&s.rot_buf[..half]) {
+                    let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                    *c = a;
+                    *sv = b;
+                }
+                cached_rot_pos = pos;
+            }
+            for q in q_loc.chunks_exact_mut(hd) {
+                if has_qkn {
+                    rms_in_place_fast(q, &s.qk_norms[qn_base..qn_base + hd], s.qk_eps);
+                }
+                rotate(q, &cos_loc, &sin_loc);
+            }
+        }
+        for gi in 0..spec.kv_count {
+            let kv_h = spec.kv_start + gi;
+            let idx = al * spec.kv_count + gi;
+            let base = idx * block;
+            let sbase = idx * sblock;
+            let at = base + pos * hd;
+            let koff = kv_h * hd;
+            if do_rope {
+                for (pair, slot) in k_loc.as_chunks_mut::<2>().0.iter_mut().zip(&s.k_buf[koff / 2..(koff + hd) / 2]) {
+                    let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                    pair[0] = a;
+                    pair[1] = b;
+                }
+                if has_qkn {
+                    rms_in_place_fast(&mut k_loc, &s.qk_norms[qn_base + hd..qn_base + 2 * hd], s.qk_eps);
+                }
+                rotate(&mut k_loc, &cos_loc, &sin_loc);
+                ks_cache[sbase + pos] = quant_row_i8(&k_loc, &mut k_cache[at..at + hd]);
+            } else {
+                ks_cache[sbase + pos] = f32::from_bits(s.ks_buf[kv_h].load(Ordering::Relaxed));
+                for (quad, slot) in
+                    k_cache[at..at + hd].as_chunks_mut::<4>().0.iter_mut().zip(&s.k_i8_buf[koff / 4..(koff + hd) / 4])
+                {
+                    *quad = unpack_i8x4(slot.load(Ordering::Relaxed));
+                }
+            }
+            for (pair, slot) in k_loc.as_chunks_mut::<2>().0.iter_mut().zip(&s.v_buf[koff / 2..(koff + hd) / 2]) {
+                let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                pair[0] = a;
+                pair[1] = b;
+            }
+            vs_cache[sbase + pos] = quant_row_i8(&k_loc, &mut v_cache[at..at + hd]);
+            let (qs_slice, os_slice, g_n) = if spec.split_kv {
+                (&q_loc[..], &mut o_loc[..], spec.q_count)
+            } else {
+                let lo = gi * group * hd;
+                (&q_loc[lo..lo + group * hd], &mut o_loc[lo..lo + group * hd], group)
+            };
+            attend_q8_slice(
+                qs_slice,
+                &k_cache[base..base + positions * hd],
+                &ks_cache[sbase..sbase + positions],
+                &v_cache[base..base + positions * hd],
+                &vs_cache[sbase..sbase + positions],
+                positions,
+                hd,
+                &mut probs[..g_n * positions],
+                os_slice,
+            );
+        }
+        if s.use_o_scale.load(Ordering::Relaxed) {
+            let qw = s.o_buf.len() * 2;
+            let sc_off = al * qw + q_off;
+            for ((slot, pair), sc) in s.o_buf[q_off / 2..(q_off + q_len) / 2]
+                .iter()
+                .zip(o_loc.as_chunks::<2>().0)
+                .zip(s.o_scales[sc_off..sc_off + q_len].as_chunks::<2>().0)
+            {
+                slot.store(pack_f32x2(pair[0] * sc[0], pair[1] * sc[1]), Ordering::Relaxed);
+            }
+        } else {
+            for (slot, pair) in s.o_buf[q_off / 2..(q_off + q_len) / 2].iter().zip(o_loc.as_chunks::<2>().0) {
+                slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+            }
+        }
+        s.done.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct Lfm3Shared {
+    epoch: AtomicU64,
+    done: AtomicU32,
+    parked: AtomicU32,
+    stop: AtomicBool,
+    layer: AtomicU32,
+    pos: AtomicU32,
+    q_buf: Vec<AtomicU32>,
+    k_buf: Vec<AtomicU32>,
+    v_buf: Vec<AtomicU32>,
+    g_buf: Vec<AtomicU32>,
+    o_buf: Vec<AtomicU32>,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+/// Persistent FP32-KV spinning pool for LFM3 gated full/sliding attention (zero `unsafe`, zero futex).
+#[derive(Debug)]
+pub struct Lfm3SpinPool {
+    shared: Arc<Lfm3Shared>,
+    workers: Vec<JoinHandle<()>>,
+    epoch: u64,
+    group: usize,
+    head_dim: usize,
+    kv0_start: usize,
+    kv0_count: usize,
+    layer_slots: Vec<usize>,
+    layer_offsets: Vec<usize>,
+    k0: Vec<f32>,
+    v0: Vec<f32>,
+    probs0: Vec<f32>,
+    layer_map: Vec<usize>,
+}
+
+impl Lfm3SpinPool {
+    /// Create a pool with `threads` total participants (`1` main + up to `kv_heads - 1` workers).
+    /// `slots_per_layer[i]` is `0` for convolution layers and `slots` (`context` or `WINDOW`) for attention layers.
+    pub fn new(
+        slots_per_layer: &[usize],
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+    ) -> Option<Self> {
+        let mut layer_map = vec![usize::MAX; slots_per_layer.len()];
+        let mut layer_slots = Vec::new();
+        let mut layer_offsets = Vec::new();
+        let mut total_slots = 0usize;
+        let mut max_slots = 0usize;
+        for (i, &slots) in slots_per_layer.iter().enumerate() {
+            if slots > 0 {
+                layer_map[i] = layer_slots.len();
+                layer_slots.push(slots);
+                layer_offsets.push(total_slots);
+                total_slots += slots;
+                max_slots = max_slots.max(slots);
+            }
+        }
+        let n_parts = threads.min(kv_heads);
+        if n_parts < 2 || layer_slots.is_empty() || !q_heads.is_multiple_of(kv_heads) {
+            return None;
+        }
+        let group = q_heads / kv_heads;
+        let base = kv_heads / n_parts;
+        let rem = kv_heads % n_parts;
+        let mut ranges = Vec::with_capacity(n_parts);
+        let mut cur = 0usize;
+        for p in 0..n_parts {
+            let cnt = base + usize::from(p < rem);
+            ranges.push((cur, cnt));
+            cur += cnt;
+        }
+        let shared = Arc::new(Lfm3Shared {
+            epoch: AtomicU64::new(0),
+            done: AtomicU32::new(0),
+            parked: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            layer: AtomicU32::new(0),
+            pos: AtomicU32::new(0),
+            q_buf: (0..q_heads * head_dim).map(|_| AtomicU32::new(0)).collect(),
+            k_buf: (0..kv_heads * head_dim).map(|_| AtomicU32::new(0)).collect(),
+            v_buf: (0..kv_heads * head_dim).map(|_| AtomicU32::new(0)).collect(),
+            g_buf: (0..q_heads).map(|_| AtomicU32::new(0)).collect(),
+            o_buf: (0..q_heads * head_dim).map(|_| AtomicU32::new(0)).collect(),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+
+        let mut workers = Vec::with_capacity(n_parts - 1);
+        for &(kv_start, kv_count) in &ranges[1..] {
+            let s = Arc::clone(&shared);
+            let ls = layer_slots.clone();
+            let lo = layer_offsets.clone();
+            let handle = thread::Builder::new()
+                .name("dx-lfm3spin".into())
+                .spawn(move || lfm3_worker_loop(s, kv_start, kv_count, group, head_dim, ls, lo, total_slots, max_slots))
+                .ok()?;
+            workers.push(handle);
+        }
+
+        let (kv0_start, kv0_count) = ranges[0];
+        let k0 = vec![0.0f32; kv0_count * total_slots * head_dim];
+        let v0 = vec![0.0f32; kv0_count * total_slots * head_dim];
+        let probs0 = vec![0.0f32; group * max_slots];
+        Some(Self {
+            shared,
+            workers,
+            epoch: 0,
+            group,
+            head_dim,
+            kv0_start,
+            kv0_count,
+            layer_slots,
+            layer_offsets,
+            k0,
+            v0,
+            probs0,
+            layer_map,
+        })
+    }
+
+    /// Store `(key, value)` into each KV head ring buffer and run LFM3 gated attention in parallel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_attend(
+        &mut self,
+        layer_index: usize,
+        position: usize,
+        queries: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        gates: &[f32],
+        out: &mut [f32],
+    ) {
+        let layer = self.layer_map[layer_index];
+        let s = &self.shared;
+        let hd = self.head_dim;
+        let q0_end = (self.kv0_start + self.kv0_count) * self.group * hd;
+        let k0_end = (self.kv0_start + self.kv0_count) * hd;
+        let g0_end = (self.kv0_start + self.kv0_count) * self.group;
+
+        for (slot, &val) in s.q_buf[q0_end..].iter().zip(&queries[q0_end..]) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        for (slot, &val) in s.k_buf[k0_end..].iter().zip(&keys[k0_end..]) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        for (slot, &val) in s.v_buf[k0_end..].iter().zip(&values[k0_end..]) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        for (slot, &val) in s.g_buf[g0_end..].iter().zip(&gates[g0_end..]) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        s.layer.store(layer as u32, Ordering::Relaxed);
+        s.pos.store(position as u32, Ordering::Relaxed);
+        s.done.store(0, Ordering::Relaxed);
+
+        self.epoch += 1;
+        s.epoch.store(self.epoch, Ordering::Release);
+        if s.parked.load(Ordering::Acquire) > 0 {
+            let _guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
+            s.cv.notify_all();
+        }
+
+        let slots = self.layer_slots[layer];
+        let loff = self.layer_offsets[layer];
+        let total_slots = self.k0.len() / (self.kv0_count * hd);
+        let count = (position + 1).min(slots);
+        let start = position + 1 - count;
+        let ring_pos = position % slots;
+        for gi in 0..self.kv0_count {
+            let h = self.kv0_start + gi;
+            let base = (gi * total_slots + loff) * hd;
+            let at = base + ring_pos * hd;
+            self.k0[at..at + hd].copy_from_slice(&keys[h * hd..(h + 1) * hd]);
+            self.v0[at..at + hd].copy_from_slice(&values[h * hd..(h + 1) * hd]);
+            let qlo = h * self.group * hd;
+            let glo = h * self.group;
+            attend_lfm3_group_local(
+                &queries[qlo..qlo + self.group * hd],
+                &self.k0[base..base + slots * hd],
+                &self.v0[base..base + slots * hd],
+                &gates[glo..glo + self.group],
+                &mut self.probs0[..self.group * count],
+                &mut out[qlo..qlo + self.group * hd],
+                slots,
+                start,
+                count,
+            );
+        }
+
+        let target = self.workers.len() as u32;
+        while s.done.load(Ordering::Acquire) < target {
+            std::hint::spin_loop();
+        }
+        for (dst, slot) in out[q0_end..].iter_mut().zip(&s.o_buf[q0_end..]) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+    }
+}
+
+impl Drop for Lfm3SpinPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lfm3_worker_loop(
+    s: Arc<Lfm3Shared>,
+    kv_start: usize,
+    kv_count: usize,
+    group: usize,
+    hd: usize,
+    layer_slots: Vec<usize>,
+    layer_offsets: Vec<usize>,
+    total_slots: usize,
+    max_slots: usize,
+) {
+    let mut k_cache = vec![0.0f32; kv_count * total_slots * hd];
+    let mut v_cache = vec![0.0f32; kv_count * total_slots * hd];
+    let mut probs = vec![0.0f32; group * max_slots];
+    let mut q_loc = vec![0.0f32; kv_count * group * hd];
+    let mut g_loc = vec![0.0f32; kv_count * group];
+    let mut o_loc = vec![0.0f32; kv_count * group * hd];
+    let q_off = kv_start * group * hd;
+    let q_len = kv_count * group * hd;
+    let g_off = kv_start * group;
+    let g_len = kv_count * group;
+    let mut seen = 0u64;
+
+    loop {
+        if s.epoch.load(Ordering::Acquire) == seen {
+            let spin_start = Instant::now();
+            while s.epoch.load(Ordering::Acquire) == seen {
+                if s.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if spin_start.elapsed() >= Duration::from_millis(SPIN_PARK_MS) {
+                    s.parked.fetch_add(1, Ordering::AcqRel);
+                    let mut guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.epoch.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
+                        guard = s.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(guard);
+                    s.parked.fetch_sub(1, Ordering::AcqRel);
+                    if s.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        seen = s.epoch.load(Ordering::Acquire);
+        let layer = s.layer.load(Ordering::Relaxed) as usize;
+        let position = s.pos.load(Ordering::Relaxed) as usize;
+        let slots = layer_slots[layer];
+        let loff = layer_offsets[layer];
+        let count = (position + 1).min(slots);
+        let start = position + 1 - count;
+        let ring_pos = position % slots;
+
+        for (dst, slot) in q_loc.iter_mut().zip(&s.q_buf[q_off..q_off + q_len]) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        for (dst, slot) in g_loc.iter_mut().zip(&s.g_buf[g_off..g_off + g_len]) {
+            *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        for gi in 0..kv_count {
+            let h = kv_start + gi;
+            let base = (gi * total_slots + loff) * hd;
+            let at = base + ring_pos * hd;
+            let koff = h * hd;
+            for (dst, slot) in k_cache[at..at + hd].iter_mut().zip(&s.k_buf[koff..koff + hd]) {
+                *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+            }
+            for (dst, slot) in v_cache[at..at + hd].iter_mut().zip(&s.v_buf[koff..koff + hd]) {
+                *dst = f32::from_bits(slot.load(Ordering::Relaxed));
+            }
+            let qlo = gi * group * hd;
+            let glo = gi * group;
+            attend_lfm3_group_local(
+                &q_loc[qlo..qlo + group * hd],
+                &k_cache[base..base + slots * hd],
+                &v_cache[base..base + slots * hd],
+                &g_loc[glo..glo + group],
+                &mut probs[..group * count],
+                &mut o_loc[qlo..qlo + group * hd],
+                slots,
+                start,
+                count,
+            );
+        }
+        for (slot, &val) in s.o_buf[q_off..q_off + q_len].iter().zip(&o_loc) {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+        s.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::{attend_bf16, f32_to_bf16};
+
+    fn assert_close(tag: &str, a: &[f32], b: &[f32]) {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_err = 0.0f32;
+        for (&x, &y) in a.iter().zip(b) {
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+            max_err = max_err.max((x - y).abs());
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        assert!(cos > 0.9995 && max_err < 0.025, "{tag}: cos={cos:.6} max_err={max_err:.5}");
+    }
+
+    fn check_shape(kv_heads: usize, q_heads: usize, hd: usize, threads: usize) {
+        let ctx = 64;
+        let conv = [false, false];
+        let mut pool = SpinKvPool::new(&conv, ctx, kv_heads, q_heads, hd, threads).unwrap();
+        let mut k_ref = vec![0u16; kv_heads * ctx * hd];
+        let mut v_ref = vec![0u16; kv_heads * ctx * hd];
+        let mut probs = vec![0.0f32; ctx];
+        let mut out_ref = vec![0.0f32; q_heads * hd];
+        let mut out_pool = vec![0.0f32; q_heads * hd];
+        for pos in 0..20 {
+            let qs: Vec<f32> = (0..q_heads * hd).map(|i| (((i * 7 + pos * 13) % 97) as f32 - 48.0) * 0.02).collect();
+            let ks: Vec<f32> = (0..kv_heads * hd).map(|i| (((i * 5 + pos * 11) % 89) as f32 - 44.0) * 0.02).collect();
+            let vs: Vec<f32> = (0..kv_heads * hd).map(|i| (((i * 3 + pos * 17) % 83) as f32 - 41.0) * 0.02).collect();
+            for h in 0..kv_heads {
+                let at = h * ctx * hd + pos * hd;
+                for j in 0..hd {
+                    k_ref[at + j] = f32_to_bf16(ks[h * hd + j]);
+                    v_ref[at + j] = f32_to_bf16(vs[h * hd + j]);
+                }
+            }
+            attend_bf16(&qs, &k_ref, &v_ref, &mut probs[..=pos], &mut out_ref, kv_heads, hd);
+            pool.step_attend(0, pos, &qs, &ks, &vs, &mut out_pool);
+            assert_close(&format!("kv={kv_heads} q={q_heads} pos={pos}"), &out_ref, &out_pool);
+        }
+    }
+
+    #[test]
+    fn matches_reference_for_both_kv_and_q_sharding() {
+        check_shape(8, 32, 64, 4);
+        check_shape(8, 24, 128, 4);
+        check_shape(8, 24, 128, 5);
+        check_shape(8, 24, 128, 6);
+        check_shape(8, 32, 64, 6);
+        check_shape(8, 16, 128, 4);
+        check_shape(2, 12, 128, 4);
+        check_shape(2, 16, 128, 4);
+    }
+
+    #[test]
+    fn lfm3_spin_pool_is_bit_exact_for_full_and_sliding() {
+        use crate::kernels::attend_lfm3_f32;
+        let (kv_heads, q_heads, hd) = (4, 16, 128);
+        let slots_per_layer = [0, 8, 24];
+        let mut pool = Lfm3SpinPool::new(&slots_per_layer, kv_heads, q_heads, hd, 4).unwrap();
+        let mut k_ref = [Vec::new(), vec![0.0f32; kv_heads * 8 * hd], vec![0.0f32; kv_heads * 24 * hd]];
+        let mut v_ref = [Vec::new(), vec![0.0f32; kv_heads * 8 * hd], vec![0.0f32; kv_heads * 24 * hd]];
+        let mut probs = vec![0.0f32; q_heads * 24];
+        let mut out_ref = vec![0.0f32; q_heads * hd];
+        let mut out_pool = vec![0.0f32; q_heads * hd];
+        for pos in 0..15 {
+            for &li in &[1usize, 2usize] {
+                let slots = slots_per_layer[li];
+                let qs: Vec<f32> =
+                    (0..q_heads * hd).map(|i| (((i * 7 + pos * 13 + li) % 97) as f32 - 48.0) * 0.02).collect();
+                let ks: Vec<f32> =
+                    (0..kv_heads * hd).map(|i| (((i * 5 + pos * 11 + li) % 89) as f32 - 44.0) * 0.02).collect();
+                let vs: Vec<f32> =
+                    (0..kv_heads * hd).map(|i| (((i * 3 + pos * 17 + li) % 83) as f32 - 41.0) * 0.02).collect();
+                let gs: Vec<f32> = (0..q_heads).map(|i| ((i as f32) - 7.5) * 0.1).collect();
+                for h in 0..kv_heads {
+                    let at = (h * slots + pos % slots) * hd;
+                    k_ref[li][at..at + hd].copy_from_slice(&ks[h * hd..(h + 1) * hd]);
+                    v_ref[li][at..at + hd].copy_from_slice(&vs[h * hd..(h + 1) * hd]);
+                }
+                let count = (pos + 1).min(slots);
+                let start = pos + 1 - count;
+                attend_lfm3_f32(
+                    &qs,
+                    &k_ref[li],
+                    &v_ref[li],
+                    &gs,
+                    &mut probs[..4 * count],
+                    &mut out_ref,
+                    kv_heads,
+                    slots,
+                    start,
+                );
+                pool.step_attend(li, pos, &qs, &ks, &vs, &gs, &mut out_pool);
+                for (a, b) in out_ref.iter().zip(&out_pool) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "li={li} pos={pos}: {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_attend_rope_matches_sequential_rotate_and_attend() {
+        let (kv_heads, q_heads, hd, ctx) = (8, 24, 128, 64);
+        let conv = [false];
+        let mut pool = SpinKvPool::new(&conv, ctx, kv_heads, q_heads, hd, 4).unwrap();
+        let mut k_ref = vec![0u16; kv_heads * ctx * hd];
+        let mut v_ref = vec![0u16; kv_heads * ctx * hd];
+        let mut probs = vec![0.0f32; ctx];
+        let mut out_ref = vec![0.0f32; q_heads * hd];
+        let mut out_pool = vec![0.0f32; q_heads * hd];
+        for pos in 0..16 {
+            let qs: Vec<f32> = (0..q_heads * hd).map(|i| (((i * 7 + pos * 13) % 97) as f32 - 48.0) * 0.02).collect();
+            let ks: Vec<f32> = (0..kv_heads * hd).map(|i| (((i * 5 + pos * 11) % 89) as f32 - 44.0) * 0.02).collect();
+            let vs: Vec<f32> = (0..kv_heads * hd).map(|i| (((i * 3 + pos * 17) % 83) as f32 - 41.0) * 0.02).collect();
+            let cos: Vec<f32> = (0..hd / 2).map(|j| ((pos as f32 + 1.0) * (j as f32 + 0.5) * 0.03).cos()).collect();
+            let sin: Vec<f32> = (0..hd / 2).map(|j| ((pos as f32 + 1.0) * (j as f32 + 0.5) * 0.03).sin()).collect();
+            let mut qs_rot = qs.clone();
+            let mut ks_rot = ks.clone();
+            for q in qs_rot.chunks_exact_mut(hd) {
+                rotate(q, &cos, &sin);
+            }
+            for k in ks_rot.chunks_exact_mut(hd) {
+                rotate(k, &cos, &sin);
+            }
+            for h in 0..kv_heads {
+                let at = h * ctx * hd + pos * hd;
+                for j in 0..hd {
+                    k_ref[at + j] = f32_to_bf16(ks_rot[h * hd + j]);
+                    v_ref[at + j] = f32_to_bf16(vs[h * hd + j]);
+                }
+            }
+            attend_bf16(&qs_rot, &k_ref, &v_ref, &mut probs[..=pos], &mut out_ref, kv_heads, hd);
+            pool.step_attend_rope(0, pos, &qs, &ks, &vs, &cos, &sin, &mut out_pool);
+            assert_close(&format!("rope pos={pos}"), &out_ref, &out_pool);
+        }
+    }
+
+    #[test]
+    fn spin_kv_qknorm_matches_scalar() {
+        let conv = [true, false, true, false];
+        let (ctx, kv_h, q_h, hd) = (32, 8, 32, 64);
+        let qk_norms: Vec<f32> = (0..2 * 2 * hd).map(|i| 0.8 + ((i * 7) % 13) as f32 * 0.03).collect();
+        let eps = 1e-5;
+        let mut pool = SpinKvPool::new_with_qknorm(&conv, ctx, kv_h, q_h, hd, 6, qk_norms.clone(), eps).expect("pool");
+        let mut ref_pool = SpinKvPool::new(&conv, ctx, kv_h, q_h, hd, 4).expect("ref");
+        let cos: Vec<f32> = (0..hd / 2).map(|i| ((i as f32) * 0.13).cos()).collect();
+        let sin: Vec<f32> = (0..hd / 2).map(|i| ((i as f32) * 0.13).sin()).collect();
+        for pos in 0..8 {
+            for (al, &layer_idx) in [1usize, 3usize].iter().enumerate() {
+                let q: Vec<f32> =
+                    (0..q_h * hd).map(|i| (((i * 11 + pos * 3 + layer_idx) % 29) as f32 - 14.0) * 0.15).collect();
+                let k: Vec<f32> =
+                    (0..kv_h * hd).map(|i| (((i * 17 + pos * 5 + layer_idx) % 23) as f32 - 11.0) * 0.15).collect();
+                let v: Vec<f32> =
+                    (0..kv_h * hd).map(|i| (((i * 19 + pos * 7 + layer_idx) % 31) as f32 - 15.0) * 0.15).collect();
+                let mut q_ref = q.clone();
+                let mut k_ref = k.clone();
+                let base = al * 2 * hd;
+                for qh in q_ref.chunks_exact_mut(hd) {
+                    rms_in_place_fast(qh, &qk_norms[base..base + hd], eps);
+                    rotate(qh, &cos, &sin);
+                }
+                for kh in k_ref.chunks_exact_mut(hd) {
+                    rms_in_place_fast(kh, &qk_norms[base + hd..base + 2 * hd], eps);
+                    rotate(kh, &cos, &sin);
+                }
+                let mut out_ref = vec![0.0f32; q_h * hd];
+                let mut out_qkn = vec![0.0f32; q_h * hd];
+                ref_pool.step_attend(layer_idx, pos, &q_ref, &k_ref, &v, &mut out_ref);
+                pool.step_attend_rope(layer_idx, pos, &q, &k, &v, &cos, &sin, &mut out_qkn);
+                let max_err = out_ref.iter().zip(&out_qkn).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_err < 1e-5, "pos={pos} layer={layer_idx} max_err={max_err}");
+            }
+        }
+    }
+}
