@@ -395,9 +395,9 @@ impl SpinKvPool {
             self.shared.pos.store(position as u32, Ordering::Relaxed);
             self.shared.done.0.store(0, Ordering::Relaxed);
             self.epoch += 1;
-            self.shared.epoch.0.store(self.epoch, Ordering::Release);
-            if self.shared.parked.load(Ordering::Acquire) > 0 {
-                let _g = self.shared.mu.lock().expect("spinkv mutex");
+            self.shared.epoch.0.store(self.epoch, Ordering::SeqCst);
+            if self.shared.parked.load(Ordering::SeqCst) > 0 {
+                let _g = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
                 self.shared.cv.notify_all();
             }
         }
@@ -512,9 +512,9 @@ impl SpinKvPool {
 
 impl Drop for SpinKvPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
         {
-            let _g = self.shared.mu.lock().expect("spinkv mutex");
+            let _g = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv.notify_all();
         }
         for h in self.workers.drain(..) {
@@ -596,19 +596,19 @@ fn worker_loop(
             if cur != seen {
                 break cur;
             }
-            if s.stop.load(Ordering::Relaxed) {
+            if s.stop.load(Ordering::Acquire) {
                 return;
             }
             spins = spins.wrapping_add(1);
             if (spins & 4095) != 0 || idle_start.elapsed() < Duration::from_millis(SPIN_PARK_MS) {
                 std::hint::spin_loop();
             } else {
-                let guard = s.mu.lock().expect("spinkv mutex");
-                if s.epoch.0.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Relaxed) {
-                    s.parked.fetch_add(1, Ordering::Release);
-                    let _ = s.cv.wait_timeout(guard, Duration::from_millis(5)).expect("spinkv condvar");
-                    s.parked.fetch_sub(1, Ordering::Release);
+                let guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
+                s.parked.fetch_add(1, Ordering::SeqCst);
+                if s.epoch.0.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
+                    let _ = s.cv.wait_timeout(guard, Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner());
                 }
+                s.parked.fetch_sub(1, Ordering::SeqCst);
                 idle_start = Instant::now();
                 spins = 0;
             }
@@ -869,8 +869,8 @@ impl Lfm3SpinPool {
         s.done.store(0, Ordering::Relaxed);
 
         self.epoch += 1;
-        s.epoch.store(self.epoch, Ordering::Release);
-        if s.parked.load(Ordering::Acquire) > 0 {
+        s.epoch.store(self.epoch, Ordering::SeqCst);
+        if s.parked.load(Ordering::SeqCst) > 0 {
             let _guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
             s.cv.notify_all();
         }
@@ -914,7 +914,7 @@ impl Lfm3SpinPool {
 
 impl Drop for Lfm3SpinPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shared.stop.store(true, Ordering::SeqCst);
         {
             let _guard = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv.notify_all();
@@ -957,13 +957,13 @@ fn lfm3_worker_loop(
                     return;
                 }
                 if spin_start.elapsed() >= Duration::from_millis(SPIN_PARK_MS) {
-                    s.parked.fetch_add(1, Ordering::AcqRel);
                     let mut guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
-                    while s.epoch.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
+                    s.parked.fetch_add(1, Ordering::SeqCst);
+                    while s.epoch.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
                         guard = s.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                     drop(guard);
-                    s.parked.fetch_sub(1, Ordering::AcqRel);
+                    s.parked.fetch_sub(1, Ordering::SeqCst);
                     if s.stop.load(Ordering::Acquire) {
                         return;
                     }
