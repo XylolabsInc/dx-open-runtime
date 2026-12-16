@@ -29,10 +29,12 @@ use crate::prefill::{Rows, each_row, prefill_fused_ffn};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
+use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const WIDTH: usize = 2048;
@@ -472,6 +474,10 @@ fn prefill_project_lfm3(
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
     group: Option<usize>,
+    graph_name: Option<&str>,
+    group_count: usize,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
     scales: &[f32],
     gain: &mut [f32],
     io: Rows<'_>,
@@ -552,6 +558,7 @@ fn prefill_project_lfm3(
         }
         Ok(())
     };
+    let prof_start = profiler.map(Profiler::now_us);
     let start = Instant::now();
     if let Some(id) = group {
         let (us, ()) = session.run_group_with(id, fill, |models, buf, offsets| {
@@ -589,8 +596,24 @@ fn prefill_project_lfm3(
                 Ok(())
             })
         })?;
-        time.runtime += ms(start);
+        let wall_ms = ms(start);
+        time.runtime += wall_ms;
         time.device += us as f64 / 1000.0;
+        if let (Some(p), Some(s_us)) = (profiler, prof_start) {
+            let (wb, rb, ib) = sum_graph_bytes(session, graph, group_count.max(1));
+            p.record_npu_call_with_bytes(
+                graph_name.unwrap_or("prefill_group"),
+                s_us,
+                wall_ms * 1000.0,
+                us as f64,
+                wb,
+                rb,
+                ib,
+                true,
+                group_count.max(1) as u32,
+                token_pos,
+            );
+        }
         return Ok(());
     }
     let (r, ()) = session.run_raw_with(graph, fill, |m, buf| {
@@ -608,9 +631,30 @@ fn prefill_project_lfm3(
             Ok(())
         })
     })?;
-    time.runtime += ms(start);
-    time.device += f64::from(r.inf_time) / 1000.0;
+    let wall_ms = ms(start);
+    let fw_us = f64::from(r.inf_time);
+    time.runtime += wall_ms;
+    time.device += fw_us / 1000.0;
+    if let (Some(p), Some(s_us)) = (profiler, prof_start) {
+        p.record_npu_call(graph_name.unwrap_or("prefill_graph"), s_us, wall_ms * 1000.0, fw_us, false, 1, token_pos);
+    }
     Ok(())
+}
+
+/// Sum weight, command-stream, and shared-input/output bytes across `count` consecutive session graphs.
+fn sum_graph_bytes(session: &Session, first: usize, count: usize) -> (u64, u64, u64) {
+    let (mut wb, mut rb, mut ib, mut ob) = (0u64, 0u64, 0u64, 0u64);
+    for j in 0..count {
+        if let Ok(m) = session.model(first + j) {
+            wb = wb.saturating_add(u64::from(m.weight.size));
+            rb = rb.saturating_add(u64::from(m.rmap.size));
+            if j == 0 {
+                ib = u64::from(m.input_bytes);
+            }
+            ob = ob.saturating_add(u64::from(m.output_bytes));
+        }
+    }
+    (wb, rb, ib.saturating_add(ob))
 }
 
 /// A layer's 128-row two-plane fused feed-forward slices (compiler lane contract): INT8 FORMATTED
@@ -754,6 +798,9 @@ pub struct Lfm3 {
     vision_token: Option<i64>,
     vision_embeds: Vec<f32>,
     vision_cursor: usize,
+    profiler: Option<Arc<Profiler>>,
+    graph_names: Vec<String>,
+    cur_pos: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -944,6 +991,9 @@ impl Lfm3 {
             vision_token: None,
             vision_embeds: Vec::new(),
             vision_cursor: 0,
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
         };
         if model.dense.is_none() {
             // Feed-forward slice groups start at each lXX_ffn_tT_0 in the final graph list.
@@ -1046,9 +1096,10 @@ impl Lfm3 {
                 let (in_scale, out_scale) = self.scales[self.scale..self.scale + n_in + rows].split_at(n_in);
                 let (src, out) = (&self.product, &mut self.projected);
                 let gain = Cell::new(0.0f32);
+                let prof_start = self.profiler.as_deref().map(Profiler::now_us);
                 let start = Instant::now();
                 let backend = self.backend.as_mut().expect("NPU backend");
-                time.device += backend.run_pair(
+                let fw_ms = backend.run_pair(
                     self.graph,
                     rows,
                     |dst| gain.set(normalize(src, in_scale, dst)),
@@ -1059,7 +1110,25 @@ impl Lfm3 {
                         }
                     },
                 )?;
-                time.runtime += ms(start);
+                let wall_ms = ms(start);
+                time.device += fw_ms;
+                time.runtime += wall_ms;
+                if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                    let (wb, rb, ib) = sum_graph_bytes(&backend.session, self.graph, 2);
+                    let name = self.graph_names.get(self.graph).map_or("down_pair", String::as_str);
+                    p.record_npu_call_with_bytes(
+                        name,
+                        s_us,
+                        wall_ms * 1000.0,
+                        fw_ms * 1000.0,
+                        wb,
+                        rb,
+                        ib,
+                        true,
+                        2,
+                        self.cur_pos,
+                    );
+                }
                 self.graph += 2;
                 self.scale += n_in + rows;
                 done += rows;
@@ -1083,9 +1152,10 @@ impl Lfm3 {
             };
             let (in_scale, out_scale) = self.scales[self.scale..self.scale + n_in + rows].split_at(n_in);
             let gain = Cell::new(0.0f32);
+            let prof_start = self.profiler.as_deref().map(Profiler::now_us);
             let start = Instant::now();
             let backend = self.backend.as_mut().expect("NPU backend");
-            time.device += backend.run_with(
+            let fw_ms = backend.run_with(
                 self.graph,
                 padded,
                 |dst| gain.set(normalize(src, in_scale, dst)),
@@ -1096,7 +1166,13 @@ impl Lfm3 {
                     }
                 },
             )?;
-            time.runtime += ms(start);
+            let wall_ms = ms(start);
+            time.device += fw_ms;
+            time.runtime += wall_ms;
+            if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                let name = self.graph_names.get(self.graph).map_or("lfm3_proj", String::as_str);
+                p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_ms * 1000.0, false, 1, self.cur_pos);
+            }
             self.graph += 1;
             self.scale += n_in + rows;
             done += rows;
@@ -1109,6 +1185,7 @@ impl Lfm3 {
     fn run_fused_ffn(&mut self, time: &mut Timing) -> Result<()> {
         let in_scale = &self.scales[self.scale..self.scale + WIDTH];
         let (src, out) = (&self.normalized, &mut self.projected);
+        let prof_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         let backend = self.backend.as_mut().expect("NPU backend");
         if let Some(&Some((id, slices))) = self.ffn_slices.get(self.graph) {
@@ -1141,13 +1218,30 @@ impl Lfm3 {
                     Ok(())
                 },
             )?;
+            let wall_ms = ms(start);
             time.device += us as f64 / 1000.0;
-            time.runtime += ms(start);
+            time.runtime += wall_ms;
+            if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                let (wb, rb, ib) = sum_graph_bytes(&backend.session, self.graph, slices);
+                let name = self.graph_names.get(self.graph).map_or("ffn_slices", String::as_str);
+                p.record_npu_call_with_bytes(
+                    name,
+                    s_us,
+                    wall_ms * 1000.0,
+                    us as f64,
+                    wb,
+                    rb,
+                    ib,
+                    true,
+                    slices as u32,
+                    self.cur_pos,
+                );
+            }
             self.graph += slices;
             self.scale += (WIDTH + 2 * FFN) + (FFN + WIDTH);
             return Ok(());
         }
-        time.device += backend.run_with(
+        let fw_ms = backend.run_with(
             self.graph,
             WIDTH,
             |dst| {
@@ -1157,7 +1251,13 @@ impl Lfm3 {
             },
             |y| out.copy_from_slice(&y[..WIDTH]),
         )?;
-        time.runtime += ms(start);
+        let wall_ms = ms(start);
+        time.device += fw_ms;
+        time.runtime += wall_ms;
+        if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+            let name = self.graph_names.get(self.graph).map_or("fused_ffn", String::as_str);
+            p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_ms * 1000.0, false, 1, self.cur_pos);
+        }
         self.graph += 1;
         self.scale += (WIDTH + 2 * FFN) + (FFN + WIDTH);
         Ok(())
@@ -1171,9 +1271,10 @@ impl Lfm3 {
         let in_scale = &self.scales[self.scale..self.scale + WIDTH];
         let ring = self.layers[index].conv.as_ref().expect("convolution layer").history();
         let (src, out, bx) = (&self.normalized, &mut self.projected, &mut self.conv_sum);
+        let prof_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         let backend = self.backend.as_mut().expect("NPU backend");
-        time.device += backend.run_with(
+        let fw_ms = backend.run_with(
             self.graph,
             2 * WIDTH,
             |dst| {
@@ -1194,7 +1295,13 @@ impl Lfm3 {
             },
         )?;
         self.layers[index].conv.as_mut().expect("convolution layer").push_slot(position, &self.conv_sum);
-        time.runtime += ms(start);
+        let wall_ms = ms(start);
+        time.device += fw_ms;
+        time.runtime += wall_ms;
+        if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+            let name = self.graph_names.get(self.graph).map_or("fused_conv", String::as_str);
+            p.record_npu_call(name, s_us, wall_ms * 1000.0, fw_ms * 1000.0, false, 1, self.cur_pos);
+        }
         self.graph += 1;
         self.scale += (WIDTH + operator_rows(index)) + (WIDTH + WIDTH);
         Ok(())
@@ -1210,6 +1317,8 @@ impl Lfm3 {
         while done < heads.len() {
             let first = heads.start + done;
             let chunk = backend.batch_limit(first, heads.len() - done)?;
+            let prof_start = self.profiler.as_deref().map(Profiler::now_us);
+            let chunk_start = Instant::now();
             let gain = Cell::new(0.0f32);
             let normalized = &self.normalized[..WIDTH];
             let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
@@ -1233,7 +1342,29 @@ impl Lfm3 {
                     out_off += g.output;
                 },
             )?;
-            fw += us as f64 / 1000.0;
+            let chunk_fw_ms = us as f64 / 1000.0;
+            fw += chunk_fw_ms;
+            if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                let wall_us = ms(chunk_start) * 1000.0;
+                if chunk > 1 {
+                    let (wb, rb, ib) = sum_graph_bytes(&backend.session, first, chunk);
+                    p.record_npu_call_with_bytes(
+                        "head_batch",
+                        s_us,
+                        wall_us,
+                        us as f64,
+                        wb,
+                        rb,
+                        ib,
+                        true,
+                        chunk as u32,
+                        self.cur_pos,
+                    );
+                } else {
+                    let name = self.graph_names.get(first).map_or("head", String::as_str);
+                    p.record_npu_call(name, s_us, wall_us, us as f64, false, 1, self.cur_pos);
+                }
+            }
             done += chunk;
         }
         time.head_wall = ms(start);
@@ -1257,6 +1388,8 @@ impl Lfm3 {
         while done < heads.len() {
             let first = heads.start + done;
             let chunk = backend.batch_limit(first, heads.len() - done)?;
+            let prof_start = self.profiler.as_deref().map(Profiler::now_us);
+            let chunk_start = Instant::now();
             let gain = Cell::new(0.0f32);
             let normalized = &self.normalized[..WIDTH];
             let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
@@ -1289,6 +1422,27 @@ impl Lfm3 {
                 },
             )?;
             fw += us as f64 / 1000.0;
+            if let (Some(p), Some(s_us)) = (self.profiler.as_deref(), prof_start) {
+                let wall_us = ms(chunk_start) * 1000.0;
+                if chunk > 1 {
+                    let (wb, rb, ib) = sum_graph_bytes(&backend.session, first, chunk);
+                    p.record_npu_call_with_bytes(
+                        "head_batch",
+                        s_us,
+                        wall_us,
+                        us as f64,
+                        wb,
+                        rb,
+                        ib,
+                        true,
+                        chunk as u32,
+                        self.cur_pos,
+                    );
+                } else {
+                    let name = self.graph_names.get(first).map_or("head", String::as_str);
+                    p.record_npu_call(name, s_us, wall_us, us as f64, false, 1, self.cur_pos);
+                }
+            }
             done += chunk;
         }
         time.head_wall = ms(start);
@@ -1303,6 +1457,13 @@ impl Lfm3 {
     /// Gated ShortConv. Taps are summed in ascending order per channel, vectorised over
     /// channels with the tap-major kernel copy.
     fn short_conv(&mut self, index: usize, position: usize) {
+        let _g = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::ShortConv,
+            "short_conv",
+            Some(index as u32),
+            Some(position as u32),
+        );
         let conv = self.layers[index].conv.as_mut().expect("convolution layer");
         conv.short_conv(position, &self.operator_in, &mut self.operator_out);
     }
@@ -1315,14 +1476,30 @@ impl Lfm3 {
         let (key, rest) = rest.split_at_mut(KV_WIDTH);
         let (value, rest) = rest.split_at_mut(KV_WIDTH);
         let gates = &rest[..HEADS];
-        for q in query.as_chunks_mut::<HEAD_DIM>().0 {
-            rms3_in_place(fast, q, &norm[..HEAD_DIM]);
-            rotary.apply(q);
+        {
+            let _rope = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::Rope,
+                "qk_norm_rope",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            for q in query.as_chunks_mut::<HEAD_DIM>().0 {
+                rms3_in_place(fast, q, &norm[..HEAD_DIM]);
+                rotary.apply(q);
+            }
+            for k in key.as_chunks_mut::<HEAD_DIM>().0 {
+                rms3_in_place(fast, k, &norm[HEAD_DIM..]);
+                rotary.apply(k);
+            }
         }
-        for k in key.as_chunks_mut::<HEAD_DIM>().0 {
-            rms3_in_place(fast, k, &norm[HEAD_DIM..]);
-            rotary.apply(k);
-        }
+        let _attn = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::Attention,
+            "attention",
+            Some(index as u32),
+            Some(position as u32),
+        );
         if let (Some(spin), false) = (&mut self.spin_kv, self.double_attention) {
             spin.step_attend(index, position, query, key, value, gates, &mut self.operator_out);
             return;
@@ -1499,6 +1676,13 @@ impl Lfm3 {
     }
 
     fn residual(&mut self, norm: usize) {
+        let _g = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::RmsNorm,
+            "rms_norm_residual",
+            None,
+            self.cur_pos,
+        );
         let fast = self.fast;
         rms3_in_place(fast, &mut self.projected, &self.host[norm..norm + WIDTH]);
         add_residual(&mut self.hidden, &self.projected);
@@ -1506,7 +1690,16 @@ impl Lfm3 {
 
     fn predict_next(&mut self, time: &mut Timing) -> Result<()> {
         let fast = self.fast;
-        rms3(fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "final_rms_norm",
+                None,
+                self.cur_pos,
+            );
+            rms3(fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
+        }
         if self.dense.is_some() {
             for id in 0..VOCAB {
                 self.logits[id] = dot_bf16(&self.normalized, self.embedding.row(id));
@@ -1536,13 +1729,24 @@ impl Lfm3 {
             let g0 = self.plan.prefill_graph(i);
             ([g0, g0 + 1, g0 + 2, g0 + 3], self.plan.scales[i], [None; 4])
         };
+        let group_count = |first_g: usize| -> usize {
+            self.prefill.specs.iter().find(|&&(f, _)| f == first_g).map_or(1, |&(_, t)| t)
+        };
+        let (g0_cnt, g1_cnt, g2_cnt, g3_cnt) =
+            (group_count(graph[0]), group_count(graph[1]), group_count(graph[2]), group_count(graph[3]));
+        let prof = self.profiler.as_deref();
+        let gname = |idx: usize| self.graph_names.get(idx).map(String::as_str);
         let session = &mut self.backend.as_mut().expect("NPU backend").session;
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
         let host = &self.host;
-        for r in 0..count {
-            let row = r * WIDTH..(r + 1) * WIDTH;
-            rms3(fast, &p.h[row.clone()], &host[norm..norm + WIDTH], &mut p.n[row]);
+        {
+            let _g =
+                Profiler::scope_host(prof, HostOpKind::RmsNorm, "rms_norm_prefill", Some(i as u32), Some(first as u32));
+            for r in 0..count {
+                let row = r * WIDTH..(r + 1) * WIDTH;
+                rms3(fast, &p.h[row.clone()], &host[norm..norm + WIDTH], &mut p.n[row]);
+            }
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.a, ys: 3 * WIDTH, n: rows };
         prefill_project_lfm3(
@@ -1550,6 +1754,10 @@ impl Lfm3 {
             pool,
             graph[0],
             group[0],
+            gname(graph[0]),
+            g0_cnt,
+            prof,
+            Some(first as u32),
             &p.scales.as_deref().unwrap_or(&self.scales)[scale[0]..],
             &mut p.gain,
             io,
@@ -1570,6 +1778,8 @@ impl Lfm3 {
                 self.prefill.b[r * WIDTH..(r + 1) * WIDTH].copy_from_slice(&self.operator_out);
             }
         }
+        let prof = self.profiler.as_deref();
+        let gname = |idx: usize| self.graph_names.get(idx).map(String::as_str);
         let session = &mut self.backend.as_mut().expect("NPU backend").session;
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
@@ -1579,20 +1789,28 @@ impl Lfm3 {
             pool,
             graph[1],
             group[1],
+            gname(graph[1]),
+            g1_cnt,
+            prof,
+            Some(first as u32),
             &p.scales.as_deref().unwrap_or(&self.scales)[scale[1]..],
             &mut p.gain,
             io,
             count,
             time,
         )?;
-        for r in 0..count {
-            let row = r * WIDTH..(r + 1) * WIDTH;
-            let projected = &mut p.p[row.clone()];
-            rms3_in_place(fast, projected, &self.host[norm + WIDTH..norm + 2 * WIDTH]);
-            for (h, &x) in p.h[row.clone()].iter_mut().zip(projected.iter()) {
-                *h += x;
+        {
+            let _g =
+                Profiler::scope_host(prof, HostOpKind::RmsNorm, "rms_norm_prefill", Some(i as u32), Some(first as u32));
+            for r in 0..count {
+                let row = r * WIDTH..(r + 1) * WIDTH;
+                let projected = &mut p.p[row.clone()];
+                rms3_in_place(fast, projected, &self.host[norm + WIDTH..norm + 2 * WIDTH]);
+                for (h, &x) in p.h[row.clone()].iter_mut().zip(projected.iter()) {
+                    *h += x;
+                }
+                rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
             }
-            rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
         }
         if self.plan.prefill_ffn2 {
             let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.p, ys: WIDTH, n: WIDTH };
@@ -1611,7 +1829,19 @@ impl Lfm3 {
         }
         if let Some(f) = p.ffn.get(i).copied().flatten() {
             let in_s = &self.scales[scale[2]..scale[2] + WIDTH];
-            prefill_ffn_fused(session, pool, f, in_s, &p.n, count, &mut p.p, time)?;
+            prefill_ffn_fused(
+                session,
+                pool,
+                f,
+                gname(f.first),
+                prof,
+                Some(first as u32),
+                in_s,
+                &p.n,
+                count,
+                &mut p.p,
+                time,
+            )?;
             return self.prefill_ffn_residual(i, norm, count);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
@@ -1620,23 +1850,35 @@ impl Lfm3 {
             pool,
             graph[2],
             group[2],
+            gname(graph[2]),
+            g2_cnt,
+            prof,
+            Some(first as u32),
             &p.scales.as_deref().unwrap_or(&self.scales)[scale[2]..],
             &mut p.gain,
             io,
             count,
             time,
         )?;
-        let (scalar, gate_up) = (self.scalar_silu, &p.gu);
-        each_row(pool, &mut p.pr, FFN, count, |r, product| {
-            Self::swiglu(scalar, &gate_up[r * 2 * FFN..(r + 1) * 2 * FFN], product);
-            Ok(())
-        })?;
+        {
+            let _g =
+                Profiler::scope_host(prof, HostOpKind::SwiGlu, "swiglu_prefill", Some(i as u32), Some(first as u32));
+            let (scalar, gate_up) = (self.scalar_silu, &p.gu);
+            each_row(pool, &mut p.pr, FFN, count, |r, product| {
+                Self::swiglu(scalar, &gate_up[r * 2 * FFN..(r + 1) * 2 * FFN], product);
+                Ok(())
+            })?;
+        }
         let io = Rows { x: &p.pr, xs: FFN, k: FFN, y: &mut p.p, ys: WIDTH, n: WIDTH };
         prefill_project_lfm3(
             session,
             pool,
             graph[3],
             group[3],
+            gname(graph[3]),
+            g3_cnt,
+            prof,
+            Some(first as u32),
             &p.scales.as_deref().unwrap_or(&self.scales)[scale[3]..],
             &mut p.gain,
             io,
@@ -1670,6 +1912,9 @@ fn prefill_ffn_fused(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     f: FusedPrefillFfn,
+    graph_name: Option<&str>,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
     in_s: &[f32],
     x: &[f32],
     count: usize,
@@ -1723,6 +1968,7 @@ fn prefill_ffn_fused(
         Ok(())
     };
     y[..count * WIDTH].fill(0.0);
+    let prof_start = profiler.map(Profiler::now_us);
     let start = Instant::now();
     match f.group.filter(|_| !env_set("LFM3_PF_FFN_SERIAL")) {
         Some(id) => {
@@ -1748,12 +1994,48 @@ fn prefill_ffn_fused(
                     Ok(())
                 })
             })?;
+            let wall_ms = ms(start);
             time.device += us as f64 / 1000.0;
+            time.runtime += wall_ms;
+            if let (Some(p), Some(s_us)) = (profiler, prof_start) {
+                let (wb, rb, ib) = sum_graph_bytes(session, f.first, f.slices);
+                p.record_npu_call_with_bytes(
+                    graph_name.unwrap_or("prefill_ffn_fused"),
+                    s_us,
+                    wall_ms * 1000.0,
+                    us as f64,
+                    wb,
+                    rb,
+                    ib,
+                    true,
+                    f.slices as u32,
+                    token_pos,
+                );
+            }
+            return Ok(());
         }
         None => {
             for j in 0..f.slices {
+                let s_start = profiler.map(Profiler::now_us);
+                let slice_t = Instant::now();
                 let (r, ()) = session.run_raw_with(f.first + j, fill, |m, buf| add(m, buf, 0, y))?;
-                time.device += f64::from(r.inf_time) / 1000.0;
+                let fw_us = f64::from(r.inf_time);
+                time.device += fw_us / 1000.0;
+                if let (Some(p), Some(s_us)) = (profiler, s_start) {
+                    let (wb, rb, ib) = sum_graph_bytes(session, f.first + j, 1);
+                    p.record_npu_call_with_bytes(
+                        graph_name.unwrap_or("prefill_ffn_slice"),
+                        s_us,
+                        ms(slice_t) * 1000.0,
+                        fw_us,
+                        wb,
+                        rb,
+                        ib,
+                        false,
+                        1,
+                        token_pos,
+                    );
+                }
             }
         }
     }
@@ -1818,6 +2100,28 @@ impl Engine for Lfm3 {
         Ok(())
     }
 
+    fn set_profiler(&mut self, profiler: Option<Arc<Profiler>>) {
+        self.profiler = profiler;
+        self.graph_names.clear();
+        let (Some(prof), Some(backend)) = (self.profiler.as_deref(), self.backend.as_ref()) else {
+            return;
+        };
+        self.graph_names = self
+            .plan
+            .graphs
+            .iter()
+            .map(|g| {
+                g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "lfm3_graph".to_owned())
+            })
+            .collect();
+        for (i, name) in self.graph_names.iter().enumerate() {
+            if let Ok(m) = backend.session.model(i) {
+                prof.register_graph(GraphMeta::from_model(name.as_str(), m));
+            }
+        }
+        prof.set_resident_bytes(backend.session.residency().device_bytes);
+    }
+
     fn prefill_rows(&self) -> usize {
         self.prefill.rows
     }
@@ -1870,21 +2174,31 @@ impl Engine for Lfm3 {
         let plan_ref = (!plan.is_empty()).then_some(plan);
         for c0 in (0..n).step_by(rows) {
             let count = rows.min(n - c0);
-            for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
-                if !(0..VOCAB as i64).contains(&token) {
-                    return Err(Error::range("invalid LFM3 token"));
-                }
-                let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
-                if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
-                    dst.copy_from_slice(embed);
-                } else if self.vision_token == Some(token)
-                    && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len()
-                {
-                    let off = self.vision_cursor * WIDTH;
-                    dst.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
-                    self.vision_cursor += 1;
-                } else {
-                    crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), dst, 1.0);
+            self.cur_pos = Some((start + c0) as u32);
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::Embed,
+                    "embed_prefill",
+                    None,
+                    self.cur_pos,
+                );
+                for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
+                    if !(0..VOCAB as i64).contains(&token) {
+                        return Err(Error::range("invalid LFM3 token"));
+                    }
+                    let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
+                    if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                        dst.copy_from_slice(embed);
+                    } else if self.vision_token == Some(token)
+                        && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len()
+                    {
+                        let off = self.vision_cursor * WIDTH;
+                        dst.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
+                        self.vision_cursor += 1;
+                    } else {
+                        crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), dst, 1.0);
+                    }
                 }
             }
             for i in 0..LAYERS {
@@ -1945,10 +2259,14 @@ impl Engine for Lfm3 {
             return Err(Error::range("invalid LFM3 embedding width or position"));
         }
         let position = position as usize;
+        self.cur_pos = Some(position as u32);
         self.next_position = position + 1;
         self.graph = 0;
         self.scale = 0;
-        self.hidden.copy_from_slice(embed);
+        {
+            let _g = Profiler::scope_host(self.profiler.as_deref(), HostOpKind::Embed, "embed", None, self.cur_pos);
+            self.hidden.copy_from_slice(embed);
+        }
         let full = Rotary::new(&self.host[self.inv_freq..self.inv_freq + HEAD_DIM / 2], position);
         let sliding = Rotary::new(&self.host[self.inv_freq + HEAD_DIM / 2..self.inv_freq + HEAD_DIM], position);
         if !self.plan.chains.is_empty() {
@@ -2111,7 +2429,16 @@ impl Engine for Lfm3 {
         }
         for i in 0..LAYERS {
             let (norm, mut weight) = (self.layers[i].norms, self.layers[i].matrices);
-            rms3(fast, &self.hidden, &self.host[norm..norm + WIDTH], &mut self.normalized);
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::RmsNorm,
+                    "rms_norm",
+                    Some(i as u32),
+                    self.cur_pos,
+                );
+                rms3(fast, &self.hidden, &self.host[norm..norm + WIDTH], &mut self.normalized);
+            }
             if self.plan.shortconv[i] {
                 let conv = self.layers[i].conv.as_mut().expect("convolution layer");
                 conv.run(
@@ -2146,12 +2473,30 @@ impl Engine for Lfm3 {
                 self.project(Buf::OperatorOut, Buf::Projected, &mut weight, time)?;
                 self.residual(norm + WIDTH);
             }
-            rms3(fast, &self.hidden, &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut self.normalized);
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::RmsNorm,
+                    "rms_norm",
+                    Some(i as u32),
+                    self.cur_pos,
+                );
+                rms3(fast, &self.hidden, &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut self.normalized);
+            }
             if self.plan.fused_ffn {
                 self.run_fused_ffn(time)?;
             } else {
                 self.project(Buf::Normalized, Buf::GateUp, &mut weight, time)?;
-                Self::swiglu(self.scalar_silu, &self.gate_up, &mut self.product);
+                {
+                    let _g = Profiler::scope_host(
+                        self.profiler.as_deref(),
+                        HostOpKind::SwiGlu,
+                        "swiglu",
+                        Some(i as u32),
+                        self.cur_pos,
+                    );
+                    Self::swiglu(self.scalar_silu, &self.gate_up, &mut self.product);
+                }
                 self.project(Buf::Product, Buf::Projected, &mut weight, time)?;
             }
             self.residual(norm + 3 * WIDTH);

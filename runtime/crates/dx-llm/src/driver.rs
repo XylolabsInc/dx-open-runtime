@@ -10,12 +10,14 @@
 use crate::multimodal::{PromptPlan, Splice};
 use crate::sample::{Mt19937_64, sample};
 use crate::{Engine, Error, Result, Timing, ms};
+use dx_profiler::{HostOpKind, Profiler};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub output: PathBuf,
     pub max_new: usize,
@@ -28,6 +30,8 @@ pub struct Options {
     pub prefill: bool,
     /// Score traces against `<dir>/<stem>.lp16` and `<stem>.arg` instead of writing logits.
     pub reference: Option<PathBuf>,
+    /// Optional profiler attached for Perfetto trace & roofline summary export (`None` = zero overhead).
+    pub profiler: Option<Arc<Profiler>>,
 }
 
 /// Streaming accuracy against an FP32 reference. Each `.lp16` row holds the reference
@@ -241,10 +245,29 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
             engine.prefill_with_plan(&prompt, &plan, 0, false, &mut t, Some(&mut row))?;
         } else {
             engine.prefill_with_plan(&prompt, &plan, 0, true, &mut t, None)?;
+            let _g = Profiler::scope_host(
+                options.profiler.as_deref(),
+                HostOpKind::Sampling,
+                "sample",
+                None,
+                Some((prefilled - 1) as u32),
+            );
             next = sample(engine.output(), options.temperature, rng) as i64;
         }
         t.wall = ms(start);
         let (elapsed, cpu) = (ms(prompt_start), process_cpu_ms()? - cpu);
+        if let Some(p) = options.profiler.as_deref() {
+            p.record_token_step(
+                (prefilled - 1) as u32,
+                "first",
+                t.wall,
+                t.device,
+                t.runtime,
+                cpu,
+                Some(engine.residency().device_bytes),
+                None,
+            );
+        }
         writeln!(
             csv,
             "{},first,{:.7},{:.7},{:.7},{next},{:.7},{:.7},{cpu:.7},{elapsed:.7}",
@@ -270,17 +293,51 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
         let next = if let Some(embed) = spliced {
             engine.forward_embed(embed, position as i64, predict, &mut t)?;
             let temperature = if options.trace { 0.0 } else { options.temperature };
-            if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
+            if predict {
+                let _g = Profiler::scope_host(
+                    options.profiler.as_deref(),
+                    HostOpKind::Sampling,
+                    "sample",
+                    None,
+                    Some(position as u32),
+                );
+                sample(engine.output(), temperature, rng) as i64
+            } else {
+                -1
+            }
         } else if predict && greedy_direct {
             engine.forward_greedy(token, position as i64, &mut t)? as i64
         } else {
             engine.forward(token, position as i64, predict, &mut t)?;
             let temperature = if options.trace { 0.0 } else { options.temperature };
-            if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
+            if predict {
+                let _g = Profiler::scope_host(
+                    options.profiler.as_deref(),
+                    HostOpKind::Sampling,
+                    "sample",
+                    None,
+                    Some(position as u32),
+                );
+                sample(engine.output(), temperature, rng) as i64
+            } else {
+                -1
+            }
         };
         t.wall = ms(start);
         let elapsed = ms(prompt_start);
         let cpu = process_cpu_ms()? - cpu;
+        if let Some(p) = options.profiler.as_deref() {
+            p.record_token_step(
+                position as u32,
+                stage,
+                t.wall,
+                t.device,
+                t.runtime,
+                cpu,
+                Some(engine.residency().device_bytes),
+                None,
+            );
+        }
         writeln!(
             csv,
             "{position},{stage},{:.7},{:.7},{:.7},{next},{:.7},{:.7},{cpu:.7},{elapsed:.7}",

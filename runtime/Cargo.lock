@@ -132,6 +132,7 @@ dependencies = [
  "bytemuck",
  "dx-llm",
  "dx-pack",
+ "dx-profiler",
  "dx-rt",
  "serde_json",
 ]
@@ -142,6 +143,7 @@ version = "3.1.0"
 dependencies = [
  "bytemuck",
  "dx-pack",
+ "dx-profiler",
  "dx-rt",
  "dx-uapi",
  "dxnn",
@@ -162,6 +164,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "dx-profiler"
+version = "3.1.0"
+dependencies = [
+ "dxnn",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
