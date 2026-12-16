@@ -13,23 +13,21 @@
 //! `LFM3_NO_PAIR=1` ignores them), K-split `lXX_down` graphs with inputs `x0` and `x1`, and
 //! `pXX_{operator_in,operator_out,gate_up,down}` graphs for batched prefill
 //! (`LFM3_NO_PREFILL=1` ignores them), and `lXX_ffn` graphs that run a layer's whole feed-forward
-//! block (gate/up, SiLU times up, down) in one call (`LFM3_NO_FUSED=1` ignores them). A fused
-//! graph takes the normalized state times the gate/up input scales and returns the block output;
-//! the gate/up and down graphs of that layer are then not loaded, and `--prefill` still runs
-//! the prompt through the `pXX` graphs. Likewise `lXX_conv` graphs run a
-//! convolution layer's whole ShortConv operator (in_proj, B*x, the causal depthwise convolution,
-//! C*conv, out_proj) in one call (`LFM3_NO_FUSED_CONV=1` or `LFM3_NO_FUSED=1` ignores them): input
-//! [normalized state times the in_proj input scales | the six previous B*x rows, oldest first],
-//! output [operator output | B*x], which the host keeps in the layer's ring of B*x rows.
+//! block (gate/up, SiLU times up, down) in one call (`LFM3_NO_FUSED=1` ignores them). Single-token
+//! `lXX_conv`, `lXX_shortconv`, `lXX_conv_mega`, `lXX_mega`, and `chains.txt` super-graphs can
+//! replace unfused decode projections without changing the prefill or scale layout.
+//! Set `LFM3_NO_FUSED=1`, `LFM3_NO_FUSED_CONV=1`, `LFM3_NO_SHORTCONV=1`, `LFM3_NO_MEGA=1`, or
+//! `LFM3_NO_CHAIN=1` to disable each replacement.
 
 use crate::kernels::{
     attend_lfm3, attend_lfm3_f32, attend_lfm3_f32_on, bf16, dot_bf16, dot_f64, normalize, rms_f64, rms_f64_in_place,
     rms_fast, rms_in_place_fast, scaled_absmax, swiglu_lfm3,
 };
 use crate::pack::{MappedFloats, Table16, floats, positive};
-use crate::prefill::{Rows, each_row};
+use crate::prefill::{Rows, each_row, prefill_fused_ffn};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
-use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
+use crate::shortconv::{ChainSpec, ShortConv, load_chains};
+use crate::{Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -106,7 +104,7 @@ fn layout(path: &Path) -> Result<Layout> {
     let w: Vec<&str> = text.split_whitespace().collect();
     let num = |i: usize| w.get(i).and_then(|s| s.parse::<i64>().ok());
     match (w.first(), num(1), num(2), num(3), w.len()) {
-        (Some(&"lfm3"), Some(1), Some(heads @ (18 | 24 | 30)), Some(mlp @ (1 | 2)), 4) => Ok(Layout {
+        (Some(&"lfm3"), Some(1), Some(heads @ 2..=30), Some(mlp @ (1 | 2)), 4) => Ok(Layout {
             head_shards: heads as usize,
             mlp_shards: mlp as usize,
             head_rows: VOCAB.div_ceil(heads as usize).div_ceil(64) * 64,
@@ -115,32 +113,194 @@ fn layout(path: &Path) -> Result<Layout> {
     }
 }
 
-/// Projection graphs in session order.
-pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
-    let plan = layout(&pack.join("layout.txt"))?;
-    let mut result = Vec::new();
-    let mut add = |name: String, input: usize, output: usize| {
-        result.push(Projection {
-            path: graphs.join(format!("{name}.dxnn")),
+#[derive(Debug, Default)]
+struct GraphPlan {
+    graphs: Vec<Projection>,
+    heads: std::ops::Range<usize>,
+    head_scale: usize,
+    // Offsets into the original operator_in, operator_out, gate_up and down scale blocks.
+    scales: [[usize; 4]; LAYERS],
+    shortconv: [bool; LAYERS],
+    fused_conv: bool,
+    fused_ffn: bool,
+    mega: bool,
+    chains: Vec<ChainSpec>,
+    prefill_ffn2: bool,
+}
+
+impl GraphPlan {
+    fn load(pack: &Path, dir: &Path) -> Result<Self> {
+        Self::load_with_prefill(pack, dir, true)
+    }
+
+    fn load_with_prefill(pack: &Path, dir: &Path, allow_prefill: bool) -> Result<Self> {
+        let layout = layout(&pack.join("layout.txt"))?;
+        let chains = if !flag("LFM3_NO_CHAIN") && !flag("LFM3_NO_MEGA") && dir.join("chains.txt").is_file() {
+            load_chains(dir)?
+        } else {
+            Vec::new()
+        };
+        let mega = !chains.is_empty() || (!flag("LFM3_NO_MEGA") && dir.join("l00_conv_mega.dxnn").is_file());
+        let fused_ffn = !mega && !flag("LFM3_NO_FUSED") && dir.join("l00_ffn.dxnn").is_file();
+        let prefill_ffn2 = allow_prefill
+            && !env_set("LFM3_NO_PREFILL")
+            && dir.join("p00_operator_in.dxnn").is_file()
+            && dir.join("p00_ffn2.dxnn").is_file();
+        let prefill =
+            allow_prefill && !env_set("LFM3_NO_PREFILL") && dir.join("p00_operator_in.dxnn").is_file() && !prefill_ffn2;
+        let pairs = !mega && !fused_ffn && !env_set("LFM3_NO_PAIR") && dir.join("l00_downA.dxnn").is_file();
+        Self::build(
+            dir,
+            layout,
+            mega,
+            chains,
+            fused_ffn,
+            !flag("LFM3_NO_SHORTCONV"),
+            pairs,
+            prefill || prefill_ffn2,
+            prefill_ffn2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        dir: &Path,
+        layout: Layout,
+        mega: bool,
+        chains: Vec<ChainSpec>,
+        fused_ffn: bool,
+        shortconv: bool,
+        pairs: bool,
+        prefill: bool,
+        prefill_ffn2: bool,
+    ) -> Result<Self> {
+        if layout.mlp_shards != 1 && (fused_ffn || prefill || mega) {
+            return Err(Error::runtime("fused FFN and batched prefill require one gate_up graph per layer"));
+        }
+        let fused_conv = !mega
+            && !flag("LFM3_NO_FUSED")
+            && !flag("LFM3_NO_FUSED_CONV")
+            && dir.join("l00_conv.dxnn").is_file()
+            && !(shortconv && dir.join("l00_shortconv.dxnn").is_file());
+        let mut plan = Self { fused_conv, fused_ffn, mega, chains, prefill_ffn2, ..Self::default() };
+        let graph = |name: String, input, output: usize| Projection {
+            path: dir.join(format!("{name}.dxnn")),
             input,
             output,
             padded: output.div_ceil(64) * 64,
-        });
-    };
-    for i in 0..LAYERS {
-        let name = format!("l{i:02}");
-        add(format!("{name}_operator_in"), WIDTH, operator_rows(i));
-        add(format!("{name}_operator_out"), WIDTH, WIDTH);
-        for j in 0..plan.mlp_shards {
-            let suffix = if plan.mlp_shards == 1 { String::new() } else { format!("_{j:02}") };
-            add(format!("{name}_gate_up{suffix}"), WIDTH, 2 * FFN / plan.mlp_shards);
+        };
+        let ffn_t = if fused_ffn { decode_tiles("ffn") } else { 0 };
+        for i in 0..LAYERS {
+            let op_in = plan.head_scale;
+            let op_out = op_in + WIDTH + operator_rows(i);
+            let gate_up = op_out + 2 * WIDTH;
+            let down = gate_up + layout.mlp_shards * WIDTH + 2 * FFN;
+            plan.scales[i] = [op_in, op_out, gate_up, down];
+            plan.head_scale = down + FFN + WIDTH;
+
+            if !plan.chains.is_empty() {
+                continue;
+            }
+            let name = format!("l{i:02}");
+            if mega {
+                if kind(i) == Kind::Convolution {
+                    let next_pad = if i + 1 < LAYERS && kind(i + 1) != Kind::Convolution {
+                        operator_rows(i + 1).div_ceil(64) * 64
+                    } else {
+                        0
+                    };
+                    plan.graphs.push(graph(format!("{name}_conv_mega"), 2 * WIDTH, next_pad + 2 * WIDTH));
+                } else {
+                    plan.graphs.push(graph(format!("{name}_mega"), 2 * WIDTH, WIDTH));
+                }
+                continue;
+            }
+            let conv = graph(format!("{name}_shortconv"), 2 * WIDTH, 2 * WIDTH);
+            plan.shortconv[i] = shortconv && kind(i) == Kind::Convolution && conv.path.is_file();
+            if plan.shortconv[i] {
+                plan.graphs.push(conv);
+            } else if fused_conv && kind(i) == Kind::Convolution {
+                plan.graphs.push(graph(format!("{name}_conv"), FILTER * WIDTH, 2 * WIDTH));
+            } else {
+                plan.graphs.push(graph(format!("{name}_operator_in"), WIDTH, operator_rows(i)));
+                plan.graphs.push(graph(format!("{name}_operator_out"), WIDTH, WIDTH));
+            }
+            if fused_ffn {
+                if ffn_t > 1 && dir.join(format!("{name}_ffn_t{ffn_t}_0.dxnn")).is_file() {
+                    for j in 0..ffn_t {
+                        plan.graphs.push(graph(format!("{name}_ffn_t{ffn_t}_{j}"), WIDTH, WIDTH));
+                    }
+                } else {
+                    plan.graphs.push(graph(format!("{name}_ffn"), WIDTH, WIDTH));
+                }
+                continue;
+            }
+            for j in 0..layout.mlp_shards {
+                let suffix = if layout.mlp_shards == 1 { String::new() } else { format!("_{j:02}") };
+                plan.graphs.push(graph(format!("{name}_gate_up{suffix}"), WIDTH, 2 * FFN / layout.mlp_shards));
+            }
+            if pairs && !fused_conv {
+                plan.graphs.push(graph(format!("{name}_downA"), 0, WIDTH));
+                plan.graphs.push(graph(format!("{name}_downB"), 0, 0));
+            } else {
+                plan.graphs.push(graph(format!("{name}_down"), FFN, WIDTH));
+            }
         }
-        add(format!("{name}_down"), FFN, WIDTH);
+        for ch in &plan.chains {
+            let q_in = if ch.attn_layer.is_some() { WIDTH } else { 0 };
+            let next_pad = if ch.next_rows > 0 { ch.next_rows.div_ceil(64) * 64 } else { 0 };
+            let input = q_in + WIDTH + ch.conv_layers.len() * WIDTH;
+            let output = next_pad + WIDTH + ch.conv_layers.len() * WIDTH;
+            plan.graphs.push(Projection { path: ch.path.clone(), input, output, padded: output });
+        }
+        plan.heads = plan.graphs.len()..plan.graphs.len() + layout.head_shards;
+        for i in 0..layout.head_shards {
+            let rows = layout.head_rows.min(VOCAB - i * layout.head_rows);
+            plan.graphs.push(graph(format!("head{i:02}"), WIDTH, rows));
+        }
+        if prefill {
+            for i in 0..LAYERS {
+                if prefill_ffn2 {
+                    for kind in ["_operator_in", "_operator_out", "_ffn2"] {
+                        plan.graphs.push(graph(format!("p{i:02}{kind}"), 0, 0));
+                    }
+                } else {
+                    for kind in PREFILL_KINDS {
+                        plan.graphs.push(graph(format!("p{i:02}{kind}"), 0, 0));
+                    }
+                }
+            }
+        }
+        Ok(plan)
     }
-    for i in 0..plan.head_shards {
-        add(format!("head{i:02}"), WIDTH, plan.head_rows.min(VOCAB - i * plan.head_rows));
+
+    fn scale_count(&self) -> usize {
+        self.head_scale + self.heads.len() * WIDTH + VOCAB
     }
-    Ok(result)
+
+    fn prefill_graph(&self, layer: usize) -> usize {
+        self.heads.end + layer * if self.prefill_ffn2 { 3 } else { PREFILL_KINDS.len() }
+    }
+
+    /// A shared input is valid only if all head shards have bit-identical input scales.
+    fn shared_head_size(&self, scales: &[f32]) -> Option<usize> {
+        let mut cursor = self.head_scale;
+        let first = &scales[cursor..cursor + WIDTH];
+        let mut total = 0;
+        for g in &self.graphs[self.heads.clone()] {
+            if !scales[cursor..cursor + WIDTH].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                return None;
+            }
+            cursor += WIDTH + g.output;
+            total += g.padded;
+        }
+        Some(total)
+    }
+}
+
+/// Exactly the session order used by the decoder, including optional prefill.
+pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
+    Ok(GraphPlan::load(pack, graphs)?.graphs)
 }
 
 fn align(bytes: u64) -> u64 {
@@ -209,7 +369,6 @@ impl Backend {
         Ok(f64::from(self.session.run_f32(graph, input, output)?.inf_time) / 1000.0)
     }
 
-    /// Largest batch from `first` that fits the mapping, rounded to whole core triples.
     /// One projection with in-place input and output (see `Session::run_f32_with`).
     fn run_with(
         &mut self,
@@ -222,6 +381,7 @@ impl Backend {
         Ok(f64::from(r.inf_time) / 1000.0)
     }
 
+    /// Largest batch from `first` that fits the mapping, rounded to whole core triples.
     fn batch_limit(&self, first: usize, count: usize) -> Result<usize> {
         let mem = self.session.residency();
         if count <= 1 || mem.batch_capacity <= 1 || mem.mapped_bytes as u64 <= PAGE {
@@ -314,7 +474,7 @@ fn prefill_tiles(kind: &str) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prefill_project(
+fn prefill_project_lfm3(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
@@ -519,9 +679,7 @@ struct Layer {
     slots: usize,
     keys: Vec<f32>,
     values: Vec<f32>,
-    conv: Vec<f32>,
-    /// ShortConv taps, tap-major (`[FILTER][WIDTH]`).
-    kernel_t: Vec<f32>,
+    conv: Option<ShortConv>,
     norms: usize,
     matrices: usize,
 }
@@ -566,8 +724,9 @@ pub struct Lfm3 {
     context: usize,
     embedding: Table16,
     host: Vec<f32>,
-    graphs: Vec<Projection>,
+    plan: GraphPlan,
     scales: Vec<f32>,
+    mega_o_scales: Vec<f32>,
     dense: Option<MappedFloats>,
     backend: Option<Backend>,
     layers: Vec<Layer>,
@@ -588,27 +747,23 @@ pub struct Lfm3 {
     scale: usize,
     next_position: usize,
     cache_bytes: u64,
-    head_shards: usize,
-    head_first: usize,
-    /// Scale offset of the first LM-head shard.
-    head_scale: usize,
     batch_head: bool,
-    /// Per graph: the first graph of a K-split down pair.
-    pair_head: Vec<bool>,
-    /// Each layer's feed-forward block is one fused graph.
-    fused_ffn: bool,
     /// Fused feed-forward blocks run as intermediate-dimension slices (`lXX_ffn_tT_J`): per
     /// graph index, `(group, slices)` when a slice group starts there.
     ffn_slices: Vec<Option<(usize, usize)>>,
-    /// Each convolution layer's ShortConv operator is one fused graph.
-    fused_conv: bool,
-    prefill: Prefill,
     conv_sum: Vec<f32>,
+    head_unit_output: bool,
+    prefill: Prefill,
+    shortconv_post_norm: bool,
     double_attention: bool,
     scalar_silu: bool,
     /// Norms in f32 with fused lanes instead of f64 ([`Numerics::Fast`]).
     fast: bool,
     pool: Option<rayon::ThreadPool>,
+    spin_kv: Option<crate::spinkv::Lfm3SpinPool>,
+    vision_token: Option<i64>,
+    vision_embeds: Vec<f32>,
+    vision_cursor: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -643,186 +798,97 @@ impl Lfm3 {
         let embedding = Table16::open(&embed, VOCAB, WIDTH).map_err(|_| bad_file(&embed))?;
         let host_file = pack.join("host.f32");
         let host = floats(&host_file, host_elements()).map_err(|_| bad_file(&host_file))?;
-        let (mut graphs_list, mut scales, mut dense, mut head_shards, mut head_first) =
-            (Vec::new(), Vec::new(), None, 0, 0);
-        let (mut head_scale, mut pair_head, mut prefill) = (0, Vec::new(), Prefill::default());
-        let (mut fused_ffn, mut fused_conv) = (false, false);
-        match fp32 {
-            None => {
-                let plan = layout(&pack.join("layout.txt"))?;
-                head_shards = plan.head_shards;
-                graphs_list = graphs(pack, graph_dir)?;
-                head_first = graphs_list.len() - head_shards;
-                let count = graphs_list.iter().map(|g| g.input + g.output).sum();
-                let file = pack.join("scales.f32");
-                scales = positive(&file, count).map_err(|_| bad_file(&file))?;
-                // Prefill graphs built for another pack (the deployed INT8 one) next to decode graphs
-                // with their own scales: the pack's prefill_scales.f32, or LFM3_PREFILL_SCALES naming
-                // that pack's scales.f32.
-                let file = match std::env::var_os("LFM3_PREFILL_SCALES") {
-                    Some(path) => Some(PathBuf::from(path)),
-                    None => Some(pack.join("prefill_scales.f32")).filter(|f| f.exists()),
+        let mut prefill = Prefill::default();
+        let (plan, scales, mega_o_scales, dense) = if let Some(path) = fp32 {
+            let weights = MappedFloats::open(path, dense_elements()).map_err(|_| bad_file(path))?;
+            (GraphPlan::default(), Vec::new(), Vec::new(), Some(weights))
+        } else {
+            let mut plan = GraphPlan::load_with_prefill(pack, graph_dir, prefill_graphs)?;
+            let file = pack.join("scales.f32");
+            let scales = positive(&file, plan.scale_count()).map_err(|_| bad_file(&file))?;
+            let prefill_scales_file = match std::env::var_os("LFM3_PREFILL_SCALES") {
+                Some(path) => Some(PathBuf::from(path)),
+                None => Some(pack.join("prefill_scales.f32")).filter(|f| f.exists()),
+            };
+            if let Some(pf_file) = prefill_scales_file {
+                prefill.scales = Some(positive(&pf_file, plan.scale_count()).map_err(|_| bad_file(&pf_file))?);
+            }
+            let o_file = pack.join("mega_o_scales.f32");
+            let mega_o_scales = if plan.mega && o_file.exists() { floats(&o_file, 11 * WIDTH)? } else { Vec::new() };
+            // If tiled or fused-slice prefill graphs exist (and not using pXX_ffn2), build
+            // their graph/group layout using HEAD's tiled prefill scheme.
+            let operator_in_tiles = prefill_tiles("operator_in");
+            let has_tiled_or_whole = graph_dir.join("p00_operator_in.dxnn").exists()
+                || (operator_in_tiles > 1
+                    && graph_dir.join(format!("p00_operator_in_t{operator_in_tiles}_0.dxnn")).exists());
+            if prefill_graphs && !plan.prefill_ffn2 && has_tiled_or_whole && !env_set("LFM3_NO_PREFILL") {
+                // Drop any whole pXX_* graphs added by GraphPlan::build and populate the full tiled layout.
+                plan.graphs.truncate(plan.heads.end);
+                let ffn_t = prefill_tiles("ffn");
+                let manifest = graph_dir.join("pffn_manifest.json");
+                let fused_ffn_prefill = ffn_t > 1 && graph_dir.join(format!("p00_ffn_t{ffn_t}_0.dxnn")).exists();
+                let manifest = if fused_ffn_prefill {
+                    let text = std::fs::read_to_string(&manifest).map_err(|_| bad_file(&manifest))?;
+                    Some(dx_rt::Json::parse(&text).map_err(|_| bad_file(&manifest))?)
+                } else {
+                    None
                 };
-                if let Some(file) = file {
-                    prefill.scales = Some(positive(&file, count).map_err(|_| bad_file(&file))?);
-                }
-                head_scale = graphs_list[..head_first].iter().map(|g| g.input + g.output).sum();
-                if graph_dir.join("l00_ffn.dxnn").exists() && !env_set("LFM3_NO_FUSED") {
-                    if plan.mlp_shards != 1 {
-                        return Err(Error::runtime("fused feed-forward graphs need one gate_up graph per layer"));
+                for i in 0..LAYERS {
+                    let mut graph_ids = [0; 4];
+                    let scale_ids = plan.scales[i];
+                    let mut fused = None;
+                    if let Some(m) = &manifest {
+                        let l = m.get(&format!("l{i:02}")).map_err(|_| bad_file(graph_dir))?;
+                        let (inv_x, k) = (l.get("inv_x").and_then(|v| v.f64()), l.get("k").and_then(|v| v.f64()));
+                        let (Ok(inv_x), Ok(k)) = (inv_x, k) else {
+                            return Err(Error::runtime(format!(
+                                "feed-forward prefill constants missing for layer {i}"
+                            )));
+                        };
+                        let first = plan.graphs.len();
+                        for j in 0..ffn_t {
+                            let path = graph_dir.join(format!("p{i:02}_ffn_t{ffn_t}_{j}.dxnn"));
+                            plan.graphs.push(Projection { path, input: 0, output: 0, padded: 0 });
+                        }
+                        prefill.specs.push((first, ffn_t));
+                        fused = Some(FusedPrefillFfn {
+                            first,
+                            slices: ffn_t,
+                            group: None,
+                            inv_x: inv_x as f32,
+                            k: k as f32,
+                        });
                     }
-                    // lXX_gate_up and lXX_down give way to lXX_ffn (WIDTH in, WIDTH out)
-                    let mut list = Vec::with_capacity(graphs_list.len() - LAYERS);
-                    for (i, g) in graphs_list.iter().enumerate() {
-                        let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        if i < head_first && stem.ends_with("_gate_up") {
-                            let t = decode_tiles("ffn");
-                            let slice = |j: usize| graph_dir.join(format!("{}_ffn_t{t}_{j}.dxnn", &stem[..3]));
-                            if t > 1 && slice(0).exists() {
-                                // T slices over the intermediate dimension, summed on the host
-                                for j in 0..t {
-                                    list.push(Projection {
-                                        path: slice(j),
-                                        input: WIDTH,
-                                        output: WIDTH,
-                                        padded: WIDTH,
-                                    });
-                                }
-                                continue;
+                    prefill.ffn.push(fused);
+                    for (k, kind) in PREFILL_KINDS.iter().enumerate() {
+                        if fused.is_some() && k >= 2 {
+                            graph_ids[k] = usize::MAX;
+                            continue;
+                        }
+                        graph_ids[k] = plan.graphs.len();
+                        let stem = format!("p{i:02}{kind}");
+                        let tiles = prefill_tiles(&kind[1..]);
+                        let tile = |j: usize| graph_dir.join(format!("{stem}_t{tiles}_{j}.dxnn"));
+                        if tiles > 1 && tile(0).exists() {
+                            prefill.specs.push((graph_ids[k], tiles));
+                            for j in 0..tiles {
+                                plan.graphs.push(Projection { path: tile(j), input: 0, output: 0, padded: 0 });
                             }
-                            let path = graph_dir.join(format!("{}_ffn.dxnn", &stem[..3]));
-                            list.push(Projection { path, input: WIDTH, output: WIDTH, padded: WIDTH });
-                        } else if !(i < head_first && stem.ends_with("_down")) {
-                            list.push(g.clone());
-                        }
-                    }
-                    head_first -= graphs_list.len() - list.len();
-                    graphs_list = list;
-                    fused_ffn = true;
-                }
-                if graph_dir.join("l00_conv.dxnn").exists()
-                    && !env_set("LFM3_NO_FUSED")
-                    && !env_set("LFM3_NO_FUSED_CONV")
-                {
-                    // a convolution layer's operator_in and operator_out give way to lXX_conv
-                    // ([x | FILTER - 1 rows of B*x] in, [y | B*x] out)
-                    let mut list = Vec::with_capacity(graphs_list.len());
-                    for (i, g) in graphs_list.iter().enumerate() {
-                        let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        let layer = stem.get(1..3).and_then(|n| n.parse::<usize>().ok());
-                        let conv = i < head_first && layer.is_some_and(|l| kind(l) == Kind::Convolution);
-                        if conv && stem.ends_with("_operator_in") {
-                            let path = graph_dir.join(format!("{}_conv.dxnn", &stem[..3]));
-                            list.push(Projection { path, input: FILTER * WIDTH, output: 2 * WIDTH, padded: 2 * WIDTH });
-                        } else if !(conv && stem.ends_with("_operator_out")) {
-                            list.push(g.clone());
-                        }
-                    }
-                    head_first -= graphs_list.len() - list.len();
-                    graphs_list = list;
-                    fused_conv = true;
-                }
-                let fused = fused_ffn || fused_conv;
-                if graph_dir.join("l00_downA.dxnn").exists() && !env_set("LFM3_NO_PAIR") && !fused {
-                    let mut list = Vec::with_capacity(graphs_list.len() + LAYERS);
-                    for (i, g) in graphs_list.iter().enumerate() {
-                        let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        if i < head_first && stem.len() == 8 && stem.ends_with("_down") {
-                            let pair = |suffix: &str| graph_dir.join(format!("{stem}{suffix}.dxnn"));
-                            list.push(Projection { path: pair("A"), input: 0, ..g.clone() });
-                            list.push(Projection { path: pair("B"), input: 0, output: 0, padded: 0 });
-                            pair_head.extend([true, false]);
                         } else {
-                            list.push(g.clone());
-                            pair_head.push(false);
-                        }
-                    }
-                    head_first += list.len() - graphs_list.len();
-                    graphs_list = list;
-                }
-                // Prefill graphs also load next to fused decode graphs: the prompt runs batched, then
-                // decoding continues on the fused graphs from the same KV caches and B*x rings.
-                // A folder with prefill graphs has p00_operator_in whole or as its first output tile.
-                let operator_in_tiles = prefill_tiles("operator_in");
-                let has_prefill = graph_dir.join("p00_operator_in.dxnn").exists()
-                    || (operator_in_tiles > 1
-                        && graph_dir.join(format!("p00_operator_in_t{operator_in_tiles}_0.dxnn")).exists());
-                if prefill_graphs && has_prefill && !env_set("LFM3_NO_PREFILL") {
-                    if plan.mlp_shards != 1 {
-                        return Err(Error::runtime("batched prefill needs one gate_up graph per layer"));
-                    }
-                    let decode = graphs(pack, graph_dir)?;
-                    let mut offset = 0;
-                    // Two-plane fused feed-forward prefill slices and their per-layer grid constants.
-                    let ffn_t = prefill_tiles("ffn");
-                    let manifest = graph_dir.join("pffn_manifest.json");
-                    let fused_ffn_prefill = ffn_t > 1 && graph_dir.join(format!("p00_ffn_t{ffn_t}_0.dxnn")).exists();
-                    let manifest = if fused_ffn_prefill {
-                        let text = std::fs::read_to_string(&manifest).map_err(|_| bad_file(&manifest))?;
-                        Some(dx_rt::Json::parse(&text).map_err(|_| bad_file(&manifest))?)
-                    } else {
-                        None
-                    };
-                    for i in 0..LAYERS {
-                        let mut graph_ids = [0; 4];
-                        let mut scale_ids = [0; 4];
-                        let mut fused = None;
-                        if let Some(m) = &manifest {
-                            let l = m.get(&format!("l{i:02}")).map_err(|_| bad_file(graph_dir))?;
-                            let (inv_x, k) = (l.get("inv_x").and_then(|v| v.f64()), l.get("k").and_then(|v| v.f64()));
-                            let (Ok(inv_x), Ok(k)) = (inv_x, k) else {
-                                return Err(Error::runtime(format!(
-                                    "feed-forward prefill constants missing for layer {i}"
-                                )));
-                            };
-                            let first = graphs_list.len();
-                            for j in 0..ffn_t {
-                                let path = graph_dir.join(format!("p{i:02}_ffn_t{ffn_t}_{j}.dxnn"));
-                                graphs_list.push(Projection { path, input: 0, output: 0, padded: 0 });
-                            }
-                            prefill.specs.push((first, ffn_t));
-                            fused = Some(FusedPrefillFfn {
-                                first,
-                                slices: ffn_t,
-                                group: None,
-                                inv_x: inv_x as f32,
-                                k: k as f32,
+                            plan.graphs.push(Projection {
+                                path: graph_dir.join(format!("{stem}.dxnn")),
+                                input: 0,
+                                output: 0,
+                                padded: 0,
                             });
                         }
-                        prefill.ffn.push(fused);
-                        for (k, kind) in PREFILL_KINDS.iter().enumerate() {
-                            let g = &decode[i * 4 + k];
-                            scale_ids[k] = offset;
-                            offset += g.input + g.output;
-                            if fused.is_some() && k >= 2 {
-                                graph_ids[k] = usize::MAX; // gate/up and down run in the fused slices
-                                continue;
-                            }
-                            graph_ids[k] = graphs_list.len();
-                            let stem = format!("p{i:02}{kind}");
-                            let tiles = prefill_tiles(&kind[1..]);
-                            let tile = |j: usize| graph_dir.join(format!("{stem}_t{tiles}_{j}.dxnn"));
-                            if tiles > 1 && tile(0).exists() {
-                                prefill.specs.push((graph_ids[k], tiles));
-                                for j in 0..tiles {
-                                    graphs_list.push(Projection { path: tile(j), input: 0, output: 0, padded: 0 });
-                                }
-                            } else {
-                                graphs_list.push(Projection {
-                                    path: graph_dir.join(format!("{stem}.dxnn")),
-                                    input: 0,
-                                    output: 0,
-                                    padded: 0,
-                                });
-                            }
-                        }
-                        prefill.graph.push(graph_ids);
-                        prefill.scale.push(scale_ids);
                     }
+                    prefill.graph.push(graph_ids);
+                    prefill.scale.push(scale_ids);
                 }
             }
-            Some(path) => dense = Some(MappedFloats::open(path, dense_elements()).map_err(|_| bad_file(path))?),
-        }
+            (plan, scales, mega_o_scales, None)
+        };
         let mut layers = Vec::with_capacity(LAYERS);
         let (mut norm, mut offset, mut cache_bytes) = (0, 0, 0u64);
         for i in 0..LAYERS {
@@ -833,16 +899,13 @@ impl Lfm3 {
                 slots,
                 keys: Vec::new(),
                 values: Vec::new(),
-                conv: Vec::new(),
-                kernel_t: Vec::new(),
+                conv: None,
                 norms: norm,
                 matrices: offset,
             };
             norm += 4 * WIDTH;
             if k == Kind::Convolution {
-                layer.conv = vec![0.0; FILTER * WIDTH];
-                let taps = &host[norm..norm + FILTER * WIDTH];
-                layer.kernel_t = (0..FILTER * WIDTH).map(|j| taps[j % WIDTH * FILTER + j / WIDTH]).collect();
+                layer.conv = Some(ShortConv::new(&host[norm..norm + FILTER * WIDTH], WIDTH, FILTER));
                 norm += FILTER * WIDTH;
             } else {
                 layer.keys = vec![0.0; slots * KV_WIDTH];
@@ -857,8 +920,9 @@ impl Lfm3 {
             context,
             embedding,
             host,
-            graphs: graphs_list,
+            plan,
             scales,
+            mega_o_scales,
             dense,
             backend: None,
             layers,
@@ -879,25 +943,25 @@ impl Lfm3 {
             scale: 0,
             next_position: 0,
             cache_bytes,
-            head_shards,
-            head_first,
-            head_scale,
             batch_head: false,
-            pair_head,
-            fused_ffn,
             ffn_slices: Vec::new(),
-            fused_conv,
-            prefill,
             conv_sum: vec![0.0; WIDTH],
-            double_attention: false,
-            scalar_silu: false,
+            head_unit_output: false,
+            prefill,
+            shortconv_post_norm: flag("LFM3_SHORTCONV_POST_NORM"),
+            double_attention: env_set("LFM3_DOUBLE_ATTENTION"),
+            scalar_silu: env_set("LFM3_SCALAR_SILU"),
             fast: false,
             pool: None,
+            spin_kv: None,
+            vision_token: None,
+            vision_embeds: Vec::new(),
+            vision_cursor: 0,
         };
         if model.dense.is_none() {
             // Feed-forward slice groups start at each lXX_ffn_tT_0 in the final graph list.
             let mut ffn_specs = Vec::new();
-            for (i, g) in model.graphs.iter().enumerate() {
+            for (i, g) in model.plan.graphs.iter().enumerate() {
                 let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let slices = stem
                     .strip_suffix("_0")
@@ -908,8 +972,8 @@ impl Lfm3 {
                 }
             }
             let specs: Vec<(usize, usize)> = ffn_specs.iter().chain(&model.prefill.specs).copied().collect();
-            let backend = Backend::with_groups(&model.graphs, &specs, submission, spin_us)?;
-            model.ffn_slices = vec![None; model.graphs.len()];
+            let backend = Backend::with_groups(&model.plan.graphs, &specs, submission, spin_us)?;
+            model.ffn_slices = vec![None; model.plan.graphs.len()];
             for &(first, t) in &ffn_specs {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
             }
@@ -923,8 +987,14 @@ impl Lfm3 {
             for f in model.prefill.ffn.iter_mut().flatten() {
                 f.group = backend.session.group_of(f.first);
             }
-            if let Some(first) = model.prefill.graph.first() {
-                let rows = backend.session.model(first[0])?.inputs.first().map_or(0, |t| t.rows);
+            let first_pf = if let Some(first) = model.prefill.graph.first() {
+                Some(first[0])
+            } else {
+                let f = model.plan.prefill_graph(0);
+                (f < model.plan.graphs.len()).then_some(f)
+            };
+            if let Some(first) = first_pf {
+                let rows = backend.session.model(first)?.inputs.first().map_or(0, |t| t.rows);
                 if rows == 0 {
                     return Err(Error::runtime("unexpected LFM3 prefill graph"));
                 }
@@ -939,21 +1009,25 @@ impl Lfm3 {
                 (p.a, p.gu, p.pr, p.gain) =
                     (vec![0.0; rows * 3 * WIDTH], vec![0.0; rows * 2 * FFN], vec![0.0; rows * FFN], vec![0.0; rows]);
             }
-            if use_batch && head_shards > 1 && backend.batch_limit(head_first, head_shards)? > 1 {
-                let offset = model.head_scale;
-                let first_in = &model.scales[offset..offset + WIDTH];
-                let (mut cursor, mut shared, mut total) = (offset, true, 0);
-                for g in &model.graphs[head_first..] {
-                    shared &= model.scales[cursor..cursor + g.input]
-                        .iter()
-                        .zip(first_in)
-                        .all(|(a, b)| a.to_bits() == b.to_bits());
-                    cursor += g.input + g.output;
-                    total += g.padded;
-                }
-                if shared {
-                    model.batch_head = true;
-                    model.head_padded = vec![0.0; total];
+            let heads = &model.plan.heads;
+            if use_batch
+                && backend.batch_limit(heads.start, heads.len())? > 1
+                && let Some(total) = model.plan.shared_head_size(&model.scales)
+            {
+                model.batch_head = true;
+                model.head_padded = vec![0.0; total];
+                if backend.batch_limit(heads.start, heads.len())? >= heads.len() {
+                    let mut cursor = model.plan.head_scale;
+                    let mut all_unit = true;
+                    for g in &model.plan.graphs[heads.clone()] {
+                        let out_s = &model.scales[cursor + WIDTH..cursor + WIDTH + g.output];
+                        if !out_s.iter().all(|&s| s.to_bits() == 1.0f32.to_bits()) {
+                            all_unit = false;
+                            break;
+                        }
+                        cursor += WIDTH + g.output;
+                    }
+                    model.head_unit_output = all_unit;
                 }
             }
             model.backend = Some(backend);
@@ -988,9 +1062,10 @@ impl Lfm3 {
         }
         let mut done = 0;
         while done < n_out {
-            let spec = self.graphs.get(self.graph).ok_or_else(|| Error::runtime("invalid LFM3 projection split"))?;
+            let spec =
+                self.plan.graphs.get(self.graph).ok_or_else(|| Error::runtime("invalid LFM3 projection split"))?;
             let (rows, spec_in, padded) = (spec.output, spec.input, spec.padded);
-            if self.pair_head.get(self.graph) == Some(&true) {
+            if spec_in == 0 && rows != 0 {
                 if n_in != FFN || rows != n_out || !matches!((input, output), (Buf::Product, Buf::Projected)) {
                     return Err(Error::runtime("unexpected LFM3 down pair shape"));
                 }
@@ -1120,7 +1195,7 @@ impl Lfm3 {
     /// operator_out scale blocks.
     fn run_fused_conv(&mut self, index: usize, position: usize, time: &mut Timing) -> Result<()> {
         let in_scale = &self.scales[self.scale..self.scale + WIDTH];
-        let ring = &self.layers[index].conv;
+        let ring = self.layers[index].conv.as_ref().expect("convolution layer").history();
         let (src, out, bx) = (&self.normalized, &mut self.projected, &mut self.conv_sum);
         let start = Instant::now();
         let backend = self.backend.as_mut().expect("NPU backend");
@@ -1144,8 +1219,7 @@ impl Lfm3 {
                 bx.copy_from_slice(&y[WIDTH..2 * WIDTH]);
             },
         )?;
-        let slot = position % FILTER * WIDTH;
-        self.layers[index].conv[slot..slot + WIDTH].copy_from_slice(&self.conv_sum);
+        self.layers[index].conv.as_mut().expect("convolution layer").push_slot(position, &self.conv_sum);
         time.runtime += ms(start);
         self.graph += 1;
         self.scale += (WIDTH + operator_rows(index)) + (WIDTH + WIDTH);
@@ -1157,10 +1231,11 @@ impl Lfm3 {
         let start = Instant::now();
         let (mut fw, mut done, mut offset) = (0.0, 0, 0);
         let backend = self.backend.as_mut().expect("NPU backend");
-        while done < self.head_shards {
-            let first = self.head_first + done;
-            let chunk = backend.batch_limit(first, self.head_shards - done)?;
-            let elems: usize = self.graphs[first..first + chunk].iter().map(|g| g.padded).sum();
+        let heads = self.plan.heads.clone();
+        while done < heads.len() {
+            let first = heads.start + done;
+            let chunk = backend.batch_limit(first, heads.len() - done)?;
+            let elems: usize = self.plan.graphs[first..first + chunk].iter().map(|g| g.padded).sum();
             let out = &mut self.head_padded[offset..offset + elems];
             fw += if chunk > 1 {
                 backend.run_shared(first, chunk, &self.scaled[..WIDTH], out)?
@@ -1175,7 +1250,7 @@ impl Lfm3 {
         time.runtime += time.head_wall;
         time.device += time.head_device;
         let (mut out, mut padded) = (0, 0);
-        for g in &self.graphs[self.head_first..] {
+        for g in &self.plan.graphs[heads] {
             self.scale += g.input;
             let scale = &self.scales[self.scale..self.scale + g.output];
             let src = &self.head_padded[padded..padded + g.output];
@@ -1186,33 +1261,36 @@ impl Lfm3 {
             out += g.output;
             padded += g.padded;
         }
-        self.graph += self.head_shards;
+        self.graph = self.plan.heads.end;
         Ok(())
     }
 
-    /// Gated ShortConv. Taps are summed in ascending order per channel, vectorised over
-    /// channels with the tap-major kernel copy.
+    /// Greedy argmax over final hidden vector without copying or rescaling `self.logits`.
+    fn project_head_argmax(&mut self, time: &mut Timing) -> Result<usize> {
+        let gain = normalize(&self.normalized, &self.scales[self.scale..self.scale + WIDTH], &mut self.scaled[..WIDTH]);
+        if !self.batch_head || !self.head_unit_output || gain <= 0.0 {
+            self.project_head_batched(time)?;
+            return Ok(crate::kernels::argmax(&self.logits));
+        }
+        let heads = self.plan.heads.clone();
+        let start = Instant::now();
+        let (us, best) = self.backend.as_mut().expect("NPU backend").session.run_shared_f32_argmax(
+            heads.start,
+            heads.len(),
+            &self.scaled[..WIDTH],
+            VOCAB,
+        )?;
+        time.head_wall = ms(start);
+        time.head_device = us as f64 / 1000.0;
+        time.runtime += time.head_wall;
+        time.device += time.head_device;
+        self.graph = self.plan.heads.end;
+        Ok(best)
+    }
+
     fn short_conv(&mut self, index: usize, position: usize) {
-        let layer = &mut self.layers[index];
-        let slot = position % FILTER * WIDTH;
-        let (b, rest) = self.operator_in.split_at(WIDTH);
-        for ((s, &b), &x) in layer.conv[slot..slot + WIDTH].iter_mut().zip(b).zip(&rest[WIDTH..2 * WIDTH]) {
-            *s = b * x;
-        }
-        let start = (position + 1).saturating_sub(FILTER);
-        let sum = &mut self.conv_sum;
-        sum.fill(0.0);
-        for t in start..=position {
-            let state = &layer.conv[t % FILTER * WIDTH..(t % FILTER + 1) * WIDTH];
-            let tap = t + FILTER - 1 - position;
-            let kernel = &layer.kernel_t[tap * WIDTH..(tap + 1) * WIDTH];
-            for ((s, &x), &k) in sum.iter_mut().zip(state).zip(kernel) {
-                *s += x * k;
-            }
-        }
-        for ((o, &g), &s) in self.operator_out.iter_mut().zip(&self.operator_in[WIDTH..2 * WIDTH]).zip(sum.iter()) {
-            *o = g * s;
-        }
+        let conv = self.layers[index].conv.as_mut().expect("convolution layer");
+        conv.short_conv(position, &self.operator_in, &mut self.operator_out);
     }
 
     fn attention(&mut self, index: usize, position: usize, rotary: &Rotary) {
@@ -1230,6 +1308,10 @@ impl Lfm3 {
         for k in key.as_chunks_mut::<HEAD_DIM>().0 {
             rms3_in_place(fast, k, &norm[HEAD_DIM..]);
             rotary.apply(k);
+        }
+        if let (Some(spin), false) = (&mut self.spin_kv, self.double_attention) {
+            spin.step_attend(index, position, query, key, value, gates, &mut self.operator_out);
+            return;
         }
         // Head-major rings: `slots` rows per KV head.
         for (h, (k, v)) in key.as_chunks::<HEAD_DIM>().0.iter().zip(value.as_chunks::<HEAD_DIM>().0).enumerate() {
@@ -1293,7 +1375,8 @@ impl Lfm3 {
                             *d = b * x;
                         }
                     });
-                    let (ring, kernel) = (&layer.conv, &layer.kernel_t);
+                    let conv = layer.conv.as_mut().expect("convolution layer");
+                    let (ring, kernel) = (conv.history(), conv.kernel_t());
                     b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
                         let position = first + r;
                         let mut sum = vec![0.0f32; WIDTH];
@@ -1315,14 +1398,14 @@ impl Lfm3 {
                         }
                     });
                 });
+                let conv = layer.conv.as_mut().expect("convolution layer");
                 for (r, row) in bx.as_chunks::<WIDTH>().0.iter().enumerate() {
-                    let slot = (first + r) % FILTER * WIDTH;
-                    layer.conv[slot..slot + WIDTH].copy_from_slice(row);
+                    conv.push_slot(first + r, row);
                 }
                 true
             }
             kind => {
-                if first + count > layer.slots {
+                if self.spin_kv.is_some() || first + count > layer.slots {
                     return false;
                 }
                 let base = if kind == Kind::Full { self.inv_freq } else { self.inv_freq + HEAD_DIM / 2 };
@@ -1391,8 +1474,8 @@ impl Lfm3 {
 
     /// Final norm and LM head for the hidden state in `hidden`.
     fn head_logits(&mut self, time: &mut Timing) -> Result<()> {
-        self.graph = self.head_first;
-        self.scale = self.head_scale;
+        self.graph = self.plan.heads.start;
+        self.scale = self.plan.head_scale;
         self.predict_next(time)
     }
 
@@ -1404,9 +1487,7 @@ impl Lfm3 {
     fn residual(&mut self, norm: usize) {
         let fast = self.fast;
         rms3_in_place(fast, &mut self.projected, &self.host[norm..norm + WIDTH]);
-        for (h, &p) in self.hidden.iter_mut().zip(&self.projected) {
-            *h += p;
-        }
+        add_residual(&mut self.hidden, &self.projected);
     }
 
     fn predict_next(&mut self, time: &mut Timing) -> Result<()> {
@@ -1435,7 +1516,12 @@ impl Lfm3 {
     fn prefill_layer(&mut self, i: usize, first: usize, count: usize, time: &mut Timing) -> Result<()> {
         let fast = self.fast;
         let (norm, rows) = (self.layers[i].norms, operator_rows(i));
-        let (graph, scale, group) = (self.prefill.graph[i], self.prefill.scale[i], self.prefill.group[i]);
+        let (graph, scale, group) = if !self.prefill.graph.is_empty() {
+            (self.prefill.graph[i], self.prefill.scale[i], self.prefill.group[i])
+        } else {
+            let g0 = self.plan.prefill_graph(i);
+            ([g0, g0 + 1, g0 + 2, g0 + 3], self.plan.scales[i], [None; 4])
+        };
         let session = &mut self.backend.as_mut().expect("NPU backend").session;
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
@@ -1445,7 +1531,7 @@ impl Lfm3 {
             rms3(fast, &p.h[row.clone()], &host[norm..norm + WIDTH], &mut p.n[row]);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.a, ys: 3 * WIDTH, n: rows };
-        prefill_project(
+        prefill_project_lfm3(
             session,
             pool,
             graph[0],
@@ -1474,7 +1560,7 @@ impl Lfm3 {
         let pool = self.pool.as_ref();
         let p = &mut self.prefill;
         let io = Rows { x: &p.b, xs: WIDTH, k: WIDTH, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(
+        prefill_project_lfm3(
             session,
             pool,
             graph[1],
@@ -1494,13 +1580,28 @@ impl Lfm3 {
             }
             rms3(fast, &p.h[row.clone()], &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut p.n[row]);
         }
-        if let Some(f) = p.ffn[i] {
+        if self.plan.prefill_ffn2 {
+            let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.p, ys: WIDTH, n: WIDTH };
+            prefill_fused_ffn(
+                session,
+                pool,
+                graph[2],
+                &p.scales.as_deref().unwrap_or(&self.scales)[scale[2]..scale[2] + WIDTH],
+                p.rows,
+                io,
+                count,
+                false,
+                time,
+            )?;
+            return self.prefill_ffn_residual(i, norm, count);
+        }
+        if let Some(f) = p.ffn.get(i).copied().flatten() {
             let in_s = &self.scales[scale[2]..scale[2] + WIDTH];
             prefill_ffn_fused(session, pool, f, in_s, &p.n, count, &mut p.p, time)?;
             return self.prefill_ffn_residual(i, norm, count);
         }
         let io = Rows { x: &p.n, xs: WIDTH, k: WIDTH, y: &mut p.gu, ys: 2 * FFN, n: 2 * FFN };
-        prefill_project(
+        prefill_project_lfm3(
             session,
             pool,
             graph[2],
@@ -1517,7 +1618,7 @@ impl Lfm3 {
             Ok(())
         })?;
         let io = Rows { x: &p.pr, xs: FFN, k: FFN, y: &mut p.p, ys: WIDTH, n: WIDTH };
-        prefill_project(
+        prefill_project_lfm3(
             session,
             pool,
             graph[3],
@@ -1672,7 +1773,7 @@ impl Engine for Lfm3 {
     }
 
     fn head_shards(&self) -> usize {
-        self.head_shards
+        self.plan.heads.len()
     }
 
     fn head_batched(&self) -> bool {
@@ -1687,11 +1788,31 @@ impl Engine for Lfm3 {
 
     fn set_threads(&mut self, threads: usize) -> Result<()> {
         self.pool = crate::pool(threads)?;
+        let slots: Vec<usize> =
+            self.layers.iter().map(|l| if l.kind == Kind::Convolution { 0 } else { l.slots }).collect();
+        self.spin_kv = crate::spinkv::Lfm3SpinPool::new(&slots, KV_HEADS, HEADS, HEAD_DIM, threads);
         Ok(())
     }
 
     fn prefill_rows(&self) -> usize {
         self.prefill.rows
+    }
+
+    fn set_vision_embeds(&mut self, token_id: i64, embeds: Vec<f32>) -> Result<()> {
+        if embeds.is_empty() || !embeds.len().is_multiple_of(WIDTH) {
+            return Err(Error::invalid(format!(
+                "LFM3 vision embeddings must be a non-empty multiple of {WIDTH}, got {}",
+                embeds.len()
+            )));
+        }
+        self.vision_token = Some(token_id);
+        self.vision_embeds = embeds;
+        self.vision_cursor = 0;
+        Ok(())
+    }
+
+    fn reset_vision_cursor(&mut self) {
+        self.vision_cursor = 0;
     }
 
     fn prefill(
@@ -1716,10 +1837,15 @@ impl Engine for Lfm3 {
                 if !(0..VOCAB as i64).contains(&token) {
                     return Err(Error::range("invalid LFM3 token"));
                 }
-                for (h, &b) in
-                    self.prefill.h[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(self.embedding.row(token as usize))
-                {
-                    *h = bf16(b);
+                let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
+                if self.vision_token == Some(token) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
+                    let off = self.vision_cursor * WIDTH;
+                    dst.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
+                    self.vision_cursor += 1;
+                } else {
+                    for (h, &b) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
+                        *h = bf16(b);
+                    }
                 }
             }
             for i in 0..LAYERS {
@@ -1756,20 +1882,207 @@ impl Engine for Lfm3 {
         {
             return Err(Error::range("invalid LFM3 token or position"));
         }
+        let token_i64 = token;
         let (token, position) = (token as usize, position as usize);
         self.next_position = position + 1;
         self.graph = 0;
         self.scale = 0;
-        for (h, &b) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-            *h = bf16(b);
+        if self.vision_token == Some(token_i64) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
+            let off = self.vision_cursor * WIDTH;
+            self.hidden.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
+            self.vision_cursor += 1;
+        } else {
+            for (h, &b) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
+                *h = bf16(b);
+            }
         }
         let full = Rotary::new(&self.host[self.inv_freq..self.inv_freq + HEAD_DIM / 2], position);
         let sliding = Rotary::new(&self.host[self.inv_freq + HEAD_DIM / 2..self.inv_freq + HEAD_DIM], position);
+        if !self.plan.chains.is_empty() {
+            let mut attn_idx = 0usize;
+            for chain_idx in 0..self.plan.chains.len() {
+                let attn_layer = self.plan.chains[chain_idx].attn_layer;
+                let next_rows = self.plan.chains[chain_idx].next_rows;
+                if let Some(ai) = attn_layer {
+                    let rotary = if self.layers[ai].kind == Kind::Full { &full } else { &sliding };
+                    self.attention(ai, position, rotary);
+                }
+                let o_scale = if attn_layer.is_some() && !self.mega_o_scales.is_empty() {
+                    &self.mega_o_scales[attn_idx * WIDTH..(attn_idx + 1) * WIDTH]
+                } else {
+                    &[][..]
+                };
+                let next_pad = if next_rows > 0 { next_rows.div_ceil(64) * 64 } else { 0 };
+                let q_in = if attn_layer.is_some() { WIDTH } else { 0 };
+                let convs = &self.plan.chains[chain_idx].conv_layers;
+                let past_len = convs.len() * WIDTH;
+                let mut past_stack = [0.0f32; 12288];
+                let mut past_heap = Vec::new();
+                let past_buf: &mut [f32] = if past_len <= past_stack.len() {
+                    &mut past_stack[..past_len]
+                } else {
+                    past_heap.resize(past_len, 0.0);
+                    &mut past_heap[..past_len]
+                };
+                for (j, &cl) in convs.iter().enumerate() {
+                    self.layers[cl]
+                        .conv
+                        .as_ref()
+                        .expect("convolution layer")
+                        .sum_past(position, &mut past_buf[j * WIDTH..(j + 1) * WIDTH]);
+                }
+                let start = Instant::now();
+                let (r, ()) = self.backend.as_mut().expect("NPU backend").session.run_f32_with(
+                    chain_idx,
+                    |dst| {
+                        if attn_layer.is_some() {
+                            if o_scale.is_empty() {
+                                dst[..WIDTH].copy_from_slice(&self.operator_out);
+                            } else {
+                                for ((d, &a), &s) in dst[..WIDTH].iter_mut().zip(&self.operator_out).zip(o_scale) {
+                                    *d = a * s;
+                                }
+                            }
+                        }
+                        dst[q_in..q_in + WIDTH].copy_from_slice(&self.hidden);
+                        if !past_buf.is_empty() {
+                            dst[q_in + WIDTH..q_in + WIDTH + past_buf.len()].copy_from_slice(past_buf);
+                        }
+                    },
+                    |y| {
+                        if next_rows > 0 {
+                            self.operator_in[..next_rows].copy_from_slice(&y[..next_rows]);
+                        }
+                        self.normalized.copy_from_slice(&y[next_pad..next_pad + WIDTH]);
+                        for (j, &cl) in convs.iter().enumerate() {
+                            let base = next_pad + (1 + j) * WIDTH;
+                            self.layers[cl]
+                                .conv
+                                .as_mut()
+                                .expect("convolution layer")
+                                .push_slot(position, &y[base..base + WIDTH]);
+                        }
+                    },
+                )?;
+                time.runtime += ms(start);
+                time.device += f64::from(r.inf_time) / 1000.0;
+                std::mem::swap(&mut self.hidden, &mut self.normalized);
+                if attn_layer.is_some() {
+                    attn_idx += 1;
+                }
+            }
+            if predict {
+                self.normalized.copy_from_slice(&self.hidden);
+                self.graph = self.plan.heads.start;
+                self.scale = self.plan.head_scale;
+                if self.batch_head {
+                    self.project_head_batched(time)?;
+                } else {
+                    let start = Instant::now();
+                    let body = time.device;
+                    let mut unused = 0;
+                    self.project(Buf::Normalized, Buf::Logits, &mut unused, time)?;
+                    time.head_wall = ms(start);
+                    time.head_device = time.device - body;
+                }
+            }
+            return Ok(());
+        }
+        if self.plan.mega {
+            let mut attn_idx = 0usize;
+            for i in 0..LAYERS {
+                if self.layers[i].kind == Kind::Convolution {
+                    let next_is_attn = i + 1 < LAYERS && self.layers[i + 1].kind != Kind::Convolution;
+                    let next_out = if next_is_attn {
+                        let r = operator_rows(i + 1);
+                        Some((&mut self.operator_in[..r], r.div_ceil(64) * 64))
+                    } else {
+                        None
+                    };
+                    let conv = self.layers[i].conv.as_mut().expect("convolution layer");
+                    conv.run_mega(
+                        &mut self.backend.as_mut().expect("NPU backend").session,
+                        i,
+                        position,
+                        &self.hidden,
+                        &mut self.normalized,
+                        next_out,
+                        time,
+                    )?;
+                    std::mem::swap(&mut self.hidden, &mut self.normalized);
+                } else {
+                    let rotary = if self.layers[i].kind == Kind::Full { &full } else { &sliding };
+                    self.attention(i, position, rotary);
+                    let o_scale = if self.mega_o_scales.is_empty() {
+                        &[][..]
+                    } else {
+                        &self.mega_o_scales[attn_idx * WIDTH..(attn_idx + 1) * WIDTH]
+                    };
+                    let start = Instant::now();
+                    let (r, ()) = self.backend.as_mut().expect("NPU backend").session.run_f32_with(
+                        i,
+                        |dst| {
+                            if o_scale.is_empty() {
+                                dst[..WIDTH].copy_from_slice(&self.operator_out);
+                            } else {
+                                for ((d, &a), &s) in dst[..WIDTH].iter_mut().zip(&self.operator_out).zip(o_scale) {
+                                    *d = a * s;
+                                }
+                            }
+                            dst[WIDTH..2 * WIDTH].copy_from_slice(&self.hidden);
+                        },
+                        |y| self.normalized.copy_from_slice(&y[..WIDTH]),
+                    )?;
+                    time.runtime += ms(start);
+                    time.device += f64::from(r.inf_time) / 1000.0;
+                    std::mem::swap(&mut self.hidden, &mut self.normalized);
+                    attn_idx += 1;
+                }
+            }
+            if predict {
+                self.normalized.copy_from_slice(&self.hidden);
+                self.graph = self.plan.heads.start;
+                self.scale = self.plan.head_scale;
+                if self.batch_head {
+                    self.project_head_batched(time)?;
+                } else {
+                    let start = Instant::now();
+                    let body = time.device;
+                    let mut unused = 0;
+                    self.project(Buf::Normalized, Buf::Logits, &mut unused, time)?;
+                    time.head_wall = ms(start);
+                    time.head_device = time.device - body;
+                }
+            }
+            return Ok(());
+        }
         for i in 0..LAYERS {
             let (norm, mut weight) = (self.layers[i].norms, self.layers[i].matrices);
             rms3(fast, &self.hidden, &self.host[norm..norm + WIDTH], &mut self.normalized);
-            if self.fused_conv && self.layers[i].kind == Kind::Convolution {
+            if self.plan.shortconv[i] {
+                let conv = self.layers[i].conv.as_mut().expect("convolution layer");
+                conv.run(
+                    &mut self.backend.as_mut().expect("NPU backend").session,
+                    self.graph,
+                    position,
+                    &self.normalized,
+                    &self.scales[self.scale..self.scale + WIDTH],
+                    |y| {
+                        // Some packs calibrate the residual with a separate post-operator norm.
+                        if self.shortconv_post_norm {
+                            rms3(fast, y, &self.host[norm + WIDTH..norm + 2 * WIDTH], &mut self.projected);
+                            add_residual(&mut self.hidden, &self.projected);
+                        } else {
+                            add_residual(&mut self.hidden, y);
+                        }
+                    },
+                    time,
+                )?;
+                self.graph += 1;
+                self.scale = self.plan.scales[i][2];
+            } else if self.plan.fused_conv && self.layers[i].kind == Kind::Convolution {
                 self.run_fused_conv(i, position, time)?;
+                self.residual(norm + WIDTH);
             } else {
                 self.project(Buf::Normalized, Buf::OperatorIn(operator_rows(i)), &mut weight, time)?;
                 match self.layers[i].kind {
@@ -1778,10 +2091,10 @@ impl Engine for Lfm3 {
                     Kind::Sliding => self.attention(i, position, &sliding),
                 }
                 self.project(Buf::OperatorOut, Buf::Projected, &mut weight, time)?;
+                self.residual(norm + WIDTH);
             }
-            self.residual(norm + WIDTH);
             rms3(fast, &self.hidden, &self.host[norm + 2 * WIDTH..norm + 3 * WIDTH], &mut self.normalized);
-            if self.fused_ffn {
+            if self.plan.fused_ffn {
                 self.run_fused_ffn(time)?;
             } else {
                 self.project(Buf::Normalized, Buf::GateUp, &mut weight, time)?;
@@ -1790,16 +2103,156 @@ impl Engine for Lfm3 {
             }
             self.residual(norm + 3 * WIDTH);
         }
+        debug_assert_eq!(self.graph, self.plan.heads.start);
+        debug_assert_eq!(self.scale, self.plan.head_scale);
         if predict {
             self.predict_next(time)?;
         }
         Ok(())
+    }
+
+    fn forward_argmax(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
+        if self.dense.is_some() || !self.batch_head || !self.head_unit_output {
+            self.forward(token, position, true, time)?;
+            return Ok(crate::kernels::argmax(&self.logits));
+        }
+        self.forward(token, position, false, time)?;
+        if self.plan.mega {
+            self.normalized.copy_from_slice(&self.hidden);
+        } else {
+            rms3(self.fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
+        }
+        self.graph = self.plan.heads.start;
+        self.scale = self.plan.head_scale;
+        self.project_head_argmax(time)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestPack;
+
+    #[test]
+    fn wide_and_legacy_heads_cover_vocab_and_share_inputs() {
+        let p = TestPack::new("lfm3-heads");
+        let file = p.0.join("layout.txt");
+        for (heads, width) in [(2, 64000), (3, 42688), (6, 21376), (18, 7168), (24, 5376), (30, 4288)] {
+            p.write("layout.txt", format!("lfm3 1 {heads} 1"));
+            let layout = layout(&file).unwrap();
+            assert_eq!((layout.head_shards, layout.head_rows), (heads, width));
+            let plan = GraphPlan::build(&p.0, layout, false, Vec::new(), false, false, false, true, false).unwrap();
+            let shards = &plan.graphs[plan.heads.clone()];
+            assert_eq!(shards.len(), heads);
+            assert_eq!(shards[0].output, width);
+            assert_eq!(shards[heads - 1].output, VOCAB - (heads - 1) * width);
+            assert_eq!(shards.iter().map(|g| g.padded).sum::<usize>(), VOCAB);
+            let mut scales = vec![1.0; plan.scale_count()];
+            assert_eq!(plan.shared_head_size(&scales), Some(VOCAB));
+            scales[plan.head_scale + WIDTH + width] = 2.0;
+            assert_eq!(plan.shared_head_size(&scales), None);
+        }
+        for n in [1, 31] {
+            p.write("layout.txt", format!("lfm3 1 {n} 1"));
+            assert!(layout(&file).is_err());
+        }
+    }
+
+    #[test]
+    fn fused_decode_uses_original_scales_and_all_prefill_graphs() {
+        let p = TestPack::new("lfm3-graphs");
+        p.write("layout.txt", "lfm3 1 3 1");
+        for i in 0..LAYERS {
+            p.write(&format!("l{i:02}_shortconv.dxnn"), []);
+        }
+        let build = |ffn, conv, pairs, pf| {
+            GraphPlan::build(
+                &p.0,
+                layout(&p.0.join("layout.txt")).unwrap(),
+                false,
+                Vec::new(),
+                ffn,
+                conv,
+                pairs,
+                pf,
+                false,
+            )
+            .unwrap()
+        };
+        let plan = build(true, true, true, true);
+        let plain = build(false, false, false, false);
+        assert_eq!(plan.heads, 59..62);
+        assert_eq!(plan.graphs.len(), 62 + LAYERS * 4);
+        assert_eq!(plan.shortconv.iter().filter(|&&v| v).count(), 13);
+        assert_eq!(plan.head_scale, plain.graphs[..plain.heads.start].iter().map(|g| g.input + g.output).sum());
+        assert_eq!(plan.scale_count(), plain.graphs.iter().map(|g| g.input + g.output).sum());
+        let mut offset = 0;
+        let mut index = 0;
+        for i in 0..LAYERS {
+            if kind(i) == Kind::Convolution {
+                let g = &plan.graphs[index];
+                assert_eq!(g.path, p.0.join(format!("l{i:02}_shortconv.dxnn")));
+                assert_eq!((g.input, g.output), (2 * WIDTH, 2 * WIDTH));
+                index += 1;
+            } else {
+                assert_eq!(plan.graphs[index..index + 2], plain.graphs[4 * i..4 * i + 2]);
+                index += 2;
+            }
+            let g = &plan.graphs[index];
+            assert_eq!(g.path, p.0.join(format!("l{i:02}_ffn.dxnn")));
+            assert_eq!((g.input, g.output), (WIDTH, WIDTH));
+            index += 1;
+            for (j, op) in PREFILL_KINDS.iter().enumerate() {
+                let g = &plan.graphs[plan.prefill_graph(i) + j];
+                assert_eq!(g.path, p.0.join(format!("p{i:02}{op}.dxnn")));
+                assert_eq!(plan.scales[i][j], offset);
+                let base = &plain.graphs[4 * i + j];
+                offset += base.input + base.output;
+            }
+        }
+        assert_eq!(index, plan.heads.start);
+        assert_eq!(offset, plan.head_scale);
+        let pairs = build(false, true, true, true);
+        assert_eq!(pairs.graphs[1].path, p.0.join("l00_gate_up.dxnn"));
+        assert_eq!(pairs.graphs[2].path, p.0.join("l00_downA.dxnn"));
+        assert_eq!(pairs.graphs[3].path, p.0.join("l00_downB.dxnn"));
+        assert_eq!(pairs.scales, plain.scales);
+    }
+
+    #[test]
+    fn shortconv_history_matches_unfused_taps_across_wrap_and_restart() {
+        let kernel: Vec<f32> = (0..WIDTH * FILTER).map(|i| ((i * 17 % 101) as f32 - 43.0) / 7.0).collect();
+        let mut host = ShortConv::new(&kernel, WIDTH, FILTER);
+        let mut fused = ShortConv::new(&kernel, WIDTH, FILTER);
+        let mut input = vec![0.0; 3 * WIDTH];
+        let mut actual = vec![0.0; WIDTH];
+        let mut hist = vec![0.0; WIDTH];
+        for prompt in 0..2 {
+            let mut rows: Vec<Vec<f32>> = Vec::new();
+            for pos in 0..3 * FILTER + 2 {
+                for (j, x) in input.iter_mut().enumerate() {
+                    *x = (((j * 13 + pos * 43 + prompt * 71) % 139) as f32 - 66.0) / 9.0;
+                }
+                let bx: Vec<_> = (0..WIDTH).map(|j| input[j] * input[2 * WIDTH + j]).collect();
+                host.short_conv(pos, &input, &mut actual);
+                let (past, slot) = fused.step(pos);
+                past.sum(&mut hist);
+                for j in 0..WIDTH {
+                    // Independent reference in the original channel-major pack order.
+                    let taps = &kernel[j * FILTER..(j + 1) * FILTER];
+                    let mut sum = 0.0;
+                    for t in (pos + 1).saturating_sub(FILTER)..pos {
+                        sum += rows[t][j] * taps[t + FILTER - 1 - pos];
+                    }
+                    assert_eq!(hist[j].to_bits(), sum.to_bits());
+                    let out = input[WIDTH + j] * (sum + bx[j] * taps[FILTER - 1]);
+                    assert_eq!(actual[j].to_bits(), out.to_bits());
+                }
+                slot.copy_from_slice(&bx);
+                rows.push(bx);
+            }
+        }
+    }
 
     #[test]
     fn threaded_rows_match_serial() {

@@ -99,6 +99,13 @@ pub struct Session {
     dma_remaining: Option<usize>,
     serial: u32,
     pending: bool,
+    async_ok: bool,
+    async_slot: Option<usize>,
+    async_reap: bool,
+    async_margin_us: u32,
+    async_spin_cap_us: u32,
+    last_inf_us: Vec<u32>,
+    last_batch_wall_us: u32,
     spin: u32,
     batch_capacity: u32,
     fast_count: usize,
@@ -117,6 +124,10 @@ pub struct Session {
     /// Shared-input groups `(first, count)` requested at construction.
     group_specs: Vec<(usize, usize)>,
     groups: Vec<Group>,
+    /// Pre-installed device-chained `(first, second)` plan slots (SKIP_OUT + SKIP_IN), allocated from the top.
+    chained_pairs: BTreeMap<(usize, usize), (u32, u32)>,
+    /// Next plan slot to allocate from the top down (`max_plans - 1` downward).
+    top_slot: usize,
 }
 
 /// One installed shared-input group (see [`Session::with_groups`]).
@@ -223,6 +234,11 @@ impl Session {
             });
         }
         let device = Device::open()?;
+        let n_graphs = graphs.len();
+        let async_reap = std::env::var_os("DX_NO_ASYNC_REAP").is_none();
+        let async_margin_us = std::env::var("DX_ASYNC_MARGIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(1600u32);
+        let async_spin_cap_us =
+            std::env::var("DX_ASYNC_SPIN_CAP_US").ok().and_then(|v| v.parse().ok()).unwrap_or(2500u32);
         let mut s = Session {
             device,
             graphs,
@@ -234,6 +250,13 @@ impl Session {
             dma_remaining: pinned_io.as_ref().map(|(_, limit)| *limit),
             serial: 0,
             pending: false,
+            async_ok: false,
+            async_slot: None,
+            async_reap,
+            async_margin_us,
+            async_spin_cap_us,
+            last_inf_us: vec![0; n_graphs],
+            last_batch_wall_us: 0,
             spin: 0,
             batch_capacity: 0,
             fast_count: 0,
@@ -247,6 +270,8 @@ impl Session {
             raw_batches: BTreeMap::new(),
             group_specs: groups.to_vec(),
             groups: Vec::new(),
+            chained_pairs: BTreeMap::new(),
+            top_slot: 0,
         };
         s.load(&mut files, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
@@ -296,37 +321,6 @@ impl Session {
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
-        // Graphs whose I/O fits the window use it; the rest stage through registered buffers.
-        let mut coherent = vec![false; self.graphs.len()];
-        let mut payload = 0u64;
-        for (i, g) in self.graphs.iter().enumerate().take(fast_end) {
-            let io = u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes);
-            if fast && io + PAGE <= u64::from(caps.max_mapping) && !pinned_io.as_ref().is_some_and(|r| r.contains(&i)) {
-                coherent[i] = true;
-                payload = payload.max(io);
-            }
-        }
-        let any_coherent = coherent.iter().any(|&c| c);
-        if coherent.iter().any(|&c| !c) {
-            let pinned = self.prepare_buffers(|i| !coherent[i])?;
-            if !pinned && pinned_io.is_some() {
-                return Err(Error::runtime("registered prefill buffers unavailable"));
-            }
-            // Plans can only name registered buffers.
-            fast &= pinned || coherent[..fast_end].iter().all(|&c| c);
-        }
-        // Groups that will not run in the window get their buffers now (install_group reuses them).
-        let room = (top - PAGE).min(u64::from(caps.max_mapping).saturating_sub(PAGE));
-        for (first, count) in self.group_specs.clone() {
-            let (input, arena, extent) = self.group_extent(first, count)?;
-            let window = any_coherent && coherent[first..first + count].iter().all(|&c| c);
-            if fast && !(window && input + arena <= room && PAGE + extent <= u64::from(caps.max_mapping)) {
-                let extent = u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
-                self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
-                self.buffer(true, (PAGE + input) as u32, extent, Direction::CardToHost)?;
-                fast &= self.pinned == self.inputs.len() + self.outputs.len();
-            }
-        }
         let pid = std::process::id();
         for (g, file) in self.graphs.iter_mut().zip(files.iter_mut()) {
             g.request.proc_id = pid;
@@ -335,15 +329,97 @@ impl Session {
             self.device.upload(file, g.model.weight, g.request.weight_offset)?;
         }
         self.device.schedule()?;
+
+        // Compute required coherent window size and gracefully step down on ENOMEM
+        // (matching dxm1-open 3.2.0's 4 MiB -> single -> 1 MiB -> PAGE fallback).
+        // A successful mmap makes REGISTER_BUFFER unavailable, so register any graphs
+        // (and non-window shared-input groups) before calling mmap.
+        let batches = fast_end > 1 && fast_end < caps.max_plans as usize && caps.channels == 3;
+        let mapping_size =
+            |g: &ResidentGraph| align_page(PAGE + u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes));
+        let mut coherent = vec![false; self.graphs.len()];
+        let ext = if fast { self.device.extensions()? } else { Default::default() };
+        let max_map = u64::from(caps.max_mapping.max(ext.max_mapping));
         if fast {
-            let bytes = if !any_coherent {
-                PAGE
-            } else if self.graphs.len() > 1 {
-                u64::from(caps.max_mapping)
-            } else {
-                align_page(PAGE + payload)
-            };
-            fast = self.map_window(bytes as usize)?;
+            let mut single = PAGE;
+            let mut batch_bytes = PAGE;
+            for i in 0..fast_end {
+                if pinned_io.as_ref().is_some_and(|r| r.contains(&i)) {
+                    continue;
+                }
+                let need = mapping_size(&self.graphs[i]);
+                if need <= max_map {
+                    single = single.max(need);
+                }
+                if !batches {
+                    continue;
+                }
+                let m0 = &self.graphs[i].model;
+                if m0.inputs.len() == 1 && m0.outputs.len() == 1 && m0.inputs[0].dtype == DType::F32 {
+                    let mut needed = PAGE + u64::from(m0.input_bytes);
+                    for j in i..fast_end.min(i + caps.max_ops as usize) {
+                        if pinned_io.as_ref().is_some_and(|r| r.contains(&j)) {
+                            break;
+                        }
+                        let mj = &self.graphs[j].model;
+                        if mj.input_bytes != m0.input_bytes || mj.inputs.len() != 1 || mj.outputs.len() != 1 {
+                            break;
+                        }
+                        needed += u64::from(mj.output_arena);
+                        if needed > max_map || needed - PAGE > self.available {
+                            break;
+                        }
+                        if j != i {
+                            batch_bytes = batch_bytes.max(align_page(needed));
+                        }
+                    }
+                }
+            }
+            let mut bytes = single.max(batch_bytes);
+            let mut mapped = false;
+            loop {
+                for i in 0..fast_end {
+                    coherent[i] =
+                        mapping_size(&self.graphs[i]) <= bytes && !pinned_io.as_ref().is_some_and(|r| r.contains(&i));
+                }
+                let pinned = if coherent.iter().any(|&c| !c) { self.prepare_buffers(|i| !coherent[i])? } else { true };
+                if !pinned && pinned_io.is_some() {
+                    return Err(Error::runtime("registered prefill buffers unavailable"));
+                }
+                let any_coh = coherent[..fast_end].iter().any(|&c| c);
+                let mut group_ok = true;
+                let room = (top - PAGE).min(bytes.saturating_sub(PAGE));
+                for (first, count) in self.group_specs.clone() {
+                    let (input, arena, extent) = self.group_extent(first, count)?;
+                    let window = any_coh && coherent[first..first + count].iter().all(|&c| c);
+                    if !(window && input + arena <= room && PAGE + extent <= bytes) {
+                        let extent =
+                            u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
+                        self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
+                        self.buffer(true, (PAGE + input) as u32, extent, Direction::CardToHost)?;
+                        group_ok &= self.pinned == self.inputs.len() + self.outputs.len();
+                    }
+                }
+                if !group_ok || (!pinned && !coherent[..fast_end].iter().all(|&c| c)) {
+                    break;
+                }
+                if self.map_window(bytes as usize)? {
+                    mapped = true;
+                    break;
+                }
+                if bytes > single {
+                    bytes = single;
+                } else if bytes > (2 << 20) {
+                    bytes = 2 << 20;
+                } else if bytes > (1 << 20) {
+                    bytes = 1 << 20;
+                } else if bytes > PAGE {
+                    bytes = PAGE;
+                } else {
+                    break;
+                }
+            }
+            fast = mapped;
         }
         if !fast {
             let pinned = self.prepare_buffers(|i| coherent[i])?;
@@ -358,12 +434,15 @@ impl Session {
             }
             return Ok(());
         }
+        self.async_ok = (ext.features & dx_uapi::FEATURE_ASYNC) != 0;
+        let any_coherent = coherent[..fast_end].iter().any(|&c| c);
         self.spin = spin_us;
         self.fast_count = fast_end;
         self.max_plans = caps.max_plans as usize;
+        self.top_slot = self.max_plans;
         self.coherent = coherent;
         let window = self.device.os.window_len() as u64;
-        if any_coherent && fast_end < caps.max_plans as usize && caps.channels == 3 && fast_end > 1 {
+        if any_coherent && batches && window > PAGE {
             self.batch_capacity = caps.max_ops;
             // Batched outputs follow the input in the mapping, below the first command blob.
             self.available = self.available.min(window - PAGE);
@@ -429,10 +508,10 @@ impl Session {
         let window = self.coherent[first..first + count].iter().all(|&c| c)
             && input + arena <= self.available
             && PAGE + extent <= self.device.os.window_len() as u64;
-        let slot = self.max_plans - 1 - self.raw_batches.len() - self.groups.len();
-        if slot < self.graphs.len() + 1 + self.chain.len() {
+        if self.top_slot < self.graphs.len() + 2 + self.chain.len() {
             return Err(Error::runtime("no execution plan slot left"));
         }
+        let slot = self.top_slot - 1;
         let mut plan = Plan {
             slot: slot as u32,
             count: count as u32,
@@ -459,6 +538,7 @@ impl Session {
             self.device.install(&plan, Some(io))?;
             io
         };
+        self.top_slot -= 1;
         let mut offsets = Vec::with_capacity(count);
         let mut at = 0usize;
         for g in &self.graphs[first..first + count] {
@@ -582,6 +662,50 @@ impl Session {
         self.graphs.is_empty()
     }
 
+    pub fn async_supported(&self) -> bool {
+        self.async_ok
+    }
+
+    /// Submit one graph asynchronously on dxm1-open 3.2+ (`EXEC_SUBMIT`).
+    /// Call [`Session::wait_raw_with`] with the same graph index before any other submission.
+    pub fn submit_raw_with(&mut self, graph: usize, fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>) -> Result<()> {
+        if !self.async_ok {
+            return Err(Error::runtime("async execution requires dxm1-open 3.2+"));
+        }
+        if self.pending || self.async_slot.is_some() {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if graph >= self.fast_count {
+            return Err(Error::range("graph has no fast plan"));
+        }
+        let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
+        let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
+        fill(&self.graphs[graph].model, host_mut(&mut self.device.os, in_host, in_bytes))?;
+        self.device.submit_async(graph as u32)?;
+        self.pending = true;
+        self.async_slot = Some(graph);
+        Ok(())
+    }
+
+    /// Wait for the in-flight async graph (`EXEC_WAIT`) and read its encoded output area.
+    pub fn wait_raw_with<R>(
+        &mut self,
+        graph: usize,
+        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+    ) -> Result<(Response, R)> {
+        if !self.pending || self.async_slot != Some(graph) {
+            return Err(Error::runtime("no matching async submission"));
+        }
+        let wait_res = self.device.wait_async(graph as u32);
+        self.pending = false;
+        self.async_slot = None;
+        wait_res?;
+        let response = self.device.result(0)?;
+        let (out_host, out_bytes) = (self.graphs[graph].output, self.graphs[graph].request.output.size as usize);
+        let r = read(&self.graphs[graph].model, host(&self.device.os, out_host, out_bytes))?;
+        Ok((response, r))
+    }
+
     pub fn model(&self, graph: usize) -> Result<&Model> {
         self.graphs.get(graph).map(|g| &g.model).ok_or_else(|| Error::range("graph index out of range"))
     }
@@ -657,8 +781,35 @@ impl Session {
         self.graphs[index].request.req_id = self.serial;
         self.pending = true;
         let response = if self.device.os.window_len() != 0 && index < self.fast_count {
-            self.device.execute(index as u32, false)?;
-            self.device.result(0)?
+            let g_t0 = std::time::Instant::now();
+            let prev = self.last_inf_us[index];
+            let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
+            if self.async_ok && self.async_reap && self.spin >= 600 && prev > self.spin && margin >= 300 {
+                self.device.submit_async(index as u32)?;
+                let wait_us = prev.saturating_sub(margin);
+                if wait_us >= 100 {
+                    let dur = Duration::from_micros(u64::from(wait_us));
+                    if wait_us <= self.async_spin_cap_us {
+                        while g_t0.elapsed() < dur {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::thread::sleep(dur);
+                    }
+                }
+                let w = self.device.wait_async(index as u32);
+                if let Err(e) = w {
+                    self.pending = false;
+                    return Err(e);
+                }
+            } else {
+                self.device.execute(index as u32, false)?;
+            }
+            let r = self.device.result(0)?;
+            let cur = g_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            self.last_inf_us[index] =
+                if prev == 0 || cur < prev { cur } else { prev.saturating_add((cur - prev) >> 3) };
+            r
         } else {
             let request = self.graphs[index].request;
             let cmd = if self.submission == Submission::Split {
@@ -779,6 +930,156 @@ impl Session {
         Ok((response, read(out)))
     }
 
+    /// Borrow the last direct FP32 output slice of `graph` in the transfer area without copying.
+    pub fn direct_output_f32(&self, graph: usize) -> Option<&[f32]> {
+        let g = self.graphs.get(graph)?;
+        let (_, output) = g.vector.as_ref()?.direct.as_ref()?;
+        let dma = host(&self.device.os, g.output, g.request.output.size as usize);
+        bytemuck::try_cast_slice(&dma[output.clone()]).ok()
+    }
+
+    /// Borrow the direct FP32 input slice of `graph` in the transfer area for in-place filling.
+    pub fn direct_input_f32_mut(&mut self, graph: usize) -> Option<&mut [f32]> {
+        let g = self.graphs.get(graph)?;
+        let (input, _) = g.vector.as_ref()?.direct.clone()?;
+        let (in_host, in_bytes) = (g.input, g.request.input.size as usize);
+        let dma = host_mut(&mut self.device.os, in_host, in_bytes);
+        bytemuck::try_cast_slice_mut(&mut dma[input]).ok()
+    }
+
+    /// Simultaneously borrow the direct FP32 output of `prev_graph` and mutable FP32 input of `next_graph`
+    /// when both live in non-overlapping ranges of the coherent DMA window (100% safe `split_at_mut`).
+    pub fn direct_handoff_f32_mut(&mut self, prev_graph: usize, next_graph: usize) -> Option<(&[f32], &mut [f32])> {
+        let pg = self.graphs.get(prev_graph)?;
+        let ng = self.graphs.get(next_graph)?;
+        let (_, pout) = pg.vector.as_ref()?.direct.clone()?;
+        let (nin, _) = ng.vector.as_ref()?.direct.clone()?;
+        let (Host::Window(poff), Host::Window(noff)) = (pg.output, ng.input) else {
+            return None;
+        };
+        let (p0, p1) = (poff + pout.start, poff + pout.end);
+        let (n0, n1) = (noff + nin.start, noff + nin.end);
+        let win = self.device.os.window_mut();
+        if p1 <= n0 {
+            let (left, right) = win.split_at_mut(n0);
+            let out_s = bytemuck::try_cast_slice(&left[p0..p1]).ok()?;
+            let in_s = bytemuck::try_cast_slice_mut(&mut right[..n1 - n0]).ok()?;
+            Some((out_s, in_s))
+        } else if n1 <= p0 {
+            let (left, right) = win.split_at_mut(p0);
+            let in_s = bytemuck::try_cast_slice_mut(&mut left[n0..n1]).ok()?;
+            let out_s = bytemuck::try_cast_slice(&right[..p1 - p0]).ok()?;
+            Some((out_s, in_s))
+        } else {
+            None
+        }
+    }
+
+    /// Execute `graph` whose direct input buffer has already been filled in place.
+    pub fn submit_direct(&mut self, graph: usize) -> Result<Response> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        self.submit(graph)
+    }
+
+    /// Run two contiguous FP32 graphs back-to-back with their intermediate tensor kept in device DRAM
+    /// (`SKIP_OUT` on `first`, `SKIP_IN` on `second`). Pre-installs both fast plans once per pair so
+    /// decode incurs zero `FAST_PLAN` ioctls and zero intermediate PCIe traffic.
+    pub fn run_f32_pair_chained<R>(
+        &mut self,
+        first: usize,
+        second: usize,
+        fill: impl FnOnce(&mut [f32]),
+        read: impl FnOnce(&[f32]) -> R,
+    ) -> Result<(Response, Response, R)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let direct = self.device.os.window_len() != 0
+            && self.coherent.get(first) == Some(&true)
+            && self.coherent.get(second) == Some(&true)
+            && self.graphs.get(first).and_then(|g| g.vector.as_ref()).and_then(|v| v.direct.as_ref()).is_some()
+            && self.graphs.get(second).and_then(|g| g.vector.as_ref()).and_then(|v| v.direct.as_ref()).is_some();
+        let (a_in, a_out, a_arena) = {
+            let m = self.model(first)?;
+            (m.input_bytes, m.output_bytes, m.output_arena)
+        };
+        let (b_in, b_out, b_arena) = {
+            let m = self.model(second)?;
+            (m.input_bytes, m.output_bytes, m.output_arena)
+        };
+        let arena_need = PAGE + u64::from(a_in) + u64::from(a_arena).max(u64::from(b_in) + u64::from(b_arena));
+        let host_need = PAGE as usize + (b_in as usize + b_out as usize).max(a_in as usize);
+        if !direct
+            || a_out != b_in
+            || arena_need > PAGE + self.device_available
+            || host_need > self.device.os.window_len()
+        {
+            let mid_len = self.model(first)?.outputs[0].elements();
+            let mut mid = vec![0.0f32; mid_len];
+            let (r0, ()) = self.run_f32_with(first, fill, |y| mid.copy_from_slice(&y[..mid_len]))?;
+            let (r1, res) = self.run_f32_with(second, |dst| dst.copy_from_slice(&mid), read)?;
+            return Ok((r0, r1, res));
+        }
+        let (slot_a, slot_b) = match self.chained_pairs.get(&(first, second)).copied() {
+            Some(pair) => pair,
+            None => {
+                if self.top_slot < self.graphs.len() + 3 + self.chain.len() {
+                    return Err(Error::runtime("fast plan table full"));
+                }
+                let slot_b = (self.top_slot - 1) as u32;
+                let slot_a = (self.top_slot - 2) as u32;
+                let mut plan_a = Plan {
+                    slot: slot_a,
+                    count: 1,
+                    flags: SKIP_OUT,
+                    spin_us: self.spin,
+                    input_offset: PAGE as u32,
+                    input_bytes: a_in,
+                    ..Plan::default()
+                };
+                plan_a.graph[0] = self.descriptor(first);
+                let mut plan_b = Plan {
+                    slot: slot_b,
+                    count: 1,
+                    flags: SKIP_IN,
+                    spin_us: self.spin,
+                    input_offset: PAGE as u32 + a_in,
+                    input_bytes: b_in,
+                    ..Plan::default()
+                };
+                plan_b.graph[0] = self.descriptor(second);
+                self.device.install(&plan_a, None)?;
+                self.device.install(&plan_b, None)?;
+                self.top_slot -= 2;
+                self.chained_pairs.insert((first, second), (slot_a, slot_b));
+                (slot_a, slot_b)
+            }
+        };
+        if arena_need > self.arena_end {
+            self.used += arena_need - self.arena_end;
+            self.arena_end = arena_need;
+        }
+        let in_range = self.graphs[first].vector.as_ref().unwrap().direct.as_ref().unwrap().0.clone();
+        let out_range = self.graphs[second].vector.as_ref().unwrap().direct.as_ref().unwrap().1.clone();
+        let dma = host_mut(&mut self.device.os, Host::Window(PAGE as usize), a_in as usize);
+        fill(bytemuck::try_cast_slice_mut(&mut dma[in_range]).map_err(|_| Error::runtime("misaligned transfer area"))?);
+        self.pending = true;
+        let run = (|| -> Result<(Response, Response)> {
+            self.device.execute(slot_a, false)?;
+            let r0 = self.device.result(0)?;
+            self.device.execute(slot_b, false)?;
+            let r1 = self.device.result(0)?;
+            Ok((r0, r1))
+        })();
+        self.pending = false;
+        let (r0, r1) = run?;
+        let dma = host(&self.device.os, Host::Window(PAGE as usize + b_in as usize), b_out as usize);
+        let out = bytemuck::try_cast_slice(&dma[out_range]).map_err(|_| Error::runtime("misaligned transfer area"))?;
+        Ok((r0, r1, read(out)))
+    }
+
     /// Run graph `graph` on its encoded transfer areas: `fill` writes the whole input area
     /// (tensor offsets, strides and padding as the model declares them) and `read` sees the
     /// whole output area. Nothing is packed or unpacked.
@@ -850,10 +1151,10 @@ impl Session {
         let slot = match self.raw_batches.get(&(first, count)) {
             Some(&slot) => slot,
             None => {
-                let slot = (self.max_plans - 1 - self.raw_batches.len() - self.groups.len()) as u32;
-                if (slot as usize) < self.graphs.len() + 1 + self.chain.len() {
+                if self.top_slot < self.graphs.len() + 2 + self.chain.len() {
                     return Err(Error::runtime("no execution plan slot left"));
                 }
+                let slot = (self.top_slot - 1) as u32;
                 let mut plan = Plan {
                     slot,
                     count: count as u32,
@@ -866,6 +1167,7 @@ impl Session {
                     *p = self.descriptor(graph);
                 }
                 self.device.install(&plan, None)?;
+                self.top_slot -= 1;
                 self.raw_batches.insert((first, count), slot);
                 slot
             }
@@ -896,7 +1198,7 @@ impl Session {
         }
         let mut direct = graphs.len() > 1
             && graphs.iter().all(|&i| self.coherent.get(i) == Some(&true))
-            && self.graphs.len() + 1 + graphs.len() <= self.max_plans - self.raw_batches.len();
+            && self.graphs.len() + 1 + graphs.len() <= self.top_slot;
         let (mut offset, mut arena_end) = (PAGE, PAGE);
         let mut previous: Option<&Model> = None;
         for &index in graphs {
@@ -1076,6 +1378,191 @@ impl Session {
         self.pending = false;
         Ok(us)
     }
+
+    /// Run `count` single-input FP32 graphs sharing `input` and return `(device_us, argmax)`
+    /// over the first `vocab` concatenated logits without copying out of the coherent window.
+    pub fn run_shared_f32_argmax(
+        &mut self,
+        first: usize,
+        count: usize,
+        input: &[f32],
+        vocab: usize,
+    ) -> Result<(u64, usize)> {
+        if self.pending {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if count == 0 || first >= self.graphs.len() || count > self.graphs.len() - first {
+            return Err(Error::range("invalid graph range"));
+        }
+        let initial = &self.graphs[first].model;
+        let mut total = 0usize;
+        let mut required = u64::from(initial.input_bytes);
+        let mut all_plain = true;
+        for g in &self.graphs[first..first + count] {
+            let m = &g.model;
+            let (i0, t0) = (&initial.inputs[0], m.inputs.first());
+            let compatible = m.inputs.len() == 1
+                && m.outputs.len() == 1
+                && m.inputs[0].dtype == DType::F32
+                && m.outputs[0].dtype == DType::F32
+                && m.inputs[0].elements() == input.len()
+                && m.input_bytes == initial.input_bytes
+                && t0.is_some_and(|t| t.shape == i0.shape && t.offset == i0.offset && t.transpose == i0.transpose)
+                && t0.is_some_and(|t| t.stride == i0.stride && t.bytes == i0.bytes);
+            if !compatible {
+                return Err(Error::invalid("incompatible shared FP32 tensors"));
+            }
+            all_plain &= m.outputs[0].plain();
+            total += m.outputs[0].elements();
+            required += u64::from(m.output_arena);
+        }
+        if vocab == 0 || vocab > total {
+            return Err(Error::invalid("invalid vocab length for argmax"));
+        }
+        let window = self.device.os.window_len() as u64;
+        let all_window = self.coherent.get(first..first + count).is_some_and(|c| c.iter().all(|&c| c));
+        if count == 1
+            || !all_window
+            || !all_plain
+            || count > self.batch_capacity as usize
+            || required > self.available
+            || required + PAGE > window
+        {
+            let mut buf = vec![0.0f32; total];
+            let us = self.run_shared_f32(first, count, input, &mut buf)?;
+            return Ok((us, slice_argmax(&buf[..vocab])));
+        }
+        let slot = self.graphs.len() as u32;
+        if self.batch != Some((first, count)) {
+            let mut plan = Plan {
+                slot,
+                count: count as u32,
+                spin_us: self.spin,
+                input_offset: PAGE as u32,
+                input_bytes: initial.input_bytes,
+                ..Plan::default()
+            };
+            for (slot, graph) in plan.graph.iter_mut().zip(first..first + count) {
+                *slot = self.descriptor(graph);
+            }
+            self.device.install(&plan, None)?;
+            self.batch = Some((first, count));
+            self.last_batch_wall_us = 0;
+        }
+        let input_bytes = initial.input_bytes as usize;
+        let win_in = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
+        self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
+        self.pending = true;
+        let b_t0 = std::time::Instant::now();
+        let prev_b = self.last_batch_wall_us;
+        let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
+        if self.async_ok && self.async_reap && self.spin >= 600 && prev_b > self.spin && margin >= 300 {
+            self.device.submit_async(slot)?;
+            let wait_us = prev_b.saturating_sub(margin);
+            if wait_us >= 100 {
+                let dur = Duration::from_micros(u64::from(wait_us));
+                if wait_us <= self.async_spin_cap_us {
+                    while b_t0.elapsed() < dur {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    std::thread::sleep(dur);
+                }
+            }
+            if let Err(e) = self.device.wait_async(slot) {
+                self.pending = false;
+                return Err(e);
+            }
+        } else {
+            self.device.execute(slot, true)?;
+        }
+        let cur_b = b_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        self.last_batch_wall_us =
+            if prev_b == 0 || cur_b < prev_b { cur_b } else { prev_b.saturating_add((cur_b - prev_b) >> 3) };
+        let mut us = 0u64;
+        let mut src = PAGE as usize + input_bytes;
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        let mut seen = 0usize;
+        for i in 0..count {
+            us += u64::from(self.device.result(i)?.inf_time);
+            let m = &self.graphs[first + i].model;
+            let n = m.outputs[0].elements();
+            let take = n.min(vocab.saturating_sub(seen));
+            if take > 0 {
+                let off = m.outputs[0].offset as usize;
+                let raw = &self.device.os.window()[src + off..src + off + take * 4];
+                let (local_idx, local_val) = bytes_f32_argmax(raw);
+                if local_val > best_val {
+                    best_val = local_val;
+                    best_idx = seen + local_idx;
+                }
+            }
+            seen += n;
+            src += m.output_arena as usize;
+        }
+        self.pending = false;
+        Ok((us, best_idx))
+    }
+}
+
+fn slice_argmax_val(xs: &[f32]) -> (usize, f32) {
+    const BLK: usize = 256;
+    const LANES: usize = 16;
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (bi, blk) in xs.chunks(BLK).enumerate() {
+        let (chunks, tail) = blk.as_chunks::<LANES>();
+        let mut lanes = [f32::NEG_INFINITY; LANES];
+        for ch in chunks {
+            for l in 0..LANES {
+                if ch[l] > lanes[l] {
+                    lanes[l] = ch[l];
+                }
+            }
+        }
+        let mut bmax = f32::NEG_INFINITY;
+        for v in lanes {
+            if v > bmax {
+                bmax = v;
+            }
+        }
+        for &v in tail {
+            if v > bmax {
+                bmax = v;
+            }
+        }
+        if bmax > best_v {
+            let base = bi * BLK;
+            for (j, &v) in blk.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = base + j;
+                }
+            }
+        }
+    }
+    (best_i, best_v)
+}
+
+fn slice_argmax(xs: &[f32]) -> usize {
+    slice_argmax_val(xs).0
+}
+
+fn bytes_f32_argmax(raw: &[u8]) -> (usize, f32) {
+    if let Ok(xs) = bytemuck::try_cast_slice::<u8, f32>(raw) {
+        return slice_argmax_val(xs);
+    }
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+        let v = f32::from_le_bytes(*chunk);
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    (best_i, best_v)
 }
 
 fn host_mut(os: &mut dx_uapi::Device, host: Host, bytes: usize) -> &mut [u8] {
