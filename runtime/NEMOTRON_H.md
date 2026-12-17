@@ -161,3 +161,7 @@ live caches at `--ctx`. Device-backed execution stores cached keys and
 values in BF16. `--host-fp32` keeps them in FP32 for reference comparisons.
 Each Mamba block stores FP32 SSM state and `conv_kernel - 1` FP32 history
 rows. The convolution uses the current input directly for the newest tap.
+
+`host_outlier_bytes` is the size of the mapped `outliers_wt.bf16` when
+`--outliers` loads one: BF16 columns for every listed projection, read only
+for each token's selected inputs. It is 0 without outliers.

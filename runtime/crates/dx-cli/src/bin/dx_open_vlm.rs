@@ -461,7 +461,7 @@ fn run() -> Result<()> {
         println!(
             "nemotron_h_budget ctx={} device_graph_bytes={} device_io_bytes={} device_reserved_bytes={} \
              device_total_bytes={} device_margin_bytes={} device_limit_bytes={} host_kv_bytes={} \
-             host_mamba_state_bytes={} host_embedding_bytes={} host_f32_bytes={}",
+             host_mamba_state_bytes={} host_embedding_bytes={} host_f32_bytes={} host_outlier_bytes={}",
             m.context,
             b.device_graphs,
             b.device_io,
@@ -473,6 +473,7 @@ fn run() -> Result<()> {
             b.host_mamba_state,
             b.host_embedding,
             b.host_weights,
+            b.host_outliers,
         );
     }
     for rep in 0..o.repeat {
