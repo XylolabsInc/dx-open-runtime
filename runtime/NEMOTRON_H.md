@@ -80,6 +80,15 @@ remaining prompt, or the smallest size for a partial chunk.
 Decode and prefill graphs with identical weight payloads share one device
 allocation.
 
+`dx_open_vlm --verify-shared-weights` (or `DX_VERIFY_SHARED_WEIGHTS=1`) reads
+back those payloads after load and at exit. The execution window takes
+exclusive use of the device and blocks legacy reads. The load check runs
+before the window is mapped, and the exit check reopens the device after the
+session closes. Sessions without a window also check after each prompt.
+Sharing assumes each graph writes only to its declared I/O and activation
+arena. On the fast path the flag confirms the pack's shared bytes at load
+and exit, so changes that are undone between prompts can escape detection.
+
 `graph_map.txt` can override graph filenames, including prefill copies.
 `raw.txt` can opt a single-token body graph into the raw FP32 projection
 contract. An optional `ffn.txt` record `lLL_ffn D F` replaces an MLP's

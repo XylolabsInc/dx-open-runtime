@@ -42,6 +42,7 @@ pub struct SessionPlan {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) models: Vec<Model>,
     pub(crate) weights: WeightLayout,
+    pub(crate) verify_shared_weights: bool,
 }
 
 impl SessionPlan {
@@ -59,7 +60,13 @@ impl SessionPlan {
         let paths: Vec<_> = paths.iter().map(|p| p.as_ref().to_owned()).collect();
         let models = paths.iter().map(|p| dxnn::inspect(p)).collect::<dxnn::Result<Vec<_>>>()?;
         let weights = WeightLayout::new(&paths, &models, share)?;
-        Ok(Self { paths, models, weights })
+        Ok(Self { paths, models, weights, verify_shared_weights: false })
+    }
+
+    /// Read back shared weights after upload and before mapping the execution window.
+    pub fn with_weight_verification(mut self, enabled: bool) -> Self {
+        self.verify_shared_weights = enabled;
+        self
     }
 
     pub fn models(&self) -> &[Model] {

@@ -289,12 +289,23 @@ pub struct ProjectorOptions {
 
 impl Projector {
     pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
+        Self::open_with_weight_verification(pack, vocab, width, o, false)
+    }
+
+    /// Open a projector with optional shared-weight read-back at load.
+    pub fn open_with_weight_verification(
+        pack: &Path,
+        vocab: usize,
+        width: usize,
+        o: &ProjectorOptions,
+        verify_shared_weights: bool,
+    ) -> Result<Self> {
         let strict = Dims::open(&pack.join("dims.txt")).and_then(|d| d.text("kind")).is_ok_and(|k| k == "nemotron_h");
         let (mut p, paths) = Self::plan(pack, vocab, width, o, strict, |path, _| dx_rt::inspect(path))?;
         if p.dense.is_some() || p.fp32.is_some() {
             return Ok(p);
         }
-        let plan = p.plan_device(&paths, strict, o.submission)?;
+        let plan = p.plan_device(&paths, strict, o.submission)?.with_weight_verification(verify_shared_weights);
         let session = if let Some(range) = p.pinned_graphs() {
             plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
         } else {
@@ -826,8 +837,16 @@ impl Projector {
         self.session.as_ref().map(Session::residency).unwrap_or_default()
     }
 
+    pub fn post_load_weight_report(&self) -> Result<crate::SharedWeightReport> {
+        self.session.as_ref().map_or_else(|| Ok(Default::default()), Session::post_load_weight_report)
+    }
+
     pub fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
         self.session.as_mut().map_or_else(|| Ok(Default::default()), Session::verify_shared_weights)
+    }
+
+    pub fn close_and_verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        self.session.take().map_or_else(|| Ok(Default::default()), Session::close_and_verify_shared_weights)
     }
 
     pub fn id(&self, name: &str) -> Result<usize> {

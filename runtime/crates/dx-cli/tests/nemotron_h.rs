@@ -163,7 +163,18 @@ fn native_nemotron_h_fixture() {
         ("p16-recurrence", &["--prefill", "--prefill-seq", "16", "--mamba-naive"][..]),
     ] {
         let output = dir.join(name);
-        let result = Command::new(env!("CARGO_BIN_EXE_dx_open_vlm"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dx_open_vlm"));
+        command.env_remove("DX_VERIFY_SHARED_WEIGHTS");
+        match name {
+            "p16" => {
+                command.arg("--verify-shared-weights");
+            }
+            "p128" => {
+                command.env("DX_VERIFY_SHARED_WEIGHTS", "1");
+            }
+            _ => {}
+        }
+        let result = command
             .arg("--pack")
             .arg(dir)
             .arg("--host-fp32")
@@ -178,6 +189,19 @@ fn native_nemotron_h_fixture() {
             .unwrap();
         assert!(result.status.success(), "{name}: {}", String::from_utf8_lossy(&result.stderr));
         let text = String::from_utf8(result.stdout).unwrap();
+        let checkpoints: Vec<_> = text.lines().filter(|line| line.starts_with("shared_weights ")).collect();
+        if matches!(name, "p16" | "p128") {
+            assert_eq!(
+                checkpoints,
+                [
+                    "shared_weights stage=post_load regions=0 bytes=0 matches=0 mismatches=0",
+                    "shared_weights stage=post_run regions=0 bytes=0 matches=0 mismatches=0",
+                    "shared_weights stage=exit regions=0 bytes=0 matches=0 mismatches=0",
+                ]
+            );
+        } else {
+            assert!(checkpoints.is_empty());
+        }
         let budgets: Vec<_> = text.lines().filter(|line| line.starts_with("nemotron_h_budget ")).collect();
         assert_eq!(budgets.len(), 1);
         assert_eq!(

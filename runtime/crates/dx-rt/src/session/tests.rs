@@ -2,13 +2,13 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::*;
+use crate::device::mock::{Call, MEM_SIZE, MockCard};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
-use std::process::Command;
+use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MEM_SIZE: u64 = 256 * PAGE;
 const RMAP: [u8; 960] = [3; 960];
 
 struct Fixture(PathBuf);
@@ -92,21 +92,12 @@ fn write_graph(path: &Path, weights: &[u8], rows: u32) {
     }
 }
 
-#[derive(Default)]
-struct MockDevice {
-    uploads: Vec<(u32, Vec<u8>)>,
-}
-
-impl MockDevice {
-    fn load(&mut self, plan: &SessionPlan, mem_size: u64) -> Result<(Vec<ResidentGraph>, u64)> {
-        let mut graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
-        let top = place_graphs(&mut graphs, &plan.weights, mem_size)?;
-        upload_graphs(&mut graphs, &plan.paths, &plan.weights, |bytes, offset| {
-            self.uploads.push((offset, bytes.to_vec()));
-            Ok(())
-        })?;
-        Ok((graphs, top))
-    }
+fn upload_to_mock(plan: &SessionPlan, mem_size: u64) -> Result<(Vec<ResidentGraph>, u64)> {
+    let mut graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
+    let top = place_graphs(&mut graphs, &plan.weights, mem_size)?;
+    let mut device = Device::open()?;
+    upload_graphs(&mut graphs, &plan.paths, &plan.weights, |bytes, offset| device.upload(bytes, offset))?;
+    Ok((graphs, top))
 }
 
 #[test]
@@ -115,14 +106,14 @@ fn same_weights_upload_once_with_separate_commands() {
     let bytes = b"identical weights";
     let files = f.graphs(&[(bytes, 1), (bytes, 16)]);
     let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
-    let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let card = MockCard::fresh();
+    let (graphs, _) = upload_to_mock(&plan, MEM_SIZE).unwrap();
     let (decode, prompt) = (graphs[0].request, graphs[1].request);
     assert_eq!(decode.weight_offset, prompt.weight_offset);
     assert_eq!((decode.weight_offset2, prompt.weight_offset2), (0, 0));
     assert_ne!(decode.cmd_offset, prompt.cmd_offset);
     assert_eq!(
-        device.uploads,
+        card.lock().unwrap().uploads,
         [
             (decode.cmd_offset, RMAP.to_vec()),
             (decode.weight_offset, bytes.to_vec()),
@@ -140,14 +131,15 @@ fn different_weights_stay_separate() {
     other[different] ^= 1;
     let files = f.graphs(&[(&bytes, 1), (&other, 1), (&bytes, 16), (&other, 16)]);
     let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
-    let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let card = MockCard::fresh();
+    let (graphs, _) = upload_to_mock(&plan, MEM_SIZE).unwrap();
     let offsets: Vec<_> = graphs.iter().map(|g| g.request.weight_offset).collect();
     assert_ne!(offsets[0], offsets[1]);
     assert_eq!(&offsets[..2], &offsets[2..]);
-    assert_eq!(device.uploads.len(), 8);
+    let card = card.lock().unwrap();
+    assert_eq!(card.uploads.len(), 8);
     for (uploads, offset, expected) in
-        [(&device.uploads[1..3], offsets[0], bytes), (&device.uploads[4..6], offsets[1], other)]
+        [(&card.uploads[1..3], offsets[0], bytes), (&card.uploads[4..6], offsets[1], other)]
     {
         let got: Vec<_> = uploads.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect();
         assert_eq!(uploads[0].0, offset);
@@ -165,12 +157,12 @@ fn weight_edit_after_planning_cannot_change_shared_upload() {
     let weight = plan.models()[0].weight;
     fs::OpenOptions::new().write(true).open(&files[0]).unwrap().write_all_at(b"edited", weight.offset).unwrap();
 
-    let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let card = MockCard::fresh();
+    let (graphs, _) = upload_to_mock(&plan, MEM_SIZE).unwrap();
     let offset = graphs[0].request.weight_offset;
     assert_eq!(offset, graphs[1].request.weight_offset);
     assert_eq!(
-        device.uploads,
+        card.lock().unwrap().uploads,
         [
             (graphs[0].request.cmd_offset, RMAP.to_vec()),
             (offset, bytes[..CHUNK_BYTES].to_vec()),
@@ -180,33 +172,130 @@ fn weight_edit_after_planning_cannot_change_shared_upload() {
     );
 }
 
-#[test]
-fn shared_weight_readback_reports_corruption() {
-    let f = Fixture::new();
+const READ_MEM: Call = Call::Message(Command::ReadMem, 0);
+const MATCHING_WEIGHTS: SharedWeightReport =
+    SharedWeightReport { regions: 2, bytes: (CHUNK_BYTES + 14) as u64, matches: 2, mismatches: 0 };
+
+fn verification_plan(f: &Fixture) -> SessionPlan {
     let a = vec![7; CHUNK_BYTES + 9];
     let b = vec![8; 5];
     let private = [9];
     let files = f.graphs(&[(&a, 1), (&b, 1), (&a, 16), (&b, 16), (&a, 128), (&private, 1)]);
-    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
-    let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
-    let weights = SharedWeights::new(&graphs, &plan.weights).unwrap();
-    let verify = |device: &MockDevice| {
-        weights
-            .verify(|at, dst| {
-                let (_, bytes) = device.uploads.iter().find(|(offset, _)| *offset == at).expect("resident chunk");
-                dst.copy_from_slice(bytes);
-                Ok(())
-            })
-            .unwrap()
-    };
-    let bytes = (a.len() + b.len()) as u64;
-    assert_eq!(verify(&device), SharedWeightReport { regions: 2, bytes, matches: 2, mismatches: 0 });
-    let payload = graphs[0].request.weight_offset + CHUNK_BYTES as u32;
-    device.uploads.iter_mut().find(|(at, _)| *at == payload).unwrap().1[0] ^= 1;
-    let report = verify(&device);
-    assert_eq!(report, SharedWeightReport { regions: 2, bytes, matches: 1, mismatches: 1 });
-    assert!(report.check("post_run").is_err());
+    SessionPlan::open_with_sharing(&files, true).unwrap().with_weight_verification(true)
+}
+
+#[test]
+fn fast_load_reads_shared_weights_after_scheduling_and_before_mapping() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    let session =
+        verification_plan(&f).load_with_pinned_io(Submission::Fast, DEFAULT_SPIN_US, 2..5, MEM_SIZE as usize).unwrap();
+    assert_ne!(session.residency().mapped_bytes, 0);
+    assert_eq!(session.post_load_weight_report().unwrap(), MATCHING_WEIGHTS);
+    let calls = &card.lock().unwrap().calls;
+    let add = calls.iter().position(|&call| call == Call::Message(Command::Schedule, dx_uapi::SCHEDULE_ADD)).unwrap();
+    let map = calls.iter().position(|&call| call == Call::Map).unwrap();
+    assert_eq!(calls[add - 1], Call::Message(Command::WriteMem, 0));
+    assert_eq!(calls[add + 1..add + 4], [READ_MEM, READ_MEM, READ_MEM]);
+    assert!(add + 4 <= map);
+    assert_eq!(calls.iter().filter(|&&call| call == READ_MEM).count(), 3);
+}
+
+#[test]
+fn fast_mid_run_verification_refuses_without_a_device_call() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    let mut session = verification_plan(&f).load(Submission::Fast, DEFAULT_SPIN_US).unwrap();
+    let calls = card.lock().unwrap().calls.len();
+    let error = session.verify_shared_weights().unwrap_err();
+    assert_eq!(error.kind, crate::ErrorKind::Runtime);
+    assert!(error.message.contains("while the execution window is mapped"));
+    assert_eq!(card.lock().unwrap().calls.len(), calls);
+}
+
+#[test]
+fn fast_exit_reads_through_a_fresh_file_before_loading_another_bank() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    let session = verification_plan(&f).load(Submission::Fast, DEFAULT_SPIN_US).unwrap();
+    let calls = card.lock().unwrap().calls.len();
+    assert_eq!(session.close_and_verify_shared_weights().unwrap(), MATCHING_WEIGHTS);
+    assert_eq!(
+        card.lock().unwrap().calls[calls..],
+        [
+            Call::Message(Command::Schedule, dx_uapi::SCHEDULE_REMOVE),
+            Call::Close,
+            Call::Open,
+            Call::Message(Command::Identify, 0),
+            READ_MEM,
+            READ_MEM,
+            READ_MEM,
+            Call::Close,
+        ]
+    );
+
+    let next = Fixture::new();
+    let files = next.graphs(&[(b"replacement", 1), (b"replacement", 16)]);
+    let session = SessionPlan::open_with_sharing(&files, true)
+        .unwrap()
+        .with_weight_verification(true)
+        .load(Submission::Fast, DEFAULT_SPIN_US)
+        .unwrap();
+    assert_eq!(
+        session.post_load_weight_report().unwrap(),
+        SharedWeightReport { regions: 1, bytes: 11, matches: 1, mismatches: 0 }
+    );
+}
+
+#[test]
+fn fast_exit_reports_shared_weight_corruption() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    let session = verification_plan(&f).load(Submission::Fast, DEFAULT_SPIN_US).unwrap();
+    let payload = session.graphs[0].request.weight_offset as usize + CHUNK_BYTES;
+    card.lock().unwrap().memory[payload] ^= 1;
+    let report = session.close_and_verify_shared_weights().unwrap();
+    assert_eq!(report, SharedWeightReport { matches: 1, mismatches: 1, ..MATCHING_WEIGHTS });
+    assert!(report.check("exit").is_err());
+}
+
+#[test]
+fn legacy_session_allows_in_place_verification() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    let mut session =
+        verification_plan(&f).with_weight_verification(false).load(Submission::Combined, DEFAULT_SPIN_US).unwrap();
+    assert_eq!(session.residency().mapped_bytes, 0);
+    assert!(session.post_load_weight_report().is_err());
+    assert!(!card.lock().unwrap().calls.contains(&READ_MEM));
+    let before = card.lock().unwrap().calls.len();
+    assert_eq!(session.verify_shared_weights().unwrap(), MATCHING_WEIGHTS);
+    assert_eq!(card.lock().unwrap().calls[before..], [READ_MEM; 3]);
+}
+
+#[test]
+fn mock_window_excludes_other_files_and_legacy_messages_except_schedule_delete() {
+    let _card = MockCard::fresh();
+    let mut device = Device::open().unwrap();
+    let second = Device::open().unwrap();
+    assert_eq!(device.map(PAGE as usize).unwrap_err().errno(), Some(libc::EBUSY));
+    drop(second);
+    device.schedule().unwrap();
+    assert_eq!(device.map(PAGE as usize).unwrap(), MapOutcome::Mapped);
+    assert_eq!(Device::open().unwrap_err().errno(), Some(libc::EBUSY));
+    let id = device.os.alloc(PAGE as usize).unwrap();
+    let host = Host::Buffer(id, 0);
+    assert_eq!(device.read_mem(host, 0, 1).unwrap_err().errno(), Some(libc::EBUSY));
+    assert_eq!(device.write_mem(host, 0, 1).unwrap_err().errno(), Some(libc::EBUSY));
+    assert_eq!(device.upload(b"x", 0).unwrap_err().errno(), Some(libc::EBUSY));
+    assert_eq!(device.schedule().unwrap_err().errno(), Some(libc::EBUSY));
+    assert_eq!(device.os.identify().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+    assert_eq!(device.os.recovery().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+    assert_eq!(device.os.register(id, 1, Direction::CardToHost).unwrap_err().raw_os_error(), Some(libc::EBUSY));
+    assert!(device.os.schedule(dx_uapi::SCHEDULE_REMOVE, 0).is_ok());
+    assert_eq!(Device::open().unwrap_err().errno(), Some(libc::EBUSY));
+    drop(device);
+    assert!(Device::open().is_ok());
 }
 
 #[test]
@@ -220,13 +309,13 @@ fn three_graphs_share_one_resident_weight_blob() {
     assert_eq!(memory.graph_bytes, 5 * PAGE);
     assert_eq!(memory.io_bytes, 6 * PAGE);
     assert_eq!(memory.device_bytes(), 12 * PAGE);
-    let mut device = MockDevice::default();
-    assert!(device.load(&plan, 11 * PAGE).is_err());
-    assert!(device.uploads.is_empty());
-    let (graphs, top) = device.load(&plan, 12 * PAGE).unwrap();
+    let card = MockCard::fresh();
+    assert!(upload_to_mock(&plan, 11 * PAGE).is_err());
+    assert!(card.lock().unwrap().uploads.is_empty());
+    let (graphs, top) = upload_to_mock(&plan, 12 * PAGE).unwrap();
     assert_eq!(top - PAGE, memory.io_bytes);
     assert!(graphs.iter().all(|g| g.request.weight_offset == graphs[0].request.weight_offset));
-    assert_eq!(device.uploads.len(), 4);
+    assert_eq!(card.lock().unwrap().uploads.len(), 4);
 }
 
 #[test]
@@ -255,7 +344,7 @@ fn arena_budget_includes_the_batch_window_and_registered_groups() {
 fn opt_out_restores_original_memory_map() {
     if std::env::var("DX_NO_WEIGHT_SHARE").as_deref() != Ok("1") {
         let name = concat!(module_path!(), "::opt_out_restores_original_memory_map").split_once("::").unwrap().1;
-        let output = Command::new(std::env::current_exe().unwrap())
+        let output = ProcessCommand::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env("DX_NO_WEIGHT_SHARE", "1")
             .output()
@@ -270,15 +359,19 @@ fn opt_out_restores_original_memory_map() {
     let plan = SessionPlan::open(&files).unwrap();
     assert_eq!(plan.memory().shared_weight_bytes, 0);
     assert_eq!(plan.memory().device_bytes(), 16 * PAGE);
-    let mut device = MockDevice::default();
-    let (graphs, top) = device.load(&plan, MEM_SIZE).unwrap();
+    let card = MockCard::fresh();
+    let (graphs, top) = upload_to_mock(&plan, MEM_SIZE).unwrap();
     assert_eq!(top, MEM_SIZE - 9 * PAGE);
     for (i, graph) in graphs.iter().enumerate() {
         let weight = MEM_SIZE - (3 * i as u64 + 2) * PAGE;
         assert_eq!(u64::from(graph.request.weight_offset), weight);
         assert_eq!(u64::from(graph.request.cmd_offset), weight - PAGE);
     }
-    assert_eq!(device.uploads.len(), 6);
+    assert_eq!(card.lock().unwrap().uploads.len(), 6);
+    let session = plan.with_weight_verification(true).load(Submission::Fast, DEFAULT_SPIN_US).unwrap();
+    assert_eq!(session.post_load_weight_report().unwrap(), SharedWeightReport::default());
+    assert_eq!(session.close_and_verify_shared_weights().unwrap(), SharedWeightReport::default());
+    assert!(!card.lock().unwrap().calls.contains(&READ_MEM));
 }
 
 #[test]
@@ -288,7 +381,7 @@ fn planning_and_upload_open_one_graph_at_a_time() {
         let name =
             concat!(module_path!(), "::planning_and_upload_open_one_graph_at_a_time").split_once("::").unwrap().1;
         for disabled in ["0", "1"] {
-            let output = Command::new("sh")
+            let output = ProcessCommand::new("sh")
                 .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", name])
@@ -309,9 +402,9 @@ fn planning_and_upload_open_one_graph_at_a_time() {
     let payloads: Vec<_> = (0..114).map(|i| [i; 128]).collect();
     let files = f.graphs(&payloads.iter().map(|p| (p.as_slice(), 1)).collect::<Vec<_>>());
     let plan = SessionPlan::open(&files).unwrap();
-    let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let card = MockCard::fresh();
+    let (graphs, _) = upload_to_mock(&plan, MEM_SIZE).unwrap();
     assert_eq!(graphs.len(), 114);
     assert_eq!(plan.memory().shared_weight_bytes, 0);
-    assert_eq!(device.uploads.len(), 228);
+    assert_eq!(card.lock().unwrap().uploads.len(), 228);
 }

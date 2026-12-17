@@ -525,7 +525,7 @@ fn run() -> Result<()> {
         outliers: o.outliers,
         fused_ffn: o.fused_ffn,
     };
-    let proj = Projector::open(&o.pack, vocab, width, &options)?;
+    let proj = Projector::open_with_weight_verification(&o.pack, vocab, width, &options, o.verify_shared_weights)?;
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
     if o.fast_math {
         m.set_numerics(Numerics::Fast);
@@ -579,15 +579,18 @@ fn run() -> Result<()> {
         );
     }
     if o.verify_shared_weights {
-        m.proj.verify_shared_weights()?.check("post_load")?;
+        m.proj.post_load_weight_report()?.check("post_load")?;
     }
     for rep in 0..o.repeat {
         for ids in &o.ids {
             run_prompt(&mut m, &o, ids, &splices, rep)?;
-            if o.verify_shared_weights {
+            if o.verify_shared_weights && r.mapped_bytes == 0 {
                 m.proj.verify_shared_weights()?.check("post_run")?;
             }
         }
+    }
+    if o.verify_shared_weights {
+        m.proj.close_and_verify_shared_weights()?.check("exit")?;
     }
     Ok(())
 }

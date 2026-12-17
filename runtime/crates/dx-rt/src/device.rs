@@ -3,10 +3,15 @@
 //! `/dev/dxrt0` with the checks and error reporting the session layer relies on.
 
 use crate::{Error, Result};
-use dx_uapi::{
-    BufferId, Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, Host, PAGE, Plan, Response,
-};
+use dx_uapi::{Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, PAGE, Plan, Response};
 use std::path::Path;
+
+#[cfg(test)]
+pub(crate) mod mock;
+#[cfg(test)]
+pub(crate) use self::mock::{BufferId, Host, MockDevice as OsDevice};
+#[cfg(not(test))]
+pub(crate) use dx_uapi::{BufferId, Device as OsDevice, Host};
 
 pub(crate) const DEVICE: &str = "/dev/dxrt0";
 
@@ -22,7 +27,7 @@ pub(crate) enum MapOutcome {
 
 #[derive(Debug)]
 pub(crate) struct Device {
-    pub os: dx_uapi::Device,
+    pub os: OsDevice,
     pub info: DeviceInfo,
     scheduled: bool,
     bound: u32,
@@ -33,7 +38,7 @@ fn command(cmd: Command) -> String {
 }
 
 /// IDENTIFY, checked for a DX-M1 with 32-bit device offsets.
-fn identify(os: &dx_uapi::Device) -> Result<DeviceInfo> {
+fn identify(os: &OsDevice) -> Result<DeviceInfo> {
     let info = os.identify().map_err(|e| Error::system(&command(Command::Identify), &e))?;
     if info.r#type != 0
         || (info.variant != 202 && info.variant != 200)
@@ -89,7 +94,7 @@ pub(crate) fn recover(path: &Path, force: bool) -> Result<DeviceInfo> {
         )));
     }
     {
-        let os = dx_uapi::Device::open(path).map_err(|e| Error::system(&name, &e))?;
+        let os = OsDevice::open(path).map_err(|e| Error::system(&name, &e))?;
         os.try_lock().map_err(|e| Error::system(&format!("lock {name}"), &e))?;
         os.recovery().map_err(|e| Error::system("DXRT recovery", &e))?;
     }
@@ -97,7 +102,7 @@ pub(crate) fn recover(path: &Path, force: bool) -> Result<DeviceInfo> {
     // record: retry for up to 5 s.
     let mut attempt = 0;
     loop {
-        let result = dx_uapi::Device::open(path).map_err(|e| Error::system(&name, &e)).and_then(|os| identify(&os));
+        let result = OsDevice::open(path).map_err(|e| Error::system(&name, &e)).and_then(|os| identify(&os));
         match result {
             Ok(info) => return Ok(info),
             Err(e) if attempt >= 50 => return Err(e),
@@ -109,7 +114,7 @@ pub(crate) fn recover(path: &Path, force: bool) -> Result<DeviceInfo> {
 
 impl Device {
     pub fn open() -> Result<Self> {
-        let os = dx_uapi::Device::open(Path::new(DEVICE)).map_err(|e| Error::system(DEVICE, &e))?;
+        let os = OsDevice::open(Path::new(DEVICE)).map_err(|e| Error::system(DEVICE, &e))?;
         os.try_lock().map_err(|e| Error::system("lock /dev/dxrt0", &e))?;
         let info = identify(&os)?;
         Ok(Self { os, info, scheduled: false, bound: 0 })
@@ -124,13 +129,16 @@ impl Device {
             }
             Err(e) => return Err(Error::system("FAST_CAPS", &e)),
         };
-        let page = dx_uapi::page_size().map_err(|e| Error::system("page size", &e))?;
+        #[cfg(not(test))]
+        let page = dx_uapi::page_size().map_err(|e| Error::system("page size", &e))? as u64;
+        #[cfg(test)]
+        let page = PAGE;
         let usable = caps.version == dx_uapi::FAST_VERSION
             && caps.max_ops as usize == dx_uapi::MAX_OPS
             && caps.max_plans != 0
             && u64::from(caps.max_mapping) >= PAGE
             && caps.channels == self.info.num_dma_ch
-            && page as u64 == PAGE;
+            && page == PAGE;
         Ok(if usable { caps } else { Capabilities::default() })
     }
 
