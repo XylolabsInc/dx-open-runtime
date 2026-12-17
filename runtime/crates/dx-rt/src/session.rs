@@ -29,6 +29,9 @@ use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+mod verify;
+pub use verify::SharedWeightReport;
+use verify::SharedWeights;
 
 /// How graphs are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,6 +159,8 @@ fn upload_graphs(
 pub struct Session {
     device: Device,
     graphs: Vec<ResidentGraph>,
+    shared_weights: Option<SharedWeights>,
+    weight_readback: Option<BufferId>,
     inputs: BTreeMap<u32, BufferId>,
     outputs: BTreeMap<u32, BufferId>,
     submission: Submission,
@@ -317,6 +322,8 @@ impl Session {
         let mut s = Session {
             device,
             graphs,
+            shared_weights: None,
+            weight_readback: None,
             inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
             submission,
@@ -373,6 +380,7 @@ impl Session {
         }
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
+        self.shared_weights = SharedWeights::new(&self.graphs, weights);
         self.available = top - PAGE;
         self.device_available = self.available;
         self.arena_end = activation_end;

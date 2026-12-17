@@ -657,6 +657,7 @@ pub struct Decoder {
     /// None only after a failed bank swap.
     session: Option<Session>,
     prefill_bank: Vec<PathBuf>,
+    verify_bank_swaps: bool,
     submission: Submission,
     spin_us: u32,
     decode_resident: bool,
@@ -922,6 +923,7 @@ impl Decoder {
             session: Some(session),
             decode_resident: prefill_bank.is_empty(),
             prefill_bank,
+            verify_bank_swaps: false,
             submission,
             spin_us,
             head_offset,
@@ -990,6 +992,11 @@ impl Decoder {
             }
         }
         out
+    }
+
+    /// Check shared weights before retiring a graph bank and after loading its replacement.
+    pub fn verify_weight_bank_swaps(&mut self) {
+        self.verify_bank_swaps = true;
     }
 
     fn gather_qk_norms(&self) -> Vec<f32> {
@@ -1104,9 +1111,17 @@ impl Decoder {
 
     fn swap_bank(&mut self, decode: bool) -> Result<()> {
         let start = Instant::now();
+        if self.verify_bank_swaps
+            && let Some(session) = &mut self.session
+        {
+            session.verify_shared_weights()?.check("post_run")?;
+        }
         self.session = None;
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
         let mut session = Session::new(paths, self.submission, self.spin_us)?;
+        if self.verify_bank_swaps {
+            session.verify_shared_weights()?.check("post_load")?;
+        }
         session.set_async_reap(self.async_reap);
         let r = session.residency();
         if decode {
@@ -2218,6 +2233,10 @@ impl Engine for Decoder {
 
     fn residency(&self) -> Residency {
         self.session.as_ref().map_or_else(Residency::default, Session::residency)
+    }
+
+    fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        active(&mut self.session)?.verify_shared_weights()
     }
 
     fn kv_bytes(&self) -> u64 {

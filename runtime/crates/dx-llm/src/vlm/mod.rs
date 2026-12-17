@@ -822,6 +822,10 @@ impl Projector {
         self.session.as_ref().map(Session::residency).unwrap_or_default()
     }
 
+    pub fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        self.session.as_mut().map_or_else(|| Ok(Default::default()), Session::verify_shared_weights)
+    }
+
     pub fn id(&self, name: &str) -> Result<usize> {
         self.index.get(name).copied().ok_or_else(|| Error::runtime(format!("missing graph {name}")))
     }

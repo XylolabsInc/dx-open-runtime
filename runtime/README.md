@@ -103,6 +103,7 @@ Common flags:
 - `--fast`: require execution ABI 3 (default probes).
 - `--spin-us N`: completion spin budget in µs (`0..2000`, default `250`; on 3.1.0+ use `>=` longest graph time, e.g. `2000`, for reply-slot polling).
 - `--no-batch`: run LM-head shards serially instead of 3-core `EXEC_BATCH`.
+- `--verify-shared-weights` (or `DX_VERIFY_SHARED_WEIGHTS=1`): read back shared weight payloads after load and after each prompt. Available in `dx_open_llm` and `dx_open_vlm`.
 - `--plan`: print graph count and LPDDR5 footprint without opening `/dev/dxrt0` (`--lfm3`).
 - `--trace` / `--continuation-only`: teacher-forced logit dump; `--ref-topk DIR` scores against `DIR/<stem>.lp16` (FP16 log-softmax) + `.arg` (i32 argmax) and writes `<stem>.stats` (rows, KL sum, top-1, NLL sum).
 - `--prefill`: load `pXX_*` prefill graphs (LFM3: 32 or 128 rows; dense: `pXX_{qkv,o,mlp_in,mlp_out}`, any row count `> 1`); CSV writes one `first` row for the prompt. With `--trace --continuation-only`, only the prompt runs through prefill.
@@ -115,6 +116,15 @@ Common flags:
 - `--kv-dtype fp32|bf16|int8`: host KV-cache precision for dense decoders (default `fp32`). `bf16` and `int8` (`SpinKvPool`) are experimental opt-in modes pending full-vocab KL verification versus FP32 on DX-M1 (`--lfm3` supports `fp32` only).
 - `--async-reap`: opt-in adaptive `EXEC_SUBMIT`/`EXEC_WAIT` reaping on `dxm1-open 3.2+` (off by default; default stays synchronous `EXEC_SYNC`/`EXEC_BATCH`).
 - `--threads N`: parallelize attention heads (`>= 64` live positions dense, `>= 4` LFM3) and `--prefill` scaling, SwiGLU, INT8 quant, FFN slice sums, and LFM3 mixers; bit-exact.
+
+Weight sharing assumes that each graph writes only to its declared I/O and
+activation arena. The runtime passes the graph commands to firmware without
+checking their write addresses. Use `--verify-shared-weights` on DX-M1 to check
+a pack with the prompt and decode paths you intend to run. The check uses
+`READ_MEM` and reports regions, payload bytes, matches and mismatches at each
+checkpoint. A mismatch exits with an error. Changes that a graph restores
+between checks escape detection. Set `DX_NO_WEIGHT_SHARE=1` to allocate a
+separate weight region per graph.
 
 ### Pack layouts
 

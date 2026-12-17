@@ -5,8 +5,8 @@
 use crate::{Error, Result};
 use dx_uapi::PAGE;
 use dxnn::{Blob, Container, Model};
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -106,11 +106,22 @@ impl WeightLayout {
         bytes: &mut [u8],
     ) -> Result<()> {
         if let Some(snapshot) = &self.snapshots
-            && let Some(start) = snapshot.offsets[graph]
+            && let Some(blob) = snapshot.blobs[graph]
         {
-            return snapshot.file.read_exact_at(bytes, start + u64::from(at)).map_err(snapshot_error);
+            return snapshot.file.read_exact_at(bytes, blob.offset + u64::from(at)).map_err(snapshot_error);
         }
         read_chunk(file, weight, at, bytes)
+    }
+
+    pub(crate) fn shared_digests(&self) -> Option<(RandomState, Vec<(usize, u64)>)> {
+        if self.memory.shared_weight_bytes == 0 {
+            return None;
+        }
+        let snapshots = self.snapshots.as_ref().expect("shared weights have snapshots");
+        let owners: BTreeSet<_> =
+            self.owners.iter().copied().enumerate().filter_map(|(i, owner)| (i != owner).then_some(owner)).collect();
+        let digests = owners.into_iter().map(|i| (i, snapshots.blobs[i].expect("captured owner").digest)).collect();
+        Some((snapshots.hasher.clone(), digests))
     }
 }
 
@@ -136,8 +147,15 @@ pub(crate) fn reopen(path: &Path, model: &Model) -> Result<Container> {
 #[derive(Debug)]
 struct WeightSnapshots {
     file: File,
-    /// Start of each captured owner blob. Size-unique weights need no snapshot.
-    offsets: Vec<Option<u64>>,
+    /// Captured owner blobs. Size-unique weights need no snapshot.
+    blobs: Vec<Option<SnapshotBlob>>,
+    hasher: RandomState,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SnapshotBlob {
+    offset: u64,
+    digest: u64,
 }
 
 impl WeightSnapshots {
@@ -152,7 +170,7 @@ impl WeightSnapshots {
         }
 
         let file = snapshot_file()?;
-        let mut offsets = vec![None; models.len()];
+        let mut blobs: Vec<Option<SnapshotBlob>> = vec![None; models.len()];
         let mut buffers = [vec![0; CHUNK_BYTES], vec![0; CHUNK_BYTES]];
         let hasher = RandomState::new();
         let mut end = 0;
@@ -168,23 +186,25 @@ impl WeightSnapshots {
                     file.write_all_at(bytes, end + u64::from(at)).map_err(snapshot_error)?;
                 }
 
-                let candidates = by_digest.entry(hash.finish()).or_default();
+                let digest = hash.finish();
+                let candidates = by_digest.entry(digest).or_default();
                 for &owner in candidates.iter() {
-                    if snapshots_equal(&file, offsets[owner].expect("captured owner"), end, size, &mut buffers)? {
+                    let offset = blobs[owner].expect("captured owner").offset;
+                    if snapshots_equal(&file, offset, end, size, &mut buffers)? {
                         owners[i] = owner;
                         break;
                     }
                 }
                 if owners[i] == i {
                     candidates.push(i);
-                    offsets[i] = Some(end);
+                    blobs[i] = Some(SnapshotBlob { offset: end, digest });
                     end += u64::from(size);
                 } else {
                     file.set_len(end).map_err(snapshot_error)?;
                 }
             }
         }
-        Ok(Some(Self { file, offsets }))
+        Ok(Some(Self { file, blobs, hasher }))
     }
 }
 

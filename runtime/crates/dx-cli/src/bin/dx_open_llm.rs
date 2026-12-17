@@ -19,7 +19,7 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
-            [--split|--v2|--fast] [--spin-us N] [--no-batch]
+            [--split|--v2|--fast] [--spin-us N] [--no-batch] [--verify-shared-weights]
             [--image-embeds FILE] [--image-token-id N]
             [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
             [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
@@ -59,6 +59,7 @@ struct Options {
     mrope_grid: Option<[usize; 3]>,
     mrope_section: [usize; 3],
     media: MediaInputs,
+    verify_shared_weights: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -94,6 +95,7 @@ fn parse(args: &[String]) -> Result<Options> {
         mrope_grid: None,
         mrope_section: [24, 20, 20],
         media: MediaInputs::default(),
+        verify_shared_weights: std::env::var("DX_VERIFY_SHARED_WEIGHTS").as_deref() == Ok("1"),
     };
     let mut pending_splice_token: Option<i64> = None;
     let mut vision_graph: Option<PathBuf> = None;
@@ -121,6 +123,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--fast" => o.submission = Submission::Fast,
             "--v2" => o.submission = Submission::Combined,
             "--no-batch" => o.batch = false,
+            "--verify-shared-weights" => o.verify_shared_weights = true,
             "--split" => o.submission = Submission::Split,
             _ => {
                 i += 1;
@@ -316,6 +319,9 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         engine.context(),
         engine.kv_bytes()
     );
+    if o.verify_shared_weights {
+        engine.verify_shared_weights()?.check("post_load")?;
+    }
     let options = RunOptions {
         output: o.output.clone().expect("validated"),
         max_new: o.max_new as usize,
@@ -329,6 +335,9 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
+        if o.verify_shared_weights {
+            engine.verify_shared_weights()?.check("post_run")?;
+        }
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
     }
@@ -370,6 +379,9 @@ fn run(args: &[String]) -> Result<()> {
         };
         let mut engine =
             dense::Decoder::with_prefill(&pack, &graphs, prefill, context, o.submission, o.spin_us, o.batch)?;
+        if o.verify_shared_weights {
+            engine.verify_weight_bank_swaps();
+        }
         run_all(&mut engine, &o, &splices, start)
     }
 }
