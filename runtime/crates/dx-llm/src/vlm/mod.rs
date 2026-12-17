@@ -311,9 +311,7 @@ impl Projector {
         } else {
             plan.load(o.submission, o.spin_us)?
         };
-        if let Some(memory) = &mut p.device_storage {
-            memory.io_bytes = session.residency().device_bytes - PAGE - memory.graph_bytes;
-        }
+        p.apply_live_residency(session.residency().device_bytes)?;
         p.session = Some(session);
         if std::env::var_os("ZOO_ZERO").is_some() {
             p.zero_offsets()?;
@@ -341,15 +339,29 @@ impl Projector {
 
     fn plan_device(&mut self, paths: &[PathBuf], strict: bool, submission: Submission) -> Result<SessionPlan> {
         let plan = SessionPlan::open(paths)?;
-        self.check_device_memory(plan.memory_for(submission, &[], self.pinned_graphs().as_ref())?, strict)?;
+        let memory = plan.memory_for(submission, &[], self.pinned_graphs().as_ref())?;
+        if !strict {
+            eprintln!("planned_device_bytes={}", memory.device_bytes());
+        }
+        self.check_device_memory(memory)?;
         Ok(plan)
     }
 
-    fn check_device_memory(&mut self, memory: SessionMemory, strict: bool) -> Result<()> {
-        let resident = memory.device_bytes();
-        if !strict {
-            eprintln!("planned_device_bytes={resident}");
+    fn apply_live_residency(&mut self, device_bytes: u64) -> Result<()> {
+        if let Some(mut memory) = self.device_storage {
+            let base = PAGE
+                .checked_add(memory.graph_bytes)
+                .ok_or_else(|| Error::runtime("device memory accounting overflow"))?;
+            memory.io_bytes = device_bytes.checked_sub(base).ok_or_else(|| {
+                Error::runtime(format!("live residency ({device_bytes} bytes) below graph footprint ({base} bytes)"))
+            })?;
+            self.check_device_memory(memory)?;
         }
+        Ok(())
+    }
+
+    fn check_device_memory(&mut self, memory: SessionMemory) -> Result<()> {
+        let resident = memory.device_bytes();
         if resident >= RESIDENT_LIMIT {
             return Err(Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({resident} bytes)")));
         }
@@ -1779,24 +1791,26 @@ impl Vlm {
         })
     }
 
-    pub fn nemotron_budget(&self) -> Option<NemotronBudget> {
-        let Kind::NemotronH(model) = &self.model else { return None };
+    pub fn nemotron_budget(&self) -> Result<Option<NemotronBudget>> {
+        let Kind::NemotronH(model) = &self.model else { return Ok(None) };
         let memory = self.proj.device_storage;
         let total = memory.map_or(0, SessionMemory::device_bytes);
-        Some(NemotronBudget {
+        let device_margin = if total < RESIDENT_LIMIT { RESIDENT_LIMIT.checked_sub(total) } else { None }
+            .ok_or_else(|| Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({total} bytes)")))?;
+        Ok(Some(NemotronBudget {
             device_graphs: memory.map_or(0, |m| m.graph_bytes),
             device_shared_weight_bytes: memory.map_or(0, |m| m.shared_weight_bytes),
             device_io: memory.map_or(0, |m| m.io_bytes),
             device_reserved: if memory.is_some() { PAGE } else { 0 },
             device_total: total,
-            device_margin: RESIDENT_LIMIT - total,
+            device_margin,
             device_limit: RESIDENT_LIMIT,
             host_kv: model.kv_bytes,
             host_mamba_state: model.mamba_state_bytes,
             host_embedding: model.embedding_bytes,
             host_weights: model.host_bytes,
             host_outliers: self.proj.outlier_map.as_ref().map_or(0, |t| 2 * t.width as u64),
-        })
+        }))
     }
 
     /// Host arithmetic mode (`Numerics::Fast` enables SIMD fast-math norms, attention, and activations).

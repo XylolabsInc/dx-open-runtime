@@ -981,7 +981,10 @@ mod tests {
         let f = fixture();
         let mut fp32 = open(&f, 1).unwrap();
         let mut device = Vlm::open(&f.path, mock_projector(&f), 160, 3).unwrap();
-        assert_eq!(fp32.nemotron_budget().unwrap().host_kv, 2 * device.nemotron_budget().unwrap().host_kv);
+        assert_eq!(
+            fp32.nemotron_budget().unwrap().unwrap().host_kv,
+            2 * device.nemotron_budget().unwrap().unwrap().host_kv
+        );
         // Match cache precision to isolate differences in projection dispatch.
         let super::super::Kind::NemotronH(model) = &mut fp32.model else { unreachable!() };
         for layer in &mut model.layers {
@@ -1149,13 +1152,14 @@ mod tests {
         assert!(paths.contains(&f.path.join("weights/fused.dxnn")));
         assert!(!paths.contains(&f.path.join("l04_down.dxnn")));
         assert!(paths.contains(&f.path.join("l04_down_p128.dxnn")));
-        device.plan_device(&paths, true, opts.submission).unwrap();
-        let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap();
+        let plan = device.plan_device(&paths, true, opts.submission).unwrap();
+        let memory = plan.memory_for(opts.submission, &[], device.pinned_graphs().as_ref()).unwrap();
+        let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap().unwrap();
         assert_eq!(paths.len(), 31);
         assert_eq!(budget.device_graphs, 31 * 12288);
         assert_eq!(budget.device_shared_weight_bytes, 0);
-        assert_eq!(budget.device_io, u64::from(dx_uapi::FAST_MAX_MAPPING) - PAGE);
-        assert_eq!(budget.device_total, budget.device_graphs + budget.device_io + 4096);
+        assert_eq!(budget.device_io, memory.io_bytes);
+        assert_eq!(budget.device_total, memory.device_bytes());
         assert_eq!(budget.device_total + budget.device_margin, budget.device_limit);
         assert_eq!(budget.host_kv, 2 * 160 * 2 * 2 * 2);
 
@@ -1176,14 +1180,66 @@ mod tests {
         let f = fixture();
         let mut projector = Projector::open(&f.path, 11, 8, &options(&f)).unwrap();
         let paths = [f.path.join("large.dxnn"), f.path.join("small.dxnn")];
-        let large_command = ((RESIDENT_LIMIT - 128 * PAGE) / 960 * 960) as u32;
-        let (large, small) = (&projector.graphs[0], &projector.graphs[1]);
-        write_dxnn(&paths[0], large.seq, large.input, large.output, b"a", large_command);
-        write_dxnn(&paths[1], small.seq, small.input, small.output, b"bc", 960);
+        // Two 4,096x16->32 graphs fit Combined (3,757,830,144 B) and even the legacy 1 MiB
+        // cap (3,758,088,192 B), while the ABI 4 batch window (1,310,720 B) pushes the total
+        // to 3,758,354,432 B >= 3,758,096,384 B (3.5 GiB).
+        let large_command = ((RESIDENT_LIMIT - u64::from(dx_uapi::FAST_MAX_MAPPING) - 5 * PAGE) / 960 * 960) as u32;
+        write_dxnn(&paths[0], 4096, 16, 32, b"a", large_command);
+        write_dxnn(&paths[1], 4096, 16, 32, b"b", 960);
         let plan = projector.plan_device(&paths, true, Submission::Combined).unwrap();
+        assert_eq!(plan.memory().device_bytes(), 3_757_830_144);
         assert!(plan.memory().device_bytes() < RESIDENT_LIMIT);
-        let error = projector.plan_device(&paths, true, Submission::Automatic).unwrap_err();
-        assert!(error.to_string().contains("3.5 GiB residency limit"));
+        for submission in [Submission::Automatic, Submission::Fast] {
+            let error = projector.plan_device(&paths, true, submission).unwrap_err();
+            assert!(error.to_string().contains("3.5 GiB residency limit"), "{error}");
+            assert!(error.to_string().contains("3758354432"), "{error}");
+        }
+    }
+
+    #[test]
+    fn live_residency_and_budget_reject_overflow_without_underflow() {
+        let f = fixture();
+        let mut projector = Projector::open(&f.path, 11, 8, &options(&f)).unwrap();
+        let paths = [f.path.join("large.dxnn"), f.path.join("small.dxnn")];
+        let large_command = ((RESIDENT_LIMIT - u64::from(dx_uapi::FAST_MAX_MAPPING) - 5 * PAGE) / 960 * 960) as u32;
+        write_dxnn(&paths[0], 4096, 16, 32, b"a", large_command);
+        write_dxnn(&paths[1], 4096, 16, 32, b"b", 960);
+        projector.plan_device(&paths, true, Submission::Combined).unwrap();
+        let planned = projector.device_storage.unwrap();
+
+        // Live arena expansion past 3.5 GiB must fail without mutating stored budget.
+        let err = projector.apply_live_residency(3_758_354_432).unwrap_err();
+        assert!(err.to_string().contains("3.5 GiB residency limit"), "{err}");
+        assert_eq!(projector.device_storage, Some(planned));
+
+        // Live bytes below PAGE + graph_bytes must return an error instead of underflowing.
+        let err = projector.apply_live_residency(0).unwrap_err();
+        assert!(err.to_string().contains("below graph footprint"), "{err}");
+
+        // Valid live residency inside the limit updates io_bytes and reports exact margin.
+        projector.apply_live_residency(3_758_088_192).unwrap();
+        let mut vlm = Vlm::open(&f.path, projector, 160, 1).unwrap();
+        let budget = vlm.nemotron_budget().unwrap().unwrap();
+        assert_eq!((budget.device_total, budget.device_margin), (3_758_088_192, 8192));
+
+        // Checked subtraction in nemotron_budget rejects >= RESIDENT_LIMIT instead of underflowing.
+        for over in [RESIDENT_LIMIT, 3_758_354_432] {
+            let mut mem = vlm.proj.device_storage.unwrap();
+            mem.io_bytes = over - PAGE - mem.graph_bytes;
+            vlm.proj.device_storage = Some(mem);
+            let err = vlm.nemotron_budget().unwrap_err();
+            assert!(err.to_string().contains("3.5 GiB residency limit"), "{err}");
+        }
+
+        // A u8-like pinned prefill (> 4 MiB single-graph I/O) keeps its exact I/O arena unchanged.
+        let u8_paths = [f.path.join("dec0.dxnn"), f.path.join("dec1.dxnn"), f.path.join("p128.dxnn")];
+        write_dxnn(&u8_paths[0], 1, 16, 32, b"x", 960);
+        write_dxnn(&u8_paths[1], 1, 16, 32, b"y", 960);
+        write_dxnn(&u8_paths[2], 128, 8192, 13264, b"z", 960);
+        let u8_plan = dx_rt::SessionPlan::open(&u8_paths).unwrap();
+        let pinned_io = u8_plan.memory().io_bytes;
+        assert!(pinned_io > u64::from(dx_uapi::FAST_V2_MAX_MAPPING));
+        assert_eq!(u8_plan.memory_for(Submission::Automatic, &[], Some(&(2..3))).unwrap().io_bytes, pinned_io);
     }
 
     #[test]
@@ -1236,7 +1292,7 @@ mod tests {
 
         // Bring the pack to the device limit with a sparse command blob. The test only reads
         // metadata and small weights, and exercises the real on-disk equality check.
-        let large_command = ((RESIDENT_LIMIT - u64::from(dx_uapi::FAST_MAX_MAPPING) - 128 * PAGE) / 960 * 960) as u32;
+        let large_command = ((RESIDENT_LIMIT - 160 * PAGE) / 960 * 960) as u32;
         let (mut proj, paths) = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
             let name = if g.seq == 1 { &g.name } else { g.name.rsplit_once("_p").unwrap().0 };
             let commands = if g.name == "l00_in" { large_command } else { 960 };
@@ -1250,7 +1306,7 @@ mod tests {
             assert!(plan.unwrap_err().to_string().contains("3.5 GiB residency limit"));
         } else {
             let memory = plan.unwrap().memory_for(opts.submission, &[], proj.pinned_graphs().as_ref()).unwrap();
-            let budget = Vlm::open(&f.path, proj, 160, 1).unwrap().nemotron_budget().unwrap();
+            let budget = Vlm::open(&f.path, proj, 160, 1).unwrap().nemotron_budget().unwrap().unwrap();
             assert_eq!(budget.device_shared_weight_bytes, 20 * 5 * PAGE);
             assert_eq!(budget.device_graphs, u64::from(large_command).next_multiple_of(PAGE) + (31 + 12 * 5) * PAGE);
             assert_eq!(budget.device_total, memory.device_bytes());

@@ -389,13 +389,14 @@ fn three_graphs_share_one_resident_weight_blob() {
 #[test]
 fn arena_budget_includes_the_batch_window_and_registered_groups() {
     let f = Fixture::new();
-    let rows = 3000;
+    let rows = 10_000;
     let paths = f.graphs(&[(b"a", rows), (b"b", rows), (b"c", rows)]);
     let plan = SessionPlan::open(&paths).unwrap();
     let single = align_page(u64::from(rows) * (64 + 128));
+    let batch = align_page(u64::from(rows) * (64 + 2 * 128));
     let group = align_page(u64::from(rows) * (64 + 3 * 128));
-    let batch = u64::from(dx_uapi::FAST_MAX_MAPPING) - PAGE;
-    assert!(single < batch && group > batch);
+    let abi4_io = u64::from(dx_uapi::FAST_V2_MAX_MAPPING) - PAGE;
+    assert!(single < batch && batch <= abi4_io && group > abi4_io);
     for submission in [Submission::Combined, Submission::Split] {
         assert_eq!(plan.memory_for(submission, &[], None).unwrap().io_bytes, single);
     }
@@ -406,6 +407,38 @@ fn arena_budget_includes_the_batch_window_and_registered_groups() {
     }
     let singleton = SessionPlan::open(&paths[..1]).unwrap();
     assert_eq!(singleton.memory_for(Submission::Fast, &[], None).unwrap().io_bytes, single);
+}
+
+#[test]
+fn abi4_batch_window_matches_planned_and_loaded_residency() {
+    let f = Fixture::new();
+    let paths = f.graphs(&[(b"a", 4096), (b"b", 4096)]);
+    for share in [true, false] {
+        let plan = SessionPlan::open_with_sharing(&paths, share).unwrap();
+        for (submission, expected_total, expected_mapped) in [
+            (Submission::Combined, 806_912, 0),
+            (Submission::Automatic, 1_331_200, 1_314_816),
+            (Submission::Fast, 1_331_200, 1_314_816),
+        ] {
+            let planned = plan.memory_for(submission, &[], None).unwrap().device_bytes();
+            assert_eq!(planned, expected_total);
+            let _card = MockCard::fresh_with_mem(8 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            let session =
+                SessionPlan::open_with_sharing(&paths, share).unwrap().load(submission, DEFAULT_SPIN_US).unwrap();
+            let live = session.residency();
+            assert_eq!(live.device_bytes, planned);
+            assert_eq!(live.mapped_bytes, expected_mapped);
+        }
+        // On an ABI 3 card (1 MiB window), the ABI 4 offline plan stays a sound upper bound.
+        for submission in [Submission::Automatic, Submission::Fast] {
+            let planned = plan.memory_for(submission, &[], None).unwrap().device_bytes();
+            let _card = MockCard::fresh_with_mem(8 << 20, 0);
+            let session =
+                SessionPlan::open_with_sharing(&paths, share).unwrap().load(submission, DEFAULT_SPIN_US).unwrap();
+            assert!(session.residency().device_bytes <= planned);
+            assert_eq!(session.residency().device_bytes, 806_912);
+        }
+    }
 }
 
 #[test]

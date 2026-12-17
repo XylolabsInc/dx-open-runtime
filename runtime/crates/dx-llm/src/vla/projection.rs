@@ -17,6 +17,15 @@ pub(super) mod hostenc_bench;
 mod mock;
 pub(super) use mock::mock_projections;
 
+const RESIDENT_LIMIT: u64 = 7 << 29;
+
+fn check_residency(bytes: u64) -> Result<()> {
+    if bytes >= RESIDENT_LIMIT {
+        return Err(Error::invalid(format!("VLA graph set exceeds the 3.5 GiB residency limit ({bytes} bytes)")));
+    }
+    Ok(())
+}
+
 pub(super) trait Projections: Debug + Send {
     fn fused(&self, id: OpId) -> bool;
     fn run(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>>;
@@ -274,10 +283,9 @@ impl Manifest {
             }
         }
         let plan = SessionPlan::open(&paths)?;
-        if plan.memory_for(Submission::Automatic, &groups, None)?.device_bytes() >= 7 << 29 {
-            return Err(Error::invalid("VLA graph set exceeds the 3.5 GiB residency limit"));
-        }
+        check_residency(plan.memory_for(Submission::Automatic, &groups, None)?.device_bytes())?;
         let device = plan.load_with_groups(Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)?;
+        check_residency(device.residency().device_bytes)?;
         Ok((device, self.graphs))
     }
 }
@@ -1225,5 +1233,21 @@ mod tests {
         assert_eq!(manifest(4, 2), 64);
         assert_eq!(manifest(16, 2), 256);
         assert_eq!(manifest(32, 4), 512);
+    }
+
+    #[test]
+    fn abi4_batch_window_triggers_residency_guard() {
+        let dir = TestDir::new();
+        let large_command =
+            ((RESIDENT_LIMIT - u64::from(dx_uapi::FAST_MAX_MAPPING) - 5 * dx_uapi::PAGE) / 960 * 960) as u32;
+        let paths = [dir.0.join("v0.dxnn"), dir.0.join("v1.dxnn")];
+        crate::test_dxnn::write_dxnn(&paths[0], 4096, 16, 32, b"a", large_command);
+        crate::test_dxnn::write_dxnn(&paths[1], 4096, 16, 32, b"b", 960);
+        let plan = SessionPlan::open(&paths).unwrap();
+        let combined = plan.memory_for(Submission::Combined, &[], None).unwrap().device_bytes();
+        let auto = plan.memory_for(Submission::Automatic, &[], None).unwrap().device_bytes();
+        assert_eq!((combined, auto), (3_757_830_144, 3_758_354_432));
+        assert!(check_residency(combined).is_ok());
+        assert!(check_residency(auto).unwrap_err().to_string().contains("3.5 GiB residency limit"));
     }
 }

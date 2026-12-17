@@ -381,7 +381,7 @@ fn residency_limit_counts_both_prefill_sets() {
         let prompt_graphs = proj.graphs.iter().filter(|g| g.seq > 1).count() as u64;
         let memory =
             dx_rt::SessionMemory { graph_bytes: prompt_graphs * (192 << 20), io_bytes: 0, shared_weight_bytes: 0 };
-        let planned = proj.check_device_memory(memory, false);
+        let planned = proj.check_device_memory(memory);
         if matches!(sets, Sets::Both) {
             assert!(planned.unwrap_err().to_string().contains("3.5 GiB residency limit"));
         } else {
