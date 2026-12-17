@@ -27,11 +27,13 @@ use crate::{
     Engine, Error, KvDtype, Numerics, Result, RowSink, Timing, add_residual, flag, fused_ffn as run_fused_ffn, ms,
     scaled_input,
 };
+use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Model, Residency, Session, Submission};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Contents of `dims.txt` (and `zoo.txt`).
@@ -625,6 +627,7 @@ struct PrefillBufs {
     rows: usize,
     first_graph: usize,
     ffn2: bool,
+    paths: Vec<PathBuf>,
     scales: Option<Vec<f32>>,
     h: Vec<f32>,
     n: Vec<f32>,
@@ -691,6 +694,10 @@ pub struct Decoder {
     mrope: Option<([usize; 3], [usize; 3])>,
     rotary_base: Vec<f32>,
     conv_past: Vec<f32>,
+    profiler: Option<Arc<Profiler>>,
+    /// Graph stems indexed by active session graph ID (populated only when profiler is attached).
+    graph_names: Vec<String>,
+    cur_pos: Option<u32>,
 }
 
 /// Load raw channel-major ShortConv filter weights (`short_conv.f32`: per conv layer,
@@ -857,11 +864,11 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
-
         let mut prefill_bank = Vec::new();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
         let mut pf_rows = 0;
+        let mut pf_paths = Vec::new();
         let session = if pf.paths.is_empty() {
             Session::new(&decode.paths, submission, spin_us)?
         } else {
@@ -880,6 +887,7 @@ impl Decoder {
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
+                pf_paths = pf.paths;
                 Session::new(&combined, submission, spin_us)?
             } else {
                 head_offset = pf.paths.len();
@@ -896,6 +904,7 @@ impl Decoder {
                 rows: pf_rows,
                 first_graph: pf_first,
                 ffn2: pf.ffn2,
+                paths: pf_paths,
                 scales: pf_scales,
                 h: vec![0.0; pf_rows * d.width],
                 n: vec![0.0; pf_rows * d.width],
@@ -950,6 +959,9 @@ impl Decoder {
             decode,
             mega_o_scales,
             mega_host_bias: flag("DX_MEGA_HOST_BIAS"),
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
             dims: d,
             vision_token: None,
             vision_embeds: Vec::new(),
@@ -1004,6 +1016,64 @@ impl Decoder {
             }
         }
         out
+    }
+
+    /// Register active session graphs and resident footprint with the attached profiler.
+    fn sync_profiler_graphs(&mut self) {
+        let enabled = self.profiler.is_some();
+        if let Some(session) = self.session.as_mut() {
+            session.set_exec_timing(enabled);
+        }
+        let Some(prof) = self.profiler.as_deref() else {
+            self.graph_names.clear();
+            return;
+        };
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let stem =
+            |p: &Path| p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "graph".to_owned());
+        let mut names = Vec::new();
+        if self.decode_resident {
+            names.extend(self.decode.paths.iter().map(|p| stem(p)));
+            if self.prefill_bank.is_empty() && !self.prefill.paths.is_empty() {
+                names.extend(self.prefill.paths.iter().map(|p| stem(p)));
+                if self.decode.fused_head {
+                    names.extend(self.decode.head_paths.iter().map(|p| stem(p)));
+                }
+            }
+        } else {
+            names.extend(self.prefill_bank.iter().map(|p| stem(p)));
+        }
+        for (i, name) in names.iter().enumerate() {
+            if let Ok(m) = session.model(i) {
+                prof.register_graph(GraphMeta::from_model(name.as_str(), m));
+            }
+        }
+        // Aggregate LM-head shard bytes so batched `EXEC_BATCH` head calls report exact DRAM traffic.
+        let shards = self.dims.head_shards();
+        if shards > 0 && self.head_offset + shards <= session.residency().graphs {
+            let mut meta = GraphMeta {
+                name: "head_batch".into(),
+                is_batch: true,
+                batch_graphs: shards as u32,
+                ..GraphMeta::default()
+            };
+            for s in 0..shards {
+                if let Ok(m) = session.model(self.head_offset + s) {
+                    meta.weight_bytes = meta.weight_bytes.saturating_add(u64::from(m.weight.size));
+                    meta.rmap_bytes = meta.rmap_bytes.saturating_add(u64::from(m.rmap.size));
+                    if s == 0 {
+                        meta.input_bytes = u64::from(m.input_bytes);
+                    }
+                    meta.output_bytes = meta.output_bytes.saturating_add(u64::from(m.output_bytes));
+                    meta.commands = meta.commands.saturating_add(m.commands);
+                }
+            }
+            prof.register_graph(meta);
+        }
+        prof.set_resident_bytes(session.residency().device_bytes);
+        self.graph_names = names;
     }
 
     fn gather_qk_norms(&self) -> Vec<f32> {
@@ -1117,6 +1187,7 @@ impl Decoder {
     }
 
     fn swap_bank(&mut self, decode: bool) -> Result<()> {
+        let swap_start = self.profiler.as_deref().map(Profiler::now_us);
         let start = Instant::now();
         self.session = None;
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
@@ -1136,7 +1207,21 @@ impl Decoder {
         self.decode_resident = decode;
         self.head_offset =
             if decode { self.decode.head_offset } else { self.prefill_bank.len() - self.dims.head_shards() };
-        self.check_bank()
+        self.check_bank()?;
+        if let (Some(prof), Some(s_us)) = (self.profiler.as_deref(), swap_start) {
+            prof.record_host_op(
+                HostOpKind::BankSwap,
+                if decode { "bank_swap_decode" } else { "bank_swap_prefill" },
+                s_us,
+                start.elapsed().as_secs_f64() * 1_000_000.0,
+                None,
+                self.cur_pos,
+            );
+        }
+        if self.profiler.is_some() {
+            self.sync_profiler_graphs();
+        }
+        Ok(())
     }
 
     pub fn dimensions(&self) -> &Dimensions {
@@ -1171,8 +1256,22 @@ impl Decoder {
                 }
             },
         )?;
-        timing.runtime += ms(start);
-        timing.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        timing.runtime += wall_ms;
+        timing.device += fw_us / 1000.0;
+        if let Some(p) = self.profiler.as_deref() {
+            let name = self.graph_names.get(graph).map_or("linear", String::as_str);
+            crate::record_single_exec(
+                p,
+                self.session.as_ref().and_then(Session::last_exec),
+                name,
+                None,
+                wall_ms * 1000.0,
+                fw_us,
+                self.cur_pos,
+            );
+        }
         *scale += n + m;
         Ok(())
     }
@@ -1209,29 +1308,53 @@ impl Decoder {
         if self.kv_dtype == KvDtype::Int8
             && let Some(skv) = self.spin_kv.as_mut()
         {
+            let _attn = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::Attention,
+                "attention_int8",
+                Some(index as u32),
+                Some(position as u32),
+            );
             skv.step_attend_rope(index, position, queries, keys, &values[..kw], cos, sin, &mut self.attention[..qw]);
             return;
         }
-        for q in queries.chunks_exact_mut(hd) {
-            if d.qk_norm {
-                if self.fast {
-                    rms_in_place_fast(q, &norms[..hd], d.epsilon)
-                } else {
-                    rms_in_place(q, &norms[..hd], d.epsilon)
+        {
+            let _rope = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::Rope,
+                "qk_norm_rope",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            for q in queries.chunks_exact_mut(hd) {
+                if d.qk_norm {
+                    if self.fast {
+                        rms_in_place_fast(q, &norms[..hd], d.epsilon)
+                    } else {
+                        rms_in_place(q, &norms[..hd], d.epsilon)
+                    }
                 }
+                rotate(q, cos, sin);
             }
-            rotate(q, cos, sin);
-        }
-        for k in keys.chunks_exact_mut(hd) {
-            if d.qk_norm {
-                if self.fast {
-                    rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
-                } else {
-                    rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
+            for k in keys.chunks_exact_mut(hd) {
+                if d.qk_norm {
+                    if self.fast {
+                        rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
+                    } else {
+                        rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
+                    }
                 }
+                rotate(k, cos, sin);
             }
-            rotate(k, cos, sin);
         }
+        let _attn = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::Attention,
+            "attention",
+            Some(index as u32),
+            Some(position as u32),
+        );
+        // Head-major cache: one run of `context` rows per KV head.
         let block = d.context * hd;
         if self.kv_dtype == KvDtype::Bf16 && !layer.keys_bf16.is_empty() {
             for (h, (k, v)) in keys.chunks_exact(hd).zip(values[..kw].chunks_exact(hd)).enumerate() {
@@ -1304,6 +1427,13 @@ impl Decoder {
     }
 
     fn short_conv(&mut self, index: usize, position: usize) {
+        let _g = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::ShortConv,
+            "short_conv",
+            Some(index as u32),
+            Some(position as u32),
+        );
         let conv = self.layers[index].conv.as_mut().expect("convolution layer");
         conv.short_conv(position, &self.qkv, &mut self.attention[..self.dims.width]);
     }
@@ -1375,8 +1505,22 @@ impl Decoder {
                 if prepared {
                     let start = Instant::now();
                     let r = active(&mut self.session)?.submit_direct(g_idx)?;
-                    time.runtime += ms(start);
-                    time.device += f64::from(r.inf_time) / 1000.0;
+                    let wall_ms = ms(start);
+                    let fw_us = f64::from(r.inf_time);
+                    time.runtime += wall_ms;
+                    time.device += fw_us / 1000.0;
+                    if let Some(p) = self.profiler.as_deref() {
+                        let name = self.graph_names.get(g_idx).map_or("mega", String::as_str);
+                        crate::record_single_exec(
+                            p,
+                            self.session.as_ref().and_then(Session::last_exec),
+                            name,
+                            None,
+                            wall_ms * 1000.0,
+                            fw_us,
+                            self.cur_pos,
+                        );
+                    }
                     if last {
                         let y = active_ref(&self.session)?.direct_output_f32(g_idx).expect("direct out");
                         if self.decode.fused_head {
@@ -1420,7 +1564,64 @@ impl Decoder {
                         }
                     },
                 )?;
-                f64::from(r0.inf_time) + f64::from(r1.inf_time)
+                let fw_us = f64::from(r0.inf_time) + f64::from(r1.inf_time);
+                let wall_ms = ms(start);
+                if let Some(p) = self.profiler.as_deref() {
+                    let name = self.graph_names.get(g_idx).map_or("split_mega", String::as_str);
+                    match self.session.as_ref().and_then(Session::last_exec) {
+                        Some(dx_rt::ExecTiming::SerialBatch(_)) => {
+                            crate::record_exec_timing(
+                                p,
+                                self.session.as_ref().and_then(Session::last_exec),
+                                name,
+                                None,
+                                &self.graph_names,
+                                name,
+                                wall_ms * 1000.0,
+                                fw_us,
+                                self.cur_pos,
+                            );
+                        }
+                        other => {
+                            let (mut wb, mut rb, mut ib) = (0u64, 0u64, 0u64);
+                            if let Ok(sess) = active_ref(&self.session) {
+                                for idx in [g_idx, g_idx + 1] {
+                                    if let Ok(m) = sess.model(idx) {
+                                        wb = wb.saturating_add(u64::from(m.weight.size));
+                                        rb = rb.saturating_add(u64::from(m.rmap.size));
+                                        ib = ib
+                                            .saturating_add(u64::from(m.input_bytes))
+                                            .saturating_add(u64::from(m.output_bytes));
+                                    }
+                                }
+                            }
+                            let (start_us, exec_us, dev_fw) = match other {
+                                Some(dx_rt::ExecTiming::Single(span)) => {
+                                    (p.us_since_origin(span.start), span.dur_us, span.fw_us as f64)
+                                }
+                                _ => ((p.now_us() - wall_ms * 1000.0).max(0.0), wall_ms * 1000.0, fw_us),
+                            };
+                            p.record_npu_call_with_bytes(
+                                name,
+                                start_us,
+                                exec_us,
+                                dev_fw,
+                                wb,
+                                rb,
+                                ib,
+                                false,
+                                2,
+                                self.cur_pos,
+                            );
+                        }
+                    }
+                }
+                time.runtime += wall_ms;
+                time.device += fw_us / 1000.0;
+                if !last {
+                    std::mem::swap(&mut self.hidden, &mut self.normalized);
+                }
+                continue;
             } else {
                 let vocab = self.dims.vocab;
                 let fused = self.decode.fused_head;
@@ -1445,15 +1646,30 @@ impl Decoder {
                         }
                     },
                 )?;
+                let wall_ms = ms(start);
+                let fw_us = f64::from(r.inf_time);
+                if let Some(p) = self.profiler.as_deref() {
+                    let name = self.graph_names.get(g_idx).map_or("mega", String::as_str);
+                    crate::record_single_exec(
+                        p,
+                        self.session.as_ref().and_then(Session::last_exec),
+                        name,
+                        None,
+                        wall_ms * 1000.0,
+                        fw_us,
+                        self.cur_pos,
+                    );
+                }
                 if last && fused {
-                    time.runtime += ms(start);
-                    time.device += f64::from(r.inf_time) / 1000.0;
+                    time.runtime += wall_ms;
+                    time.device += fw_us / 1000.0;
                     return Ok(fused_best);
                 }
-                f64::from(r.inf_time)
+                time.runtime += wall_ms;
+                time.device += fw_us / 1000.0;
+                fw_us
             };
-            time.runtime += ms(start);
-            time.device += dev_us / 1000.0;
+            let _ = dev_us;
             if !last {
                 std::mem::swap(&mut self.hidden, &mut self.normalized);
             }
@@ -1552,8 +1768,22 @@ impl Decoder {
                         }
                     },
                 )?;
-                time.runtime += ms(start);
-                time.device += f64::from(r.inf_time) / 1000.0;
+                let wall_ms = ms(start);
+                let fw_us = f64::from(r.inf_time);
+                time.runtime += wall_ms;
+                time.device += fw_us / 1000.0;
+                if let Some(p) = self.profiler.as_deref() {
+                    let name = self.graph_names.get(chain_idx).map_or("chain", String::as_str);
+                    crate::record_single_exec(
+                        p,
+                        self.session.as_ref().and_then(Session::last_exec),
+                        name,
+                        None,
+                        wall_ms * 1000.0,
+                        fw_us,
+                        self.cur_pos,
+                    );
+                }
                 if !fused_last {
                     std::mem::swap(&mut self.hidden, &mut self.normalized);
                 }
@@ -1573,6 +1803,10 @@ impl Decoder {
             if self.dims.convolution[i] {
                 let next_out = if next_is_attn { Some((&mut self.qkv[..n], n_pad)) } else { None };
                 let conv = self.layers[i].conv.as_mut().expect("convolution layer");
+                let prof = self.profiler.as_deref().map(|p| {
+                    let name = self.graph_names.get(graph).map_or("conv_mega", String::as_str);
+                    (p, name, self.cur_pos)
+                });
                 conv.run_mega(
                     active(&mut self.session)?,
                     graph,
@@ -1581,6 +1815,7 @@ impl Decoder {
                     &mut self.normalized,
                     next_out,
                     time,
+                    prof,
                 )?;
                 std::mem::swap(&mut self.hidden, &mut self.normalized);
             } else {
@@ -1603,8 +1838,22 @@ impl Decoder {
                         }
                     },
                 )?;
-                time.runtime += ms(start);
-                time.device += f64::from(r.inf_time) / 1000.0;
+                let wall_ms = ms(start);
+                let fw_us = f64::from(r.inf_time);
+                time.runtime += wall_ms;
+                time.device += fw_us / 1000.0;
+                if let Some(p) = self.profiler.as_deref() {
+                    let name = self.graph_names.get(graph).map_or("mega", String::as_str);
+                    crate::record_single_exec(
+                        p,
+                        self.session.as_ref().and_then(Session::last_exec),
+                        name,
+                        None,
+                        wall_ms * 1000.0,
+                        fw_us,
+                        self.cur_pos,
+                    );
+                }
                 std::mem::swap(&mut self.hidden, &mut self.normalized);
                 attn_idx += 1;
             }
@@ -1617,11 +1866,24 @@ impl Decoder {
         let (w, eps) = (self.dims.width, self.dims.epsilon);
         let LayerGraphs { first, shortconv, fused_ffn } = self.decode.layers[index];
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
-        rms_mode(self.fast, &self.hidden, &self.norms[norm..norm + w], &mut self.normalized, eps);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[norm..norm + w], &mut self.normalized, eps);
+        }
         let op_in = self.dims.operator_in(index);
         let op_out = self.dims.operator_out(index);
         let ffn = if shortconv {
             let conv = self.layers[index].conv.as_mut().expect("convolution layer");
+            let prof = self.profiler.as_deref().map(|p| {
+                let name = self.graph_names.get(first).map_or("shortconv", String::as_str);
+                (p, name, self.cur_pos)
+            });
             conv.run(
                 active(&mut self.session)?,
                 first,
@@ -1630,6 +1892,7 @@ impl Decoder {
                 &self.scales[scale..scale + w],
                 |y| add_residual(&mut self.hidden, y),
                 timing,
+                prof,
             )?;
             scale += w + op_in + op_out + w;
             first + 1
@@ -1644,8 +1907,19 @@ impl Decoder {
             add_residual(&mut self.hidden, &self.projected);
             first + 2
         };
-        rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm",
+                Some(index as u32),
+                Some(position as u32),
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
+        }
         if fused_ffn {
+            let before_rt = timing.runtime;
+            let before_dev = timing.device;
             run_fused_ffn(
                 active(&mut self.session)?,
                 ffn,
@@ -1654,26 +1928,52 @@ impl Decoder {
                 &mut self.projected,
                 timing,
             )?;
+            if let Some(p) = self.profiler.as_deref() {
+                let name = self.graph_names.get(ffn).map_or("fused_ffn", String::as_str);
+                crate::record_single_exec(
+                    p,
+                    self.session.as_ref().and_then(Session::last_exec),
+                    name,
+                    None,
+                    (timing.runtime - before_rt) * 1000.0,
+                    (timing.device - before_dev) * 1000.0,
+                    self.cur_pos,
+                );
+            }
         } else {
             self.linear(ffn, In::Normalized, Out::GateUp, &mut scale, timing)?;
-            let (gate, up) = self.gate_up.split_at(self.dims.ffn);
-            if self.fast {
-                swiglu_lfm3(gate, up, &mut self.product)
-            } else {
-                swiglu(gate, up, &mut self.product)
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::SwiGlu,
+                    "swiglu",
+                    Some(index as u32),
+                    Some(position as u32),
+                );
+                let (gate, up) = self.gate_up.split_at(self.dims.ffn);
+                if self.fast { swiglu_lfm3(gate, up, &mut self.product) } else { swiglu(gate, up, &mut self.product) }
             }
             if let Some(o) = &self.outliers {
                 let ffn_w = self.dims.ffn;
-                let (product, masked) = (&self.product, &mut self.scaled[..ffn_w]);
-                split_outliers(
-                    product,
-                    &self.scales[scale..scale + ffn_w],
-                    o.k,
-                    &o.weights,
-                    index * ffn_w,
-                    masked,
-                    &mut self.extra,
-                );
+                {
+                    let _g = Profiler::scope_host(
+                        self.profiler.as_deref(),
+                        HostOpKind::OutlierMatvec,
+                        "outlier_k",
+                        Some(index as u32),
+                        Some(position as u32),
+                    );
+                    let (product, masked) = (&self.product, &mut self.scaled[..ffn_w]);
+                    split_outliers(
+                        product,
+                        &self.scales[scale..scale + ffn_w],
+                        o.k,
+                        &o.weights,
+                        index * ffn_w,
+                        masked,
+                        &mut self.extra,
+                    );
+                }
                 self.linear(ffn + 1, In::Scaled(ffn_w), Out::Projected, &mut scale, timing)?;
                 for (p, &e) in self.projected.iter_mut().zip(&self.extra) {
                     *p += e;
@@ -1700,6 +2000,8 @@ impl Decoder {
         {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let nw = &self.norms[norm..norm + w];
@@ -1708,6 +2010,9 @@ impl Decoder {
                 session,
                 pool,
                 pf_graph,
+                gname,
+                prof,
+                Some(first as u32),
                 &scales[scale..scale + w + op_in],
                 &mut p.gain,
                 io,
@@ -1720,9 +2025,23 @@ impl Decoder {
         }
         // 2. Host sequence mixer: ShortConv (zero-copy) or Attention (parallel QK-norm/RoPE + SpinKv).
         if self.dims.convolution[index] {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::ShortConv,
+                "short_conv_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
             let conv = self.layers[index].conv.as_mut().expect("convolution layer");
             conv.prefill(first, count, &self.prefill.op, max_op, &mut self.prefill.attn, max_out);
         } else if self.kv_dtype == KvDtype::Int8 && self.spin_kv.is_some() {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::Attention,
+                "attention_prefill_int8",
+                Some(index as u32),
+                Some(first as u32),
+            );
             let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
             let qkv_w = d.qkv_width();
             let qkv_undo =
@@ -1796,6 +2115,8 @@ impl Decoder {
         {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph + 1).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let io = Rows { x: &p.attn, xs: max_out, k: op_out, y: &mut p.h, ys: w, n: w };
@@ -1803,6 +2124,9 @@ impl Decoder {
                 session,
                 pool,
                 pf_graph + 1,
+                gname,
+                prof,
+                Some(first as u32),
                 &scales[scale..scale + op_out + w],
                 &mut p.gain,
                 io,
@@ -1817,12 +2141,17 @@ impl Decoder {
         if self.prefill.ffn2 {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             prefill_fused_ffn_rms(
                 session,
                 pool,
                 pf_graph + 2,
+                gname,
+                prof,
+                Some(first as u32),
                 &self.norms[norm + w..norm + 2 * w],
                 eps,
                 fast,
@@ -1837,6 +2166,13 @@ impl Decoder {
         }
         // Non-fused prefill FFN fallback
         {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "rms_norm_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
             let h = &self.prefill.h;
             let nw = &self.norms[norm + w..norm + 2 * w];
             each_row(self.pool.as_ref(), &mut self.prefill.n, w, count, |r, dst| {
@@ -1847,6 +2183,8 @@ impl Decoder {
         {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
@@ -1854,6 +2192,9 @@ impl Decoder {
                 session,
                 pool,
                 pf_graph + 2,
+                gname,
+                prof,
+                Some(first as u32),
                 &scales[scale..scale + w + 2 * ffn],
                 &mut p.gain,
                 io,
@@ -1862,39 +2203,62 @@ impl Decoder {
             )?;
             scale += w + 2 * ffn;
         }
-        let gu = &self.prefill.gu;
-        each_row(self.pool.as_ref(), &mut self.prefill.pr, ffn, count, |r, dst| {
-            let (gate, up) = gu[r * 2 * ffn..(r + 1) * 2 * ffn].split_at(ffn);
-            if fast {
-                swiglu_lfm3(gate, up, dst);
-            } else {
-                swiglu(gate, up, dst);
-            }
-            Ok(())
-        })?;
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::SwiGlu,
+                "swiglu_prefill",
+                Some(index as u32),
+                Some(first as u32),
+            );
+            let gu = &self.prefill.gu;
+            each_row(self.pool.as_ref(), &mut self.prefill.pr, ffn, count, |r, dst| {
+                let (gate, up) = gu[r * 2 * ffn..(r + 1) * 2 * ffn].split_at(ffn);
+                if fast {
+                    swiglu_lfm3(gate, up, dst);
+                } else {
+                    swiglu(gate, up, dst);
+                }
+                Ok(())
+            })?;
+        }
         if let Some(o) = &self.outliers {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let in_s = &scales[scale..scale + ffn];
-            for r in 0..count {
-                let (rf, rw) = (r * ffn..(r + 1) * ffn, r * w..(r + 1) * w);
-                split_outliers(
-                    &p.pr[rf.clone()],
-                    in_s,
-                    o.k,
-                    &o.weights,
-                    index * ffn,
-                    &mut p.masked[rf],
-                    &mut p.extra[rw],
+            {
+                let _g = Profiler::scope_host(
+                    prof,
+                    HostOpKind::OutlierMatvec,
+                    "outlier_k_prefill",
+                    Some(index as u32),
+                    Some(first as u32),
                 );
+                for r in 0..count {
+                    let (rf, rw) = (r * ffn..(r + 1) * ffn, r * w..(r + 1) * w);
+                    split_outliers(
+                        &p.pr[rf.clone()],
+                        in_s,
+                        o.k,
+                        &o.weights,
+                        index * ffn,
+                        &mut p.masked[rf],
+                        &mut p.extra[rw],
+                    );
+                }
             }
             let io = Rows { x: &p.masked, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
             prefill_project(
                 session,
                 pool,
                 pf_graph + 3,
+                gname,
+                prof,
+                Some(first as u32),
                 &scales[scale..scale + ffn + w],
                 &mut p.gain,
                 io,
@@ -1907,6 +2271,8 @@ impl Decoder {
         } else {
             let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
+            let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
+            let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let io = Rows { x: &p.pr, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
@@ -1914,6 +2280,9 @@ impl Decoder {
                 session,
                 pool,
                 pf_graph + 3,
+                gname,
+                prof,
+                Some(first as u32),
                 &scales[scale..scale + ffn + w],
                 &mut p.gain,
                 io,
@@ -1945,7 +2314,16 @@ impl Decoder {
     fn predict_hidden(&mut self, timing: &mut Timing) -> Result<()> {
         let w = self.dims.width;
         let final_norm = self.norms.len() - w;
-        rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "final_rms_norm",
+                None,
+                self.cur_pos,
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        }
         self.predict_next(timing)
     }
 
@@ -1990,6 +2368,20 @@ impl Decoder {
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
             timing.device += timing.head_device;
+            if let Some(p) = self.profiler.as_deref() {
+                let fallback = self.graph_names.get(head).map_or("head", String::as_str);
+                crate::record_exec_timing(
+                    p,
+                    self.session.as_ref().and_then(Session::last_exec),
+                    "head_batch",
+                    None,
+                    &self.graph_names,
+                    fallback,
+                    timing.head_wall * 1000.0,
+                    us as f64,
+                    self.cur_pos,
+                );
+            }
             return Ok(());
         }
         let gain = if has_scale {
@@ -2014,8 +2406,22 @@ impl Decoder {
                     }
                 },
             )?;
-            timing.runtime += ms(t);
-            timing.device += f64::from(r.inf_time) / 1000.0;
+            let wall_ms = ms(t);
+            let fw_us = f64::from(r.inf_time);
+            timing.runtime += wall_ms;
+            timing.device += fw_us / 1000.0;
+            if let Some(p) = self.profiler.as_deref() {
+                let name = self.graph_names.get(head + s).map_or("head", String::as_str);
+                crate::record_single_exec(
+                    p,
+                    self.session.as_ref().and_then(Session::last_exec),
+                    name,
+                    None,
+                    wall_ms * 1000.0,
+                    fw_us,
+                    self.cur_pos,
+                );
+            }
         }
         timing.head_wall = ms(start);
         timing.head_device = timing.device - body_device;
@@ -2064,6 +2470,20 @@ impl Decoder {
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
             timing.device += timing.head_device;
+            if let Some(p) = self.profiler.as_deref() {
+                let fallback = self.graph_names.get(head).map_or("head", String::as_str);
+                crate::record_exec_timing(
+                    p,
+                    self.session.as_ref().and_then(Session::last_exec),
+                    "head_batch",
+                    None,
+                    &self.graph_names,
+                    fallback,
+                    timing.head_wall * 1000.0,
+                    us as f64,
+                    self.cur_pos,
+                );
+            }
             return Ok(if first_nan { 0 } else { best_idx });
         }
         let gain = if has_scale {
@@ -2082,8 +2502,22 @@ impl Decoder {
                 |dst| dst.copy_from_slice(input),
                 |src| crate::host_simd::shard_argmax_uniform_in_shard(&src[..n], gain, s == 0),
             )?;
-            timing.runtime += ms(t);
-            timing.device += f64::from(r.inf_time) / 1000.0;
+            let wall_ms = ms(t);
+            let fw_us = f64::from(r.inf_time);
+            timing.runtime += wall_ms;
+            timing.device += fw_us / 1000.0;
+            if let Some(p) = self.profiler.as_deref() {
+                let name = self.graph_names.get(head + s).map_or("head", String::as_str);
+                crate::record_single_exec(
+                    p,
+                    self.session.as_ref().and_then(Session::last_exec),
+                    name,
+                    None,
+                    wall_ms * 1000.0,
+                    fw_us,
+                    self.cur_pos,
+                );
+            }
             if s == 0 && local_val.is_nan() {
                 first_nan = true;
             } else if !first_nan && (s == 0 || best_val < local_val) {
@@ -2395,26 +2829,37 @@ impl Engine for Decoder {
         let plan_ref = (!plan.is_empty()).then_some(plan);
         for c0 in (0..n).step_by(rows) {
             let count = rows.min(n - c0);
+            self.cur_pos = Some((start + c0) as u32);
             let mut chunk_vis: Vec<(usize, usize)> = Vec::new();
-            for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
-                let dst = &mut self.prefill.h[r * w..(r + 1) * w];
-                if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
-                    dst.copy_from_slice(embed);
-                } else {
-                    if token < 0 || token >= self.dims.vocab as i64 {
-                        return Err(Error::range("invalid token"));
-                    }
-                    if self.vision_token == Some(token) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
-                        let vis_idx = self.vision_cursor;
-                        let off = vis_idx * w;
-                        dst.copy_from_slice(&self.vision_embeds[off..off + w]);
-                        if !self.deepstack.is_empty() {
-                            chunk_vis.push((r, vis_idx));
-                        }
-                        self.vision_cursor += 1;
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::Embed,
+                    "embed_prefill",
+                    None,
+                    self.cur_pos,
+                );
+                for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
+                    let dst = &mut self.prefill.h[r * w..(r + 1) * w];
+                    if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                        dst.copy_from_slice(embed);
                     } else {
-                        for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
-                            *h = f16(bits);
+                        if token < 0 || token >= self.dims.vocab as i64 {
+                            return Err(Error::range("invalid token"));
+                        }
+                        if self.vision_token == Some(token) && (self.vision_cursor + 1) * w <= self.vision_embeds.len()
+                        {
+                            let vis_idx = self.vision_cursor;
+                            let off = vis_idx * w;
+                            dst.copy_from_slice(&self.vision_embeds[off..off + w]);
+                            if !self.deepstack.is_empty() {
+                                chunk_vis.push((r, vis_idx));
+                            }
+                            self.vision_cursor += 1;
+                        } else {
+                            for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
+                                *h = f16(bits);
+                            }
                         }
                     }
                 }
@@ -2460,6 +2905,11 @@ impl Engine for Decoder {
 
     fn after_prefill(&mut self) -> Result<()> {
         self.ensure_decode_bank()
+    }
+
+    fn set_profiler(&mut self, profiler: Option<Arc<Profiler>>) {
+        self.profiler = profiler;
+        self.sync_profiler_graphs();
     }
 
     fn set_vision_embeds(&mut self, token_id: i64, embeds: Vec<f32>) -> Result<()> {
@@ -2530,17 +2980,23 @@ impl Engine for Decoder {
     }
 
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.cur_pos = u32::try_from(position).ok();
         if !self.decode_resident {
             self.ensure_decode_bank()?;
         }
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
-        let vision_idx = self.load_token_hidden(token);
+        let vision_idx = {
+            let prof = self.profiler.clone();
+            let _g = Profiler::scope_host(prof.as_deref(), HostOpKind::Embed, "embed", None, Some(position as u32));
+            self.load_token_hidden(token)
+        };
         self.forward_loaded_with_plan(position as usize, None, vision_idx, predict, timing)
     }
 
     fn forward_embed(&mut self, embed: &[f32], position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.cur_pos = u32::try_from(position).ok();
         if !self.decode_resident {
             self.ensure_decode_bank()?;
         }
@@ -2559,6 +3015,7 @@ impl Engine for Decoder {
         predict: bool,
         timing: &mut Timing,
     ) -> Result<()> {
+        self.cur_pos = u32::try_from(position).ok();
         if !self.decode_resident {
             self.ensure_decode_bank()?;
         }
@@ -2574,13 +3031,18 @@ impl Engine for Decoder {
     }
 
     fn forward_argmax(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
+        self.cur_pos = u32::try_from(position).ok();
         if !self.decode_resident {
             self.ensure_decode_bank()?;
         }
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
-        let vision_idx = self.load_token_hidden(token);
+        let vision_idx = {
+            let prof = self.profiler.clone();
+            let _g = Profiler::scope_host(prof.as_deref(), HostOpKind::Embed, "embed", None, Some(position as u32));
+            self.load_token_hidden(token)
+        };
         let position = position as usize;
         let has_ds = self.has_vision_deepstack(vision_idx);
         if self.decode.hybrid_mega {
@@ -2612,7 +3074,16 @@ impl Engine for Decoder {
             }
             let w = self.dims.width;
             let final_norm = self.norms.len() - w;
-            rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+            {
+                let _g = Profiler::scope_host(
+                    self.profiler.as_deref(),
+                    HostOpKind::RmsNorm,
+                    "final_rms_norm",
+                    None,
+                    self.cur_pos,
+                );
+                rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+            }
             self.predict_argmax(timing)
         }
     }
@@ -3228,6 +3699,9 @@ mod tests {
                 mrope: None,
                 rotary_base: Vec::new(),
                 conv_past: Vec::new(),
+                profiler: None,
+                graph_names: Vec::new(),
+                cur_pos: None,
             }
         };
 
