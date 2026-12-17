@@ -96,3 +96,12 @@ tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
 - Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`).
 
 Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](../runtime/README.md#host-math)).
+
+## Profiler report
+
+`tools/dx_profile_report.py` parses Perfetto / Chrome Trace JSON exported by `dx_open_llm --profile`, `dx_open_prof`, or `runtime/include/dx_profiler.hpp` and prints achieved LPDDR5 bandwidth (omitting `% peak` unless `--peak-bw-gbs <GB/s>` supplies a measured reference peak), top-10 hotspot graphs, top-10 host gaps, TPOT percentiles, and bottleneck classification:
+
+```sh
+python3 tools/dx_profile_report.py trace.json --json summary.json [--peak-bw-gbs <GB/s>]
+python3 tools/dx_profile_report.py --self-test
+```
