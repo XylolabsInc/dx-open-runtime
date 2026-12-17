@@ -26,16 +26,16 @@ done
 | Device missing, or `ENODEV` after removal | Confirm PCI enumeration, driver binding, and `/dev/dxrt0`; wait for ready and reopen ([thunderbolt-linux](https://github.com/XylolabsInc/dx-open-driver/tree/main/thunderbolt-linux)) |
 | Opening or mapping fails with `EACCES` or `EBUSY` | Check permissions (`dxnpu` udev rule) and competing holders; fast `mmap` is exclusive ([`device.rs`](../runtime/crates/dx-rt/src/device.rs), [install](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#install-dkms)) |
 | `v3 driver required` or empty base capabilities | Confirm driver version and 4 KiB host pages; `Automatic` falls back to legacy combined ([`device.rs`](../runtime/crates/dx-rt/src/device.rs)) |
-| `registered prefill buffers unavailable`, or mapping `ENOMEM` | Check `ulimit -l`, registered I/O extent, and memory pressure; 128-row VLM needs registered buffers; ABI 4 4 MiB can `ENOMEM` while ABI 3 succeeds ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [DMA storage](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#dma-storage)) |
+| `registered prefill buffers unavailable`, or mapping `ENOMEM` | Check `ulimit -l`, registered I/O extent, and memory pressure; 128-row VLM needs registered buffers; ABI 4 4 MiB can `ENOMEM` while ABI 3 succeeds ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [DMA storage](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/dma-and-memory.md#choosing-storage)) |
 | `resident graphs exceed device memory` | Compare page-rounded weights/commands + arena against `--info`; use `--prefill-dir` bank swapping on dense packs ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [prompt sets](vlm-and-prefill.md#prompt-graph-sets)) |
 | `invalid preamble`, `header CRC mismatch`, `memory regions`, `encoding` | Inspect version, target, extents, and tensor layout ([dxnn-format.md](dxnn-format.md)) |
-| Reply fails and later calls on the same session return `EIO` | Session invalidated without device fence; reopen and run known-good graph ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#execution-abi-4-extensions)) |
-| Firmware reply or queue ACK times out, and new clients get `EIO` | Device fenced; stop clients and run `--recover` ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#execution-abi-4-extensions)) |
+| Reply fails and later calls on the same session return `EIO` | Session invalidated without device fence; reopen and run known-good graph ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)) |
+| Firmware reply or queue ACK times out, and new clients get `EIO` | Device fenced; stop clients and run `--recover` ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)) |
 | DMA and inference succeed, but logits or answers differ | Match pack, scales, tokenizer, reference rows, mixer, threads, and `--fast-math`; inspect logits before sampling ([accuracy checks](vlm-and-prefill.md#accuracy-checks)) |
 
 ## Recover a fenced device
 
-Stop all clients first. `--recover` issues `DXRT_CMD_RECOVERY` without initial `IDENTIFY` (resetting DMA and rebooting firmware), retries `IDENTIFY` for up to 5 s, and checks visible open holders (run as root; avoid `--force` normally; [`device.rs`](../runtime/crates/dx-rt/src/device.rs)):
+Stop all clients first. `--recover` issues `DXRT_CMD_RECOVERY` without initial `IDENTIFY` (resetting DMA and rebooting firmware), retries `IDENTIFY` for up to 5 s, and checks visible open holders (run as root with the full binary path, replacing `/tmp/dx-build/release` with `/tmp/dx-build/<triple>/release` for cross-compiled builds; avoid `--force` normally; [`device.rs`](../runtime/crates/dx-rt/src/device.rs)):
 
 ```sh
 sudo /tmp/dx-build/release/dx_open_rt --recover /dev/dxrt0
@@ -43,4 +43,4 @@ dx_open_rt --info
 dx_open_rt --caps
 ```
 
-Follow with a known-good byte comparison. Do not clear a fence by reloading `dxrt_driver` (skips DMA reset and firmware reboot). If recovery fails, isolate the board and save kernel logs (a warm host reboot left inference hung in earlier tests; [ABI 4 recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#execution-abi-4-extensions)).
+Follow with a known-good byte comparison. Do not clear a fence by reloading `dxrt_driver` (skips DMA reset and firmware reboot). If recovery fails, isolate the board and save kernel logs (a warm host reboot left inference hung in earlier tests; [ABI 4 recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)).

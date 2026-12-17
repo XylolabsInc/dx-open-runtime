@@ -4,7 +4,7 @@
 
 ## Lifetime of a projection
 
-`Session` packs input into DMA storage and launches the plan: H2D copy, queue lock/post, reply wait, D2H copy, and unpack. With coherent polling and overlap enabled, H2D runs during the queue-lock handshake (FW 2.7.6 times out without the lock handshake; [`session.rs`](../runtime/crates/dx-rt/src/session.rs), [driver dispatch](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#dispatch-latency)).
+`Session` packs input into DMA storage and launches the plan: H2D copy, queue lock/post, reply wait, D2H copy, and unpack. With coherent polling and overlap enabled, H2D runs during the queue-lock handshake (FW 2.7.6 times out without the lock handshake; [`session.rs`](../runtime/crates/dx-rt/src/session.rs), [driver dispatch](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/testing.md#dispatch-latency)).
 
 Default completion spin budget is 250 µs. On the fast path, the driver polls eDMA status for coherent transfers and reads the single-graph reply slot while spinning (falling back to IRQ on longer waits; ISR mismatch disables slot reads for that session). Registered pages avoid repeated pin/map work and use dmaengine by default.
 
@@ -12,7 +12,7 @@ Default completion spin budget is 250 µs. On the fast path, the driver polls eD
 
 `inf_time` is firmware execution time (µs). `dispatch_bench` times call wall clock and prints `fast_trace` phase stamps (H2D, queue lock/submit, reply, D2H; [`dispatch_bench.rs`](../runtime/crates/dx-rt/examples/dispatch_bench.rs)). Across small graphs, ~36 µs of wall minus `inf_time` is fixed firmware overhead between queue release and reply.
 
-Driver 3.1.0 on AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), FW 2.7.6 (8 LFM3 layer graphs, 300 calls each, 100 µs gap, 3 alternating rounds; decode: 128 prompt / 128 greedy, MTP off, 3 alternating pairs; [driver table](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#dispatch-latency)):
+Driver 3.1.0 on AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), FW 2.7.6 (8 LFM3 layer graphs, 300 calls each, 100 µs gap, 3 alternating rounds; decode: 128 prompt / 128 greedy, MTP off, 3 alternating pairs; [driver table](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/testing.md#dispatch-latency)):
 
 | Dispatch settings | Wall minus firmware (µs/call) | LFM3-1.7B TPOT (ms) | Qwen3-0.6B TPOT (ms) |
 | --- | ---: | ---: | ---: |
