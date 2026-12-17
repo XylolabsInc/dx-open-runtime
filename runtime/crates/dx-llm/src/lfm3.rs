@@ -20,9 +20,10 @@
 //! `LFM3_NO_CHAIN=1` to disable each replacement.
 
 use crate::kernels::{
-    attend_lfm3, attend_lfm3_f32, attend_lfm3_f32_on, bf16, dot_bf16, dot_f64, normalize, rms_f64, rms_f64_in_place,
+    attend_lfm3, attend_lfm3_f32, attend_lfm3_f32_on, dot_bf16, dot_f64, normalize, rms_f64, rms_f64_in_place,
     rms_fast, rms_in_place_fast, scaled_absmax, swiglu_lfm3,
 };
+use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16, floats, positive};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
@@ -365,10 +366,6 @@ impl Backend {
         Ok(Self { session })
     }
 
-    fn run(&mut self, graph: usize, input: &[f32], output: &mut [f32]) -> Result<f64> {
-        Ok(f64::from(self.session.run_f32(graph, input, output)?.inf_time) / 1000.0)
-    }
-
     /// One projection with in-place input and output (see `Session::run_f32_with`).
     fn run_with(
         &mut self,
@@ -402,10 +399,6 @@ impl Backend {
             fit -= fit % 3;
         }
         Ok(fit.max(1))
-    }
-
-    fn run_shared(&mut self, first: usize, count: usize, input: &[f32], output: &mut [f32]) -> Result<f64> {
-        Ok(self.session.run_shared_f32(first, count, input, output)? as f64 / 1000.0)
     }
 
     /// A K-split pair `graph`, `graph + 1` as one batch: both read the normalised vector
@@ -741,8 +734,6 @@ pub struct Lfm3 {
     product: Vec<f32>,
     logits: Vec<f32>,
     probabilities: Vec<f32>,
-    scaled: Vec<f32>,
-    head_padded: Vec<f32>,
     graph: usize,
     scale: usize,
     next_position: usize,
@@ -752,7 +743,6 @@ pub struct Lfm3 {
     /// graph index, `(group, slices)` when a slice group starts there.
     ffn_slices: Vec<Option<(usize, usize)>>,
     conv_sum: Vec<f32>,
-    head_unit_output: bool,
     prefill: Prefill,
     shortconv_post_norm: bool,
     double_attention: bool,
@@ -937,8 +927,6 @@ impl Lfm3 {
             product: vec![0.0; FFN],
             logits: vec![0.0; VOCAB],
             probabilities: vec![0.0; context * HEADS],
-            scaled: vec![0.0; FFN],
-            head_padded: Vec::new(),
             graph: 0,
             scale: 0,
             next_position: 0,
@@ -946,7 +934,6 @@ impl Lfm3 {
             batch_head: false,
             ffn_slices: Vec::new(),
             conv_sum: vec![0.0; WIDTH],
-            head_unit_output: false,
             prefill,
             shortconv_post_norm: flag("LFM3_SHORTCONV_POST_NORM"),
             double_attention: false,
@@ -1011,24 +998,11 @@ impl Lfm3 {
             }
             let heads = &model.plan.heads;
             if use_batch
+                && heads.len() > 1
                 && backend.batch_limit(heads.start, heads.len())? > 1
-                && let Some(total) = model.plan.shared_head_size(&model.scales)
+                && model.plan.shared_head_size(&model.scales).is_some()
             {
                 model.batch_head = true;
-                model.head_padded = vec![0.0; total];
-                if backend.batch_limit(heads.start, heads.len())? >= heads.len() {
-                    let mut cursor = model.plan.head_scale;
-                    let mut all_unit = true;
-                    for g in &model.plan.graphs[heads.clone()] {
-                        let out_s = &model.scales[cursor + WIDTH..cursor + WIDTH + g.output];
-                        if !out_s.iter().all(|&s| s.to_bits() == 1.0f32.to_bits()) {
-                            all_unit = false;
-                            break;
-                        }
-                        cursor += WIDTH + g.output;
-                    }
-                    model.head_unit_output = all_unit;
-                }
             }
             model.backend = Some(backend);
         }
@@ -1227,67 +1201,107 @@ impl Lfm3 {
     }
 
     fn project_head_batched(&mut self, time: &mut Timing) -> Result<()> {
-        let gain = normalize(&self.normalized, &self.scales[self.scale..self.scale + WIDTH], &mut self.scaled[..WIDTH]);
+        let in_scale_off = self.scale;
         let start = Instant::now();
-        let (mut fw, mut done, mut offset) = (0.0, 0, 0);
+        let (mut fw, mut done, mut out_off) = (0.0, 0, 0);
+        let mut scale_cursor = self.scale;
         let backend = self.backend.as_mut().expect("NPU backend");
         let heads = self.plan.heads.clone();
         while done < heads.len() {
             let first = heads.start + done;
             let chunk = backend.batch_limit(first, heads.len() - done)?;
-            let elems: usize = self.plan.graphs[first..first + chunk].iter().map(|g| g.padded).sum();
-            let out = &mut self.head_padded[offset..offset + elems];
-            fw += if chunk > 1 {
-                backend.run_shared(first, chunk, &self.scaled[..WIDTH], out)?
-            } else {
-                backend.run(first, &self.scaled[..WIDTH], out)?
-            };
+            let gain = Cell::new(0.0f32);
+            let normalized = &self.normalized[..WIDTH];
+            let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
+            let graphs = &self.plan.graphs[first..first + chunk];
+            let scales = &self.scales;
+            let logits = &mut self.logits;
+            let us = backend.session.run_shared_f32_with(
+                first,
+                chunk,
+                |dst| gain.set(normalize(normalized, in_s, dst)),
+                |local, src| {
+                    let g = &graphs[local];
+                    scale_cursor += g.input;
+                    let out_s = &scales[scale_cursor..scale_cursor + g.output];
+                    let gf = gain.get();
+                    for ((o, &p), &s) in logits[out_off..out_off + g.output].iter_mut().zip(&src[..g.output]).zip(out_s)
+                    {
+                        *o = p * (s * gf);
+                    }
+                    scale_cursor += g.output;
+                    out_off += g.output;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
             done += chunk;
-            offset += elems;
         }
         time.head_wall = ms(start);
         time.head_device = fw;
         time.runtime += time.head_wall;
         time.device += time.head_device;
-        let (mut out, mut padded) = (0, 0);
-        for g in &self.plan.graphs[heads] {
-            self.scale += g.input;
-            let scale = &self.scales[self.scale..self.scale + g.output];
-            let src = &self.head_padded[padded..padded + g.output];
-            for ((o, &p), &s) in self.logits[out..out + g.output].iter_mut().zip(src).zip(scale) {
-                *o = p * (s * gain);
-            }
-            self.scale += g.output;
-            out += g.output;
-            padded += g.padded;
-        }
+        self.scale = scale_cursor;
         self.graph = self.plan.heads.end;
         Ok(())
     }
 
-    /// Greedy argmax over final hidden vector without copying or rescaling `self.logits`.
+    /// Greedy argmax over final RMSNorm output (`self.normalized`) without writing `self.logits`.
     fn project_head_argmax(&mut self, time: &mut Timing) -> Result<usize> {
-        let gain = normalize(&self.normalized, &self.scales[self.scale..self.scale + WIDTH], &mut self.scaled[..WIDTH]);
-        if !self.batch_head || !self.head_unit_output || gain <= 0.0 {
-            self.project_head_batched(time)?;
-            return Ok(crate::kernels::argmax(&self.logits));
-        }
         let heads = self.plan.heads.clone();
+        let in_scale_off = self.scale;
         let start = Instant::now();
-        let (us, best) = self.backend.as_mut().expect("NPU backend").session.run_shared_f32_argmax(
-            heads.start,
-            heads.len(),
-            &self.scaled[..WIDTH],
-            VOCAB,
-        )?;
+        let (mut fw, mut done, mut out_off) = (0.0, 0, 0);
+        let mut scale_cursor = self.scale;
+        let (mut best_idx, mut best_val, mut first_nan) = (0usize, f32::NEG_INFINITY, false);
+        let backend = self.backend.as_mut().expect("NPU backend");
+        while done < heads.len() {
+            let first = heads.start + done;
+            let chunk = backend.batch_limit(first, heads.len() - done)?;
+            let gain = Cell::new(0.0f32);
+            let normalized = &self.normalized[..WIDTH];
+            let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
+            let graphs = &self.plan.graphs[first..first + chunk];
+            let scales = &self.scales;
+            let us = backend.session.run_shared_f32_with(
+                first,
+                chunk,
+                |dst| gain.set(normalize(normalized, in_s, dst)),
+                |local, src| {
+                    let shard_id = done + local;
+                    let g = &graphs[local];
+                    scale_cursor += g.input;
+                    let out_s = &scales[scale_cursor..scale_cursor + g.output];
+                    let (local_idx, local_val) = crate::host_simd::shard_argmax_scaled_in_shard(
+                        &src[..g.output],
+                        &[],
+                        out_s,
+                        gain.get(),
+                        shard_id == 0,
+                    );
+                    if shard_id == 0 && local_val.is_nan() {
+                        first_nan = true;
+                    } else if !first_nan && (shard_id == 0 || best_val < local_val) {
+                        best_val = local_val;
+                        best_idx = out_off + local_idx;
+                    }
+                    scale_cursor += g.output;
+                    out_off += g.output;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
+            done += chunk;
+        }
         time.head_wall = ms(start);
-        time.head_device = us as f64 / 1000.0;
+        time.head_device = fw;
         time.runtime += time.head_wall;
         time.device += time.head_device;
+        self.scale = scale_cursor;
         self.graph = self.plan.heads.end;
-        Ok(best)
+        Ok(if first_nan { 0 } else { best_idx })
     }
 
+    /// Gated ShortConv. Taps are summed in ascending order per channel, vectorised over
+    /// channels with the tap-major kernel copy.
     fn short_conv(&mut self, index: usize, position: usize) {
         let conv = self.layers[index].conv.as_mut().expect("convolution layer");
         conv.short_conv(position, &self.operator_in, &mut self.operator_out);
@@ -1756,6 +1770,10 @@ impl Engine for Lfm3 {
         VOCAB
     }
 
+    fn width(&self) -> usize {
+        WIDTH
+    }
+
     fn stop(&self, token: u32) -> bool {
         token == EOS
     }
@@ -1827,6 +1845,18 @@ impl Engine for Lfm3 {
         start: usize,
         predict_last: bool,
         time: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        self.prefill_with_plan(tokens, &PromptPlan::empty(), start, predict_last, time, on_row)
+    }
+
+    fn prefill_with_plan(
+        &mut self,
+        tokens: &[i64],
+        plan: &PromptPlan,
+        start: usize,
+        predict_last: bool,
+        time: &mut Timing,
         mut on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
         let rows = self.prefill.rows;
@@ -1837,6 +1867,7 @@ impl Engine for Lfm3 {
         if n == 0 || start + n > self.context || (start != 0 && start != self.next_position) {
             return Err(Error::range("invalid LFM3 prefill range"));
         }
+        let plan_ref = (!plan.is_empty()).then_some(plan);
         for c0 in (0..n).step_by(rows) {
             let count = rows.min(n - c0);
             for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
@@ -1844,18 +1875,29 @@ impl Engine for Lfm3 {
                     return Err(Error::range("invalid LFM3 token"));
                 }
                 let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
-                if self.vision_token == Some(token) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
+                if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                    dst.copy_from_slice(embed);
+                } else if self.vision_token == Some(token)
+                    && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len()
+                {
                     let off = self.vision_cursor * WIDTH;
                     dst.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
                     self.vision_cursor += 1;
                 } else {
-                    for (h, &b) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
-                        *h = bf16(b);
-                    }
+                    crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), dst, 1.0);
                 }
             }
             for i in 0..LAYERS {
                 self.prefill_layer(i, start + c0, count, time)?;
+                if let Some(pl) = plan_ref.filter(|pl| pl.has_deepstack()) {
+                    for r in 0..count {
+                        if let Some(ds) = pl.deepstack(start + c0 + r, i) {
+                            for (h, &v) in self.prefill.h[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(ds) {
+                                *h += v;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(cb) = on_row.as_mut() {
                 for r in 0..count {
@@ -1879,29 +1921,84 @@ impl Engine for Lfm3 {
     }
 
     fn forward(&mut self, token: i64, position: i64, predict: bool, time: &mut Timing) -> Result<()> {
+        if token < 0 || token >= VOCAB as i64 {
+            return Err(Error::range("invalid LFM3 token or position"));
+        }
+        let mut embed = [0.0f32; WIDTH];
+        if self.vision_token == Some(token) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
+            let off = self.vision_cursor * WIDTH;
+            embed.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
+            self.vision_cursor += 1;
+        } else {
+            crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), &mut embed, 1.0);
+        }
+        self.forward_embed(&embed, position, predict, time)
+    }
+
+    fn forward_embed(&mut self, embed: &[f32], position: i64, predict: bool, time: &mut Timing) -> Result<()> {
+        self.forward_embed_inner(embed, None, position, predict, time)
+    }
+
+    fn forward_embed_with_plan(
+        &mut self,
+        embed: &[f32],
+        plan: &PromptPlan,
+        position: i64,
+        predict: bool,
+        time: &mut Timing,
+    ) -> Result<()> {
+        self.forward_embed_inner(embed, Some(plan), position, predict, time)
+    }
+
+    fn forward_greedy(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
+        self.forward_argmax(token, position, time)
+    }
+
+    fn forward_argmax(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
+        if self.dense.is_some() || !self.batch_head {
+            self.forward(token, position, true, time)?;
+            return Ok(crate::kernels::argmax(&self.logits));
+        }
+        self.forward(token, position, false, time)?;
+        if self.plan.mega || !self.plan.chains.is_empty() {
+            self.normalized.copy_from_slice(&self.hidden);
+        } else {
+            rms3(self.fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
+        }
+        self.graph = self.plan.heads.start;
+        self.scale = self.plan.head_scale;
+        self.project_head_argmax(time)
+    }
+}
+
+impl Lfm3 {
+    fn forward_embed_inner(
+        &mut self,
+        embed: &[f32],
+        plan: Option<&PromptPlan>,
+        position: i64,
+        predict: bool,
+        time: &mut Timing,
+    ) -> Result<()> {
         let fast = self.fast;
-        if token < 0
-            || token >= VOCAB as i64
+        if embed.len() != WIDTH
             || position < 0
             || position >= self.context as i64
             || (position != 0 && position as usize != self.next_position)
         {
-            return Err(Error::range("invalid LFM3 token or position"));
+            return Err(Error::range("invalid LFM3 embedding width or position"));
         }
-        let token_i64 = token;
-        let (token, position) = (token as usize, position as usize);
+        let position = position as usize;
+        let has_ds = plan.is_some_and(|p| p.has_deepstack_at(position));
+        if has_ds && (!self.plan.chains.is_empty() || self.plan.mega) {
+            return Err(Error::invalid(
+                "deepstack residuals require an active --prefill path when mega/chain decode graphs are used",
+            ));
+        }
         self.next_position = position + 1;
         self.graph = 0;
         self.scale = 0;
-        if self.vision_token == Some(token_i64) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
-            let off = self.vision_cursor * WIDTH;
-            self.hidden.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
-            self.vision_cursor += 1;
-        } else {
-            for (h, &b) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-                *h = bf16(b);
-            }
-        }
+        self.hidden.copy_from_slice(embed);
         let full = Rotary::new(&self.host[self.inv_freq..self.inv_freq + HEAD_DIM / 2], position);
         let sliding = Rotary::new(&self.host[self.inv_freq + HEAD_DIM / 2..self.inv_freq + HEAD_DIM], position);
         if !self.plan.chains.is_empty() {
@@ -2108,6 +2205,11 @@ impl Engine for Lfm3 {
                 self.project(Buf::Product, Buf::Projected, &mut weight, time)?;
             }
             self.residual(norm + 3 * WIDTH);
+            if let Some(ds) = plan.and_then(|p| p.deepstack(position, i)) {
+                for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
         }
         debug_assert_eq!(self.graph, self.plan.heads.start);
         debug_assert_eq!(self.scale, self.plan.head_scale);
@@ -2115,22 +2217,6 @@ impl Engine for Lfm3 {
             self.predict_next(time)?;
         }
         Ok(())
-    }
-
-    fn forward_argmax(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
-        if self.dense.is_some() || !self.batch_head || !self.head_unit_output {
-            self.forward(token, position, true, time)?;
-            return Ok(crate::kernels::argmax(&self.logits));
-        }
-        self.forward(token, position, false, time)?;
-        if self.plan.mega {
-            self.normalized.copy_from_slice(&self.hidden);
-        } else {
-            rms3(self.fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
-        }
-        self.graph = self.plan.heads.start;
-        self.scale = self.plan.head_scale;
-        self.project_head_argmax(time)
     }
 }
 
@@ -2190,8 +2276,11 @@ mod tests {
         assert_eq!(plan.heads, 59..62);
         assert_eq!(plan.graphs.len(), 62 + LAYERS * 4);
         assert_eq!(plan.shortconv.iter().filter(|&&v| v).count(), 13);
-        assert_eq!(plan.head_scale, plain.graphs[..plain.heads.start].iter().map(|g| g.input + g.output).sum());
-        assert_eq!(plan.scale_count(), plain.graphs.iter().map(|g| g.input + g.output).sum());
+        assert_eq!(
+            plan.head_scale,
+            plain.graphs[..plain.heads.start].iter().map(|g| g.input + g.output).sum::<usize>()
+        );
+        assert_eq!(plan.scale_count(), plain.graphs.iter().map(|g| g.input + g.output).sum::<usize>());
         let mut offset = 0;
         let mut index = 0;
         for i in 0..LAYERS {

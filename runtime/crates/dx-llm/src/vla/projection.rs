@@ -131,7 +131,7 @@ impl Manifest {
                 let id = *ids.get(op).ok_or_else(invalid)?;
                 let spec = &layout.ops[id];
                 let rows = number(rows, "graph rows")?;
-                let input = number(input, "graph input")?;
+                let input: usize = number(input, "graph input")?;
                 let output: usize = number(output, "tile output")?;
                 let padded = number(padded, "padded tile output")?;
                 let g = variants[id].entry(rows).or_insert_with(|| Graph { rows, ..Graph::default() });

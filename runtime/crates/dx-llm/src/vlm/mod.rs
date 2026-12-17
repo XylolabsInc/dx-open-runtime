@@ -40,10 +40,12 @@ mod project;
 mod qwen3;
 mod qwen35;
 
+use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16};
-use crate::{Error, Result, RowSink, Timing, ms};
+use crate::{Error, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{Residency, Session, Submission};
 use math::nth_element;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -237,17 +239,17 @@ pub struct Projector {
     fp32_off: Vec<usize>,
     head_row: Vec<usize>,
     scaled: Vec<f32>,
-    padded: Vec<f32>,
-    head_padded: Vec<f32>,
     head_first: usize,
     head_count: usize,
     pub batch_head: bool,
     width: usize,
+    fast: bool,
     zero: Vec<Vec<f32>>,
     shift: Vec<f32>,
     batch_in: Vec<f32>,
     batch_out: Vec<f32>,
     gains: Vec<f32>,
+    picked: Vec<usize>,
     pack128: Option<project::Pack>,
     row_io: Vec<Option<project::Input>>,
     row_scratch: project::RowScratch,
@@ -316,11 +318,14 @@ impl Projector {
             });
             if shared {
                 p.batch_head = true;
-                let total = p.graphs[p.head_first..p.head_first + p.head_count].iter().map(|g| g.padded).sum();
-                p.head_padded = prefill::prefault(total, 0.0);
             }
         }
         Ok(p)
+    }
+
+    /// Enable or disable fast SIMD math on the host BF16 verification path.
+    pub fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
     }
 
     /// Resolve manifests and check the full session's residency before opening the device.
@@ -349,17 +354,17 @@ impl Projector {
             fp32_off: Vec::new(),
             head_row: Vec::new(),
             scaled: Vec::new(),
-            padded: Vec::new(),
-            head_padded: Vec::new(),
             head_first: 0,
             head_count: 0,
             batch_head: false,
             width,
+            fast: false,
             zero: Vec::new(),
             shift: Vec::new(),
             batch_in: Vec::new(),
             batch_out: Vec::new(),
             gains: Vec::new(),
+            picked: Vec::new(),
             pack128: None,
             row_io: Vec::new(),
             row_scratch: project::RowScratch::default(),
@@ -381,7 +386,7 @@ impl Projector {
         }
         let manifest =
             if strict { strict_records(&pack.join("graphs.txt"), 3)? } else { records(&pack.join("graphs.txt"), 3)? };
-        let (mut max_in, mut max_pad, mut head_rows, mut off, mut fp32_off) = (0, 0, 0, 0, 0usize);
+        let (mut max_in, mut head_rows, mut off, mut fp32_off) = (0, 0, 0, 0usize);
         for r in manifest {
             let (Ok(input), Ok(output)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else {
                 if strict {
@@ -420,7 +425,6 @@ impl Projector {
                 off += input * output;
             }
             max_in = max_in.max(input);
-            max_pad = max_pad.max(padded);
         }
         if p.graphs.is_empty() {
             return Err(Error::runtime("no graphs"));
@@ -434,7 +438,6 @@ impl Projector {
             }
         }
         p.scaled.resize(max_in, 0.0);
-        p.padded.resize(max_pad, 0.0);
         let outliers = o.outliers && pack.join("outliers.txt").exists();
         if let Some(fp32) = &o.host_fp32 {
             if o.dense.is_some() || o.graphs.is_some() || !strict {
@@ -588,9 +591,6 @@ impl Projector {
                 return Err(Error::runtime(format!("unexpected DXNN I/O in {}", path.display())));
             }
             g.padded = m.outputs[0].elements() / s;
-            if s == 1 && g.padded > p.padded.len() {
-                p.padded.resize(g.padded, 0.0);
-            }
             if s > 1 {
                 if !rows128 && legacy {
                     batch_in = batch_in.max(g.input * s);
@@ -983,7 +983,7 @@ impl Projector {
         self.batch_in[..input * s].fill(0.0);
         self.gains.resize(n, 0.0);
         let k = self.outlier_k[g];
-        let mut picked = vec![Vec::new(); if k > 0 { n } else { 0 }];
+        self.picked.resize(n * k, 0);
         let shift = self.sh(g);
         for r in 0..n {
             let row = &x[r * input..(r + 1) * input];
@@ -992,7 +992,7 @@ impl Projector {
             }
             if k > 0 {
                 split_outliers(&mut self.order, &mut self.scaled[..input], k);
-                picked[r] = self.order[..k].to_vec();
+                self.picked[r * k..(r + 1) * k].copy_from_slice(&self.order[..k]);
             }
             let gain = absmax(&self.scaled[..input]);
             let inv = 1.0 / gain;
@@ -1034,7 +1034,7 @@ impl Projector {
                 *v = (m * (self.batch_out[o * s + r] - self.z(g, o))) * (self.scales[so + input + o] * self.gains[r]);
             }
             if k > 0 {
-                self.order[..k].copy_from_slice(&picked[r]);
+                self.order[..k].copy_from_slice(&self.picked[r * k..(r + 1) * k]);
                 self.add_outliers(g, &x[r * input..(r + 1) * input], row, k);
             }
         }
@@ -1054,7 +1054,7 @@ impl Projector {
         pool: Option<&rayon::ThreadPool>,
         t: &mut Timing,
     ) -> Result<()> {
-        let (input, output, padded) = (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded);
+        let (input, output) = (self.graphs[g].input, self.graphs[g].output);
         if x.len() != input || y.len() != output {
             return Err(Error::runtime(format!("projection shape {}", self.graphs[g].name)));
         }
@@ -1089,61 +1089,103 @@ impl Projector {
             } else {
                 &dense.all()[self.dense_off[g]..]
             };
-            y.par_iter_mut().enumerate().for_each(|(r, v)| *v = math::dot_bf(x, &w[r * input..(r + 1) * input]));
+            let fast = self.fast;
+            y.par_iter_mut().enumerate().for_each(|(r, v)| {
+                let row = &w[r * input..(r + 1) * input];
+                *v = if fast { crate::host_simd::dot_bf16_fast(x, row) } else { math::dot_bf(x, row) };
+            });
             return Ok(());
         }
         let so = self.scale_off[g];
         let k = self.outlier_k[g];
-        let gain = if k > 0 {
+        let c = self.sh(g);
+        let m = 1.0 + c;
+        let sg = self.sid[g]
+            .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
+        if k > 0 {
             self.split_projection_outliers(g, x, k);
             let gain = absmax(&self.scaled[..input]);
             let inv = 1.0 / gain;
-            for v in &mut self.scaled[..input] {
-                *v *= inv;
+            if c != 0.0 {
+                let sa = 1.0 / m;
+                let sb = c * sa;
+                for v in &mut self.scaled[..input] {
+                    *v = (*v * inv).mul_add(sa, sb);
+                }
+            } else {
+                for v in &mut self.scaled[..input] {
+                    *v *= inv;
+                }
             }
-            gain
-        } else {
-            crate::kernels::normalize(x, &self.scales[so..so + input], &mut self.scaled[..input])
-        };
-        let c = self.sh(g);
-        if c != 0.0 {
-            let sa = 1.0 / (1.0 + c);
-            let sb = c * sa;
-            for v in &mut self.scaled[..input] {
-                *v = v.mul_add(sa, sb);
+            let out_s = &self.scales[so + input..so + input + output];
+            let zero = self.zero.get(g).map(Vec::as_slice).unwrap_or(&[]);
+            let start = Instant::now();
+            #[cfg(test)]
+            if let Some(mock) = &self.nemotron_mock {
+                let mut padded_out = vec![0.0f32; self.graphs[g].padded];
+                mock.run(
+                    g,
+                    &self.graphs[g],
+                    &self.scales[so..so + input + output],
+                    &self.scaled[..input],
+                    &mut padded_out,
+                );
+                rescale_output(&padded_out[..output], zero, out_s, m, gain, y);
+                t.runtime += ms(start);
+                self.add_outliers(g, x, y, k);
+                return Ok(());
             }
-        }
-        let start = Instant::now();
-        let sg = self.sid[g]
-            .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
-        #[cfg(test)]
-        let mocked = if let Some(mock) = &self.nemotron_mock {
-            mock.run(
-                g,
-                &self.graphs[g],
-                &self.scales[so..so + input + output],
-                &self.scaled[..input],
-                &mut self.padded[..padded],
-            );
-            true
-        } else {
-            false
-        };
-        #[cfg(not(test))]
-        let mocked = false;
-        if !mocked {
+            let scaled = &self.scaled[..input];
             let session = self.session.as_mut().expect("device projector");
-            let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
+            let (r, ()) = session.run_f32_with(
+                sg,
+                |dst| dst.copy_from_slice(scaled),
+                |out| rescale_output(&out[..output], zero, out_s, m, gain, y),
+            )?;
             t.device += f64::from(r.inf_time) / 1000.0;
-        }
-        t.runtime += ms(start);
-        let m = 1.0 + c;
-        for (i, v) in y.iter_mut().enumerate() {
-            *v = (m * (self.padded[i] - self.z(g, i))) * (self.scales[so + input + i] * gain);
-        }
-        if k > 0 {
+            t.runtime += ms(start);
             self.add_outliers(g, x, y, k);
+            return Ok(());
         }
+        let in_s = &self.scales[so..so + input];
+        let out_s = &self.scales[so + input..so + input + output];
+        let zero = self.zero.get(g).map(Vec::as_slice).unwrap_or(&[]);
+        let start = Instant::now();
+        #[cfg(test)]
+        if let Some(mock) = &self.nemotron_mock {
+            let gain = crate::kernels::normalize(x, in_s, &mut self.scaled[..input]);
+            if c != 0.0 {
+                let sa = 1.0 / m;
+                let sb = c * sa;
+                for v in &mut self.scaled[..input] {
+                    *v = v.mul_add(sa, sb);
+                }
+            }
+            let mut padded_out = vec![0.0f32; self.graphs[g].padded];
+            mock.run(g, &self.graphs[g], &self.scales[so..so + input + output], &self.scaled[..input], &mut padded_out);
+            rescale_output(&padded_out[..output], zero, out_s, m, gain, y);
+            t.runtime += ms(start);
+            return Ok(());
+        }
+        let gain = Cell::new(0.0f32);
+        let session = self.session.as_mut().expect("device projector");
+        let (r, ()) = session.run_f32_with(
+            sg,
+            |dst| {
+                let g = crate::kernels::normalize(x, in_s, dst);
+                if c != 0.0 {
+                    let sa = 1.0 / m;
+                    let sb = c * sa;
+                    for v in dst.iter_mut() {
+                        *v = v.mul_add(sa, sb);
+                    }
+                }
+                gain.set(g);
+            },
+            |out| rescale_output(&out[..output], zero, out_s, m, gain.get(), y),
+        )?;
+        t.device += f64::from(r.inf_time) / 1000.0;
+        t.runtime += ms(start);
         Ok(())
     }
 
@@ -1156,24 +1198,20 @@ impl Projector {
         }
         let sg = self.sid[g]
             .ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", self.graphs[g].name)))?;
-        self.scaled[..input].copy_from_slice(x);
         let start = Instant::now();
         #[cfg(test)]
-        let mocked = if let Some(mock) = &self.nemotron_mock {
-            mock.run_fused(g, &self.graphs, &self.scaled[..input], &mut self.padded[..padded]);
-            true
-        } else {
-            false
-        };
-        #[cfg(not(test))]
-        let mocked = false;
-        if !mocked {
-            let session = self.session.as_mut().expect("device projector");
-            let r = session.run_f32(sg, &self.scaled[..input], &mut self.padded[..padded])?;
-            t.device += f64::from(r.inf_time) / 1000.0;
+        if let Some(mock) = &self.nemotron_mock {
+            let mut padded_out = vec![0.0f32; padded];
+            mock.run_fused(g, &self.graphs, x, &mut padded_out);
+            y.copy_from_slice(&padded_out[..y.len()]);
+            t.runtime += ms(start);
+            return Ok(());
         }
+        let session = self.session.as_mut().expect("device projector");
+        let (r, ()) =
+            session.run_f32_with(sg, |dst| dst.copy_from_slice(x), |out| y.copy_from_slice(&out[..y.len()]))?;
+        t.device += f64::from(r.inf_time) / 1000.0;
         t.runtime += ms(start);
-        y.copy_from_slice(&self.padded[..y.len()]);
         Ok(())
     }
 
@@ -1209,40 +1247,181 @@ impl Projector {
             return Ok(());
         }
         let width = self.width;
-        let so = self.scale_off[first];
-        let gain = crate::kernels::normalize(&x[..width], &self.scales[so..so + width], &mut self.scaled[..width]);
+        let in_so = self.scale_off[first];
         let mut fw = 0.0;
-        let (mut done, mut poff) = (0, 0);
+        let (mut done, mut off) = (0, 0);
         while done < count {
             let chunk = self.batch_limit(first + done, count - done)?;
-            let elems: usize = self.graphs[first + done..first + done + chunk].iter().map(|g| g.padded).sum();
-            // Head shards stay contiguous in the session.
             let hs = self.sid[first + done].ok_or_else(|| Error::runtime("head shard left out of the session"))?;
+            let gain = Cell::new(0.0f32);
+            let in_s = &self.scales[in_so..in_so + width];
+            let scales = &self.scales;
+            let scale_off = &self.scale_off;
+            let graphs = &self.graphs;
+            let zero = &self.zero;
             let session = self.session.as_mut().expect("device projector");
-            let input = &self.scaled[..width];
-            let out = &mut self.head_padded[poff..poff + elems];
-            fw += if chunk > 1 {
-                session.run_shared_f32(hs, chunk, input, out)? as f64 / 1000.0
-            } else {
-                f64::from(session.run_f32(hs, input, out)?.inf_time) / 1000.0
-            };
+            let us = session.run_shared_f32_with(
+                hs,
+                chunk,
+                |dst| gain.set(crate::kernels::normalize(&x[..width], in_s, dst)),
+                |local, out| {
+                    let g = first + done + local;
+                    let n = graphs[g].output;
+                    let so = scale_off[g] + graphs[g].input;
+                    let z = zero.get(g).map(Vec::as_slice).unwrap_or(&[]);
+                    rescale_output(&out[..n], z, &scales[so..so + n], 1.0, gain.get(), &mut logits[off..off + n]);
+                    off += n;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
             done += chunk;
-            poff += elems;
         }
         t.head_wall = ms(start);
         t.head_device = fw;
         t.runtime += t.head_wall;
         t.device += fw;
-        let (mut off, mut poff) = (0, 0);
-        for g in first..first + count {
-            let so = self.scale_off[g] + self.graphs[g].input;
-            for i in 0..self.graphs[g].output {
-                logits[off + i] = (self.head_padded[poff + i] - self.z(g, i)) * (self.scales[so + i] * gain);
-            }
-            off += self.graphs[g].output;
-            poff += self.graphs[g].padded;
-        }
         Ok(())
+    }
+
+    /// Greedy vocabulary head: computes the exact argmax token ID directly over head shard
+    /// outputs without materializing or rescanning the full logit buffer.
+    pub fn head_argmax(&mut self, x: &[f32], t: &mut Timing) -> Result<usize> {
+        let start = Instant::now();
+        let (first, count) = (self.head_first, self.head_count);
+        if self.dense.is_some() {
+            use rayon::prelude::*;
+            let embed = self.embed.as_ref().expect("dense embed");
+            let width = self.width;
+            let vocab = embed.rows();
+            let fast = self.fast;
+            let w = embed.all();
+            let first_val =
+                if fast { crate::host_simd::dot_bf16_fast(x, &w[..width]) } else { math::dot_bf(x, &w[..width]) };
+            if first_val.is_nan() {
+                t.head_wall = ms(start);
+                return Ok(0);
+            }
+            let (best_idx, _) = (0..vocab)
+                .into_par_iter()
+                .map(|r| {
+                    let row = &w[r * width..(r + 1) * width];
+                    let v = if fast { crate::host_simd::dot_bf16_fast(x, row) } else { math::dot_bf(x, row) };
+                    (r, v)
+                })
+                .reduce(
+                    || (0usize, first_val),
+                    |(bi, bv), (ri, rv)| {
+                        if bv < rv || (bv == rv && ri < bi) { (ri, rv) } else { (bi, bv) }
+                    },
+                );
+            t.head_wall = ms(start);
+            return Ok(best_idx);
+        }
+        let width = self.width;
+        let in_so = self.scale_off[first];
+        let mut fw = 0.0;
+        let (mut best_idx, mut best_val, mut first_nan) = (0usize, f32::NEG_INFINITY, false);
+        let (mut done, mut off) = (0usize, 0usize);
+        if !self.batch_head {
+            let device_before = t.device;
+            for g in first..first + count {
+                let sg = self.sid[g].ok_or_else(|| {
+                    Error::runtime(format!("head shard left out of the session: {}", self.graphs[g].name))
+                })?;
+                let n = self.graphs[g].output;
+                let so = self.scale_off[g];
+                let in_s = &self.scales[so..so + width];
+                let out_s = &self.scales[so + width..so + width + n];
+                let zero = self.zero.get(g).map(Vec::as_slice).unwrap_or(&[]);
+                let gain = Cell::new(0.0f32);
+                let call_start = Instant::now();
+                let session = self.session.as_mut().expect("device projector");
+                let (r, (local_idx, local_val)) = session.run_f32_with(
+                    sg,
+                    |dst| gain.set(crate::kernels::normalize(&x[..width], in_s, dst)),
+                    |out| {
+                        crate::host_simd::shard_argmax_scaled_in_shard(&out[..n], zero, out_s, gain.get(), g == first)
+                    },
+                )?;
+                t.device += f64::from(r.inf_time) / 1000.0;
+                t.runtime += ms(call_start);
+                if g == first && local_val.is_nan() {
+                    first_nan = true;
+                } else if !first_nan && (g == first || best_val < local_val) {
+                    best_val = local_val;
+                    best_idx = off + local_idx;
+                }
+                off += n;
+            }
+            t.head_wall = ms(start);
+            t.head_device = t.device - device_before;
+            return Ok(if first_nan { 0 } else { best_idx });
+        }
+        while done < count {
+            let chunk = self.batch_limit(first + done, count - done)?;
+            let hs = self.sid[first + done].ok_or_else(|| Error::runtime("head shard left out of the session"))?;
+            let gain = Cell::new(0.0f32);
+            let in_s = &self.scales[in_so..in_so + width];
+            let scales = &self.scales;
+            let scale_off = &self.scale_off;
+            let graphs = &self.graphs;
+            let zero = &self.zero;
+            let session = self.session.as_mut().expect("device projector");
+            let us = session.run_shared_f32_with(
+                hs,
+                chunk,
+                |dst| gain.set(crate::kernels::normalize(&x[..width], in_s, dst)),
+                |local, out| {
+                    let g = first + done + local;
+                    let n = graphs[g].output;
+                    let so = scale_off[g] + graphs[g].input;
+                    let z = zero.get(g).map(Vec::as_slice).unwrap_or(&[]);
+                    let (local_idx, local_val) = crate::host_simd::shard_argmax_scaled_in_shard(
+                        &out[..n],
+                        z,
+                        &scales[so..so + n],
+                        gain.get(),
+                        g == first,
+                    );
+                    if g == first && local_val.is_nan() {
+                        first_nan = true;
+                    } else if !first_nan && (g == first || best_val < local_val) {
+                        best_val = local_val;
+                        best_idx = off + local_idx;
+                    }
+                    off += n;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
+            done += chunk;
+        }
+        t.head_wall = ms(start);
+        t.head_device = fw;
+        t.runtime += t.head_wall;
+        t.device += fw;
+        Ok(if first_nan { 0 } else { best_idx })
+    }
+}
+
+#[inline]
+fn rescale_output(raw: &[f32], zero: &[f32], out_scale: &[f32], shift_mul: f32, gain: f32, dst: &mut [f32]) {
+    if zero.is_empty() && shift_mul == 1.0 {
+        for ((d, &r), &s) in dst.iter_mut().zip(raw).zip(out_scale) {
+            *d = r * (s * gain);
+        }
+    } else if zero.is_empty() {
+        for ((d, &r), &s) in dst.iter_mut().zip(raw).zip(out_scale) {
+            *d = (shift_mul * r) * (s * gain);
+        }
+    } else if zero.len() >= dst.len() {
+        for (((d, &r), &z), &s) in dst.iter_mut().zip(raw).zip(zero).zip(out_scale) {
+            *d = (shift_mul * (r - z)) * (s * gain);
+        }
+    } else {
+        for (i, ((d, &r), &s)) in dst.iter_mut().zip(raw).zip(out_scale).enumerate() {
+            let z = zero.get(i).copied().unwrap_or(0.0);
+            *d = (shift_mul * (r - z)) * (s * gain);
+        }
     }
 }
 
@@ -1426,9 +1605,7 @@ impl Common {
                 if id >= table.rows() {
                     return Err(invalid());
                 }
-                for (o, &b) in out.iter_mut().zip(table.row(id)) {
-                    *o = math_bf16(b) * scale;
-                }
+                crate::host_simd::bf16_scale_into(table.row(id), out, scale);
             }
             Embedding::Fp32(map, width) => {
                 let row = map.values().chunks_exact(*width).nth(id).ok_or_else(invalid)?;
@@ -1497,6 +1674,7 @@ pub struct Vlm {
     pub logits: Vec<f32>,
     pub eos: Vec<i64>,
     pub vocab: usize,
+    pub width: usize,
     pub context: usize,
     /// Final logit softcap (Gemma-4), applied by the scorer only.
     pub softcap: f32,
@@ -1505,6 +1683,7 @@ pub struct Vlm {
     pub proj: Projector,
     model: Kind,
     pool: Option<rayon::ThreadPool>,
+    fast: bool,
     prefill_reference: bool,
     prefill_chunked: bool,
     prefill_split_rows: usize,
@@ -1515,6 +1694,7 @@ impl std::fmt::Debug for Vlm {
         f.debug_struct("Vlm")
             .field("kind", &self.kind)
             .field("vocab", &self.vocab)
+            .field("width", &self.width)
             .field("context", &self.context)
             .field("proj", &self.proj)
             .finish_non_exhaustive()
@@ -1526,26 +1706,26 @@ impl Vlm {
     pub fn open(pack: &Path, mut proj: Projector, context: usize, threads: usize) -> Result<Self> {
         let dims = Dims::open(&pack.join("dims.txt"))?;
         let kind = dims.text("kind")?;
-        let (model, eos, vocab, state_bytes) = match kind.as_str() {
+        let (model, eos, vocab, width, state_bytes) = match kind.as_str() {
             "qwen3" => {
                 let m = qwen3::Qwen3::open(pack, &proj, context, threads.max(1))?;
-                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
-                (Kind::Qwen3(Box::new(m)), e, v, s)
+                let (e, v, w, s) = (m.eos.clone(), m.vocab, m.d, m.state_bytes);
+                (Kind::Qwen3(Box::new(m)), e, v, w, s)
             }
             "qwen35" => {
                 let m = qwen35::Qwen35::open(pack, &proj, context, threads.max(1))?;
-                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
-                (Kind::Qwen35(Box::new(m)), e, v, s)
+                let (e, v, w, s) = (m.eos.clone(), m.vocab, m.d, m.state_bytes);
+                (Kind::Qwen35(Box::new(m)), e, v, w, s)
             }
             "gemma4" => {
                 let m = gemma4::Gemma4::open(pack, &mut proj, context)?;
-                let (e, v, s) = (m.eos.clone(), m.vocab, m.state_bytes);
-                (Kind::Gemma4(Box::new(m)), e, v, s)
+                let (e, v, w, s) = (m.eos.clone(), m.vocab, m.d, m.state_bytes);
+                (Kind::Gemma4(Box::new(m)), e, v, w, s)
             }
             "nemotron_h" => {
                 let m = nemotron_h::NemotronH::open(pack, &mut proj, context)?;
-                let (e, v, s) = (m.eos.clone(), m.vocab, m.kv_bytes + m.mamba_state_bytes);
-                (Kind::NemotronH(Box::new(m)), e, v, s)
+                let (e, v, w, s) = (m.eos.clone(), m.vocab, dims.usize("width")?, m.kv_bytes + m.mamba_state_bytes);
+                (Kind::NemotronH(Box::new(m)), e, v, w, s)
             }
             _ => return Err(Error::runtime(format!("unknown model kind {kind}"))),
         };
@@ -1555,12 +1735,14 @@ impl Vlm {
             logits: prefill::prefault(vocab, 0.0),
             eos,
             vocab,
+            width,
             context,
             softcap,
             state_bytes,
             proj,
             model,
             pool: crate::pool(threads)?,
+            fast: false,
             prefill_reference: false,
             prefill_chunked: false,
             prefill_split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
@@ -1584,6 +1766,12 @@ impl Vlm {
             host_weights: model.host_bytes,
             host_outliers: self.proj.outlier_map.as_ref().map_or(0, |t| 2 * t.width as u64),
         })
+    }
+
+    /// Host arithmetic mode (`Numerics::Fast` enables SIMD fast-math norms, attention, and activations).
+    pub fn set_numerics(&mut self, numerics: Numerics) {
+        self.fast = numerics == Numerics::Fast;
+        self.proj.set_fast(self.fast);
     }
 
     /// Use the token-by-token Qwen prompt mixers with the selected prefill graphs.
@@ -1610,6 +1798,62 @@ impl Vlm {
 
     /// One token at `pos`; with `predict`, logits for the next.
     pub fn forward(&mut self, token: i64, pos: usize, predict: bool, t: &mut Timing) -> Result<()> {
+        self.forward_internal(token, pos, None, predict, t)
+    }
+
+    /// One token at `pos`, splicing soft-token embeddings and DeepStack residuals from `plan`.
+    pub fn forward_planned(
+        &mut self,
+        token: i64,
+        pos: usize,
+        plan: &PromptPlan,
+        predict: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        let plan = (!plan.is_empty()).then_some(plan);
+        self.forward_internal(token, pos, plan, predict, t)
+    }
+
+    /// One precomputed soft-token embedding (`len == width`) at `pos`.
+    pub fn forward_embed(&mut self, embed: &[f32], pos: usize, predict: bool, t: &mut Timing) -> Result<()> {
+        if pos >= self.context {
+            return Err(Error::invalid("context"));
+        }
+        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
+        match &mut self.model {
+            Kind::Qwen3(m) => m.forward_embed(proj, pool, logits, embed, pos, predict, fast, t),
+            Kind::Qwen35(m) => m.forward_embed(proj, pool, logits, embed, pos, predict, fast, t),
+            Kind::Gemma4(m) => m.forward_embed(proj, pool, logits, embed, pos, predict, fast, t),
+            Kind::NemotronH(_) => Err(Error::invalid("embedding injection unavailable for nemotron_h")),
+        }
+    }
+
+    /// Greedy one-token predicting step returning the exact argmax token ID without writing
+    /// or rescanning the full vocabulary logit buffer.
+    pub fn forward_greedy(&mut self, token: i64, pos: usize, t: &mut Timing) -> Result<usize> {
+        self.forward_greedy_internal(token, pos, None, t)
+    }
+
+    /// Like [`Vlm::forward_greedy`], splicing soft-token embeddings and DeepStack residuals from `plan`.
+    pub fn forward_planned_greedy(
+        &mut self,
+        token: i64,
+        pos: usize,
+        plan: &PromptPlan,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        let plan = (!plan.is_empty()).then_some(plan);
+        self.forward_greedy_internal(token, pos, plan, t)
+    }
+
+    fn forward_internal(
+        &mut self,
+        token: i64,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        predict: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
         if pos >= self.context {
             return Err(Error::invalid("context"));
         }
@@ -1617,12 +1861,43 @@ impl Vlm {
         // Decode attention (and the Gated DeltaNet heads) split over the --threads pool like
         // prefill: each head writes only its own output and probability rows, so results do not
         // depend on the thread count.
-        let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
+        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
         match &mut self.model {
-            Kind::Qwen3(m) => m.forward(proj, pool, logits, token, pos, predict, t),
-            Kind::Qwen35(m) => m.forward(proj, pool, logits, token, pos, predict, t),
-            Kind::Gemma4(m) => m.forward(proj, pool, logits, token, pos, predict, t),
-            Kind::NemotronH(m) => m.forward(proj, logits, pool, token, pos, predict, t),
+            Kind::Qwen3(m) => m.forward(proj, pool, logits, token, pos, plan, predict, fast, t),
+            Kind::Qwen35(m) => m.forward(proj, pool, logits, token, pos, plan, predict, fast, t),
+            Kind::Gemma4(m) => m.forward(proj, pool, logits, token, pos, plan, predict, fast, t),
+            Kind::NemotronH(m) => {
+                if plan.is_some() {
+                    return Err(Error::invalid("multimodal splice unavailable for nemotron_h"));
+                }
+                m.forward(proj, logits, pool, token, pos, predict, t)
+            }
+        }
+    }
+
+    fn forward_greedy_internal(
+        &mut self,
+        token: i64,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        if pos >= self.context {
+            return Err(Error::invalid("context"));
+        }
+        let token = usize::try_from(token).map_err(|_| Error::invalid(format!("token id {token} out of range")))?;
+        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
+        match &mut self.model {
+            Kind::Qwen3(m) => m.forward_greedy(proj, pool, token, pos, plan, fast, t),
+            Kind::Qwen35(m) => m.forward_greedy(proj, pool, token, pos, plan, fast, t),
+            Kind::Gemma4(m) => m.forward_greedy(proj, pool, token, pos, plan, fast, t),
+            Kind::NemotronH(m) => {
+                if plan.is_some() {
+                    return Err(Error::invalid("multimodal splice unavailable for nemotron_h"));
+                }
+                m.forward(proj, logits, pool, token, pos, true, t)?;
+                Ok(math::argmax(logits))
+            }
         }
     }
 
@@ -1632,8 +1907,53 @@ impl Vlm {
         self.prefill_at(tokens, 0, t)
     }
 
+    /// Batched multimodal prompt prefill from position 0, splicing soft-token embeddings
+    /// and DeepStack residuals from `plan`.
+    pub fn prefill_with_plan(&mut self, tokens: &[i64], plan: &PromptPlan, t: &mut Timing) -> Result<bool> {
+        let plan = (!plan.is_empty()).then_some(plan);
+        self.prefill_at_planned(tokens, plan, 0, t)
+    }
+
+    /// Greedy batched multimodal prompt prefill returning `Some(argmax_token)` when prefill
+    /// graphs ran, or `None` when no prefill graphs are loaded.
+    pub fn prefill_with_plan_greedy(
+        &mut self,
+        tokens: &[i64],
+        plan: &PromptPlan,
+        t: &mut Timing,
+    ) -> Result<Option<usize>> {
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        if tokens.len() > self.context {
+            return Err(Error::invalid("prompt exceeds context"));
+        }
+        let ids: Vec<usize> = tokens
+            .iter()
+            .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
+            .collect::<Result<_>>()?;
+        let plan = (!plan.is_empty()).then_some(plan);
+        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
+        let options =
+            prefill::Options { start: 0, split_rows: self.prefill_split_rows, reference: self.prefill_reference };
+        match &mut self.model {
+            Kind::Qwen3(m) => m.prefill_greedy(proj, pool, options, &ids, plan, fast, t),
+            Kind::Qwen35(m) => {
+                let options = prefill::Options { reference: options.reference || !self.prefill_chunked, ..options };
+                m.prefill_greedy(proj, pool, options, &ids, plan, fast, t)
+            }
+            Kind::Gemma4(m) => m.prefill_greedy(proj, pool, &ids, plan, fast, t),
+            Kind::NemotronH(m) => {
+                if plan.is_some() {
+                    return Err(Error::invalid("multimodal splice unavailable for nemotron_h"));
+                }
+                if m.prefill(proj, logits, pool, &ids, None, t)? { Ok(Some(math::argmax(logits))) } else { Ok(None) }
+            }
+        }
+    }
+
     fn prefill_at(&mut self, tokens: &[i64], start: usize, t: &mut Timing) -> Result<bool> {
-        self.prefill_inner(tokens, start, None, t)
+        self.prefill_inner(tokens, None, start, None, t)
     }
 
     /// Batched Nemotron-H prompt prefill, emitting the logits at every prompt position.
@@ -1641,12 +1961,23 @@ impl Vlm {
         if !matches!(self.model, Kind::NemotronH(_)) {
             return Err(Error::invalid("per-position VLM prefill tracing requires a nemotron_h pack"));
         }
-        self.prefill_inner(tokens, 0, Some(sink), t)
+        self.prefill_inner(tokens, None, 0, Some(sink), t)
+    }
+
+    fn prefill_at_planned(
+        &mut self,
+        tokens: &[i64],
+        plan: Option<&PromptPlan>,
+        start: usize,
+        t: &mut Timing,
+    ) -> Result<bool> {
+        self.prefill_inner(tokens, plan, start, None, t)
     }
 
     fn prefill_inner(
         &mut self,
         tokens: &[i64],
+        plan: Option<&PromptPlan>,
         start: usize,
         sink: Option<RowSink<'_>>,
         t: &mut Timing,
@@ -1661,18 +1992,23 @@ impl Vlm {
             .iter()
             .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
             .collect::<Result<_>>()?;
-        let (proj, logits, pool) = (&mut self.proj, &mut self.logits, self.pool.as_ref());
+        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
         let options =
             prefill::Options { start, split_rows: self.prefill_split_rows, reference: self.prefill_reference };
         match &mut self.model {
-            Kind::Qwen3(m) => m.prefill(proj, logits, pool, options, &ids, t),
+            Kind::Qwen3(m) => m.prefill(proj, logits, pool, options, &ids, plan, fast, t),
             Kind::Qwen35(m) => {
                 let options = prefill::Options { reference: options.reference || !self.prefill_chunked, ..options };
-                m.prefill(proj, logits, pool, options, &ids, t)
+                m.prefill(proj, logits, pool, options, &ids, plan, fast, t)
             }
-            Kind::Gemma4(m) if start == 0 => m.prefill(proj, logits, pool, &ids, t),
+            Kind::Gemma4(m) if start == 0 => m.prefill(proj, logits, pool, &ids, plan, fast, t),
             Kind::Gemma4(_) => Err(Error::invalid("Gemma-4 prefill starts at position 0")),
-            Kind::NemotronH(m) if start == 0 => m.prefill(proj, logits, pool, &ids, sink, t),
+            Kind::NemotronH(m) if start == 0 => {
+                if plan.is_some() {
+                    return Err(Error::invalid("multimodal splice unavailable for nemotron_h"));
+                }
+                m.prefill(proj, logits, pool, &ids, sink, t)
+            }
             Kind::NemotronH(_) => Err(Error::invalid("Nemotron-H prefill starts at position 0")),
         }
     }

@@ -5,9 +5,12 @@
 
 mod delta;
 
-use super::math::{Rope, attend, dot, rms, rms_in_place, sigmoid, silu, softplus};
+use super::math::{
+    Rope, RopeTable, attend_mode, dot, rms_in_place, rms_in_place_mode, rms_mode, sigmoid, silu, softplus,
+};
 use super::prefill::{self, Attention, PrefillSets, prefault};
 use super::{Common, Projector, for_heads};
+use crate::multimodal::PromptPlan;
 use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
@@ -56,7 +59,7 @@ struct Shape {
 pub struct Qwen35 {
     c: Common,
     s: Shape,
-    d: usize,
+    pub d: usize,
     f: usize,
     rot: usize,
     pub vocab: usize,
@@ -65,6 +68,7 @@ pub struct Qwen35 {
     layers: Vec<Layer>,
     final_norm: Vec<f32>,
     inv: Vec<f32>,
+    rope_table: RopeTable,
     hidden: Vec<f32>,
     x: Vec<f32>,
     input: Vec<f32>,
@@ -167,6 +171,7 @@ impl Qwen35 {
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(rot / 2)?);
         c.finish()?;
+        let rope_table = RopeTable::new(&inv, context);
         let prefill =
             PrefillSets::open(proj, layers.iter().map(|y| (y.g_in, y.g_out)), dm, f, inv.len(), context, workers)?;
         let rows = if linear { prefill.max_rows().min(context) } else { 0 };
@@ -183,6 +188,7 @@ impl Qwen35 {
             layers,
             final_norm,
             inv,
+            rope_table,
             hidden: vec![0.0; dm],
             x: vec![0.0; dm],
             input: vec![0.0; in_max],
@@ -216,13 +222,63 @@ impl Qwen35 {
         rope: &Rope,
         probs: &mut [f32],
         pos: usize,
+        fast: bool,
         pool: Option<&ThreadPool>,
     ) {
         if y.full {
-            full_attn(s, y, input, core, rope, probs, pos, pool);
+            full_attn(s, y, input, core, rope, probs, pos, fast, pool);
         } else {
-            linear_attn(s, y, input, conv, core, pos, pool);
+            linear_attn_mode(s, y, input, conv, core, pos, fast, pool);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hidden(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        self.rope_table.fill(pos, &self.inv[..self.rot / 2], &mut self.rope);
+        let s = self.s;
+        for (l, y) in self.layers.iter_mut().enumerate() {
+            rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
+            let rows = proj.graphs[y.g_in].output;
+            proj.run(y.g_in, &self.x, &mut self.input[..rows], t)?;
+            Self::mix(s, y, &self.input, &mut self.conv, &mut self.core, &self.rope, &mut self.probs, pos, fast, pool);
+            let cols = proj.graphs[y.g_out].input;
+            proj.run(y.g_out, &self.core[..cols], &mut self.o, t)?;
+            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
+                *h += o;
+            }
+            rms_mode(fast, &self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
+            if let Some(g) = y.g_ffn {
+                proj.run_raw(g, &self.x, &mut self.o, t)?;
+            } else {
+                proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
+                let f = self.f;
+                if fast {
+                    crate::kernels::swiglu_lfm3(&self.gu[..f], &self.gu[f..], &mut self.prod[..f]);
+                } else {
+                    for i in 0..f {
+                        self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
+                    }
+                }
+                proj.run(y.g_down, &self.prod, &mut self.o, t)?;
+            }
+            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
+                *h += o;
+            }
+            if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
+                for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,54 +289,87 @@ impl Qwen35 {
         logits: &mut [f32],
         token: usize,
         pos: usize,
+        plan: Option<&PromptPlan>,
         predict: bool,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
         if pos == 0 {
             self.reset();
         }
-        self.c.lookup(token, &mut self.hidden, 1.0)?;
-        self.rope.set(&self.inv[..self.rot / 2], pos);
-        let s = self.s;
-        for y in &mut self.layers {
-            rms(&self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
-            let rows = proj.graphs[y.g_in].output;
-            proj.run(y.g_in, &self.x, &mut self.input[..rows], t)?;
-            Self::mix(s, y, &self.input, &mut self.conv, &mut self.core, &self.rope, &mut self.probs, pos, pool);
-            let cols = proj.graphs[y.g_out].input;
-            proj.run(y.g_out, &self.core[..cols], &mut self.o, t)?;
-            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
-                *h += o;
-            }
-            rms(&self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
-            if let Some(g) = y.g_ffn {
-                proj.run_raw(g, &self.x, &mut self.o, t)?;
-            } else {
-                proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
-                let f = self.f;
-                for i in 0..f {
-                    self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
-                }
-                proj.run(y.g_down, &self.prod, &mut self.o, t)?;
-            }
-            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
-                *h += o;
-            }
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.hidden.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.hidden, 1.0)?;
         }
+        self.forward_hidden(proj, pool, pos, plan, fast, t)?;
         if predict {
-            rms(&self.hidden, Some(&self.final_norm), &mut self.x, s.eps);
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
     }
 
-    pub fn prefill(
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embed(
         &mut self,
         proj: &mut Projector,
+        pool: Option<&ThreadPool>,
         logits: &mut [f32],
+        embed: &[f32],
+        pos: usize,
+        predict: bool,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        if embed.len() != self.d {
+            return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
+        }
+        if pos == 0 {
+            self.reset();
+        }
+        self.hidden.copy_from_slice(embed);
+        self.forward_hidden(proj, pool, pos, None, fast, t)?;
+        if predict {
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
+            proj.head(&self.x, logits, t)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        if pos == 0 {
+            self.reset();
+        }
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.hidden.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.hidden, 1.0)?;
+        }
+        self.forward_hidden(proj, pool, pos, plan, fast, t)?;
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
+        proj.head_argmax(&self.x, t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_body(
+        &mut self,
+        proj: &mut Projector,
         pool: Option<&ThreadPool>,
         options: prefill::Options,
         tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<bool> {
         if self.prefill.max_rows() == 0 {
@@ -292,44 +381,82 @@ impl Qwen35 {
         let (d, f, s) = (self.d, self.f, self.s);
         self.prefill.for_chunks(tokens, options, |p, chunk, p0| {
             let n = chunk.len();
-            p.embed(&self.c, chunk, d, &self.inv, p0)?;
+            p.embed_planned(&self.c, chunk, plan, d, &self.rope_table, &self.inv, p0)?;
             for (l, y) in self.layers.iter_mut().enumerate() {
                 let graphs = p.layers[l];
                 let (in_width, mix_width) = (proj.graphs[graphs.input].output, proj.graphs[graphs.output].input);
-                p.normalize(n, &y.in_norm, s.eps, pool);
+                p.normalize(n, &y.in_norm, s.eps, fast, pool);
                 let input = &mut p.input[..n * in_width];
                 let mixed = &mut p.mixed[..n * mix_width];
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, input, pool, t)?;
                 if options.reference {
                     for (r, (x, m)) in input.chunks_exact(in_width).zip(mixed.chunks_exact_mut(mix_width)).enumerate() {
-                        Self::mix(s, y, x, &mut self.conv, m, &p.ropes[r], &mut self.probs, p0 + r, pool);
+                        Self::mix(s, y, x, &mut self.conv, m, &p.ropes[r], &mut self.probs, p0 + r, fast, pool);
                     }
                 } else if y.full {
-                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: true }.run(
-                        input,
-                        (&y.q_norm, &y.k_norm),
-                        (&mut y.k, &mut y.v),
-                        mixed,
-                        &mut p.probs,
-                        &p.ropes[..n],
-                        p0,
-                        pool,
-                    );
+                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: true, fast }
+                        .run(
+                            input,
+                            (&y.q_norm, &y.k_norm),
+                            (&mut y.k, &mut y.v),
+                            mixed,
+                            &mut p.probs,
+                            &p.ropes[..n],
+                            p0,
+                            pool,
+                        );
                 } else {
                     self.delta.run(s, y, input, mixed, p0, pool);
                 }
                 proj.run_qwen_batch(graphs.output, mixed, n, &mut p.out[..n * d], pool, t)?;
                 p.residual(n * d);
-                p.normalize(n, &y.post_norm, s.eps, pool);
-                p.ffn(proj, pool, graphs.ffn, d, f, n, t)?;
+                p.normalize(n, &y.post_norm, s.eps, fast, pool);
+                p.ffn(proj, pool, graphs.ffn, d, f, n, fast, t)?;
                 p.residual(n * d);
+                p.add_deepstack(plan, l, d, n, p0);
             }
             self.hidden.copy_from_slice(&p.hidden[(n - 1) * d..n * d]);
             Ok(())
         })?;
-        rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        options: prefill::Options,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<bool> {
+        if !self.prefill_body(proj, pool, options, tokens, plan, fast, t)? {
+            return Ok(false);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
         proj.head(&self.x, logits, t)?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        options: prefill::Options,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<Option<usize>> {
+        if !self.prefill_body(proj, pool, options, tokens, plan, fast, t)? {
+            return Ok(None);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.s.eps);
+        Ok(Some(proj.head_argmax(&self.x, t)?))
     }
 }
 
@@ -366,6 +493,20 @@ fn linear_attn(
     pos: usize,
     pool: Option<&ThreadPool>,
 ) {
+    linear_attn_mode(s, y, input, conv, core, pos, false, pool);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_attn_mode(
+    s: Shape,
+    y: &mut Layer,
+    input: &[f32],
+    conv: &mut [f32],
+    core: &mut [f32],
+    pos: usize,
+    fast: bool,
+    pool: Option<&ThreadPool>,
+) {
     let (cd, k) = (s.conv_dim, s.k);
     y.hist[pos % k * cd..(pos % k + 1) * cd].copy_from_slice(&input[..cd]);
     let first = (pos + 1).saturating_sub(k);
@@ -376,7 +517,7 @@ fn linear_attn(
         for t in first..=pos {
             acc += hist[t % k * cd + ch] * conv_w[ch * k + (k - 1 - (pos - t))];
         }
-        *out = silu(acc);
+        *out = if fast { acc } else { silu(acc) };
     };
     match pool {
         Some(pool) => {
@@ -385,12 +526,29 @@ fn linear_attn(
         }
         None => conv[..cd].iter_mut().enumerate().for_each(|(ch, o)| channel(ch, o)),
     }
+    if fast {
+        crate::host_simd::silu_in_place_fast(&mut conv[..cd]);
+    }
     let (q, rest) = conv[..cd].split_at_mut(s.key_dim);
     let (kk, v) = rest.split_at_mut(s.key_dim);
     let z = &input[cd..cd + s.value_dim];
     let b = &input[cd + s.value_dim..cd + s.value_dim + s.hv];
     let a = &input[cd + s.value_dim + s.hv..cd + s.value_dim + 2 * s.hv];
-    normalize_qk(q, kk, s.dk);
+    if fast {
+        for (qi, ki) in q.chunks_exact_mut(s.dk).zip(kk.chunks_exact_mut(s.dk)) {
+            let qn = 1.0 / (crate::host_simd::sum_sq_f32(qi) + 1e-6).sqrt();
+            let kn = 1.0 / (crate::host_simd::sum_sq_f32(ki) + 1e-6).sqrt();
+            let qs = qn / (s.dk as f32).sqrt();
+            for v in qi.iter_mut() {
+                *v *= qs;
+            }
+            for v in ki.iter_mut() {
+                *v *= kn;
+            }
+        }
+    } else {
+        normalize_qk(q, kk, s.dk);
+    }
     let rep = s.hv / s.hk;
     let (q, kk, v) = (&*q, &*kk, &*v);
     let (neg_a, dt_bias, gnorm) = (&y.neg_a, &y.dt_bias, &y.gnorm);
@@ -419,7 +577,13 @@ fn linear_attn(
                 *o = r.mul_add(qr, *o);
             }
         }
-        delta_gate(out, gnorm, &z[hv * dv..(hv + 1) * dv], s.eps);
+        let zv = &z[hv * dv..(hv + 1) * dv];
+        if fast {
+            rms_in_place_mode(true, out, Some(gnorm), s.eps);
+            crate::host_simd::silu_mul_in_place_fast(out, zv);
+        } else {
+            delta_gate(out, gnorm, zv, s.eps);
+        }
     };
     let width = s.dk * s.dv;
     match pool {
@@ -452,16 +616,17 @@ fn full_attn(
     rope: &Rope,
     probs: &mut [f32],
     pos: usize,
+    fast: bool,
     pool: Option<&ThreadPool>,
 ) {
     let (h, kv, hd) = (s.h, s.kv, s.hd);
     let row = kv * hd;
-    let mut k = input[h * 2 * hd..h * 2 * hd + row].to_vec();
-    for ki in k.chunks_exact_mut(hd) {
-        rms_in_place(ki, Some(&y.k_norm), s.eps);
+    let k_dst = &mut y.k[pos * row..(pos + 1) * row];
+    k_dst.copy_from_slice(&input[h * 2 * hd..h * 2 * hd + row]);
+    for ki in k_dst.chunks_exact_mut(hd) {
+        rms_in_place_mode(fast, ki, Some(&y.k_norm), s.eps);
         rope.apply(ki);
     }
-    y.k[pos * row..(pos + 1) * row].copy_from_slice(&k);
     y.v[pos * row..(pos + 1) * row].copy_from_slice(&input[h * 2 * hd + row..h * 2 * hd + 2 * row]);
     let scale = 1.0 / (hd as f32).sqrt();
     let (keys, values, q_norm) = (&y.k, &y.v, &y.q_norm);
@@ -470,12 +635,16 @@ fn full_attn(
         let gate = &input[i * 2 * hd + hd..(i + 1) * 2 * hd];
         let mut qh = [0.0f32; 512];
         let qh = &mut qh[..hd];
-        rms(qr, Some(q_norm), qh, s.eps);
+        rms_mode(fast, qr, Some(q_norm), qh, s.eps);
         rope.apply(qh);
         let g = i / (h / kv) * hd;
-        attend(qh, &keys[g..], &values[g..], row, s.context, pos, s.context, scale, p, out);
-        for (o, &gt) in out.iter_mut().zip(gate) {
-            *o *= sigmoid(gt);
+        attend_mode(fast, qh, &keys[g..], &values[g..], row, s.context, pos, s.context, scale, p, out);
+        if fast {
+            crate::host_simd::sigmoid_mul_in_place_fast(out, gate);
+        } else {
+            for (o, &gt) in out.iter_mut().zip(gate) {
+                *o *= sigmoid(gt);
+            }
         }
     });
 }

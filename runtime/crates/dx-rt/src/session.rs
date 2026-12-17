@@ -1456,7 +1456,9 @@ impl Session {
             }
             all_plain &= m.outputs[0].plain();
             total += m.outputs[0].elements();
-            required += u64::from(m.output_arena);
+            required = required
+                .checked_add(u64::from(m.output_arena))
+                .ok_or_else(|| Error::invalid("shared batch output size overflow"))?;
         }
         if vocab == 0 || vocab > total {
             return Err(Error::invalid("invalid vocab length for argmax"));
@@ -1468,7 +1470,7 @@ impl Session {
             || !all_plain
             || count > self.batch_capacity as usize
             || required > self.available
-            || required + PAGE > window
+            || required.checked_add(PAGE).is_none_or(|end| end > window)
         {
             let mut buf = vec![0.0f32; total];
             let us = self.run_shared_f32(first, count, input, &mut buf)?;
@@ -1520,6 +1522,138 @@ impl Session {
         }
         self.pending = false;
         Ok((us, best_idx))
+    }
+
+    /// Like [`Session::run_shared_f32`], with `fill` writing the shared logical input and
+    /// `read` consuming each shard's logical output in graph order. Dense tensors in the
+    /// coherent window are filled and read in place without staging copies.
+    pub fn run_shared_f32_with(
+        &mut self,
+        first: usize,
+        count: usize,
+        fill: impl FnOnce(&mut [f32]),
+        mut read: impl FnMut(usize, &[f32]),
+    ) -> Result<u64> {
+        if self.is_in_flight() {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        if count == 0 || first >= self.graphs.len() || count > self.graphs.len() - first {
+            return Err(Error::range("invalid graph range"));
+        }
+        let initial = &self.graphs[first].model;
+        if initial.inputs.len() != 1 || initial.inputs[0].dtype != DType::F32 {
+            return Err(Error::invalid("incompatible shared FP32 tensors"));
+        }
+        let input_elems = initial.inputs[0].elements();
+        let mut required = u64::from(initial.input_bytes);
+        for g in &self.graphs[first..first + count] {
+            let m = &g.model;
+            let (i0, t0) = (&initial.inputs[0], m.inputs.first());
+            let compatible = m.inputs.len() == 1
+                && m.outputs.len() == 1
+                && m.inputs[0].dtype == DType::F32
+                && m.outputs[0].dtype == DType::F32
+                && m.inputs[0].elements() == input_elems
+                && m.input_bytes == initial.input_bytes
+                && t0.is_some_and(|t| t.shape == i0.shape && t.offset == i0.offset && t.transpose == i0.transpose)
+                && t0.is_some_and(|t| t.stride == i0.stride && t.bytes == i0.bytes);
+            if !compatible {
+                return Err(Error::invalid("incompatible shared FP32 tensors"));
+            }
+            required = required
+                .checked_add(u64::from(m.output_arena))
+                .ok_or_else(|| Error::invalid("shared batch output size overflow"))?;
+        }
+        if count == 1 {
+            let (r, ()) = self.run_f32_with(first, fill, |y| read(0, y))?;
+            return Ok(u64::from(r.inf_time));
+        }
+        let window = self.device.os.window_len() as u64;
+        let all_window = self.coherent.get(first..first + count).is_some_and(|c| c.iter().all(|&c| c));
+        if !all_window
+            || count > self.batch_capacity as usize
+            || required > self.available
+            || required.checked_add(PAGE).is_none_or(|end| end > window)
+        {
+            let mut input = vec![0.0f32; input_elems];
+            fill(&mut input);
+            let mut us = 0u64;
+            for i in 0..count {
+                let (r, ()) = self.run_f32_with(first + i, |dst| dst.copy_from_slice(&input), |y| read(i, y))?;
+                us += u64::from(r.inf_time);
+            }
+            return Ok(us);
+        }
+        let slot = self.graphs.len() as u32;
+        if self.batch != Some((first, count)) {
+            let mut plan = Plan {
+                slot,
+                count: count as u32,
+                spin_us: self.spin,
+                input_offset: PAGE as u32,
+                input_bytes: initial.input_bytes,
+                ..Plan::default()
+            };
+            for (slot, graph) in plan.graph.iter_mut().zip(first..first + count) {
+                *slot = self.descriptor(graph);
+            }
+            self.device.install(&plan, None)?;
+            self.batch = Some((first, count));
+        }
+        let input_bytes = self.graphs[first].model.input_bytes as usize;
+        let direct_in = self.graphs[first].vector.as_ref().and_then(|v| v.direct.as_ref().map(|(r, _)| r.clone()));
+        let mut filled = false;
+        let mut fill = Some(fill);
+        if let Some(in_range) = direct_in {
+            let area = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
+            if let Some(slice) = area.get_mut(in_range)
+                && let Ok(dst) = bytemuck::try_cast_slice_mut(slice)
+            {
+                (fill.take().expect("fill called once"))(dst);
+                filled = true;
+            }
+        }
+        if !filled {
+            let mut input = vec![0.0f32; input_elems];
+            (fill.take().expect("fill called once"))(&mut input);
+            let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
+            self.graphs[first].model.inputs[0].pack_f32(&input, window)?;
+        }
+        self.pending = true;
+        self.device.execute(slot, true)?;
+        let mut us = 0u64;
+        let mut src = PAGE as usize + input_bytes;
+        let mut scratch = Vec::new();
+        for i in 0..count {
+            us += u64::from(self.device.result(i)?.inf_time);
+            let g = &self.graphs[first + i];
+            let m = &g.model;
+            let out_end = src
+                .checked_add(m.output_bytes as usize)
+                .ok_or_else(|| Error::runtime("batch output window offset overflow"))?;
+            let area = self
+                .device
+                .os
+                .window()
+                .get(src..out_end)
+                .ok_or_else(|| Error::runtime("batch output exceeds transfer window"))?;
+            if let Some((_, out_range)) = g.vector.as_ref().and_then(|v| v.direct.as_ref())
+                && let Some(slice) = area.get(out_range.clone())
+                && let Ok(out) = bytemuck::try_cast_slice(slice)
+            {
+                read(i, out);
+            } else {
+                let n = m.outputs[0].elements();
+                scratch.resize(n, 0.0);
+                m.outputs[0].unpack_f32(area, &mut scratch)?;
+                read(i, &scratch);
+            }
+            src = src
+                .checked_add(m.output_arena as usize)
+                .ok_or_else(|| Error::runtime("batch output arena offset overflow"))?;
+        }
+        self.pending = false;
+        Ok(us)
     }
 }
 
