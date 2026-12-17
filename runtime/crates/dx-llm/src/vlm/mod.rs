@@ -1487,6 +1487,8 @@ pub struct NemotronBudget {
     pub host_mamba_state: u64,
     pub host_embedding: u64,
     pub host_weights: u64,
+    /// Host BF16 outlier columns mapped from `outliers_wt.bf16`, if any.
+    pub host_outliers: u64,
 }
 
 /// A VLM text decoder with its projector.
@@ -1580,6 +1582,7 @@ impl Vlm {
             host_mamba_state: model.mamba_state_bytes,
             host_embedding: model.embedding_bytes,
             host_weights: model.host_bytes,
+            host_outliers: self.proj.outlier_map.as_ref().map_or(0, |t| 2 * t.width as u64),
         })
     }
 
