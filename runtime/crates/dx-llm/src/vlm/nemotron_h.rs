@@ -981,10 +981,7 @@ mod tests {
         let f = fixture();
         let mut fp32 = open(&f, 1).unwrap();
         let mut device = Vlm::open(&f.path, mock_projector(&f), 160, 3).unwrap();
-        assert_eq!(
-            fp32.nemotron_budget().unwrap().unwrap().host_kv,
-            2 * device.nemotron_budget().unwrap().unwrap().host_kv
-        );
+        assert_eq!(fp32.nemotron_budget().unwrap().host_kv, 2 * device.nemotron_budget().unwrap().host_kv);
         // Match cache precision to isolate differences in projection dispatch.
         let super::super::Kind::NemotronH(model) = &mut fp32.model else { unreachable!() };
         for layer in &mut model.layers {
@@ -1154,7 +1151,7 @@ mod tests {
         assert!(paths.contains(&f.path.join("l04_down_p128.dxnn")));
         let plan = device.plan_device(&paths, true, opts.submission).unwrap();
         let memory = plan.memory_for(opts.submission, &[], device.pinned_graphs().as_ref()).unwrap();
-        let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap().unwrap();
+        let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap();
         assert_eq!(paths.len(), 31);
         assert_eq!(budget.device_graphs, 31 * 12288);
         assert_eq!(budget.device_shared_weight_bytes, 0);
@@ -1219,16 +1216,16 @@ mod tests {
         // Valid live residency inside the limit updates io_bytes and reports exact margin.
         projector.apply_live_residency(3_758_088_192).unwrap();
         let mut vlm = Vlm::open(&f.path, projector, 160, 1).unwrap();
-        let budget = vlm.nemotron_budget().unwrap().unwrap();
+        let budget = vlm.nemotron_budget().unwrap();
         assert_eq!((budget.device_total, budget.device_margin), (3_758_088_192, 8192));
 
-        // Checked subtraction in nemotron_budget rejects >= RESIDENT_LIMIT instead of underflowing.
+        // Checked subtraction in nemotron_budget returns None at or above RESIDENT_LIMIT
+        // instead of underflowing.
         for over in [RESIDENT_LIMIT, 3_758_354_432] {
             let mut mem = vlm.proj.device_storage.unwrap();
             mem.io_bytes = over - PAGE - mem.graph_bytes;
             vlm.proj.device_storage = Some(mem);
-            let err = vlm.nemotron_budget().unwrap_err();
-            assert!(err.to_string().contains("3.5 GiB residency limit"), "{err}");
+            assert!(vlm.nemotron_budget().is_none());
         }
 
         // A u8-like pinned prefill (> 4 MiB single-graph I/O) keeps its exact I/O arena unchanged.
@@ -1306,7 +1303,7 @@ mod tests {
             assert!(plan.unwrap_err().to_string().contains("3.5 GiB residency limit"));
         } else {
             let memory = plan.unwrap().memory_for(opts.submission, &[], proj.pinned_graphs().as_ref()).unwrap();
-            let budget = Vlm::open(&f.path, proj, 160, 1).unwrap().nemotron_budget().unwrap().unwrap();
+            let budget = Vlm::open(&f.path, proj, 160, 1).unwrap().nemotron_budget().unwrap();
             assert_eq!(budget.device_shared_weight_bytes, 20 * 5 * PAGE);
             assert_eq!(budget.device_graphs, u64::from(large_command).next_multiple_of(PAGE) + (31 + 12 * 5) * PAGE);
             assert_eq!(budget.device_total, memory.device_bytes());
