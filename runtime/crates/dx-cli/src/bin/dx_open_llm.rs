@@ -352,7 +352,7 @@ fn run(args: &[String]) -> Result<()> {
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     if o.plan {
-        let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill)?;
+        let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill, o.submission)?;
         println!("graphs={graphs} device_bytes={bytes}");
         return Ok(());
     }

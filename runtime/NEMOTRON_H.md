@@ -75,9 +75,10 @@ stores the scale blocks in manifest order. The FP32 logical layout is
 `[channel][row]` in both directions. The runtime computes gains per live
 row and zero-pads the unused rows. It chooses the largest size that fits the
 remaining prompt, or the smallest size for a partial chunk.
-`--prefill --prefill-seq 16` or `--prefill --prefill-seq 128` loads one
-set. The scales file still covers every record. Decode and each loaded
-prefill set carry their own device weights.
+`--prefill` loads both sizes when present. Add `--prefill-seq 16` or
+`--prefill-seq 128` to load one set. The scales file covers every record.
+Decode and prefill graphs with identical weight payloads share one device
+allocation.
 
 `graph_map.txt` can override graph filenames, including prefill copies.
 `raw.txt` can opt a single-token body graph into the raw FP32 projection
@@ -156,7 +157,8 @@ reference and checks every prompt and cached decode position.
 
 At load, `dx_open_vlm` reports page-aligned device weights and commands,
 the shared I/O arena, the reserved page and the remaining bytes below
-3.5 GiB. Graphs with byte-identical weights share one device copy.
+3.5 GiB. Before load, the residency check includes the full synchronous
+ABI 3 batch window for eligible graph sets in automatic and fast modes.
 `device_shared_weight_bytes` reports the page-rounded bytes saved.
 Set `DX_NO_WEIGHT_SHARE=1` to allocate a weight copy per graph.
 

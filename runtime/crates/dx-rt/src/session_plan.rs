@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Device-independent memory planning for a set of DXNN graphs.
 
-use crate::{Error, Result};
-use dx_uapi::PAGE;
+use crate::{Error, Result, Submission};
+use dx_uapi::{FAST_MAX_MAPPING, FAST_MAX_PLANS, MAX_OPS, PAGE};
 use dxnn::{Blob, Container, Model};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,12 +18,12 @@ pub(crate) fn align_page(bytes: u64) -> u64 {
     bytes.div_ceil(PAGE) * PAGE
 }
 
-/// Page-rounded device storage before any group, batch or chain expands the I/O arena.
+/// Page-rounded device storage for a set of resident graphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionMemory {
     /// Commands for every graph and one copy of each resident weight blob.
     pub graph_bytes: u64,
-    /// Largest per-graph activation arena.
+    /// Activation arena, including any batching or groups accounted for by the plan.
     pub io_bytes: u64,
     /// Device bytes saved by sharing, including page padding.
     pub shared_weight_bytes: u64,
@@ -65,9 +66,80 @@ impl SessionPlan {
         &self.models
     }
 
+    /// Storage for the graph set with a single-graph activation arena.
     pub fn memory(&self) -> SessionMemory {
         self.weights.memory
     }
+
+    /// Upper bound for the activation arena at load for this submission mode and set of
+    /// shared-input groups. Automatic submission accounts for an ABI 3 device when it can
+    /// use one. Graphs in `pinned` use registered buffers in place of the coherent window.
+    pub fn memory_for(
+        &self,
+        submission: Submission,
+        groups: &[(usize, usize)],
+        pinned: Option<&Range<usize>>,
+    ) -> Result<SessionMemory> {
+        let mut memory = self.memory();
+        let count = self.models.len();
+        let max_plans = FAST_MAX_PLANS as usize;
+        let fast = matches!(submission, Submission::Fast | Submission::Automatic) && count <= max_plans;
+        if !fast && submission == Submission::Fast {
+            return Err(Error::invalid("graph set exceeds the execution ABI 3 plan limit"));
+        }
+        if !fast && !groups.is_empty() {
+            return Err(Error::runtime("graph groups need execution ABI 3"));
+        }
+        if !groups.is_empty() && groups.len() >= max_plans - count {
+            return Err(Error::runtime("no execution plan slot left"));
+        }
+        let mapping = u64::from(FAST_MAX_MAPPING);
+        let any_coherent = fast
+            && self
+                .models
+                .iter()
+                .enumerate()
+                .any(|(i, m)| !pinned.is_some_and(|p| p.contains(&i)) && window_fits(m, mapping));
+        if batch_window(count, max_plans, 3, any_coherent) {
+            memory.io_bytes = memory.io_bytes.max(mapping - PAGE);
+        }
+        for &(first, count) in groups {
+            let (input, arena, _) = group_extent(&self.models, first, count, |m| m)?;
+            memory.io_bytes = memory.io_bytes.max(align_page(input + arena));
+        }
+        Ok(memory)
+    }
+}
+
+pub(crate) fn window_fits(model: &Model, mapping_bytes: u64) -> bool {
+    PAGE + u64::from(model.input_bytes) + u64::from(model.output_bytes) <= mapping_bytes
+}
+
+pub(crate) fn batch_window(graphs: usize, max_plans: usize, channels: u32, any_coherent: bool) -> bool {
+    any_coherent && (2..max_plans).contains(&graphs) && channels == 3
+}
+
+/// Shared input, complete output arena and actual readback extent of a group.
+pub(crate) fn group_extent<T>(
+    graphs: &[T],
+    first: usize,
+    count: usize,
+    model: impl Fn(&T) -> &Model,
+) -> Result<(u64, u64, u64)> {
+    if !(2..=MAX_OPS).contains(&count) || first >= graphs.len() || count > graphs.len() - first {
+        return Err(Error::invalid("invalid graph group"));
+    }
+    let m0 = model(&graphs[first]);
+    let (mut arena, mut extent) = (0u64, 0u64);
+    for (k, g) in graphs[first..first + count].iter().enumerate() {
+        let m = model(g);
+        if m.input_bytes != m0.input_bytes || m.inputs != m0.inputs {
+            return Err(Error::invalid("graph group members need identical inputs"));
+        }
+        arena += u64::from(m.output_arena);
+        extent += u64::from(if k + 1 < count { m.output_arena } else { m.output_bytes });
+    }
+    Ok((u64::from(m0.input_bytes), arena, extent))
 }
 
 #[derive(Debug)]

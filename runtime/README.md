@@ -103,8 +103,8 @@ Common flags:
 - `--fast`: require execution ABI 3 (default probes).
 - `--spin-us N`: completion spin budget in µs (`0..2000`, default `250`; on 3.1.0+ use `>=` longest graph time, e.g. `2000`, for reply-slot polling).
 - `--no-batch`: run LM-head shards serially instead of 3-core `EXEC_BATCH`.
-- `--verify-shared-weights` (or `DX_VERIFY_SHARED_WEIGHTS=1`): read back shared weight payloads after load and after each prompt. Available in `dx_open_llm` and `dx_open_vlm`.
-- `--plan`: print the LFM3 inference graph count and LPDDR5 footprint without opening `/dev/dxrt0`. Honors `--prefill` and the same fused and tiled graph selection as inference.
+- `--verify-shared-weights` or `DX_VERIFY_SHARED_WEIGHTS=1` reads back shared weight payloads after load and after each prompt. Available in `dx_open_llm` and `dx_open_vlm`.
+- `--plan` prints the LFM3 inference graph count and LPDDR5 footprint without opening `/dev/dxrt0`. It honors `--prefill`, the submission mode and the same fused and tiled graph selection as inference.
 - `--trace` / `--continuation-only`: teacher-forced logit dump; `--ref-topk DIR` scores against `DIR/<stem>.lp16` (FP16 log-softmax) + `.arg` (i32 argmax) and writes `<stem>.stats` (rows, KL sum, top-1, NLL sum).
 - `--prefill`: load `pXX_*` prefill graphs (LFM3: 32 or 128 rows; dense: `pXX_{qkv,o,mlp_in,mlp_out}`, any row count `> 1`); CSV writes one `first` row for the prompt. With `--trace --continuation-only`, only the prompt runs through prefill.
 - `--prefill-dir DIR`: dense packs; read `pXX` from `DIR` (implies `--prefill`). Swaps prefill+head and decode banks if combined footprint exceeds ~3.82 GiB.
