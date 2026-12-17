@@ -45,6 +45,7 @@ pub const DEFAULT_ASYNC_REAP: bool = false;
 
 const DEFAULT_ASYNC_MARGIN_US: u32 = 1600;
 const DEFAULT_ASYNC_SPIN_CAP_US: u32 = 2500;
+const MAX_ADAPTIVE_REAP_US: u32 = 20_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Residency {
@@ -338,51 +339,36 @@ impl Session {
         let mapping_size =
             |g: &ResidentGraph| align_page(PAGE + u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes));
         let mut coherent = vec![false; self.graphs.len()];
+        let mut prepared = vec![false; self.graphs.len()];
         let ext = if fast { self.device.extensions()? } else { Default::default() };
         let max_map = u64::from(caps.max_mapping.max(ext.max_mapping));
         if fast {
-            let mut single = PAGE;
-            let mut batch_bytes = PAGE;
-            for i in 0..fast_end {
-                if pinned_io.as_ref().is_some_and(|r| r.contains(&i)) {
-                    continue;
-                }
-                let need = mapping_size(&self.graphs[i]);
-                if need <= max_map {
-                    single = single.max(need);
-                }
-                if !batches {
-                    continue;
-                }
-                let m0 = &self.graphs[i].model;
-                if m0.inputs.len() == 1 && m0.outputs.len() == 1 && m0.inputs[0].dtype == DType::F32 {
-                    let mut needed = PAGE + u64::from(m0.input_bytes);
-                    for j in i..fast_end.min(i + caps.max_ops as usize) {
-                        if pinned_io.as_ref().is_some_and(|r| r.contains(&j)) {
-                            break;
-                        }
-                        let mj = &self.graphs[j].model;
-                        if mj.input_bytes != m0.input_bytes || mj.inputs.len() != 1 || mj.outputs.len() != 1 {
-                            break;
-                        }
-                        needed += u64::from(mj.output_arena);
-                        if needed > max_map || needed - PAGE > self.available {
-                            break;
-                        }
-                        if j != i {
-                            batch_bytes = batch_bytes.max(align_page(needed));
-                        }
-                    }
-                }
-            }
-            let mut bytes = single.max(batch_bytes);
+            let model_refs: Vec<&Model> = self.graphs.iter().map(|g| &g.model).collect();
+            let (single, mut bytes) = compute_window_bytes(
+                &model_refs,
+                fast_end,
+                batches,
+                caps.max_ops as usize,
+                max_map,
+                self.available,
+                pinned_io.as_ref(),
+            );
             let mut mapped = false;
             loop {
                 for i in 0..fast_end {
                     coherent[i] =
                         mapping_size(&self.graphs[i]) <= bytes && !pinned_io.as_ref().is_some_and(|r| r.contains(&i));
                 }
-                let pinned = if coherent.iter().any(|&c| !c) { self.prepare_buffers(|i| !coherent[i])? } else { true };
+                let to_prep = unprepared_graphs(&prepared, Some(&coherent));
+                let pinned = if !to_prep.is_empty() {
+                    let ok = self.prepare_buffers(|i| !coherent[i] && !prepared[i])?;
+                    for i in to_prep {
+                        prepared[i] = true;
+                    }
+                    ok
+                } else {
+                    self.pinned == self.inputs.len() + self.outputs.len()
+                };
                 if !pinned && pinned_io.is_some() {
                     return Err(Error::runtime("registered prefill buffers unavailable"));
                 }
@@ -422,7 +408,16 @@ impl Session {
             fast = mapped;
         }
         if !fast {
-            let pinned = self.prepare_buffers(|i| coherent[i])?;
+            let to_prep = unprepared_graphs(&prepared, None);
+            let pinned = if !to_prep.is_empty() {
+                let ok = self.prepare_buffers(|i| !prepared[i])?;
+                for i in to_prep {
+                    prepared[i] = true;
+                }
+                ok
+            } else {
+                self.pinned == self.inputs.len() + self.outputs.len()
+            };
             if !pinned && pinned_io.is_some() {
                 return Err(Error::runtime("registered prefill buffers unavailable"));
             }
@@ -803,18 +798,9 @@ impl Session {
                 let prev = self.last_inf_us[index];
                 let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
                 if wait_us > 0 {
-                    let g_t0 = std::time::Instant::now();
+                    let deadline = std::time::Instant::now() + Duration::from_micros(u64::from(wait_us));
                     let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                    if wait_us >= 100 {
-                        let dur = Duration::from_micros(u64::from(wait_us));
-                        if wait_us <= self.async_spin_cap_us {
-                            while g_t0.elapsed() < dur {
-                                std::hint::spin_loop();
-                            }
-                        } else {
-                            std::thread::sleep(dur);
-                        }
-                    }
+                    wait_until_reap_deadline(deadline, wait_us, self.async_spin_cap_us);
                     guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
                 } else {
                     self.device.execute(index as u32, false)?;
@@ -1028,6 +1014,16 @@ impl Session {
         if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
+        let mid_len = {
+            let ma = self.model(first)?;
+            let mb = self.model(second)?;
+            validate_chained_f32_pair(
+                ma,
+                self.graphs[first].vector.is_some(),
+                mb,
+                self.graphs[second].vector.is_some(),
+            )?
+        };
         let direct = self.device.os.window_len() != 0
             && self.coherent.get(first) == Some(&true)
             && self.coherent.get(second) == Some(&true)
@@ -1036,20 +1032,19 @@ impl Session {
         let (a_in, a_out, a_arena, b_in, b_out, b_arena, io_match) = {
             let ma = self.model(first)?;
             let mb = self.model(second)?;
-            let io_match =
-                ma.inputs.len() == 1 && ma.outputs.len() == 1 && mb.inputs.len() == 1 && mb.outputs.len() == 1 && {
-                    let (a, b) = (&ma.outputs[0], &mb.inputs[0]);
-                    a.dtype == b.dtype
-                        && a.shape == b.shape
-                        && a.offset == 0
-                        && b.offset == 0
-                        && a.bytes as usize == a.logical_bytes()
-                        && b.bytes as usize == b.logical_bytes()
-                        && ma.output_bytes == a.bytes
-                        && mb.input_bytes == b.bytes
-                        && (a.batch, a.rows, a.channels, a.stride, a.transpose)
-                            == (b.batch, b.rows, b.channels, b.stride, b.transpose)
-                };
+            let io_match = {
+                let (a, b) = (&ma.outputs[0], &mb.inputs[0]);
+                a.dtype == b.dtype
+                    && a.shape == b.shape
+                    && a.offset == 0
+                    && b.offset == 0
+                    && a.bytes as usize == a.logical_bytes()
+                    && b.bytes as usize == b.logical_bytes()
+                    && ma.output_bytes == a.bytes
+                    && mb.input_bytes == b.bytes
+                    && (a.batch, a.rows, a.channels, a.stride, a.transpose)
+                        == (b.batch, b.rows, b.channels, b.stride, b.transpose)
+            };
             (
                 ma.input_bytes,
                 ma.output_bytes,
@@ -1068,7 +1063,6 @@ impl Session {
             || arena_need > PAGE + self.device_available
             || host_need > self.device.os.window_len()
         {
-            let mid_len = self.model(first)?.outputs[0].elements();
             let mut mid = vec![0.0f32; mid_len];
             let (r0, ()) = self.run_f32_with(first, fill, |y| mid.copy_from_slice(&y[..mid_len]))?;
             let (r1, res) = self.run_f32_with(second, |dst| dst.copy_from_slice(&mid), read)?;
@@ -1672,6 +1666,82 @@ fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Indices of graphs that still require host DMA buffers.
+/// When `coherent` is `Some`, only non-coherent graphs are selected; when `None` (legacy fallback),
+/// every graph that has not yet been prepared is selected.
+fn unprepared_graphs(prepared: &[bool], coherent: Option<&[bool]>) -> Vec<usize> {
+    (0..prepared.len()).filter(|&i| !prepared[i] && !coherent.is_some_and(|c| c[i])).collect()
+}
+
+/// Size the coherent execution window for both single-graph execution and all valid raw batches
+/// (`run_batch_raw_with`), including heterogeneous input sizes and non-FP32/multi-tensor graphs.
+fn compute_window_bytes(
+    models: &[&Model],
+    fast_end: usize,
+    batches: bool,
+    max_ops: usize,
+    max_map: u64,
+    available: u64,
+    pinned_io: Option<&Range<usize>>,
+) -> (u64, u64) {
+    let mut single = PAGE;
+    let mut batch_bytes = PAGE;
+    for (i, m) in models.iter().enumerate().take(fast_end) {
+        if pinned_io.is_some_and(|r| r.contains(&i)) {
+            continue;
+        }
+        let need = align_page(PAGE + u64::from(m.input_bytes) + u64::from(m.output_bytes));
+        if need <= max_map {
+            single = single.max(need);
+        }
+        if !batches {
+            continue;
+        }
+        let mut max_in = 0u64;
+        let mut out_arena = 0u64;
+        for (j, mj) in models.iter().enumerate().take(fast_end.min(i + max_ops)).skip(i) {
+            if pinned_io.is_some_and(|r| r.contains(&j)) {
+                break;
+            }
+            max_in = max_in.max(u64::from(mj.input_bytes));
+            let extent = max_in + out_arena + u64::from(mj.output_bytes);
+            out_arena += u64::from(mj.output_arena);
+            let required = max_in + out_arena;
+            let batch_need = align_page(PAGE + required.max(extent));
+            if batch_need > max_map || required > available {
+                break;
+            }
+            if j != i {
+                batch_bytes = batch_bytes.max(batch_need);
+            }
+        }
+    }
+    (single, single.max(batch_bytes))
+}
+
+/// Validate producer and consumer layouts for `run_f32_pair_chained` before dispatching either graph.
+fn validate_chained_f32_pair(ma: &Model, a_vec: bool, mb: &Model, b_vec: bool) -> Result<usize> {
+    if !a_vec || !b_vec {
+        return Err(Error::invalid("chained pair graphs require single F32 vector I/O"));
+    }
+    if ma.inputs.len() != 1 || ma.outputs.len() != 1 || mb.inputs.len() != 1 || mb.outputs.len() != 1 {
+        return Err(Error::invalid("chained pair graphs require single input and output"));
+    }
+    let (a_out, b_in) = (&ma.outputs[0], &mb.inputs[0]);
+    if a_out.dtype != DType::F32 || b_in.dtype != DType::F32 {
+        return Err(Error::invalid("chained pair intermediate tensor must be F32"));
+    }
+    let mid_len = a_out.elements();
+    if mid_len != b_in.elements() {
+        return Err(Error::invalid(format!(
+            "chained pair size mismatch: producer outputs {} elements, consumer expects {}",
+            mid_len,
+            b_in.elements()
+        )));
+    }
+    Ok(mid_len)
+}
+
 /// Update a graph's device-time estimate from firmware-reported `Response::inf_time` (µs).
 /// Decoupled from host sleep/wait wall time so pre-wait delays cannot feed back into the estimate.
 fn update_inf_estimate(prev_us: u32, device_inf_us: u32) -> u32 {
@@ -1686,14 +1756,63 @@ fn update_inf_estimate(prev_us: u32, device_inf_us: u32) -> u32 {
 }
 
 /// Host pre-wait before `EXEC_WAIT` for a single-graph async submission, or `0` to stay on `EXEC_SYNC`.
+/// Clamped to `MAX_ADAPTIVE_REAP_US` so a corrupted or unusually large firmware timestamp cannot stall `EXEC_WAIT`.
 fn async_reap_wait_us(prev_inf_us: u32, spin_us: u32, async_margin_us: u32) -> u32 {
     let margin = async_margin_us.min(spin_us.saturating_sub(300));
-    if spin_us >= 600 && prev_inf_us > spin_us && margin >= 300 { prev_inf_us.saturating_sub(margin) } else { 0 }
+    if spin_us >= 600 && prev_inf_us > spin_us && margin >= 300 {
+        prev_inf_us.saturating_sub(margin).min(MAX_ADAPTIVE_REAP_US)
+    } else {
+        0
+    }
+}
+
+/// Wait until a single shared `deadline` computed before `EXEC_SUBMIT`, choosing spin or sleep by `spin_cap_us`.
+fn wait_until_reap_deadline(deadline: std::time::Instant, wait_us: u32, spin_cap_us: u32) {
+    if wait_us < 100 {
+        return;
+    }
+    if wait_us <= spin_cap_us {
+        while std::time::Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    } else if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        std::thread::sleep(remaining);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dxnn::{Blob, Tensor};
+
+    fn dummy_tensor(elems: usize, bytes: u32, dtype: DType) -> Tensor {
+        Tensor {
+            name: "t".into(),
+            shape: vec![1, elems as u32],
+            offset: 0,
+            bytes,
+            batch: 1,
+            rows: 1,
+            channels: elems,
+            stride: bytes as usize,
+            dtype,
+            transpose: false,
+            blocked: false,
+        }
+    }
+
+    fn dummy_model(in_elems: usize, in_bytes: u32, out_elems: usize, out_bytes: u32, out_arena: u32) -> Model {
+        Model {
+            rmap: Blob { offset: 0, size: 4096 },
+            weight: Blob { offset: 4096, size: 4096 },
+            commands: 1,
+            input_bytes: in_bytes,
+            output_bytes: out_bytes,
+            output_arena: out_arena,
+            inputs: vec![dummy_tensor(in_elems, in_bytes, DType::F32)],
+            outputs: vec![dummy_tensor(out_elems, out_bytes, DType::F32)],
+        }
+    }
 
     #[test]
     fn async_reap_defaults_off() {
@@ -1718,5 +1837,56 @@ mod tests {
             est = update_inf_estimate(est, device_inf_us);
             assert!((4800..=5000).contains(&est), "step {step}: estimate {est} drifted outside hardware range");
         }
+    }
+
+    #[test]
+    fn async_reap_wait_is_strictly_capped_and_uses_shared_deadline() {
+        assert_eq!(async_reap_wait_us(u32::MAX, 2000, DEFAULT_ASYNC_MARGIN_US), MAX_ADAPTIVE_REAP_US);
+        assert_eq!(async_reap_wait_us(100_000, 2000, DEFAULT_ASYNC_MARGIN_US), MAX_ADAPTIVE_REAP_US);
+        // Already-expired deadline returns promptly in both spin and sleep branches.
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        let t0 = std::time::Instant::now();
+        wait_until_reap_deadline(past, 500, DEFAULT_ASYNC_SPIN_CAP_US);
+        wait_until_reap_deadline(past, MAX_ADAPTIVE_REAP_US, DEFAULT_ASYNC_SPIN_CAP_US);
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn window_sizing_covers_heterogeneous_raw_batches() {
+        // Two FP32 graphs with 4 KiB and 8 KiB inputs and two 4 KiB outputs need
+        // PAGE (4 KiB) + max_in (8 KiB) + out0 (4 KiB) + out1 (4 KiB) = 20 KiB.
+        let m0 = dummy_model(1024, 4096, 1024, 4096, 4096);
+        let m1 = dummy_model(2048, 8192, 1024, 4096, 4096);
+        let (single, bytes) = compute_window_bytes(&[&m0, &m1], 2, true, 8, 4 << 20, 64 << 20, None);
+        assert_eq!(single, 16384);
+        assert_eq!(bytes, 20480);
+
+        // Multi-tensor / non-FP32 raw batches are also sized identically to run_batch_raw_with.
+        let mut m2 = dummy_model(1024, 4096, 1024, 4096, 8192);
+        m2.inputs.push(dummy_tensor(512, 512, DType::I8));
+        let (_, bytes_multi) = compute_window_bytes(&[&m0, &m2], 2, true, 8, 4 << 20, 64 << 20, None);
+        // PAGE(4K) + max_in(4K) + out_arena(4K + 8K) = 20 KiB.
+        assert_eq!(bytes_multi, 20480);
+    }
+
+    #[test]
+    fn chained_pair_validation_rejects_mismatched_sizes_before_dispatch() {
+        let producer = dummy_model(1024, 4096, 1024, 4096, 4096);
+        let consumer_bad = dummy_model(2048, 8192, 1024, 4096, 4096);
+        let consumer_ok = dummy_model(1024, 4096, 512, 2048, 2048);
+        assert!(validate_chained_f32_pair(&producer, true, &consumer_bad, true).is_err());
+        assert_eq!(validate_chained_f32_pair(&producer, true, &consumer_ok, true).unwrap(), 1024);
+    }
+
+    #[test]
+    fn legacy_fallback_prepares_every_unprepared_graph() {
+        // Reproduces --v2 / --split / no-FAST_CAPS: coherent is all false and prepared is all false,
+        // so the !fast path must select every graph rather than only `coherent[i]`.
+        assert_eq!(unprepared_graphs(&[false, false, false], None), vec![0, 1, 2]);
+        // Fast mode prepares only non-coherent graphs not yet prepared.
+        assert_eq!(unprepared_graphs(&[false, false, false], Some(&[true, false, true])), vec![1]);
+        // After fast mode prepared non-coherent graph 1 and map_window failed, legacy fallback
+        // prepares the remaining unprepared graphs (0 and 2) without duplicating graph 1.
+        assert_eq!(unprepared_graphs(&[false, true, false], None), vec![0, 2]);
     }
 }
