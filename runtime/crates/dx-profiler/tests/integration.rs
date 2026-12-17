@@ -483,3 +483,107 @@ fn mixed_sync_and_async_graph_retains_full_share_and_measured_gap_subset() {
         assert!(table.contains("100.0%"), "{table}");
     }
 }
+
+#[test]
+fn same_label_sync_and_concurrent_batch_preserves_measured_sync_gap() {
+    // Sync call (10.000 ms wall, 6.400 ms FW, 3.600 ms gap) + concurrent 2-member batch
+    // (2.060 ms wall, 2.200 ms summed work) sharing label "head".
+    let prof = Profiler::new("dense");
+    prof.set_poll_temperature(false);
+    prof.record_npu_call_with_bytes("head", 0.0, 10_000.0, 6400.0, 20_000_000, 0, 8192, false, 1, Some(0));
+    prof.record_npu_call_with_bytes("head", 11_000.0, 2060.0, 2200.0, 20_600_000, 0, 0, true, 2, Some(1));
+
+    let live = prof.analyze();
+    let rt = analyze_trace_json(&prof.export_perfetto_json().unwrap()).unwrap();
+    for sum in [&live, &rt] {
+        assert_eq!(sum.top_graphs.len(), 1);
+        let row = &sum.top_graphs[0];
+        assert_eq!(row.calls, 2);
+        assert_eq!(row.ioctl_measured_calls, 1);
+        assert_eq!(row.total_fw_us, None);
+        assert_eq!(row.total_ioctl_us, Some(3600.0));
+        assert_eq!(row.mean_ioctl_us, Some(3600.0));
+        assert!((row.share_of_total_pct - 100.0).abs() < 1e-6);
+        assert_eq!(sum.top_host_gaps.len(), 1);
+        assert_eq!(sum.top_host_gaps[0].label, "ioctl:head");
+        let table = sum.format_table();
+        assert!(table.contains("3.600(1/2)"), "{table}");
+    }
+}
+
+#[test]
+fn combined_legacy_v8_and_v9_async_trace_counts_both_dispatches() {
+    let combined = r#"{
+      "displayTimeUnit": "ms",
+      "metadata": {"profiler": "dx-open-profiler", "version": 1, "model": "dense", "resident_lpddr5_bytes": 0},
+      "traceEvents": [
+        {"name": "head00", "cat": "npu_fw", "ph": "X", "pid": 1, "tid": 1, "ts": 1600.0, "dur": 8000.0,
+         "args": {"graph": "head00", "fw_us": 8000.0, "fw_work_us": 8000.0, "wall_us": 3031.0,
+                  "timing_mode": "async_split_ioctls", "submit_start_us": 100.0, "submit_dur_us": 1500.0,
+                  "wait_start_us": 7127.0, "wait_dur_us": 1531.0, "weight_bytes": 20000000, "rmap_bytes": 512,
+                  "io_bytes": 8192, "dram_bytes": 20008704, "is_batch": false, "batch_count": 1}},
+        {"name": "EXEC_SUBMIT head00", "cat": "driver_ioctl", "ph": "X", "pid": 2, "tid": 1, "ts": 100.0, "dur": 1500.0,
+         "args": {"graph": "head00", "phase": "submit", "timing_mode": "async_split_ioctls", "wall_us": 3031.0, "fw_us": 8000.0}},
+        {"name": "EXEC_WAIT head00", "cat": "driver_ioctl", "ph": "X", "pid": 2, "tid": 1, "ts": 7127.0, "dur": 1531.0,
+         "args": {"graph": "head00", "phase": "wait", "timing_mode": "async_split_ioctls", "wall_us": 3031.0, "fw_us": 8000.0}},
+        {"name": "EXEC_SUBMIT head00", "cat": "driver_ioctl", "ph": "X", "pid": 2, "tid": 1, "ts": 10100.0, "dur": 1500.0,
+         "args": {"graph": "head00", "phase": "submit", "timing_mode": "async_split_ioctls", "submit_start_us": 10100.0, "submit_dur_us": 1500.0}},
+        {"name": "EXEC_WAIT head00", "cat": "driver_ioctl", "ph": "X", "pid": 2, "tid": 1, "ts": 17127.0, "dur": 1531.0,
+         "args": {"graph": "head00", "phase": "wait", "timing_mode": "async_split_ioctls", "fw_us": 8000.0, "fw_work_us": 8000.0,
+                  "wall_us": 3031.0, "call_elapsed_us": 8558.0, "submit_start_us": 10100.0, "submit_dur_us": 1500.0,
+                  "wait_start_us": 17127.0, "wait_dur_us": 1531.0, "weight_bytes": 20000000, "rmap_bytes": 512,
+                  "io_bytes": 8192, "dram_bytes": 20008704, "is_batch": false, "batch_count": 1}}
+      ]
+    }"#;
+    let sum = analyze_trace_json(combined).unwrap();
+    assert_eq!(sum.top_graphs.len(), 1);
+    assert_eq!(sum.top_graphs[0].calls, 2);
+    assert!((sum.npu_fw_ms - 16.0).abs() < 1e-6);
+    assert_eq!(sum.aggregate_dram_bytes, 40_017_408);
+}
+
+#[test]
+fn saved_v8_summary_infers_measured_gap_calls_without_zero_denominator() {
+    let v8_json = r#"{
+      "model": "dense",
+      "total_wall_ms": 2.076,
+      "npu_fw_ms": 1.0,
+      "ioctl_gap_ms": 1.076,
+      "host_cpu_ms": 0.0,
+      "npu_fw_pct": 48.16955684007707,
+      "ioctl_gap_pct": 51.83044315992293,
+      "host_cpu_pct": 0.0,
+      "aggregate_dram_bytes": 20000000,
+      "aggregate_weight_bytes": 20000000,
+      "aggregate_bw_gbs": 20.0,
+      "resident_lpddr5_mib": 100.0,
+      "peak_temp_c": null,
+      "mean_temp_c": null,
+      "tpot": {"count": 0, "mean_ms": 0.0, "min_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0, "mean_tok_per_sec": 0.0},
+      "overall_bottleneck": "Launch/IRQ-bound",
+      "top_graphs": [{
+        "name": "head00",
+        "calls": 1,
+        "total_wall_us": 2076.0,
+        "total_fw_us": 1000.0,
+        "total_fw_work_us": 1000.0,
+        "total_ioctl_us": 1076.0,
+        "mean_fw_us": 1000.0,
+        "mean_ioctl_us": 1076.0,
+        "weight_bytes": 20000000,
+        "io_bytes": 0,
+        "dram_bytes": 20000000,
+        "achieved_bw_gbs": 20.0,
+        "wall_bw_gbs": 9.633911,
+        "share_of_total_pct": 100.0,
+        "bottleneck": "Launch/IRQ-bound"
+      }],
+      "top_host_ops": [],
+      "top_host_gaps": []
+    }"#;
+    let sum: dx_profiler::ProfileSummary = serde_json::from_str(v8_json).unwrap();
+    assert_eq!(sum.top_graphs[0].ioctl_measured_calls, 1);
+    let table = sum.format_table();
+    assert!(table.contains("1.076"), "{table}");
+    assert!(!table.contains("1.076(0/1)"), "{table}");
+}

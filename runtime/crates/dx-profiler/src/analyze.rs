@@ -37,6 +37,7 @@ impl BottleneckTag {
 
 /// Aggregated hotspot row for one NPU graph name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "GraphHotspotWire")]
 pub struct GraphHotspot {
     pub name: String,
     pub calls: u64,
@@ -70,6 +71,66 @@ pub struct GraphHotspot {
     pub peak_bw_pct: Option<f64>,
     pub share_of_total_pct: f64,
     pub bottleneck: BottleneckTag,
+}
+
+#[derive(Deserialize)]
+struct GraphHotspotWire {
+    name: String,
+    calls: u64,
+    total_wall_us: f64,
+    #[serde(default)]
+    total_fw_us: Option<f64>,
+    #[serde(default)]
+    total_fw_work_us: f64,
+    #[serde(default)]
+    total_ioctl_us: Option<f64>,
+    #[serde(default)]
+    mean_fw_us: Option<f64>,
+    #[serde(default)]
+    mean_ioctl_us: Option<f64>,
+    #[serde(default)]
+    ioctl_measured_calls: Option<u64>,
+    weight_bytes: u64,
+    io_bytes: u64,
+    dram_bytes: u64,
+    #[serde(default)]
+    achieved_bw_gbs: Option<f64>,
+    #[serde(default)]
+    wall_bw_gbs: f64,
+    #[serde(default)]
+    peak_bw_pct: Option<f64>,
+    share_of_total_pct: f64,
+    bottleneck: BottleneckTag,
+}
+
+impl From<GraphHotspotWire> for GraphHotspot {
+    fn from(w: GraphHotspotWire) -> Self {
+        // Legacy v8 summaries omitted `ioctl_measured_calls`; infer `calls` when a measured gap exists.
+        let ioctl_measured_calls = match w.ioctl_measured_calls {
+            Some(c) => c,
+            None if w.total_ioctl_us.is_some() => w.calls,
+            None => 0,
+        };
+        Self {
+            name: w.name,
+            calls: w.calls,
+            total_wall_us: w.total_wall_us,
+            total_fw_us: w.total_fw_us,
+            total_fw_work_us: w.total_fw_work_us,
+            total_ioctl_us: w.total_ioctl_us,
+            mean_fw_us: w.mean_fw_us,
+            mean_ioctl_us: w.mean_ioctl_us,
+            ioctl_measured_calls,
+            weight_bytes: w.weight_bytes,
+            io_bytes: w.io_bytes,
+            dram_bytes: w.dram_bytes,
+            achieved_bw_gbs: w.achieved_bw_gbs,
+            wall_bw_gbs: w.wall_bw_gbs,
+            peak_bw_pct: w.peak_bw_pct,
+            share_of_total_pct: w.share_of_total_pct,
+            bottleneck: w.bottleneck,
+        }
+    }
 }
 
 /// Aggregated hotspot row for one host CPU operator label.
@@ -326,30 +387,23 @@ pub fn analyze_records(
             };
             let exact_fw = a.fw_unmeasured_calls == 0 && a.fw_measured_calls > 0;
             let has_ioctl = a.ioctl_measured_calls > 0;
-            let (total_fw_us, total_ioctl_us, mean_fw_us, mean_ioctl_us, achieved_bw_gbs, peak_pct, bottleneck) =
-                if exact_fw {
-                    let bw_gbs = if a.fw_us > 0.0 { (a.total_dram_bytes as f64) / (a.fw_us * 1e-6) / 1e9 } else { 0.0 };
-                    let peak_pct = peak_gbs.map(|p| (bw_gbs / p) * 100.0);
-                    let ioctl_ratio = if has_ioctl && a.accounted_us > 0.0 { a.ioctl_us / a.accounted_us } else { 0.0 };
-                    let bottleneck = if has_ioctl && ioctl_ratio >= 0.35 {
-                        BottleneckTag::LaunchIrqBound
-                    } else if peak_pct.is_some_and(|p| p >= 50.0) {
-                        BottleneckTag::Lpddr5Bound
-                    } else {
-                        BottleneckTag::Balanced
-                    };
-                    (
-                        Some(a.fw_us),
-                        has_ioctl.then_some(a.ioctl_us),
-                        Some(a.fw_us / calls_f),
-                        has_ioctl.then_some(a.ioctl_us / (a.ioctl_measured_calls as f64)),
-                        Some(bw_gbs),
-                        peak_pct,
-                        bottleneck,
-                    )
+            let total_ioctl_us = has_ioctl.then_some(a.ioctl_us);
+            let mean_ioctl_us = has_ioctl.then_some(a.ioctl_us / (a.ioctl_measured_calls as f64));
+            let (total_fw_us, mean_fw_us, achieved_bw_gbs, peak_pct, bottleneck) = if exact_fw {
+                let bw_gbs = if a.fw_us > 0.0 { (a.total_dram_bytes as f64) / (a.fw_us * 1e-6) / 1e9 } else { 0.0 };
+                let peak_pct = peak_gbs.map(|p| (bw_gbs / p) * 100.0);
+                let ioctl_ratio = if has_ioctl && a.accounted_us > 0.0 { a.ioctl_us / a.accounted_us } else { 0.0 };
+                let bottleneck = if has_ioctl && ioctl_ratio >= 0.35 {
+                    BottleneckTag::LaunchIrqBound
+                } else if peak_pct.is_some_and(|p| p >= 50.0) {
+                    BottleneckTag::Lpddr5Bound
                 } else {
-                    (None, None, None, None, None, None, BottleneckTag::ConcurrentBatch)
+                    BottleneckTag::Balanced
                 };
+                (Some(a.fw_us), Some(a.fw_us / calls_f), Some(bw_gbs), peak_pct, bottleneck)
+            } else {
+                (None, None, None, None, BottleneckTag::ConcurrentBatch)
+            };
             GraphHotspot {
                 name: name.to_owned(),
                 calls: a.calls,
@@ -455,13 +509,6 @@ pub fn analyze_trace_json_with_peak(raw_json: &str, peak_bw_gbs: Option<f64>) ->
     let mut host_spans = Vec::new();
     let mut counters = Vec::new();
 
-    let has_legacy_async_npu_fw = doc.trace_events.iter().any(|ev| {
-        ev.ph == "X"
-            && ev.cat.as_deref() == Some("npu_fw")
-            && ev.args.as_ref().and_then(|a| a.get("timing_mode")).and_then(|v| v.as_str())
-                == Some("async_split_ioctls")
-    });
-
     for ev in &doc.trace_events {
         match ev.ph.as_str() {
             "X" => {
@@ -525,9 +572,11 @@ pub fn analyze_trace_json_with_peak(raw_json: &str, peak_bw_gbs: Option<f64>) ->
                         token_pos: args.and_then(|a| a.get("token_pos")).and_then(|v| v.as_u64()).map(|v| v as u32),
                     });
                 } else if cat == "driver_ioctl"
-                    && !has_legacy_async_npu_fw
                     && args.and_then(|a| a.get("timing_mode")).and_then(|v| v.as_str()) == Some("async_split_ioctls")
                     && args.and_then(|a| a.get("phase")).and_then(|v| v.as_str()) == Some("wait")
+                    && (args.and_then(|a| a.get("call_elapsed_us")).is_some()
+                        || args.and_then(|a| a.get("submit_start_us")).is_some()
+                        || args.and_then(|a| a.get("dram_bytes")).is_some())
                 {
                     let arg_f = |k: &str, def: f64| args.and_then(|a| a.get(k)).and_then(|v| v.as_f64()).unwrap_or(def);
                     let arg_u = |k: &str| args.and_then(|a| a.get(k)).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -780,10 +829,15 @@ impl ProfileSummary {
             );
             for g in &self.top_graphs {
                 let fw_cell = g.total_fw_us.map_or_else(|| "n/a".into(), |v| format!("{:.3}", v / 1000.0));
+                let measured = if g.ioctl_measured_calls == 0 && g.total_ioctl_us.is_some() {
+                    g.calls
+                } else {
+                    g.ioctl_measured_calls
+                };
                 let gap_cell = match g.total_ioctl_us {
                     None => "n/a".into(),
-                    Some(v) if g.ioctl_measured_calls < g.calls => {
-                        format!("{:.3}({}/{})", v / 1000.0, g.ioctl_measured_calls, g.calls)
+                    Some(v) if measured < g.calls => {
+                        format!("{:.3}({}/{})", v / 1000.0, measured, g.calls)
                     }
                     Some(v) => format!("{:.3}", v / 1000.0),
                 };

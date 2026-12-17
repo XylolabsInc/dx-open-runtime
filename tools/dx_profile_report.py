@@ -162,15 +162,6 @@ def analyze_trace(doc: dict[str, Any], peak_bw_gbs: float | None = None) -> dict
             return max(wall_us, max(0.0, float(args["call_elapsed_us"])))
         return wall_us
 
-    has_legacy_async_npu_fw = any(
-        isinstance(ev, dict)
-        and ev.get("ph") == "X"
-        and ev.get("cat") == "npu_fw"
-        and isinstance(ev.get("args"), dict)
-        and ev["args"].get("timing_mode") == "async_split_ioctls"
-        for ev in events
-    )
-
     for ev in events:
         if not isinstance(ev, dict):
             continue
@@ -205,9 +196,9 @@ def analyze_trace(doc: dict[str, Any], peak_bw_gbs: float | None = None) -> dict
                 record_npu_span(name, wall_us, call_elapsed_us, fw_us, fw_work_us, ioctl_us, weight_bytes, io_bytes, dram)
             elif (
                 cat == "driver_ioctl"
-                and not has_legacy_async_npu_fw
                 and args.get("timing_mode") == "async_split_ioctls"
                 and args.get("phase") == "wait"
+                and ("call_elapsed_us" in args or "submit_start_us" in args or "dram_bytes" in args)
             ):
                 raw_fw = max(0.0, float(args.get("fw_us", 0.0)))
                 wall_us = max(0.0, float(args.get("wall_us", dur)))
@@ -291,6 +282,9 @@ def analyze_trace(doc: dict[str, Any], peak_bw_gbs: float | None = None) -> dict
             "wall_bw_gbs": wall_bw,
             "share_of_total_pct": pct(a["accounted_us"]),
         }
+        if has_ioctl:
+            row["total_ioctl_us"] = a["ioctl_us"]
+            row["mean_ioctl_us"] = a["ioctl_us"] / a["ioctl_measured_calls"]
         if exact_fw:
             bw = (a["total_dram_bytes"] / (a["fw_us"] * 1e-6) / 1e9) if a["fw_us"] > 0.0 else 0.0
             peak_pct = (bw / peak_gbs) * 100.0 if peak_gbs is not None else None
@@ -303,9 +297,6 @@ def analyze_trace(doc: dict[str, Any], peak_bw_gbs: float | None = None) -> dict
                 tag = "Balanced"
             row["total_fw_us"] = a["fw_us"]
             row["mean_fw_us"] = a["fw_us"] / calls
-            if has_ioctl:
-                row["total_ioctl_us"] = a["ioctl_us"]
-                row["mean_ioctl_us"] = a["ioctl_us"] / a["ioctl_measured_calls"]
             row["achieved_bw_gbs"] = bw
             if peak_pct is not None:
                 row["peak_bw_pct"] = peak_pct
@@ -420,8 +411,9 @@ def analyze_trace(doc: dict[str, Any], peak_bw_gbs: float | None = None) -> dict
     }
     if batch_wall_bw is not None:
         result["batch_wall_bw_gbs"] = batch_wall_bw
-    if agg_peak_pct is not None and peak_gbs is not None:
+    if agg_peak_pct is not None:
         result["aggregate_peak_bw_pct"] = agg_peak_pct
+    if peak_gbs is not None:
         result["lpddr5_peak_gbs"] = peak_gbs
     return result
 
@@ -498,10 +490,17 @@ def format_table(summary: dict[str, Any]) -> str:
             fw_cell = "n/a" if g.get("total_fw_us") is None else f"{g['total_fw_us'] / 1000.0:.3f}"
             if g.get("total_ioctl_us") is None:
                 gap_cell = "n/a"
-            elif int(g.get("ioctl_measured_calls", g["calls"])) < int(g["calls"]):
-                gap_cell = f"{g['total_ioctl_us'] / 1000.0:.3f}({g['ioctl_measured_calls']}/{g['calls']})"
             else:
-                gap_cell = f"{g['total_ioctl_us'] / 1000.0:.3f}"
+                raw_measured = g.get("ioctl_measured_calls")
+                measured = (
+                    int(g["calls"])
+                    if (raw_measured is None or int(raw_measured) == 0)
+                    else int(raw_measured)
+                )
+                if measured < int(g["calls"]):
+                    gap_cell = f"{g['total_ioctl_us'] / 1000.0:.3f}({measured}/{g['calls']})"
+                else:
+                    gap_cell = f"{g['total_ioctl_us'] / 1000.0:.3f}"
             bw_cell = "n/a" if g.get("achieved_bw_gbs") is None else f"{g['achieved_bw_gbs']:.2f}"
             lines.append(
                 f"{_trunc(g['name'], 28):<28} {g['calls']:>6} {g['total_wall_us'] / 1000.0:>9.3f} "
@@ -869,6 +868,146 @@ def run_self_test() -> None:
     mtable = format_table(sm)
     assert "Driver/IRQ Gap=3.60 ms (22.0%, 1/2 measured)" in mtable
     assert "3.600(1/2)" in mtable
+
+    # Sync + concurrent batch sharing a graph label must keep the measured sync gap on the graph row.
+    sync_batch_doc = {
+        "displayTimeUnit": "ms",
+        "metadata": {"profiler": "dx-open-profiler", "version": 1, "model": "dense", "resident_lpddr5_bytes": 0},
+        "traceEvents": [
+            {
+                "name": "head",
+                "cat": "npu_fw",
+                "ph": "X",
+                "pid": 1,
+                "tid": 1,
+                "ts": 1800.0,
+                "dur": 6400.0,
+                "args": {
+                    "graph": "head",
+                    "fw_us": 6400.0,
+                    "fw_work_us": 6400.0,
+                    "wall_us": 10_000.0,
+                    "ioctl_us": 3600.0,
+                    "weight_bytes": 20_000_000,
+                    "rmap_bytes": 0,
+                    "io_bytes": 8192,
+                    "dram_bytes": 20_008_192,
+                    "is_batch": False,
+                    "batch_count": 1,
+                },
+            },
+            {
+                "name": "EXEC_BATCH head",
+                "cat": "driver_ioctl",
+                "ph": "X",
+                "pid": 2,
+                "tid": 1,
+                "ts": 11_000.0,
+                "dur": 2060.0,
+                "args": {
+                    "graph": "head",
+                    "wall_us": 2060.0,
+                    "fw_work_us": 2200.0,
+                    "timing_mode": "concurrent_batch_summed_work",
+                    "weight_bytes": 20_600_000,
+                    "rmap_bytes": 0,
+                    "io_bytes": 0,
+                    "dram_bytes": 20_600_000,
+                    "is_batch": True,
+                    "batch_count": 2,
+                },
+            },
+        ],
+    }
+    ssb = analyze_trace(sync_batch_doc)
+    sbrow = ssb["top_graphs"][0]
+    assert sbrow["calls"] == 2
+    assert sbrow["ioctl_measured_calls"] == 1
+    assert "total_fw_us" not in sbrow
+    assert abs(sbrow["total_ioctl_us"] - 3600.0) < 1e-6
+    assert abs(sbrow["mean_ioctl_us"] - 3600.0) < 1e-6
+    assert "3.600(1/2)" in format_table(ssb)
+
+    # Combined v8 legacy npu_fw + v9 EXEC_WAIT async trace must count both calls.
+    combined_doc = {
+        "displayTimeUnit": "ms",
+        "metadata": {"profiler": "dx-open-profiler", "version": 1, "model": "dense", "resident_lpddr5_bytes": 0},
+        "traceEvents": [
+            {
+                "name": "head00",
+                "cat": "npu_fw",
+                "ph": "X",
+                "pid": 1,
+                "tid": 1,
+                "ts": 1600.0,
+                "dur": 8000.0,
+                "args": {
+                    "graph": "head00",
+                    "fw_us": 8000.0,
+                    "fw_work_us": 8000.0,
+                    "wall_us": 3031.0,
+                    "timing_mode": "async_split_ioctls",
+                    "submit_start_us": 100.0,
+                    "submit_dur_us": 1500.0,
+                    "wait_start_us": 7127.0,
+                    "wait_dur_us": 1531.0,
+                    "weight_bytes": 20_000_000,
+                    "rmap_bytes": 512,
+                    "io_bytes": 8192,
+                    "dram_bytes": 20_008_704,
+                    "is_batch": False,
+                    "batch_count": 1,
+                },
+            },
+            {
+                "name": "EXEC_WAIT head00",
+                "cat": "driver_ioctl",
+                "ph": "X",
+                "pid": 2,
+                "tid": 1,
+                "ts": 7127.0,
+                "dur": 1531.0,
+                "args": {"graph": "head00", "phase": "wait", "timing_mode": "async_split_ioctls", "wall_us": 3031.0, "fw_us": 8000.0},
+            },
+            {
+                "name": "EXEC_WAIT head00",
+                "cat": "driver_ioctl",
+                "ph": "X",
+                "pid": 2,
+                "tid": 1,
+                "ts": 17127.0,
+                "dur": 1531.0,
+                "args": {
+                    "graph": "head00",
+                    "phase": "wait",
+                    "timing_mode": "async_split_ioctls",
+                    "fw_us": 8000.0,
+                    "fw_work_us": 8000.0,
+                    "wall_us": 3031.0,
+                    "call_elapsed_us": 8558.0,
+                    "submit_start_us": 10100.0,
+                    "submit_dur_us": 1500.0,
+                    "wait_start_us": 17127.0,
+                    "wait_dur_us": 1531.0,
+                    "weight_bytes": 20_000_000,
+                    "rmap_bytes": 512,
+                    "io_bytes": 8192,
+                    "dram_bytes": 20_008_704,
+                    "is_batch": False,
+                    "batch_count": 1,
+                },
+            },
+        ],
+    }
+    sc = analyze_trace(combined_doc)
+    assert sc["top_graphs"][0]["calls"] == 2
+    assert abs(sc["npu_fw_ms"] - 16.0) < 1e-6
+    assert sc["aggregate_dram_bytes"] == 40_017_408
+
+    # All-concurrent trace with --peak-bw-gbs preserves lpddr5_peak_gbs matching Rust JSON.
+    sb_peak = analyze_trace(batch_doc, peak_bw_gbs=32.0)
+    assert abs(sb_peak["lpddr5_peak_gbs"] - 32.0) < 1e-6
+    assert "aggregate_peak_bw_pct" not in sb_peak
     print("PYTHON_PROFILE_REPORT_SELF_TEST_PASS")
 
 
