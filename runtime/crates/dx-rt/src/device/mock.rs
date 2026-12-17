@@ -31,16 +31,22 @@ pub(crate) struct MockCard {
     pub memory: Vec<u8>,
     pub uploads: Vec<(u32, Vec<u8>)>,
     pub calls: Vec<Call>,
+    pub max_v2_mapping: u32,
     open_files: usize,
     mapped: bool,
 }
 
 impl MockCard {
     pub fn fresh() -> Arc<Mutex<Self>> {
+        Self::fresh_with_mem(MEM_SIZE, 0)
+    }
+
+    pub fn fresh_with_mem(mem_size: u64, max_v2_mapping: u32) -> Arc<Mutex<Self>> {
         let card = Arc::new(Mutex::new(Self {
-            memory: vec![0; MEM_SIZE as usize],
+            memory: vec![0; mem_size as usize],
             uploads: Vec::new(),
             calls: Vec::new(),
+            max_v2_mapping,
             open_files: 0,
             mapped: false,
         }));
@@ -98,7 +104,8 @@ impl MockDevice {
 
     pub fn identify(&self) -> io::Result<DeviceInfo> {
         self.message(Command::Identify, 0)?;
-        Ok(DeviceInfo { variant: 202, mem_size: MEM_SIZE, num_dma_ch: 3, ..DeviceInfo::default() })
+        let mem_size = self.card.lock().unwrap().memory.len() as u64;
+        Ok(DeviceInfo { variant: 202, mem_size, num_dma_ch: 3, ..DeviceInfo::default() })
     }
 
     pub fn recovery(&self) -> io::Result<()> {
@@ -172,7 +179,12 @@ impl MockDevice {
     }
 
     pub fn fast_caps_v2(&self) -> io::Result<CapabilitiesV2> {
-        Ok(CapabilitiesV2::default())
+        let max_mapping = self.card.lock().unwrap().max_v2_mapping;
+        if max_mapping == 0 {
+            Ok(CapabilitiesV2::default())
+        } else {
+            Ok(CapabilitiesV2 { version: dx_uapi::EXTENSION_VERSION, max_mapping, ..CapabilitiesV2::default() })
+        }
     }
 
     pub fn map_window(&mut self, bytes: usize) -> io::Result<()> {

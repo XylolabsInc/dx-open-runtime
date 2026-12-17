@@ -310,6 +310,13 @@ pub fn resident_bytes(graphs: &[Projection]) -> Result<u64> {
     Ok(session_plan(graphs, Submission::Automatic, &[])?.1)
 }
 
+fn check_residency(bytes: u64) -> Result<()> {
+    if bytes >= RESIDENT_LIMIT {
+        return Err(Error::runtime(format!("LFM3 residency exceeds the 3.5 GiB limit ({bytes} bytes)")));
+    }
+    Ok(())
+}
+
 fn session_plan(
     graphs: &[Projection],
     submission: Submission,
@@ -335,9 +342,7 @@ fn session_plan(
         }
     }
     let bytes = plan.memory_for(submission, groups, None)?.device_bytes();
-    if bytes >= RESIDENT_LIMIT {
-        return Err(Error::runtime("LFM3 residency exceeds the 3.5 GiB limit"));
-    }
+    check_residency(bytes)?;
     Ok((plan, bytes))
 }
 
@@ -369,6 +374,7 @@ impl Backend {
             device.spin_us,
             groups,
         )?;
+        check_residency(session.residency().device_bytes)?;
         Ok(Self { session })
     }
 
@@ -2899,5 +2905,37 @@ mod tests {
             serial.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             threaded.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn abi4_batch_window_triggers_residency_guard() {
+        let dir = std::env::temp_dir().join(format!("dx-lfm3-abi4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let Guard(ref dir) = Guard(dir);
+        let large_command =
+            ((RESIDENT_LIMIT - u64::from(dx_uapi::FAST_MAX_MAPPING) - 5 * dx_uapi::PAGE) / 960 * 960) as u32;
+        let p0 = dir.join("g0.dxnn");
+        let p1 = dir.join("g1.dxnn");
+        crate::test_dxnn::write_dxnn(&p0, 4096, 16, 32, b"a", large_command);
+        crate::test_dxnn::write_dxnn(&p1, 4096, 16, 32, b"b", 960);
+        let graphs = vec![
+            Projection { path: p0, input: 4096 * 16, output: 4096 * 32, padded: 4096 * 32 },
+            Projection { path: p1, input: 4096 * 16, output: 4096 * 32, padded: 4096 * 32 },
+        ];
+        let (_, combined) = session_plan(&graphs, Submission::Combined, &[]).unwrap();
+        assert_eq!(combined, 3_757_830_144);
+        for submission in [Submission::Automatic, Submission::Fast] {
+            let err = session_plan(&graphs, submission, &[]).unwrap_err();
+            assert!(err.to_string().contains("3.5 GiB limit"), "{err}");
+        }
+        assert!(check_residency(3_758_088_192).is_ok());
+        assert!(check_residency(3_758_354_432).unwrap_err().to_string().contains("3.5 GiB limit"));
     }
 }

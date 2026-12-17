@@ -3,7 +3,7 @@
 //! Device-independent memory planning for a set of DXNN graphs.
 
 use crate::{Error, Result, Submission};
-use dx_uapi::{FAST_MAX_MAPPING, FAST_MAX_PLANS, MAX_OPS, PAGE};
+use dx_uapi::{FAST_MAX_MAPPING, FAST_MAX_PLANS, FAST_V2_MAX_MAPPING, MAX_OPS, PAGE};
 use dxnn::{Blob, Container, Model};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,8 +81,9 @@ impl SessionPlan {
     }
 
     /// Upper bound for the activation arena at load for this submission mode and set of
-    /// shared-input groups. Automatic submission accounts for an ABI 3 device when it can
-    /// use one. Graphs in `pinned` use registered buffers in place of the coherent window.
+    /// shared-input groups. Automatic submission accounts for execution ABI 3/4 (up to
+    /// `FAST_V2_MAX_MAPPING`) when it can use one. Graphs in `pinned` use registered buffers
+    /// in place of the coherent window.
     pub fn memory_for(
         &self,
         submission: Submission,
@@ -102,15 +103,19 @@ impl SessionPlan {
         if !groups.is_empty() && groups.len() >= max_plans - count {
             return Err(Error::runtime("no execution plan slot left"));
         }
-        let mapping = u64::from(FAST_MAX_MAPPING);
-        let any_coherent = fast
-            && self
+        if fast {
+            let max_map = u64::from(FAST_MAX_MAPPING.max(FAST_V2_MAX_MAPPING));
+            let batches = count > 1 && count < max_plans;
+            let model_refs: Vec<&Model> = self.models.iter().collect();
+            let (_, bytes) = compute_window_bytes(&model_refs, count, batches, MAX_OPS, max_map, u64::MAX, pinned);
+            let any_coherent = self
                 .models
                 .iter()
                 .enumerate()
-                .any(|(i, m)| !pinned.is_some_and(|p| p.contains(&i)) && window_fits(m, mapping));
-        if batch_window(count, max_plans, 3, any_coherent) {
-            memory.io_bytes = memory.io_bytes.max(mapping - PAGE);
+                .any(|(i, m)| !pinned.is_some_and(|p| p.contains(&i)) && mapping_size(m) <= bytes);
+            if batch_window(count, max_plans, 3, any_coherent) && bytes > PAGE {
+                memory.io_bytes = memory.io_bytes.max(bytes - PAGE);
+            }
         }
         for &(first, count) in groups {
             let (input, arena, _) = group_extent(&self.models, first, count, |m| m)?;
@@ -120,8 +125,54 @@ impl SessionPlan {
     }
 }
 
-pub(crate) fn window_fits(model: &Model, mapping_bytes: u64) -> bool {
-    PAGE + u64::from(model.input_bytes) + u64::from(model.output_bytes) <= mapping_bytes
+pub(crate) fn mapping_size(model: &Model) -> u64 {
+    align_page(PAGE + u64::from(model.input_bytes) + u64::from(model.output_bytes))
+}
+
+/// Size the coherent execution window for both single-graph execution and all valid raw batches
+/// (`run_batch_raw_with`), including heterogeneous input sizes and non-FP32/multi-tensor graphs.
+pub(crate) fn compute_window_bytes(
+    models: &[&Model],
+    fast_end: usize,
+    batches: bool,
+    max_ops: usize,
+    max_map: u64,
+    available: u64,
+    pinned_io: Option<&Range<usize>>,
+) -> (u64, u64) {
+    let mut single = PAGE;
+    let mut batch_bytes = PAGE;
+    for (i, m) in models.iter().enumerate().take(fast_end) {
+        if pinned_io.is_some_and(|r| r.contains(&i)) {
+            continue;
+        }
+        let need = mapping_size(m);
+        if need <= max_map {
+            single = single.max(need);
+        }
+        if !batches {
+            continue;
+        }
+        let mut max_in = 0u64;
+        let mut out_arena = 0u64;
+        for (j, mj) in models.iter().enumerate().take(fast_end.min(i + max_ops)).skip(i) {
+            if pinned_io.is_some_and(|r| r.contains(&j)) {
+                break;
+            }
+            max_in = max_in.max(u64::from(mj.input_bytes));
+            let extent = max_in + out_arena + u64::from(mj.output_bytes);
+            out_arena += u64::from(mj.output_arena);
+            let required = max_in + out_arena;
+            let batch_need = align_page(PAGE + required.max(extent));
+            if batch_need > max_map || required > available {
+                break;
+            }
+            if j != i {
+                batch_bytes = batch_bytes.max(batch_need);
+            }
+        }
+    }
+    (single, single.max(batch_bytes))
 }
 
 pub(crate) fn batch_window(graphs: usize, max_plans: usize, channels: u32, any_coherent: bool) -> bool {

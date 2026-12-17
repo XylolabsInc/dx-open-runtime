@@ -166,8 +166,10 @@ reference and checks every prompt and cached decode position.
 
 At load, `dx_open_vlm` reports page-aligned device weights and commands,
 the shared I/O arena, the reserved page and the remaining bytes below
-3.5 GiB. Before load, the residency check includes the full synchronous
-ABI 3 batch window for eligible graph sets in automatic and fast modes.
+3.5 GiB. Before load, the residency check sizes the coherent batch
+window up to the ABI 4 ceiling (4 MiB) for eligible graph sets in
+automatic and fast modes, and rejects live residency at or above
+3.5 GiB after load.
 `device_shared_weight_bytes` reports the page-rounded bytes saved.
 Set `DX_NO_WEIGHT_SHARE=1` to allocate a weight copy per graph.
 
