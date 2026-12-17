@@ -111,7 +111,6 @@ pub struct Session {
     async_margin_us: u32,
     async_spin_cap_us: u32,
     last_inf_us: Vec<u32>,
-    last_batch_wall_us: u32,
     spin: u32,
     batch_capacity: u32,
     fast_count: usize,
@@ -258,7 +257,6 @@ impl Session {
             async_margin_us: DEFAULT_ASYNC_MARGIN_US,
             async_spin_cap_us: DEFAULT_ASYNC_SPIN_CAP_US,
             last_inf_us: vec![0; n_graphs],
-            last_batch_wall_us: 0,
             spin: 0,
             batch_capacity: 0,
             fast_count: 0,
@@ -802,12 +800,11 @@ impl Session {
         self.pending = true;
         let response = if self.device.os.window_len() != 0 && index < self.fast_count {
             if self.async_ok && self.async_reap {
-                let g_t0 = std::time::Instant::now();
                 let prev = self.last_inf_us[index];
-                let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
-                if self.spin >= 600 && prev > self.spin && margin >= 300 {
+                let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
+                if wait_us > 0 {
+                    let g_t0 = std::time::Instant::now();
                     let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                    let wait_us = prev.saturating_sub(margin);
                     if wait_us >= 100 {
                         let dur = Duration::from_micros(u64::from(wait_us));
                         if wait_us <= self.async_spin_cap_us {
@@ -823,9 +820,7 @@ impl Session {
                     self.device.execute(index as u32, false)?;
                 }
                 let r = self.device.result(0)?;
-                let cur = g_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-                self.last_inf_us[index] =
-                    if prev == 0 || cur < prev { cur } else { prev.saturating_add((cur - prev) >> 3) };
+                self.last_inf_us[index] = update_inf_estimate(prev, r.inf_time);
                 r
             } else {
                 self.device.execute(index as u32, false)?;
@@ -1500,39 +1495,13 @@ impl Session {
             }
             self.device.install(&plan, None)?;
             self.batch = Some((first, count));
-            self.last_batch_wall_us = 0;
         }
         let input_bytes = initial.input_bytes as usize;
         let win_in = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
         self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
         self.pending = true;
-        if self.async_ok && self.async_reap {
-            let b_t0 = std::time::Instant::now();
-            let prev_b = self.last_batch_wall_us;
-            let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
-            if self.spin >= 600 && prev_b > self.spin && margin >= 300 {
-                let guard = self.device.os.submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                let wait_us = prev_b.saturating_sub(margin);
-                if wait_us >= 100 {
-                    let dur = Duration::from_micros(u64::from(wait_us));
-                    if wait_us <= self.async_spin_cap_us {
-                        while b_t0.elapsed() < dur {
-                            std::hint::spin_loop();
-                        }
-                    } else {
-                        std::thread::sleep(dur);
-                    }
-                }
-                guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
-            } else {
-                self.device.execute(slot, true)?;
-            }
-            let cur_b = b_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            self.last_batch_wall_us =
-                if prev_b == 0 || cur_b < prev_b { cur_b } else { prev_b.saturating_add((cur_b - prev_b) >> 3) };
-        } else {
-            self.device.execute(slot, true)?;
-        }
+        // Multi-graph batch plans always execute via EXEC_BATCH (never EXEC_SUBMIT).
+        self.device.execute(slot, true)?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut best_idx = 0usize;
@@ -1703,6 +1672,25 @@ fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Update a graph's device-time estimate from firmware-reported `Response::inf_time` (µs).
+/// Decoupled from host sleep/wait wall time so pre-wait delays cannot feed back into the estimate.
+fn update_inf_estimate(prev_us: u32, device_inf_us: u32) -> u32 {
+    if device_inf_us == 0 {
+        return prev_us;
+    }
+    if prev_us == 0 || device_inf_us < prev_us {
+        device_inf_us
+    } else {
+        prev_us.saturating_add((device_inf_us - prev_us) >> 3)
+    }
+}
+
+/// Host pre-wait before `EXEC_WAIT` for a single-graph async submission, or `0` to stay on `EXEC_SYNC`.
+fn async_reap_wait_us(prev_inf_us: u32, spin_us: u32, async_margin_us: u32) -> u32 {
+    let margin = async_margin_us.min(spin_us.saturating_sub(300));
+    if spin_us >= 600 && prev_inf_us > spin_us && margin >= 300 { prev_inf_us.saturating_sub(margin) } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1710,5 +1698,25 @@ mod tests {
     #[test]
     fn async_reap_defaults_off() {
         const { assert!(!DEFAULT_ASYNC_REAP) };
+    }
+
+    #[test]
+    fn async_reap_estimate_uses_device_time_and_never_diverges() {
+        let mut est = 0u32;
+        let spin_us = 2000;
+        let margin_us = DEFAULT_ASYNC_MARGIN_US;
+        // Short graphs stay on synchronous EXEC_SYNC.
+        assert_eq!(async_reap_wait_us(1500, spin_us, margin_us), 0);
+        // Zero firmware timestamps preserve the previous estimate.
+        assert_eq!(update_inf_estimate(4000, 0), 4000);
+        // Long graphs converge to firmware inf_time and never diverge over 200 iterations,
+        // even when host EXEC_WAIT latency exceeds the margin.
+        for step in 0..200u32 {
+            let device_inf_us = 4800 + (step % 5) * 50; // 4800..=5000 us
+            let wait = async_reap_wait_us(est, spin_us, margin_us);
+            assert!(wait <= 5000 - margin_us, "step {step}: wait {wait} exceeded hardware bound");
+            est = update_inf_estimate(est, device_inf_us);
+            assert!((4800..=5000).contains(&est), "step {step}: estimate {est} drifted outside hardware range");
+        }
     }
 }
