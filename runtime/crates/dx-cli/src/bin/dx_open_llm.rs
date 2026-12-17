@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Greedy or sampled decoding, and teacher-forced logit traces, for DX-M1 LLM packs.
 
-use dx_llm::driver::{Options as RunOptions, number, run_prompt};
+use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt};
+use dx_llm::multimodal::{
+    AudioPreset, AudioSpec, EmbedSpec, MediaInputs, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
+    parse_splice_arg,
+};
 use dx_llm::sample::Mt19937_64;
 use dx_llm::{Engine, Error, KvDtype, Numerics, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
@@ -17,6 +21,9 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
             [--image-embeds FILE] [--image-token-id N]
+            [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
+            [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
+            [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]
 ";
 
 #[derive(Debug)]
@@ -51,6 +58,7 @@ struct Options {
     image_token_id: Option<i64>,
     mrope_grid: Option<[usize; 3]>,
     mrope_section: [usize; 3],
+    media: MediaInputs,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -85,7 +93,18 @@ fn parse(args: &[String]) -> Result<Options> {
         image_token_id: None,
         mrope_grid: None,
         mrope_section: [24, 20, 20],
+        media: MediaInputs::default(),
     };
+    let mut pending_splice_token: Option<i64> = None;
+    let mut vision_graph: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut image_token: Option<i64> = None;
+    let mut vision_preset = VisionPreset::Lfm3Vl;
+    let mut audio_graph: Option<PathBuf> = None;
+    let mut audio_path: Option<PathBuf> = None;
+    let mut audio_token: Option<i64> = None;
+    let mut audio_preset = AudioPreset::Whisper;
+
     let mut i = 1;
     while i < args.len() {
         let option = args[i].as_str();
@@ -126,15 +145,66 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--kv-dtype" => o.kv_dtype = KvDtype::parse(value)?,
                     "--image-embeds" => o.image_embeds = Some(value.into()),
                     "--vis4" => o.vis4 = Some(value.into()),
-                    "--deepstack" => o.deepstack = Some(value.into()),
                     "--image-token-id" => o.image_token_id = Some(number::<i64>(value)?),
                     "--mrope-grid" => o.mrope_grid = Some(parse_triplet(value, option)?),
                     "--mrope-section" => o.mrope_section = parse_triplet(value, option)?,
+                    "--embeds" => {
+                        o.media.embeds.push(EmbedSpec {
+                            token_id: pending_splice_token.take(),
+                            path: value.into(),
+                            deepstack: Vec::new(),
+                        });
+                    }
+                    "--splice-token" => {
+                        let tok = i64::from(number::<i32>(value)?);
+                        if let Some(last) = o.media.embeds.last_mut().filter(|e| e.token_id.is_none()) {
+                            last.token_id = Some(tok);
+                        } else {
+                            pending_splice_token = Some(tok);
+                        }
+                    }
+                    "--splice" => {
+                        let (tok, path) = parse_splice_arg(value)?;
+                        o.media.embeds.push(EmbedSpec { token_id: Some(tok), path, deepstack: Vec::new() });
+                    }
+                    "--deepstack" => {
+                        if value.contains(':') {
+                            let pair = parse_deepstack_arg(value)?;
+                            let last = o
+                                .media
+                                .embeds
+                                .last_mut()
+                                .ok_or_else(|| Error::invalid("--deepstack must follow --embeds or --splice"))?;
+                            last.deepstack.push(pair);
+                        } else {
+                            o.deepstack = Some(value.into());
+                        }
+                    }
+                    "--vision-graph" => vision_graph = Some(value.into()),
+                    "--image" => image_path = Some(value.into()),
+                    "--image-token" => image_token = Some(i64::from(number::<i32>(value)?)),
+                    "--vision-preset" => vision_preset = VisionPreset::parse(value)?,
+                    "--audio-graph" => audio_graph = Some(value.into()),
+                    "--audio" => audio_path = Some(value.into()),
+                    "--audio-token" => audio_token = Some(i64::from(number::<i32>(value)?)),
+                    "--audio-preset" => audio_preset = AudioPreset::parse(value)?,
                     _ => return Err(Error::invalid(format!("unknown option: {option}"))),
                 }
             }
         }
         i += 1;
+    }
+    if vision_graph.is_some() != image_path.is_some() {
+        return Err(Error::invalid("--vision-graph and --image must be provided together"));
+    }
+    if let (Some(graph), Some(image)) = (vision_graph, image_path) {
+        o.media.vision = Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset });
+    }
+    if audio_graph.is_some() != audio_path.is_some() {
+        return Err(Error::invalid("--audio-graph and --audio must be provided together"));
+    }
+    if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
+        o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
     if o.plan {
         if !o.lfm3 || o.pack.is_none() || o.graphs.is_none() {
@@ -189,7 +259,7 @@ fn read_f32_file(path: &std::path::Path) -> Result<Vec<f32>> {
     Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
+fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Instant) -> Result<()> {
     engine.set_async_reap(o.async_reap);
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
@@ -258,7 +328,7 @@ fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
     };
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
-        let result = run_prompt(engine, &options, ids, &mut rng)?;
+        let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
     }
@@ -282,11 +352,15 @@ fn run(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
     let start = Instant::now();
     let context = o.context as usize;
+    // Resolve precomputed embeddings and run any standalone vision/audio encoder before opening
+    // the resident decoder session so encoder DRAM is freed first.
+    let width = if o.lfm3 { lfm3::WIDTH } else { dense::Dimensions::load(&pack, context)?.width };
+    let splices = o.media.resolve(width, o.submission, o.spin_us)?;
     if o.lfm3 {
         let graphs = o.graphs.clone().unwrap_or_default();
         let mut engine =
             lfm3::Lfm3::new(&pack, &graphs, o.fp32.as_deref(), context, o.submission, o.spin_us, o.batch, o.prefill)?;
-        run_all(&mut engine, &o, start)
+        run_all(&mut engine, &o, &splices, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
         // --prefill-dir names the pXX folder; plain --prefill uses pXX graphs beside the decode ones.
@@ -296,7 +370,7 @@ fn run(args: &[String]) -> Result<()> {
         };
         let mut engine =
             dense::Decoder::with_prefill(&pack, &graphs, prefill, context, o.submission, o.spin_us, o.batch)?;
-        run_all(&mut engine, &o, start)
+        run_all(&mut engine, &o, &splices, start)
     }
 }
 
@@ -351,5 +425,117 @@ mod tests {
         assert_eq!(int8.kv_dtype, KvDtype::Int8);
 
         assert!(parse(&args(&["--kv-dtype", "fp16"])).is_err());
+    }
+
+    #[test]
+    fn legacy_deepstack_cli_wires_both_greedy_and_sampled_terminal_image_token() {
+        use dx_llm::{Residency, Timing};
+
+        struct ProbeEngine {
+            logits: Vec<f32>,
+            vision_token: Option<i64>,
+            vision_embeds: Vec<f32>,
+            deepstack: Vec<Vec<f32>>,
+            calls: Vec<String>,
+        }
+        impl Engine for ProbeEngine {
+            fn context(&self) -> usize {
+                16
+            }
+            fn vocab(&self) -> usize {
+                self.logits.len()
+            }
+            fn width(&self) -> usize {
+                4
+            }
+            fn stop(&self, _token: u32) -> bool {
+                false
+            }
+            fn output(&self) -> &[f32] {
+                &self.logits
+            }
+            fn residency(&self) -> Residency {
+                Residency::default()
+            }
+            fn kv_bytes(&self) -> u64 {
+                0
+            }
+            fn head_shards(&self) -> usize {
+                0
+            }
+            fn head_batched(&self) -> bool {
+                false
+            }
+            fn set_vision_embeds(&mut self, token_id: i64, embeds: Vec<f32>) -> Result<()> {
+                self.vision_token = Some(token_id);
+                self.vision_embeds = embeds;
+                Ok(())
+            }
+            fn set_deepstack(&mut self, layers: Vec<Vec<f32>>) -> Result<()> {
+                self.deepstack = layers;
+                Ok(())
+            }
+            fn forward(&mut self, token: i64, position: i64, predict: bool, _t: &mut Timing) -> Result<()> {
+                self.calls.push(format!("forward:{token}@{position}:{predict}"));
+                Ok(())
+            }
+            fn forward_greedy(&mut self, token: i64, position: i64, _t: &mut Timing) -> Result<usize> {
+                self.calls.push(format!("greedy:{token}@{position}"));
+                Ok(2)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dx-open-llm-legacy-ds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = dir.join("prompt.ids");
+        let emb = dir.join("img.f32");
+        let ds = dir.join("ds3.f32");
+        std::fs::write(&ids, "1 5\n").unwrap();
+        std::fs::write(&emb, [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        std::fs::write(&ds, [0.75f32; 12].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+
+        for (temp, expect_last) in [("0", "greedy:5@1"), ("0.1", "forward:5@1:true")] {
+            let out = dir.join(format!("out-{temp}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let argv: Vec<String> = vec![
+                "dx_open_llm",
+                "--pack",
+                "pack",
+                "--graphs",
+                "graphs",
+                "--output",
+                out.to_str().unwrap(),
+                "--ids",
+                ids.to_str().unwrap(),
+                "--max-new",
+                "1",
+                "--temperature",
+                temp,
+                "--image-embeds",
+                emb.to_str().unwrap(),
+                "--image-token-id",
+                "5",
+                "--deepstack",
+                ds.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let o = parse(&argv).unwrap();
+            let mut eng = ProbeEngine {
+                logits: vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                vision_token: None,
+                vision_embeds: Vec::new(),
+                deepstack: Vec::new(),
+                calls: Vec::new(),
+            };
+            run_all(&mut eng, &o, &[], Instant::now()).unwrap();
+            assert_eq!(eng.vision_token, Some(5));
+            assert_eq!(eng.vision_embeds, vec![1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(eng.deepstack, vec![vec![0.75; 4]; 3]);
+            assert_eq!(eng.calls.last().map(String::as_str), Some(expect_last));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

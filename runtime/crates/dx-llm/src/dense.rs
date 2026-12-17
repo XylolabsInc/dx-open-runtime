@@ -18,6 +18,7 @@ use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
     rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
 };
+use crate::multimodal::PromptPlan;
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
@@ -1951,64 +1952,245 @@ impl Decoder {
     /// Consume final RMSNorm output, supplied by the host or the last Mega graph.
     fn predict_next(&mut self, timing: &mut Timing) -> Result<()> {
         let w = self.dims.width;
-        let gain = if self.head_scale.is_empty() {
-            self.scaled[..w].copy_from_slice(&self.normalized);
-            1.0
-        } else {
-            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
-        };
         let start = Instant::now();
         let body_device = timing.device;
         let head = self.head_offset;
-        let input = &self.scaled[..w];
+        let shards = self.dims.head_shards();
+        let shard_size = self.dims.shard;
+        let has_scale = !self.head_scale.is_empty();
         if self.head_batched() {
-            let us =
-                active(&mut self.session)?.run_shared_f32(head, self.dims.head_shards(), input, &mut self.logits)?;
+            let gain = Cell::new(1.0f32);
+            let normalized = &self.normalized[..w];
+            let head_scale = &self.head_scale;
+            let logits = &mut self.logits;
+            let us = active(&mut self.session)?.run_shared_f32_with(
+                head,
+                shards,
+                |dst| {
+                    if has_scale {
+                        gain.set(normalize(normalized, head_scale, dst));
+                    } else {
+                        dst.copy_from_slice(normalized);
+                    }
+                },
+                |s, src| {
+                    let off = s * shard_size;
+                    let n = shard_size.min(logits.len() - off);
+                    let g = gain.get();
+                    if has_scale {
+                        for (d, &v) in logits[off..off + n].iter_mut().zip(&src[..n]) {
+                            *d = v * g;
+                        }
+                    } else {
+                        logits[off..off + n].copy_from_slice(&src[..n]);
+                    }
+                },
+            )?;
             timing.head_wall = ms(start);
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
             timing.device += timing.head_device;
+            return Ok(());
+        }
+        let gain = if has_scale {
+            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
         } else {
-            for (s, shard) in self.logits.chunks_mut(self.dims.shard).enumerate() {
-                let t = Instant::now();
-                let r = active(&mut self.session)?.run_f32(head + s, input, shard)?;
-                timing.runtime += ms(t);
-                timing.device += f64::from(r.inf_time) / 1000.0;
-            }
-            timing.head_wall = ms(start);
-            timing.head_device = timing.device - body_device;
+            self.scaled[..w].copy_from_slice(&self.normalized);
+            1.0
+        };
+        let input = &self.scaled[..w];
+        for (s, shard) in self.logits.chunks_mut(shard_size).enumerate() {
+            let t = Instant::now();
+            let (r, ()) = active(&mut self.session)?.run_f32_with(
+                head + s,
+                |dst| dst.copy_from_slice(input),
+                |src| {
+                    if has_scale {
+                        for (d, &v) in shard.iter_mut().zip(src) {
+                            *d = v * gain;
+                        }
+                    } else {
+                        shard.copy_from_slice(&src[..shard.len()]);
+                    }
+                },
+            )?;
+            timing.runtime += ms(t);
+            timing.device += f64::from(r.inf_time) / 1000.0;
         }
-        if !self.head_scale.is_empty() {
-            for l in &mut self.logits {
-                *l *= gain;
-            }
-        }
+        timing.head_wall = ms(start);
+        timing.head_device = timing.device - body_device;
         Ok(())
     }
 
     /// Greedy argmax over final RMSNorm output without copying or rescaling `self.logits`.
     fn predict_argmax(&mut self, timing: &mut Timing) -> Result<usize> {
         let w = self.dims.width;
-        let gain = if self.head_scale.is_empty() {
+        let start = Instant::now();
+        let body_device = timing.device;
+        let head = self.head_offset;
+        let shards = self.dims.head_shards();
+        let shard_size = self.dims.shard;
+        let vocab = self.dims.vocab;
+        let has_scale = !self.head_scale.is_empty();
+        let (mut best_idx, mut best_val, mut first_nan) = (0usize, f32::NEG_INFINITY, false);
+        if self.head_batched() {
+            let gain = Cell::new(1.0f32);
+            let normalized = &self.normalized[..w];
+            let head_scale = &self.head_scale;
+            let us = active(&mut self.session)?.run_shared_f32_with(
+                head,
+                shards,
+                |dst| {
+                    if has_scale {
+                        gain.set(normalize(normalized, head_scale, dst));
+                    } else {
+                        dst.copy_from_slice(normalized);
+                    }
+                },
+                |s, src| {
+                    let off = s * shard_size;
+                    let n = shard_size.min(vocab - off);
+                    let (local_idx, local_val) =
+                        crate::host_simd::shard_argmax_uniform_in_shard(&src[..n], gain.get(), s == 0);
+                    if s == 0 && local_val.is_nan() {
+                        first_nan = true;
+                    } else if !first_nan && (s == 0 || best_val < local_val) {
+                        best_val = local_val;
+                        best_idx = off + local_idx;
+                    }
+                },
+            )?;
+            timing.head_wall = ms(start);
+            timing.head_device = us as f64 / 1000.0;
+            timing.runtime += timing.head_wall;
+            timing.device += timing.head_device;
+            return Ok(if first_nan { 0 } else { best_idx });
+        }
+        let gain = if has_scale {
+            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
+        } else {
             self.scaled[..w].copy_from_slice(&self.normalized);
             1.0
-        } else {
-            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
         };
-        if !self.head_batched() || gain <= 0.0 {
-            self.predict_next(timing)?;
-            return Ok(crate::kernels::argmax(&self.logits[..self.dims.vocab]));
-        }
-        let start = Instant::now();
-        let head = self.head_offset;
         let input = &self.scaled[..w];
-        let (us, best) =
-            active(&mut self.session)?.run_shared_f32_argmax(head, self.dims.head_shards(), input, self.dims.vocab)?;
+        for s in 0..shards {
+            let off = s * shard_size;
+            let n = shard_size.min(vocab - off);
+            let t = Instant::now();
+            let (r, (local_idx, local_val)) = active(&mut self.session)?.run_f32_with(
+                head + s,
+                |dst| dst.copy_from_slice(input),
+                |src| crate::host_simd::shard_argmax_uniform_in_shard(&src[..n], gain, s == 0),
+            )?;
+            timing.runtime += ms(t);
+            timing.device += f64::from(r.inf_time) / 1000.0;
+            if s == 0 && local_val.is_nan() {
+                first_nan = true;
+            } else if !first_nan && (s == 0 || best_val < local_val) {
+                best_val = local_val;
+                best_idx = off + local_idx;
+            }
+        }
         timing.head_wall = ms(start);
-        timing.head_device = us as f64 / 1000.0;
-        timing.runtime += timing.head_wall;
-        timing.device += timing.head_device;
-        Ok(best)
+        timing.head_device = timing.device - body_device;
+        Ok(if first_nan { 0 } else { best_idx })
+    }
+
+    fn forward_loaded(&mut self, position: usize, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.forward_loaded_with_plan(position, None, None, predict, timing)
+    }
+
+    fn has_vision_deepstack(&self, vision_idx: Option<usize>) -> bool {
+        let Some(vi) = vision_idx else { return false };
+        let w = self.dims.width;
+        self.deepstack.iter().any(|ds| (vi + 1) * w <= ds.len())
+    }
+
+    fn apply_layer_deepstack(
+        &mut self,
+        layer: usize,
+        plan: Option<&PromptPlan>,
+        position: usize,
+        vision_idx: Option<usize>,
+    ) {
+        if let Some(ds) = plan.and_then(|p| p.deepstack(position, layer)) {
+            for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                *h += v;
+            }
+        }
+        if let Some(vi) = vision_idx
+            && layer < self.deepstack.len()
+        {
+            let w = self.dims.width;
+            let ds = &self.deepstack[layer];
+            let off = vi * w;
+            if off + w <= ds.len() {
+                for (h, &v) in self.hidden.iter_mut().zip(&ds[off..off + w]) {
+                    *h += v;
+                }
+            }
+        }
+    }
+
+    fn load_token_hidden(&mut self, token: i64) -> Option<usize> {
+        let w = self.dims.width;
+        if self.vision_token == Some(token) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
+            let vi = self.vision_cursor;
+            let off = vi * w;
+            self.hidden.copy_from_slice(&self.vision_embeds[off..off + w]);
+            self.vision_cursor += 1;
+            Some(vi)
+        } else {
+            for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token as usize)) {
+                *h = f16(bits);
+            }
+            None
+        }
+    }
+
+    fn forward_loaded_with_plan(
+        &mut self,
+        position: usize,
+        plan: Option<&PromptPlan>,
+        vision_idx: Option<usize>,
+        predict: bool,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        let has_plan_ds = plan.is_some_and(|p| p.has_deepstack_at(position));
+        let has_vis_ds = self.has_vision_deepstack(vision_idx);
+        let has_ds = has_plan_ds || has_vis_ds;
+        if self.decode.hybrid_mega {
+            if has_ds {
+                return Err(Error::invalid(
+                    "deepstack residuals require an active --prefill path when mega decode graphs are used",
+                ));
+            }
+            let mode = if predict { HeadMode::Logits } else { HeadMode::None };
+            self.forward_hybrid_mega(position, timing, mode)?;
+            if predict && !self.decode.fused_head {
+                self.predict_next(timing)?;
+            }
+        } else if self.decode.mega {
+            if has_ds {
+                return Err(Error::invalid(
+                    "deepstack residuals require an active --prefill path when mega decode graphs are used",
+                ));
+            }
+            let mode = if predict { HeadMode::Logits } else { HeadMode::None };
+            self.forward_mega(position, timing, mode)?;
+            if predict && !self.decode.fused_head {
+                self.predict_next(timing)?;
+            }
+        } else {
+            for index in 0..self.dims.layers {
+                self.forward_layer(index, position, timing)?;
+                self.apply_layer_deepstack(index, plan, position, vision_idx);
+            }
+            if predict {
+                self.predict_hidden(timing)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2034,6 +2216,10 @@ impl Engine for Decoder {
 
     fn vocab(&self) -> usize {
         self.dims.vocab
+    }
+
+    fn width(&self) -> usize {
+        self.dims.width
     }
 
     fn stop(&self, token: u32) -> bool {
@@ -2180,6 +2366,18 @@ impl Engine for Decoder {
         start: usize,
         predict_last: bool,
         timing: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        self.prefill_with_plan(tokens, &PromptPlan::empty(), start, predict_last, timing, on_row)
+    }
+
+    fn prefill_with_plan(
+        &mut self,
+        tokens: &[i64],
+        plan: &PromptPlan,
+        start: usize,
+        predict_last: bool,
+        timing: &mut Timing,
         mut on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
         let rows = self.prefill.rows;
@@ -2194,30 +2392,44 @@ impl Engine for Decoder {
         if self.decode_resident && !self.prefill_bank.is_empty() {
             self.swap_bank(false)?;
         }
+        let plan_ref = (!plan.is_empty()).then_some(plan);
         for c0 in (0..n).step_by(rows) {
             let count = rows.min(n - c0);
             let mut chunk_vis: Vec<(usize, usize)> = Vec::new();
             for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
-                if token < 0 || token >= self.dims.vocab as i64 {
-                    return Err(Error::range("invalid token"));
-                }
                 let dst = &mut self.prefill.h[r * w..(r + 1) * w];
-                if self.vision_token == Some(token) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
-                    let vis_idx = self.vision_cursor;
-                    let off = vis_idx * w;
-                    dst.copy_from_slice(&self.vision_embeds[off..off + w]);
-                    if !self.deepstack.is_empty() {
-                        chunk_vis.push((r, vis_idx));
-                    }
-                    self.vision_cursor += 1;
+                if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                    dst.copy_from_slice(embed);
                 } else {
-                    for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
-                        *h = f16(bits);
+                    if token < 0 || token >= self.dims.vocab as i64 {
+                        return Err(Error::range("invalid token"));
+                    }
+                    if self.vision_token == Some(token) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
+                        let vis_idx = self.vision_cursor;
+                        let off = vis_idx * w;
+                        dst.copy_from_slice(&self.vision_embeds[off..off + w]);
+                        if !self.deepstack.is_empty() {
+                            chunk_vis.push((r, vis_idx));
+                        }
+                        self.vision_cursor += 1;
+                    } else {
+                        for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
+                            *h = f16(bits);
+                        }
                     }
                 }
             }
             for i in 0..self.dims.layers {
                 self.prefill_layer(i, start + c0, count, timing)?;
+                if let Some(pl) = plan_ref.filter(|pl| pl.has_deepstack()) {
+                    for r in 0..count {
+                        if let Some(ds) = pl.deepstack(start + c0 + r, i) {
+                            for (h, &v) in self.prefill.h[r * w..(r + 1) * w].iter_mut().zip(ds) {
+                                *h += v;
+                            }
+                        }
+                    }
+                }
                 if i < self.deepstack.len() && !chunk_vis.is_empty() {
                     let ds = &self.deepstack[i];
                     for &(r, vis_idx) in &chunk_vis {
@@ -2324,39 +2536,41 @@ impl Engine for Decoder {
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
-        let token_i64 = token;
-        let (token, position) = (token as usize, position as usize);
-        let w = self.dims.width;
-        if self.vision_token == Some(token_i64) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
-            let off = self.vision_cursor * w;
-            self.hidden.copy_from_slice(&self.vision_embeds[off..off + w]);
-            self.vision_cursor += 1;
-        } else {
-            for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-                *h = f16(bits);
-            }
+        let vision_idx = self.load_token_hidden(token);
+        self.forward_loaded_with_plan(position as usize, None, vision_idx, predict, timing)
+    }
+
+    fn forward_embed(&mut self, embed: &[f32], position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        if !self.decode_resident {
+            self.ensure_decode_bank()?;
         }
-        if self.decode.hybrid_mega {
-            let mode = if predict { HeadMode::Logits } else { HeadMode::None };
-            self.forward_hybrid_mega(position, timing, mode)?;
-            if predict && !self.decode.fused_head {
-                self.predict_next(timing)?;
-            }
-        } else if self.decode.mega {
-            let mode = if predict { HeadMode::Logits } else { HeadMode::None };
-            self.forward_mega(position, timing, mode)?;
-            if predict && !self.decode.fused_head {
-                self.predict_next(timing)?;
-            }
-        } else {
-            for index in 0..self.dims.layers {
-                self.forward_layer(index, position, timing)?;
-            }
-            if predict {
-                self.predict_hidden(timing)?;
-            }
+        if embed.len() != self.dims.width || position < 0 || position >= self.dims.context as i64 {
+            return Err(Error::range("input embedding width or position exceeds model limits"));
         }
-        Ok(())
+        self.hidden.copy_from_slice(embed);
+        self.forward_loaded(position as usize, predict, timing)
+    }
+
+    fn forward_embed_with_plan(
+        &mut self,
+        embed: &[f32],
+        plan: &PromptPlan,
+        position: i64,
+        predict: bool,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        if !self.decode_resident {
+            self.ensure_decode_bank()?;
+        }
+        if embed.len() != self.dims.width || position < 0 || position >= self.dims.context as i64 {
+            return Err(Error::range("input embedding width or position exceeds model limits"));
+        }
+        self.hidden.copy_from_slice(embed);
+        self.forward_loaded_with_plan(position as usize, Some(plan), None, predict, timing)
+    }
+
+    fn forward_greedy(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
+        self.forward_argmax(token, position, timing)
     }
 
     fn forward_argmax(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
@@ -2366,25 +2580,26 @@ impl Engine for Decoder {
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
-        let token_i64 = token;
-        let (token, position) = (token as usize, position as usize);
-        let w = self.dims.width;
-        if self.vision_token == Some(token_i64) && (self.vision_cursor + 1) * w <= self.vision_embeds.len() {
-            let off = self.vision_cursor * w;
-            self.hidden.copy_from_slice(&self.vision_embeds[off..off + w]);
-            self.vision_cursor += 1;
-        } else {
-            for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-                *h = f16(bits);
-            }
-        }
+        let vision_idx = self.load_token_hidden(token);
+        let position = position as usize;
+        let has_ds = self.has_vision_deepstack(vision_idx);
         if self.decode.hybrid_mega {
+            if has_ds {
+                return Err(Error::invalid(
+                    "deepstack residuals require an active --prefill path when mega decode graphs are used",
+                ));
+            }
             if let Some(best) = self.forward_hybrid_mega(position, timing, HeadMode::Argmax)? {
                 Ok(best)
             } else {
                 self.predict_argmax(timing)
             }
         } else if self.decode.mega {
+            if has_ds {
+                return Err(Error::invalid(
+                    "deepstack residuals require an active --prefill path when mega decode graphs are used",
+                ));
+            }
             if let Some(best) = self.forward_mega(position, timing, HeadMode::Argmax)? {
                 Ok(best)
             } else {
@@ -2393,6 +2608,7 @@ impl Engine for Decoder {
         } else {
             for index in 0..self.dims.layers {
                 self.forward_layer(index, position, timing)?;
+                self.apply_layer_deepstack(index, None, position, vision_idx);
             }
             let w = self.dims.width;
             let final_norm = self.norms.len() - w;
@@ -2943,5 +3159,115 @@ mod tests {
         // Ties keep the lower index.
         split_outliers(&[2.0, 2.0, 1.0, 1.0], &[1.0; 4], 1, &weights, 0, &mut masked, &mut extra);
         assert_eq!(masked, [0.0, 2.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn legacy_greedy_and_forward_enforce_deepstack_residuals() {
+        let (p, mut d) = tiny_pack("legacy-ds-greedy");
+        d.layers = 3;
+        d.width = 4;
+        d.vocab = 8;
+        d.context = 8;
+        d.convolution = vec![false; 3];
+        p.write("emb.f16", vec![0u8; d.vocab * d.width * 2]);
+        let make_decoder = |mega: bool, hybrid_mega: bool| -> Decoder {
+            Decoder {
+                dims: d.clone(),
+                decode: DecodePlan {
+                    paths: Vec::new(),
+                    layers: vec![LayerGraphs { first: 0, shortconv: false, fused_ffn: false }; d.layers],
+                    head_offset: 0,
+                    ffn2: false,
+                    mega,
+                    split_mega: false,
+                    hybrid_mega,
+                    fused_head: false,
+                    head_paths: Vec::new(),
+                    chains: Vec::new(),
+                },
+                mega_o_scales: Vec::new(),
+                mega_host_bias: false,
+                embedding: Table16::open(&p.0.join("emb.f16"), d.vocab, d.width).unwrap(),
+                norms: vec![1.0; d.norm_count()],
+                qkv_scales: vec![1.0; d.layers * 3],
+                scales: vec![1.0; d.scale_count(false)],
+                rotary: vec![0.0; d.context * d.head_dim],
+                qkv_bias: Vec::new(),
+                head_scale: Vec::new(),
+                outliers: None,
+                extra: Vec::new(),
+                layers: build_layers(&d, &[], false),
+                hidden: vec![0.0; d.width],
+                normalized: vec![0.0; d.width],
+                qkv: vec![0.0; d.qkv_width()],
+                attention: vec![0.0; d.query_width()],
+                projected: vec![0.0; d.width],
+                probabilities: vec![0.0; d.context],
+                scaled: vec![0.0; d.width],
+                gate_up: Vec::new(),
+                product: Vec::new(),
+                logits: vec![0.0; d.vocab],
+                session: None,
+                prefill_bank: Vec::new(),
+                submission: Submission::Automatic,
+                spin_us: 0,
+                decode_resident: true,
+                head_offset: 0,
+                prefill: PrefillBufs::default(),
+                batch: false,
+                fast: false,
+                kv_dtype: KvDtype::Fp32,
+                async_reap: false,
+                pool: None,
+                spin_kv: None,
+                threads: 1,
+                vision_token: None,
+                vision_embeds: Vec::new(),
+                vision_cursor: 0,
+                deepstack: Vec::new(),
+                mrope: None,
+                rotary_base: Vec::new(),
+                conv_past: Vec::new(),
+            }
+        };
+
+        // 1. Both mega and hybrid_mega must reject legacy --deepstack in BOTH greedy (T=0) and forward (T>0).
+        for (mega, hybrid_mega) in [(true, false), (false, true)] {
+            let mut dec = make_decoder(mega, hybrid_mega);
+            dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+            dec.set_deepstack(vec![vec![0.75; 4], vec![1.25; 4], vec![2.0; 4]]).unwrap();
+
+            let err_greedy = dec.forward_greedy(5, 1, &mut Timing::default()).unwrap_err();
+            assert!(
+                err_greedy.to_string().contains("deepstack residuals require an active --prefill path"),
+                "greedy mega={mega} hybrid={hybrid_mega}: {err_greedy}"
+            );
+
+            dec.reset_vision_cursor();
+            let err_fwd = dec.forward(5, 1, true, &mut Timing::default()).unwrap_err();
+            assert!(
+                err_fwd.to_string().contains("deepstack residuals require an active --prefill path"),
+                "forward mega={mega} hybrid={hybrid_mega}: {err_fwd}"
+            );
+
+            // Non-vision text token does not trigger the DeepStack error.
+            let err_text = dec.forward_greedy(1, 0, &mut Timing::default()).unwrap_err();
+            assert!(
+                !err_text.to_string().contains("deepstack"),
+                "text token should not hit deepstack error: {err_text}"
+            );
+        }
+
+        // 2. Layer-wise path loads vision row and applies all 3 legacy DeepStack layers identically.
+        let mut dec = make_decoder(false, false);
+        dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        dec.set_deepstack(vec![vec![0.75; 4], vec![1.25; 4], vec![2.0; 4]]).unwrap();
+        let vi = dec.load_token_hidden(5);
+        assert_eq!(vi, Some(0));
+        assert!(dec.has_vision_deepstack(vi));
+        for layer in 0..3 {
+            dec.apply_layer_deepstack(layer, None, 1, vi);
+        }
+        assert_eq!(dec.hidden, vec![5.0, 6.0, 7.0, 8.0]);
     }
 }

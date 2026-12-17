@@ -7,6 +7,7 @@
 //! every predicted logit vector is written as raw little-endian f32, or, with a reference
 //! directory, scored against it into `<stem>.stats`.
 
+use crate::multimodal::{PromptPlan, Splice};
 use crate::sample::{Mt19937_64, sample};
 use crate::{Engine, Error, Result, Timing, ms};
 use std::fs::File;
@@ -158,6 +159,17 @@ pub fn run_prompt<E: Engine + ?Sized>(
     ids: &Path,
     rng: &mut Mt19937_64,
 ) -> Result<PromptResult> {
+    run_multimodal_prompt(engine, options, ids, &[], rng)
+}
+
+/// Run one ids file with optional multimodal soft-token splices through `engine`.
+pub fn run_multimodal_prompt<E: Engine + ?Sized>(
+    engine: &mut E,
+    options: &Options,
+    ids: &Path,
+    splices: &[Splice],
+    rng: &mut Mt19937_64,
+) -> Result<PromptResult> {
     let bad = || Error::runtime(format!("invalid data in {}", ids.display()));
     let text = std::fs::read_to_string(ids).map_err(|_| bad())?;
     let mut lines = text.split('\n');
@@ -168,6 +180,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
     if prompt.is_empty() || (options.trace && truth.is_empty()) {
         return Err(bad());
     }
+    let plan = PromptPlan::new(&prompt, splices.to_vec(), engine.width())?;
     if options.trace {
         prompt.extend_from_slice(&truth[..truth.len() - 1]);
     }
@@ -209,7 +222,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
         let cpu = process_cpu_ms()?;
         let start = Instant::now();
         if split {
-            engine.prefill(&prompt[..prefilled], 0, true, &mut t, None)?;
+            engine.prefill_with_plan(&prompt[..prefilled], &plan, 0, true, &mut t, None)?;
             if let Some(reference) = reference.as_mut() {
                 reference.score(engine.output(), target(prefilled - 1))?;
             } else if let Some(trace) = trace.as_mut() {
@@ -225,9 +238,9 @@ pub fn run_prompt<E: Engine + ?Sized>(
                     Ok(())
                 }
             };
-            engine.prefill(&prompt, 0, false, &mut t, Some(&mut row))?;
+            engine.prefill_with_plan(&prompt, &plan, 0, false, &mut t, Some(&mut row))?;
         } else {
-            engine.prefill(&prompt, 0, true, &mut t, None)?;
+            engine.prefill_with_plan(&prompt, &plan, 0, true, &mut t, None)?;
             next = sample(engine.output(), options.temperature, rng) as i64;
         }
         t.wall = ms(start);
@@ -248,15 +261,23 @@ pub fn run_prompt<E: Engine + ?Sized>(
             engine.after_prefill()?;
         }
     }
+    let greedy_direct = !options.trace && options.temperature == 0.0;
     let mut step = |engine: &mut E, token: i64, position: usize, predict: bool, stage: &str| -> Result<i64> {
         let mut t = Timing::default();
         let cpu = process_cpu_ms()?;
         let start = Instant::now();
-        let temperature = if options.trace { 0.0 } else { options.temperature };
-        let next = if predict && !options.trace && temperature == 0.0 {
-            engine.forward_argmax(token, position as i64, &mut t)? as i64
+        let spliced = plan.embed(position);
+        let next = if let Some(embed) = spliced {
+            engine.forward_embed_with_plan(embed, &plan, position as i64, predict, &mut t)?;
+            let temperature = if options.trace { 0.0 } else { options.temperature };
+            if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
+        } else if plan.has_deepstack_at(position) {
+            return Err(Error::invalid("deepstack residuals require an active --prefill path"));
+        } else if predict && greedy_direct {
+            engine.forward_greedy(token, position as i64, &mut t)? as i64
         } else {
             engine.forward(token, position as i64, predict, &mut t)?;
+            let temperature = if options.trace { 0.0 } else { options.temperature };
             if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
         };
         t.wall = ms(start);
@@ -367,5 +388,120 @@ mod tests {
         assert_eq!(half_to_f64(0x3c00), 1.0);
         assert_eq!(half_to_f64(0xc400), -4.0);
         assert_eq!(half_to_f64(0x0001), 2f64.powi(-24));
+    }
+
+    #[test]
+    fn serial_prompt_carries_deepstack_or_fails_explicitly() {
+        use super::{Options, run_multimodal_prompt};
+        use crate::multimodal::{PromptPlan, SoftTokens, Splice};
+        use crate::sample::Mt19937_64;
+        use crate::{Engine, Result, Timing};
+
+        struct MockEngine {
+            logits: [f32; 8],
+            accept_serial_ds: bool,
+            seen_ds: Vec<(usize, usize, f32)>,
+        }
+
+        impl Engine for MockEngine {
+            fn context(&self) -> usize {
+                16
+            }
+            fn vocab(&self) -> usize {
+                8
+            }
+            fn width(&self) -> usize {
+                4
+            }
+            fn stop(&self, token: u32) -> bool {
+                token == 7
+            }
+            fn output(&self) -> &[f32] {
+                &self.logits
+            }
+            fn residency(&self) -> crate::Residency {
+                crate::Residency::default()
+            }
+            fn kv_bytes(&self) -> u64 {
+                0
+            }
+            fn head_shards(&self) -> usize {
+                0
+            }
+            fn head_batched(&self) -> bool {
+                false
+            }
+            fn forward(&mut self, _token: i64, _position: i64, _predict: bool, _timing: &mut Timing) -> Result<()> {
+                Ok(())
+            }
+            fn forward_embed(
+                &mut self,
+                _embed: &[f32],
+                _position: i64,
+                _predict: bool,
+                _timing: &mut Timing,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn forward_embed_with_plan(
+                &mut self,
+                embed: &[f32],
+                plan: &PromptPlan,
+                position: i64,
+                predict: bool,
+                timing: &mut Timing,
+            ) -> Result<()> {
+                if !self.accept_serial_ds {
+                    if position >= 0 && plan.has_deepstack_at(position as usize) {
+                        return Err(crate::Error::invalid(
+                            "deepstack residuals require an active --prefill path on this engine",
+                        ));
+                    }
+                    return self.forward_embed(embed, position, predict, timing);
+                }
+                let pos = position as usize;
+                for layer in 0..3 {
+                    if let Some(ds) = plan.deepstack(pos, layer) {
+                        self.seen_ds.push((pos, layer, ds[0]));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dx-llm-ds-serial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids_path = dir.join("p.ids");
+        std::fs::write(&ids_path, "1 5 2\n").unwrap();
+        let soft = SoftTokens::new(1, 4, vec![1.0; 4]).unwrap().with_deepstack(0, vec![0.75; 4]).unwrap();
+        let splices = [Splice { token_id: 5, tokens: soft }];
+        let opts = Options {
+            output: dir.clone(),
+            max_new: 1,
+            temperature: 0.0,
+            trace: false,
+            continuation_only: false,
+            prefill: false,
+            fixed_length: false,
+            reference: None,
+        };
+
+        // An engine that supports serial DeepStack receives the exact residual at position 1, layer 0.
+        let mut eng_ok = MockEngine {
+            logits: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            accept_serial_ds: true,
+            seen_ds: Vec::new(),
+        };
+        let mut rng = Mt19937_64::new(0);
+        run_multimodal_prompt(&mut eng_ok, &opts, &ids_path, &splices, &mut rng).unwrap();
+        assert_eq!(eng_ok.seen_ds, vec![(1, 0, 0.75)]);
+
+        // An engine that cannot inject DeepStack serially fails loudly instead of silently dropping it.
+        let mut eng_no = MockEngine { logits: [0.0; 8], accept_serial_ds: false, seen_ds: Vec::new() };
+        let err = run_multimodal_prompt(&mut eng_no, &opts, &ids_path, &splices, &mut rng).unwrap_err();
+        assert!(err.to_string().contains("--prefill"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

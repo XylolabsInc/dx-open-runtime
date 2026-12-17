@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Qwen3 dense decoder (the Qwen3-VL-2B text model).
 
-use super::math::{Rope, attend, rms, rms_in_place, silu};
+use super::math::{Rope, RopeTable, attend_mode, rms_in_place_mode, rms_mode, silu};
 use super::prefill::{self, Attention, PrefillSets, prefault};
 use super::{Common, Projector, for_heads};
-use crate::{Result, Timing};
+use crate::multimodal::PromptPlan;
+use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
 
@@ -44,17 +45,18 @@ fn attention(
     att: &mut [f32],
     rope: &Rope,
     probs: &mut [f32],
+    fast: bool,
     pool: Option<&ThreadPool>,
 ) {
     let (h, kv, hd, ctx) = (s.h, s.kv, s.hd, s.context);
     let (q, rest) = qkv.split_at_mut(h * hd);
     let (k, v) = rest.split_at_mut(kv * hd);
     for qi in q.chunks_exact_mut(hd) {
-        rms_in_place(qi, Some(&y.q_norm), s.eps);
+        rms_in_place_mode(fast, qi, Some(&y.q_norm), s.eps);
         rope.apply(qi);
     }
     for ki in k.chunks_exact_mut(hd) {
-        rms_in_place(ki, Some(&y.k_norm), s.eps);
+        rms_in_place_mode(fast, ki, Some(&y.k_norm), s.eps);
         rope.apply(ki);
     }
     y.k[pos * kv * hd..(pos + 1) * kv * hd].copy_from_slice(k);
@@ -63,13 +65,13 @@ fn attention(
     let (keys, values, q) = (&y.k, &y.v, &*q);
     for_heads(pool, &mut att[..h * hd], hd, probs, ctx, |i, out, p| {
         let g = i / (h / kv) * hd;
-        attend(&q[i * hd..(i + 1) * hd], &keys[g..], &values[g..], kv * hd, ctx, pos, ctx, scale, p, out);
+        attend_mode(fast, &q[i * hd..(i + 1) * hd], &keys[g..], &values[g..], kv * hd, ctx, pos, ctx, scale, p, out);
     });
 }
 
 pub struct Qwen3 {
     c: Common,
-    d: usize,
+    pub d: usize,
     f: usize,
     h: usize,
     kv: usize,
@@ -82,6 +84,7 @@ pub struct Qwen3 {
     layers: Vec<Layer>,
     final_norm: Vec<f32>,
     inv: Vec<f32>,
+    rope_table: RopeTable,
     hidden: Vec<f32>,
     x: Vec<f32>,
     qkv: Vec<f32>,
@@ -130,6 +133,7 @@ impl Qwen3 {
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(hd / 2)?);
         c.finish()?;
+        let rope_table = RopeTable::new(&inv, context);
         let prefill =
             PrefillSets::open(proj, layers.iter().map(|y| (y.g_qkv, y.g_o)), dm, f, inv.len(), context, workers)?;
         Ok(Self {
@@ -147,6 +151,7 @@ impl Qwen3 {
             layers,
             final_norm,
             inv,
+            rope_table,
             hidden: vec![0.0; dm],
             x: vec![0.0; dm],
             qkv: vec![0.0; (h + 2 * kv) * hd],
@@ -161,28 +166,26 @@ impl Qwen3 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    fn forward_hidden(
         &mut self,
         proj: &mut Projector,
         pool: Option<&ThreadPool>,
-        logits: &mut [f32],
-        token: usize,
         pos: usize,
-        predict: bool,
+        plan: Option<&PromptPlan>,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
-        self.c.lookup(token, &mut self.hidden, 1.0)?;
-        self.rope.set(&self.inv, pos);
+        self.rope_table.fill(pos, &self.inv, &mut self.rope);
         let s = self.shape();
-        for y in &mut self.layers {
-            rms(&self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
+        for (l, y) in self.layers.iter_mut().enumerate() {
+            rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
             proj.run(y.g_qkv, &self.x, &mut self.qkv, t)?;
-            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, pool);
+            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, fast, pool);
             proj.run(y.g_o, &self.att, &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
                 *h += o;
             }
-            rms(&self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
+            rms_mode(fast, &self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
             if let Some(g) = y.g_ffn {
                 proj.run_raw(g, &self.x, &mut self.o, t)?;
             } else {
@@ -190,33 +193,111 @@ impl Qwen3 {
                 // raw normed state (Projector::run sends it through run_raw).
                 proj.run(y.g_gu, &self.x, &mut self.gu, t)?;
                 let f = self.f;
-                for i in 0..f {
-                    self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
+                if fast {
+                    crate::kernels::swiglu_lfm3(&self.gu[..f], &self.gu[f..], &mut self.prod[..f]);
+                } else {
+                    for i in 0..f {
+                        self.prod[i] = silu(self.gu[i]) * self.gu[f + i];
+                    }
                 }
                 proj.run(y.g_down, &self.prod, &mut self.o, t)?;
             }
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
                 *h += o;
             }
+            if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
+                for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        logits: &mut [f32],
+        token: usize,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        predict: bool,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.hidden.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.hidden, 1.0)?;
+        }
+        self.forward_hidden(proj, pool, pos, plan, fast, t)?;
         if predict {
-            rms(&self.hidden, Some(&self.final_norm), &mut self.x, s.eps);
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embed(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        logits: &mut [f32],
+        embed: &[f32],
+        pos: usize,
+        predict: bool,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        if embed.len() != self.d {
+            return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
+        }
+        self.hidden.copy_from_slice(embed);
+        self.forward_hidden(proj, pool, pos, None, fast, t)?;
+        if predict {
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            proj.head(&self.x, logits, t)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.hidden.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.hidden, 1.0)?;
+        }
+        self.forward_hidden(proj, pool, pos, plan, fast, t)?;
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        proj.head_argmax(&self.x, t)
     }
 
     fn shape(&self) -> Shape {
         Shape { h: self.h, kv: self.kv, hd: self.hd, eps: self.eps, context: self.context }
     }
 
-    pub fn prefill(
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_body(
         &mut self,
         proj: &mut Projector,
-        logits: &mut [f32],
         pool: Option<&ThreadPool>,
         options: prefill::Options,
         tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<bool> {
         let s = self.shape();
@@ -226,40 +307,78 @@ impl Qwen3 {
         let (d, f, qkv_w, att_w) = (self.d, self.f, self.qkv.len(), self.att.len());
         self.prefill.for_chunks(tokens, options, |p, chunk, p0| {
             let n = chunk.len();
-            p.embed(&self.c, chunk, d, &self.inv, p0)?;
+            p.embed_planned(&self.c, chunk, plan, d, &self.rope_table, &self.inv, p0)?;
             for (l, y) in self.layers.iter_mut().enumerate() {
                 let graphs = p.layers[l];
-                p.normalize(n, &y.in_norm, s.eps, pool);
+                p.normalize(n, &y.in_norm, s.eps, fast, pool);
                 let qkv = &mut p.input[..n * qkv_w];
                 let mixed = &mut p.mixed[..n * att_w];
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, qkv, pool, t)?;
                 if options.reference {
                     for (r, (q, out)) in qkv.chunks_exact_mut(qkv_w).zip(mixed.chunks_exact_mut(att_w)).enumerate() {
-                        attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, pool);
+                        attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, fast, pool);
                     }
                 } else {
-                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: false }.run(
-                        qkv,
-                        (&y.q_norm, &y.k_norm),
-                        (&mut y.k, &mut y.v),
-                        mixed,
-                        &mut p.probs,
-                        &p.ropes[..n],
-                        p0,
-                        pool,
-                    );
+                    Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: false, fast }
+                        .run(
+                            qkv,
+                            (&y.q_norm, &y.k_norm),
+                            (&mut y.k, &mut y.v),
+                            mixed,
+                            &mut p.probs,
+                            &p.ropes[..n],
+                            p0,
+                            pool,
+                        );
                 }
                 proj.run_qwen_batch(graphs.output, mixed, n, &mut p.out[..n * d], pool, t)?;
                 p.residual(n * d);
-                p.normalize(n, &y.post_norm, s.eps, pool);
-                p.ffn(proj, pool, graphs.ffn, d, f, n, t)?;
+                p.normalize(n, &y.post_norm, s.eps, fast, pool);
+                p.ffn(proj, pool, graphs.ffn, d, f, n, fast, t)?;
                 p.residual(n * d);
+                p.add_deepstack(plan, l, d, n, p0);
             }
             self.hidden.copy_from_slice(&p.hidden[(n - 1) * d..n * d]);
             Ok(())
         })?;
-        rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        options: prefill::Options,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<bool> {
+        if !self.prefill_body(proj, pool, options, tokens, plan, fast, t)? {
+            return Ok(false);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head(&self.x, logits, t)?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        options: prefill::Options,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<Option<usize>> {
+        if !self.prefill_body(proj, pool, options, tokens, plan, fast, t)? {
+            return Ok(None);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        Ok(Some(proj.head_argmax(&self.x, t)?))
     }
 }
