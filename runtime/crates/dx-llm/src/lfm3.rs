@@ -278,7 +278,6 @@ impl GraphPlan {
     fn scale_count(&self) -> usize {
         self.head_scale + self.heads.len() * WIDTH + VOCAB
     }
-
     fn prefill_graph(&self, layer: usize) -> usize {
         self.heads.end + layer * if self.prefill_ffn2 { 3 } else { PREFILL_KINDS.len() }
     }
@@ -758,6 +757,109 @@ enum Buf {
     Logits,
 }
 
+#[derive(Debug, Default)]
+struct DeviceGraphs {
+    plan: GraphPlan,
+    decode_groups: Vec<(usize, usize)>,
+    prefill: Prefill,
+}
+
+impl DeviceGraphs {
+    fn select(pack: &Path, graph_dir: &Path, prefill_graphs: bool) -> Result<Self> {
+        let mut plan = GraphPlan::load_with_prefill(pack, graph_dir, prefill_graphs)?;
+        let mut prefill = Prefill::default();
+        // If tiled or fused-slice prefill graphs exist (and not using pXX_ffn2), build
+        // their graph/group layout using the tiled prefill scheme.
+        let operator_in_tiles = prefill_tiles("operator_in");
+        let has_tiled_or_whole = graph_dir.join("p00_operator_in.dxnn").exists()
+            || (operator_in_tiles > 1
+                && graph_dir.join(format!("p00_operator_in_t{operator_in_tiles}_0.dxnn")).exists());
+        if prefill_graphs && !plan.prefill_ffn2 && has_tiled_or_whole && !env_set("LFM3_NO_PREFILL") {
+            let layout = layout(&pack.join("layout.txt"))?;
+            if layout.mlp_shards != 1 {
+                return Err(Error::runtime("batched prefill needs one gate_up graph per layer"));
+            }
+            plan.graphs.truncate(plan.heads.end);
+            let ffn_t = prefill_tiles("ffn");
+            let manifest = graph_dir.join("pffn_manifest.json");
+            let fused_ffn_prefill = ffn_t > 1 && graph_dir.join(format!("p00_ffn_t{ffn_t}_0.dxnn")).exists();
+            let manifest = if fused_ffn_prefill {
+                let text = std::fs::read_to_string(&manifest).map_err(|_| bad_file(&manifest))?;
+                Some(dx_rt::Json::parse(&text).map_err(|_| bad_file(&manifest))?)
+            } else {
+                None
+            };
+            for i in 0..LAYERS {
+                let mut graph_ids = [0; 4];
+                let scale_ids = plan.scales[i];
+                let mut fused = None;
+                if let Some(m) = &manifest {
+                    let l = m.get(&format!("l{i:02}")).map_err(|_| bad_file(graph_dir))?;
+                    let (inv_x, k) = (l.get("inv_x").and_then(|v| v.f64()), l.get("k").and_then(|v| v.f64()));
+                    let (Ok(inv_x), Ok(k)) = (inv_x, k) else {
+                        return Err(Error::runtime(format!("feed-forward prefill constants missing for layer {i}")));
+                    };
+                    let first = plan.graphs.len();
+                    for j in 0..ffn_t {
+                        let path = graph_dir.join(format!("p{i:02}_ffn_t{ffn_t}_{j}.dxnn"));
+                        plan.graphs.push(Projection { path, input: 0, output: 0, padded: 0 });
+                    }
+                    prefill.specs.push((first, ffn_t));
+                    fused =
+                        Some(FusedPrefillFfn { first, slices: ffn_t, group: None, inv_x: inv_x as f32, k: k as f32 });
+                }
+                prefill.ffn.push(fused);
+                for (k, kind) in PREFILL_KINDS.iter().enumerate() {
+                    if fused.is_some() && k >= 2 {
+                        graph_ids[k] = usize::MAX;
+                        continue;
+                    }
+                    graph_ids[k] = plan.graphs.len();
+                    let stem = format!("p{i:02}{kind}");
+                    let tiles = prefill_tiles(&kind[1..]);
+                    let tile = |j: usize| graph_dir.join(format!("{stem}_t{tiles}_{j}.dxnn"));
+                    if tiles > 1 && tile(0).exists() {
+                        prefill.specs.push((graph_ids[k], tiles));
+                        for j in 0..tiles {
+                            plan.graphs.push(Projection { path: tile(j), input: 0, output: 0, padded: 0 });
+                        }
+                    } else {
+                        plan.graphs.push(Projection {
+                            path: graph_dir.join(format!("{stem}.dxnn")),
+                            input: 0,
+                            output: 0,
+                            padded: 0,
+                        });
+                    }
+                }
+                prefill.graph.push(graph_ids);
+                prefill.scale.push(scale_ids);
+            }
+        }
+        // Feed-forward slice groups start at each lXX_ffn_tT_0 in the final graph list.
+        let mut decode_groups = Vec::new();
+        for (i, g) in plan.graphs[..plan.heads.start].iter().enumerate() {
+            let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let slices =
+                stem.strip_suffix("_0").and_then(|s| s.split_once("_ffn_t")).and_then(|(_, t)| t.parse::<usize>().ok());
+            if let Some(t) = slices.filter(|&t| t > 1) {
+                decode_groups.push((i, t));
+            }
+        }
+        Ok(Self { plan, decode_groups, prefill })
+    }
+
+    fn groups(&self) -> Vec<(usize, usize)> {
+        self.decode_groups.iter().chain(&self.prefill.specs).copied().collect()
+    }
+}
+
+/// Graph count and device storage for the same resident set that inference loads.
+pub fn plan(pack: &Path, graph_dir: &Path, prefill_graphs: bool) -> Result<(usize, u64)> {
+    let selected = DeviceGraphs::select(pack, graph_dir, prefill_graphs)?;
+    Ok((selected.plan.graphs.len(), resident_bytes(&selected.plan.graphs)?))
+}
+
 impl Lfm3 {
     /// `prefill` loads the `pXX_*` batched-prefill graphs when the graph directory has them;
     /// without it they stay on disk and take no device memory.
@@ -779,97 +881,28 @@ impl Lfm3 {
         let embedding = Table16::open(&embed, VOCAB, WIDTH).map_err(|_| bad_file(&embed))?;
         let host_file = pack.join("host.f32");
         let host = floats(&host_file, host_elements()).map_err(|_| bad_file(&host_file))?;
-        let mut prefill = Prefill::default();
-        let (plan, scales, mega_o_scales, dense) = if let Some(path) = fp32 {
+        let (selection, scales, mega_o_scales, dense) = if let Some(path) = fp32 {
             let weights = MappedFloats::open(path, dense_elements()).map_err(|_| bad_file(path))?;
-            (GraphPlan::default(), Vec::new(), Vec::new(), Some(weights))
+            (DeviceGraphs::default(), Vec::new(), Vec::new(), Some(weights))
         } else {
-            let mut plan = GraphPlan::load_with_prefill(pack, graph_dir, prefill_graphs)?;
+            let mut selection = DeviceGraphs::select(pack, graph_dir, prefill_graphs)?;
+            let count = selection.plan.scale_count();
             let file = pack.join("scales.f32");
-            let scales = positive(&file, plan.scale_count()).map_err(|_| bad_file(&file))?;
+            let scales = positive(&file, count).map_err(|_| bad_file(&file))?;
             let prefill_scales_file = match std::env::var_os("LFM3_PREFILL_SCALES") {
                 Some(path) => Some(PathBuf::from(path)),
                 None => Some(pack.join("prefill_scales.f32")).filter(|f| f.exists()),
             };
             if let Some(pf_file) = prefill_scales_file {
-                prefill.scales = Some(positive(&pf_file, plan.scale_count()).map_err(|_| bad_file(&pf_file))?);
+                selection.prefill.scales = Some(positive(&pf_file, count).map_err(|_| bad_file(&pf_file))?);
             }
             let o_file = pack.join("mega_o_scales.f32");
-            let mega_o_scales = if plan.mega && o_file.exists() { floats(&o_file, 11 * WIDTH)? } else { Vec::new() };
-            // If tiled or fused-slice prefill graphs exist (and not using pXX_ffn2), build
-            // their graph/group layout using HEAD's tiled prefill scheme.
-            let operator_in_tiles = prefill_tiles("operator_in");
-            let has_tiled_or_whole = graph_dir.join("p00_operator_in.dxnn").exists()
-                || (operator_in_tiles > 1
-                    && graph_dir.join(format!("p00_operator_in_t{operator_in_tiles}_0.dxnn")).exists());
-            if prefill_graphs && !plan.prefill_ffn2 && has_tiled_or_whole && !env_set("LFM3_NO_PREFILL") {
-                // Drop any whole pXX_* graphs added by GraphPlan::build and populate the full tiled layout.
-                plan.graphs.truncate(plan.heads.end);
-                let ffn_t = prefill_tiles("ffn");
-                let manifest = graph_dir.join("pffn_manifest.json");
-                let fused_ffn_prefill = ffn_t > 1 && graph_dir.join(format!("p00_ffn_t{ffn_t}_0.dxnn")).exists();
-                let manifest = if fused_ffn_prefill {
-                    let text = std::fs::read_to_string(&manifest).map_err(|_| bad_file(&manifest))?;
-                    Some(dx_rt::Json::parse(&text).map_err(|_| bad_file(&manifest))?)
-                } else {
-                    None
-                };
-                for i in 0..LAYERS {
-                    let mut graph_ids = [0; 4];
-                    let scale_ids = plan.scales[i];
-                    let mut fused = None;
-                    if let Some(m) = &manifest {
-                        let l = m.get(&format!("l{i:02}")).map_err(|_| bad_file(graph_dir))?;
-                        let (inv_x, k) = (l.get("inv_x").and_then(|v| v.f64()), l.get("k").and_then(|v| v.f64()));
-                        let (Ok(inv_x), Ok(k)) = (inv_x, k) else {
-                            return Err(Error::runtime(format!(
-                                "feed-forward prefill constants missing for layer {i}"
-                            )));
-                        };
-                        let first = plan.graphs.len();
-                        for j in 0..ffn_t {
-                            let path = graph_dir.join(format!("p{i:02}_ffn_t{ffn_t}_{j}.dxnn"));
-                            plan.graphs.push(Projection { path, input: 0, output: 0, padded: 0 });
-                        }
-                        prefill.specs.push((first, ffn_t));
-                        fused = Some(FusedPrefillFfn {
-                            first,
-                            slices: ffn_t,
-                            group: None,
-                            inv_x: inv_x as f32,
-                            k: k as f32,
-                        });
-                    }
-                    prefill.ffn.push(fused);
-                    for (k, kind) in PREFILL_KINDS.iter().enumerate() {
-                        if fused.is_some() && k >= 2 {
-                            graph_ids[k] = usize::MAX;
-                            continue;
-                        }
-                        graph_ids[k] = plan.graphs.len();
-                        let stem = format!("p{i:02}{kind}");
-                        let tiles = prefill_tiles(&kind[1..]);
-                        let tile = |j: usize| graph_dir.join(format!("{stem}_t{tiles}_{j}.dxnn"));
-                        if tiles > 1 && tile(0).exists() {
-                            prefill.specs.push((graph_ids[k], tiles));
-                            for j in 0..tiles {
-                                plan.graphs.push(Projection { path: tile(j), input: 0, output: 0, padded: 0 });
-                            }
-                        } else {
-                            plan.graphs.push(Projection {
-                                path: graph_dir.join(format!("{stem}.dxnn")),
-                                input: 0,
-                                output: 0,
-                                padded: 0,
-                            });
-                        }
-                    }
-                    prefill.graph.push(graph_ids);
-                    prefill.scale.push(scale_ids);
-                }
-            }
-            (plan, scales, mega_o_scales, None)
+            let mega_o_scales =
+                if selection.plan.mega && o_file.exists() { floats(&o_file, 11 * WIDTH)? } else { Vec::new() };
+            (selection, scales, mega_o_scales, None)
         };
+        let groups = selection.groups();
+        let DeviceGraphs { plan, decode_groups, prefill } = selection;
         let mut layers = Vec::with_capacity(LAYERS);
         let (mut norm, mut offset, mut cache_bytes) = (0, 0, 0u64);
         for i in 0..LAYERS {
@@ -937,22 +970,9 @@ impl Lfm3 {
             vision_cursor: 0,
         };
         if model.dense.is_none() {
-            // Feed-forward slice groups start at each lXX_ffn_tT_0 in the final graph list.
-            let mut ffn_specs = Vec::new();
-            for (i, g) in model.plan.graphs.iter().enumerate() {
-                let stem = g.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let slices = stem
-                    .strip_suffix("_0")
-                    .and_then(|s| s.split_once("_ffn_t"))
-                    .and_then(|(_, t)| t.parse::<usize>().ok());
-                if let Some(t) = slices.filter(|&t| t > 1) {
-                    ffn_specs.push((i, t));
-                }
-            }
-            let specs: Vec<(usize, usize)> = ffn_specs.iter().chain(&model.prefill.specs).copied().collect();
-            let backend = Backend::with_groups(&model.plan.graphs, &specs, submission, spin_us)?;
+            let backend = Backend::with_groups(&model.plan.graphs, &groups, submission, spin_us)?;
             model.ffn_slices = vec![None; model.plan.graphs.len()];
-            for &(first, t) in &ffn_specs {
+            for &(first, t) in &decode_groups {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
             }
             let groups: Vec<[Option<usize>; 4]> = model
@@ -2342,6 +2362,82 @@ mod tests {
                 rows.push(bx);
             }
         }
+    }
+
+    #[test]
+    fn graph_selection_includes_prefill_and_fused_substitutions() {
+        let marker = "DX_TEST_LFM3_GRAPH_SELECTION";
+        if std::env::var_os(marker).is_none() {
+            let name = concat!(module_path!(), "::graph_selection_includes_prefill_and_fused_substitutions")
+                .split_once("::")
+                .unwrap()
+                .1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(marker, "1")
+                .env_remove("LFM3_NO_FUSED")
+                .env_remove("LFM3_NO_FUSED_CONV")
+                .env_remove("LFM3_NO_PAIR")
+                .env_remove("LFM3_NO_PREFILL")
+                .env_remove("LFM3_NO_TILES")
+                .env("LFM3_TILE_SPEC", "ffn:3")
+                .env("LFM3_PF_TILE_SPEC", "operator_in:2,ffn:3")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("dx-lfm3-plan-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let Fixture(ref dir) = Fixture(dir);
+        std::fs::write(dir.join("layout.txt"), "lfm3 1 18 1").unwrap();
+        let touch = |name: &str| std::fs::write(dir.join(name), []).unwrap();
+        let select = |prefill| DeviceGraphs::select(dir, dir, prefill).unwrap();
+        touch("p00_operator_in.dxnn");
+        assert_eq!(select(false).plan.graphs.len(), 114);
+        assert_eq!(select(true).plan.graphs.len(), 210);
+
+        touch("l00_ffn.dxnn");
+        touch("l00_conv.dxnn");
+        touch("l00_downA.dxnn");
+        touch("p00_operator_in_t2_0.dxnn");
+        touch("p00_ffn_t3_0.dxnn");
+        for i in 0..LAYERS {
+            touch(&format!("l{i:02}_ffn_t3_0.dxnn"));
+        }
+        let records: Vec<_> = (0..LAYERS).map(|i| format!(r#""l{i:02}":{{"inv_x":1,"k":1}}"#)).collect();
+        std::fs::write(dir.join("pffn_manifest.json"), format!("{{{}}}", records.join(","))).unwrap();
+
+        let decode = select(false);
+        let both = select(true);
+        let conv = (0..LAYERS).filter(|&i| kind(i) == Kind::Convolution).count();
+        assert_eq!(decode.plan.heads.start, 5 * LAYERS - conv);
+        assert_eq!(decode.plan.graphs.len(), decode.plan.heads.start + 18);
+        assert_eq!(both.plan.graphs[..decode.plan.graphs.len()], decode.plan.graphs);
+        assert_eq!(both.plan.graphs.len() - decode.plan.graphs.len(), 5 * LAYERS + 1);
+        let paths: Vec<_> = both.plan.graphs.iter().map(|g| g.path.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(&paths[..4], ["l00_conv.dxnn", "l00_ffn_t3_0.dxnn", "l00_ffn_t3_1.dxnn", "l00_ffn_t3_2.dxnn"]);
+        assert_eq!(paths[decode.plan.heads.start], "head00.dxnn");
+        assert_eq!(
+            &paths[decode.plan.graphs.len()..][..5],
+            [
+                "p00_ffn_t3_0.dxnn",
+                "p00_ffn_t3_1.dxnn",
+                "p00_ffn_t3_2.dxnn",
+                "p00_operator_in_t2_0.dxnn",
+                "p00_operator_in_t2_1.dxnn",
+            ]
+        );
+        assert!(!paths.iter().any(|p| matches!(*p, "l00_downA.dxnn" | "p00_down.dxnn" | "p00_gate_up.dxnn")));
+        assert_eq!(both.groups().len(), 2 * LAYERS + 1);
     }
 
     #[test]

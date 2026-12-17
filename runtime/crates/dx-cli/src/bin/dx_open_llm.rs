@@ -210,7 +210,7 @@ fn parse(args: &[String]) -> Result<Options> {
         o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
     if o.plan {
-        if !o.lfm3 || o.pack.is_none() || o.graphs.is_none() {
+        if !o.lfm3 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
@@ -352,9 +352,8 @@ fn run(args: &[String]) -> Result<()> {
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     if o.plan {
-        let graphs = lfm3::graphs(&pack, o.graphs.as_ref().expect("validated"))?;
-        let bytes = lfm3::resident_bytes(&graphs)?;
-        println!("graphs={} device_bytes={bytes}", graphs.len());
+        let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill)?;
+        println!("graphs={graphs} device_bytes={bytes}");
         return Ok(());
     }
     let output = o.output.clone().expect("validated");
