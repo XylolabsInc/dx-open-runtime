@@ -21,7 +21,8 @@ pub use session::{
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 
-use dx_uapi::{Direction, Host};
+use device::Host;
+use dx_uapi::Direction;
 use std::path::Path;
 use std::time::Instant;
 
