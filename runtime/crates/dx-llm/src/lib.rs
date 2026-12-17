@@ -83,7 +83,7 @@ pub(crate) fn ms(start: Instant) -> f64 {
 }
 
 /// Live positions from which attention is worth splitting over threads.
-pub(crate) const PARALLEL_POSITIONS: usize = 1024;
+pub(crate) const PARALLEL_POSITIONS: usize = 64;
 
 /// A worker pool for [`Engine::set_threads`], or none for one thread.
 pub(crate) fn pool(threads: usize) -> Result<Option<rayon::ThreadPool>> {
@@ -276,5 +276,10 @@ mod kv_tests {
         assert_eq!(KvDtype::parse("bf16").unwrap(), KvDtype::Bf16);
         assert_eq!(KvDtype::parse("int8").unwrap(), KvDtype::Int8);
         assert!(KvDtype::parse("fp16").is_err());
+    }
+
+    #[test]
+    fn parallel_positions_enables_short_context_multithreading() {
+        assert_eq!(PARALLEL_POSITIONS, 64);
     }
 }
