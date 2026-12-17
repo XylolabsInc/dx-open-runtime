@@ -7,6 +7,7 @@
 //! every predicted logit vector is written as raw little-endian f32, or, with a reference
 //! directory, scored against it into `<stem>.stats`.
 
+use crate::multimodal::{PromptPlan, Splice};
 use crate::sample::{Mt19937_64, sample};
 use crate::{Engine, Error, Result, Timing, ms};
 use std::fs::File;
@@ -158,6 +159,17 @@ pub fn run_prompt<E: Engine + ?Sized>(
     ids: &Path,
     rng: &mut Mt19937_64,
 ) -> Result<PromptResult> {
+    run_multimodal_prompt(engine, options, ids, &[], rng)
+}
+
+/// Run one ids file with optional multimodal soft-token splices through `engine`.
+pub fn run_multimodal_prompt<E: Engine + ?Sized>(
+    engine: &mut E,
+    options: &Options,
+    ids: &Path,
+    splices: &[Splice],
+    rng: &mut Mt19937_64,
+) -> Result<PromptResult> {
     let bad = || Error::runtime(format!("invalid data in {}", ids.display()));
     let text = std::fs::read_to_string(ids).map_err(|_| bad())?;
     let mut lines = text.split('\n');
@@ -168,6 +180,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
     if prompt.is_empty() || (options.trace && truth.is_empty()) {
         return Err(bad());
     }
+    let plan = PromptPlan::new(&prompt, splices.to_vec(), engine.width())?;
     if options.trace {
         prompt.extend_from_slice(&truth[..truth.len() - 1]);
     }
@@ -209,7 +222,7 @@ pub fn run_prompt<E: Engine + ?Sized>(
         let cpu = process_cpu_ms()?;
         let start = Instant::now();
         if split {
-            engine.prefill(&prompt[..prefilled], 0, true, &mut t, None)?;
+            engine.prefill_with_plan(&prompt[..prefilled], &plan, 0, true, &mut t, None)?;
             if let Some(reference) = reference.as_mut() {
                 reference.score(engine.output(), target(prefilled - 1))?;
             } else if let Some(trace) = trace.as_mut() {
@@ -225,9 +238,9 @@ pub fn run_prompt<E: Engine + ?Sized>(
                     Ok(())
                 }
             };
-            engine.prefill(&prompt, 0, false, &mut t, Some(&mut row))?;
+            engine.prefill_with_plan(&prompt, &plan, 0, false, &mut t, Some(&mut row))?;
         } else {
-            engine.prefill(&prompt, 0, true, &mut t, None)?;
+            engine.prefill_with_plan(&prompt, &plan, 0, true, &mut t, None)?;
             next = sample(engine.output(), options.temperature, rng) as i64;
         }
         t.wall = ms(start);
@@ -248,15 +261,21 @@ pub fn run_prompt<E: Engine + ?Sized>(
             engine.after_prefill()?;
         }
     }
+    let greedy_direct = !options.trace && options.temperature == 0.0;
     let mut step = |engine: &mut E, token: i64, position: usize, predict: bool, stage: &str| -> Result<i64> {
         let mut t = Timing::default();
         let cpu = process_cpu_ms()?;
         let start = Instant::now();
-        let temperature = if options.trace { 0.0 } else { options.temperature };
-        let next = if predict && !options.trace && temperature == 0.0 {
-            engine.forward_argmax(token, position as i64, &mut t)? as i64
+        let spliced = plan.embed(position);
+        let next = if let Some(embed) = spliced {
+            engine.forward_embed(embed, position as i64, predict, &mut t)?;
+            let temperature = if options.trace { 0.0 } else { options.temperature };
+            if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
+        } else if predict && greedy_direct {
+            engine.forward_greedy(token, position as i64, &mut t)? as i64
         } else {
             engine.forward(token, position as i64, predict, &mut t)?;
+            let temperature = if options.trace { 0.0 } else { options.temperature };
             if predict { sample(engine.output(), temperature, rng) as i64 } else { -1 }
         };
         t.wall = ms(start);

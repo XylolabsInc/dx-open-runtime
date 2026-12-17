@@ -34,6 +34,7 @@ path = "src/bin/dx_open_vla.rs"
 dx-rt.workspace = true
 dx-llm.workspace = true
 dx-pack.workspace = true
+bytemuck.workspace = true
 serde_json.workspace = true
 
 [lints]
