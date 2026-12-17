@@ -3,6 +3,7 @@
 //! The same causal ring serves host prefill, host decode and single-token ShortConv graphs.
 
 use crate::{Error, Result, Timing, ms, scaled_input};
+use dx_profiler::Profiler;
 use dx_rt::Session;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -207,6 +208,7 @@ impl ShortConv {
         scales: &[f32],
         add_projection: impl FnOnce(&[f32]),
         time: &mut Timing,
+        profiler: Option<(&Profiler, &str, Option<u32>)>,
     ) -> Result<()> {
         let w = self.width;
         let (past, slot) = self.step(position);
@@ -223,8 +225,13 @@ impl ShortConv {
                 slot.copy_from_slice(&y[w..2 * w]);
             },
         )?;
-        time.runtime += ms(start);
-        time.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        time.runtime += wall_ms;
+        time.device += fw_us / 1000.0;
+        if let Some((p, name, pos)) = profiler {
+            crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, pos);
+        }
         Ok(())
     }
 
@@ -240,6 +247,7 @@ impl ShortConv {
         out_hidden: &mut [f32],
         mut next_out: Option<(&mut [f32], usize)>,
         time: &mut Timing,
+        profiler: Option<(&Profiler, &str, Option<u32>)>,
     ) -> Result<()> {
         let w = self.width;
         let in_elems: usize = session.model(graph)?.inputs.iter().map(|t| t.elements()).sum();
@@ -264,8 +272,13 @@ impl ShortConv {
                 slot.copy_from_slice(&y[next_pad + w..next_pad + 2 * w]);
             },
         )?;
-        time.runtime += ms(start);
-        time.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        time.runtime += wall_ms;
+        time.device += fw_us / 1000.0;
+        if let Some((p, name, pos)) = profiler {
+            crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, pos);
+        }
         Ok(())
     }
 }

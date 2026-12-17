@@ -94,6 +94,31 @@ fn align_page(bytes: u64) -> u64 {
     bytes.div_ceil(PAGE) * PAGE
 }
 
+/// Timing captured strictly around one driver execute/wait ioctl boundary (excluding host fill/read
+/// and completion parsing).
+#[derive(Clone, Copy, Debug)]
+pub struct ExecSpan {
+    /// Monotonic timestamp recorded immediately before the driver execute ioctl began.
+    pub start: std::time::Instant,
+    /// Elapsed microseconds spent inside the driver execute/wait ioctl(s).
+    pub dur_us: f64,
+    /// Firmware-reported inference microseconds (`Response::inf_time`, or summed member work for concurrent batches).
+    pub fw_us: u64,
+}
+
+/// Actual dispatch mode and per-ioctl timing of the most recent [`Session`] run when
+/// [`Session::set_exec_timing`] is enabled.
+#[derive(Clone, Debug)]
+pub enum ExecTiming {
+    /// Single graph dispatch (or sequential device-chained pair/chain).
+    Single(ExecSpan),
+    /// Concurrent multi-member `EXEC_BATCH` ioctl with `count` overlapping members (`count > 1`).
+    ConcurrentBatch { span: ExecSpan, count: u32 },
+    /// Multi-graph request that fell back to serial single-graph dispatches, retaining each shard's
+    /// graph index and individual ioctl timing.
+    SerialBatch(Vec<(usize, ExecSpan)>),
+}
+
 #[derive(Debug)]
 pub struct Session {
     device: Device,
@@ -134,6 +159,10 @@ pub struct Session {
     chained_pairs: BTreeMap<(usize, usize), (u32, u32)>,
     /// Next plan slot to allocate from the top down (`max_plans - 1` downward).
     top_slot: usize,
+    /// When enabled by a profiler, measure driver execute/wait ioctl boundaries only.
+    exec_timing: bool,
+    /// Actual dispatch mode and ioctl timing of the most recent run when `exec_timing` is true.
+    last_exec: Option<ExecTiming>,
 }
 
 /// One installed shared-input group (see [`Session::with_groups`]).
@@ -273,6 +302,8 @@ impl Session {
             groups: Vec::new(),
             chained_pairs: BTreeMap::new(),
             top_slot: 0,
+            exec_timing: false,
+            last_exec: None,
         };
         s.load(&mut files, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
@@ -558,6 +589,22 @@ impl Session {
         self.groups.iter().position(|g| g.first == first)
     }
 
+    /// Enable or disable per-dispatch driver ioctl timing for profiling.
+    /// Disabled by default so unprofiled runs incur zero clock calls and zero timing-state writes.
+    pub fn set_exec_timing(&mut self, enabled: bool) {
+        self.exec_timing = enabled;
+        if !enabled {
+            self.last_exec = None;
+        }
+    }
+
+    /// Actual dispatch mode and ioctl-only timing of the most recent run (captured strictly around
+    /// the driver execute/wait ioctls, excluding host fill/read, completion parsing, and userspace
+    /// reap waits), when [`Session::set_exec_timing`] is enabled.
+    pub fn last_exec(&self) -> Option<&ExecTiming> {
+        self.last_exec.as_ref()
+    }
+
     /// Run group `id` as one batch. `fill` writes the shared input area (encoded layout of the
     /// first member); `read` gets the members' models, the output area (driver-written extent)
     /// and each member's output offset in it. Returns the summed firmware microseconds (the
@@ -576,10 +623,19 @@ impl Session {
             (g.first, g.count, g.slot, g.input, g.output, g.input_bytes, g.extent);
         fill(&self.graphs[first].model, host_mut(&mut self.device.os, input, input_bytes))?;
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         let mut us = 0u64;
         for i in 0..count {
             us += u64::from(self.device.result(i)?.inf_time);
+        }
+        if let Some((start, dur_us)) = timing {
+            let span = ExecSpan { start, dur_us, fw_us: us };
+            self.last_exec = Some(if count > 1 {
+                ExecTiming::ConcurrentBatch { span, count: count as u32 }
+            } else {
+                ExecTiming::Single(span)
+            });
         }
         self.pending = false;
         let models: Vec<&Model> = self.graphs[first..first + count].iter().map(|g| &g.model).collect();
@@ -793,43 +849,55 @@ impl Session {
         }
         self.graphs[index].request.req_id = self.serial;
         self.pending = true;
-        let response = if self.device.os.window_len() != 0 && index < self.fast_count {
+        let (response, timing) = if self.device.os.window_len() != 0 && index < self.fast_count {
             if self.async_ok && self.async_reap {
                 let prev = self.last_inf_us[index];
                 let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
-                if wait_us > 0 {
+                let timing = if wait_us > 0 {
                     let deadline = std::time::Instant::now() + Duration::from_micros(u64::from(wait_us));
-                    let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                    wait_until_reap_deadline(deadline, wait_us, self.async_spin_cap_us);
-                    guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+                    let spin_cap = self.async_spin_cap_us;
+                    measure_async_ioctls(
+                        self.exec_timing,
+                        || self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e)),
+                        || wait_until_reap_deadline(deadline, wait_us, spin_cap),
+                        |guard| guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e)),
+                    )?
                 } else {
-                    self.device.execute(index as u32, false)?;
-                }
+                    let (res, timing) = measure_exec(self.exec_timing, || self.device.execute(index as u32, false));
+                    res?;
+                    timing
+                };
                 let r = self.device.result(0)?;
                 self.last_inf_us[index] = update_inf_estimate(prev, r.inf_time);
-                r
+                (r, timing)
             } else {
-                self.device.execute(index as u32, false)?;
-                self.device.result(0)?
+                let (res, timing) = measure_exec(self.exec_timing, || self.device.execute(index as u32, false));
+                res?;
+                (self.device.result(0)?, timing)
             }
         } else {
             let request = self.graphs[index].request;
-            let cmd = if self.submission == Submission::Split {
-                self.device.write_mem(in_host, request.input.offset, request.input.size)?;
-                Command::NpuRunReq
-            } else {
-                Command::WriteInputDmaCh0
-            };
-            let r = self
-                .device
-                .os
-                .run_legacy(cmd, &request, in_host, out_host)
-                .map_err(|(c, e)| Error::system(&format!("DXRT command {}", c as i32), &e))?;
+            let (res, timing) = measure_exec(self.exec_timing, || -> Result<Response> {
+                let cmd = if self.submission == Submission::Split {
+                    self.device.write_mem(in_host, request.input.offset, request.input.size)?;
+                    Command::NpuRunReq
+                } else {
+                    Command::WriteInputDmaCh0
+                };
+                self.device
+                    .os
+                    .run_legacy(cmd, &request, in_host, out_host)
+                    .map_err(|(c, e)| Error::system(&format!("DXRT command {}", c as i32), &e))
+            });
+            let r = res?;
             if r.status != 0 || r.req_id != request.req_id || r.proc_id != request.proc_id || r.dma_ch != 0 {
                 return Err(Error::runtime(format!("unexpected completion id={} status={}", r.req_id, r.status)));
             }
-            r
+            (r, timing)
         };
+        if let Some((start, dur_us)) = timing {
+            self.last_exec = Some(ExecTiming::Single(ExecSpan { start, dur_us, fw_us: u64::from(response.inf_time) }));
+        }
         self.pending = false;
         Ok(response)
     }
@@ -1065,7 +1133,20 @@ impl Session {
         {
             let mut mid = vec![0.0f32; mid_len];
             let (r0, ()) = self.run_f32_with(first, fill, |y| mid.copy_from_slice(&y[..mid_len]))?;
+            let s0 = if self.exec_timing {
+                match self.last_exec {
+                    Some(ExecTiming::Single(s)) => Some(s),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let (r1, res) = self.run_f32_with(second, |dst| dst.copy_from_slice(&mid), read)?;
+            if self.exec_timing
+                && let (Some(a), Some(ExecTiming::Single(b))) = (s0, &self.last_exec)
+            {
+                self.last_exec = Some(ExecTiming::SerialBatch(vec![(first, a), (second, *b)]));
+            }
             return Ok((r0, r1, res));
         }
         let (slot_a, slot_b) = match self.chained_pairs.get(&(first, second)).copied() {
@@ -1112,10 +1193,19 @@ impl Session {
         let dma = host_mut(&mut self.device.os, Host::Window(PAGE as usize), a_in as usize);
         fill(bytemuck::try_cast_slice_mut(&mut dma[in_range]).map_err(|_| Error::runtime("misaligned transfer area"))?);
         self.pending = true;
-        self.device.execute(slot_a, false)?;
+        let (res0, t0) = measure_exec(self.exec_timing, || self.device.execute(slot_a, false));
+        res0?;
         let r0 = self.device.result(0)?;
-        self.device.execute(slot_b, false)?;
+        let (res1, t1) = measure_exec(self.exec_timing, || self.device.execute(slot_b, false));
+        res1?;
         let r1 = self.device.result(0)?;
+        if let (Some((start, d0)), Some((_, d1))) = (t0, t1) {
+            self.last_exec = Some(ExecTiming::Single(ExecSpan {
+                start,
+                dur_us: d0 + d1,
+                fw_us: u64::from(r0.inf_time) + u64::from(r1.inf_time),
+            }));
+        }
         self.pending = false;
         let dma = host(&self.device.os, Host::Window(PAGE as usize + b_in as usize), b_out as usize);
         let out = bytemuck::try_cast_slice(&dma[out_range]).map_err(|_| Error::runtime("misaligned transfer area"))?;
@@ -1217,10 +1307,19 @@ impl Session {
         let (start, input) = (PAGE as usize, input as usize);
         fill(&mut self.device.os.window_mut()[start..start + input]);
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         let mut us = 0u64;
         for i in 0..count {
             us += u64::from(self.device.result(i)?.inf_time);
+        }
+        if let Some((start, dur_us)) = timing {
+            let span = ExecSpan { start, dur_us, fw_us: us };
+            self.last_exec = Some(if count > 1 {
+                ExecTiming::ConcurrentBatch { span, count: count as u32 }
+            } else {
+                ExecTiming::Single(span)
+            });
         }
         self.pending = false;
         Ok((us, read(&self.device.os.window()[start..start + extent as usize])))
@@ -1274,6 +1373,7 @@ impl Session {
         direct &= arena_end <= PAGE + self.device_available;
         if !direct {
             let mut us = 0u64;
+            let mut serial = self.exec_timing.then(|| Vec::with_capacity(graphs.len()));
             let mut current = input.to_vec();
             for (i, &index) in graphs.iter().enumerate() {
                 let bytes = self.model(index)?.outputs[0].logical_bytes();
@@ -1284,6 +1384,14 @@ impl Session {
                     us += u64::from(self.run(index, &[&current], &mut [&mut next])?.inf_time);
                     current = next;
                 }
+                if let Some(items) = serial.as_mut()
+                    && let Some(ExecTiming::Single(span)) = self.last_exec
+                {
+                    items.push((index, span));
+                }
+            }
+            if let Some(items) = serial {
+                self.last_exec = Some(ExecTiming::SerialBatch(items));
             }
             return Ok(ChainResult { firmware_us: us, device_resident: false });
         }
@@ -1323,9 +1431,21 @@ impl Session {
         self.graphs[graphs[0]].model.inputs[0].pack(input, window)?;
         self.pending = true;
         let mut us = 0u64;
+        let mut first_start = None;
+        let mut total_dur_us = 0.0f64;
         for i in 0..graphs.len() {
-            self.device.execute((base + i) as u32, false)?;
+            let (res, timing) = measure_exec(self.exec_timing, || self.device.execute((base + i) as u32, false));
+            res?;
+            if let Some((start, dur_us)) = timing {
+                if first_start.is_none() {
+                    first_start = Some(start);
+                }
+                total_dur_us += dur_us;
+            }
             us += u64::from(self.device.result(0)?.inf_time);
+        }
+        if let Some(start) = first_start {
+            self.last_exec = Some(ExecTiming::Single(ExecSpan { start, dur_us: total_dur_us, fw_us: us }));
         }
         let tensor = &self.graphs[graphs[graphs.len() - 1]].model.outputs[0];
         tensor.unpack(&self.device.os.window()[start..start + last_out], output)?;
@@ -1375,12 +1495,21 @@ impl Session {
             || required + PAGE > window
         {
             let mut us = 0u64;
+            let mut serial = (self.exec_timing && count > 1).then(|| Vec::with_capacity(count));
             let mut rest = output;
             for i in 0..count {
                 let n = self.graphs[first + i].model.outputs[0].elements();
                 let (head, tail) = rest.split_at_mut(n);
                 us += u64::from(self.run_f32(first + i, input, head)?.inf_time);
+                if let Some(items) = serial.as_mut()
+                    && let Some(ExecTiming::Single(span)) = self.last_exec
+                {
+                    items.push((first + i, span));
+                }
                 rest = tail;
+            }
+            if let Some(items) = serial {
+                self.last_exec = Some(ExecTiming::SerialBatch(items));
             }
             return Ok(us);
         }
@@ -1404,7 +1533,8 @@ impl Session {
         let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
         self.graphs[first].model.inputs[0].pack_f32(input, window)?;
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut rest = output;
@@ -1416,6 +1546,10 @@ impl Session {
             m.outputs[0].unpack_f32(&self.device.os.window()[src..src + m.output_bytes as usize], head)?;
             rest = tail;
             src += m.output_arena as usize;
+        }
+        if let Some((start, dur_us)) = timing {
+            self.last_exec =
+                Some(ExecTiming::ConcurrentBatch { span: ExecSpan { start, dur_us, fw_us: us }, count: count as u32 });
         }
         self.pending = false;
         Ok(us)
@@ -1497,7 +1631,8 @@ impl Session {
         self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
         self.pending = true;
         // Multi-graph batch plans always execute via EXEC_BATCH (never EXEC_SUBMIT).
-        self.device.execute(slot, true)?;
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut best_idx = 0usize;
@@ -1519,6 +1654,10 @@ impl Session {
             }
             seen += n;
             src += m.output_arena as usize;
+        }
+        if let Some((start, dur_us)) = timing {
+            self.last_exec =
+                Some(ExecTiming::ConcurrentBatch { span: ExecSpan { start, dur_us, fw_us: us }, count: count as u32 });
         }
         self.pending = false;
         Ok((us, best_idx))
@@ -1578,9 +1717,18 @@ impl Session {
             let mut input = vec![0.0f32; input_elems];
             fill(&mut input);
             let mut us = 0u64;
+            let mut serial = self.exec_timing.then(|| Vec::with_capacity(count));
             for i in 0..count {
                 let (r, ()) = self.run_f32_with(first + i, |dst| dst.copy_from_slice(&input), |y| read(i, y))?;
                 us += u64::from(r.inf_time);
+                if let Some(items) = serial.as_mut()
+                    && let Some(ExecTiming::Single(span)) = self.last_exec
+                {
+                    items.push((first + i, span));
+                }
+            }
+            if let Some(items) = serial {
+                self.last_exec = Some(ExecTiming::SerialBatch(items));
             }
             return Ok(us);
         }
@@ -1620,7 +1768,8 @@ impl Session {
             self.graphs[first].model.inputs[0].pack_f32(&input, window)?;
         }
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut scratch = Vec::new();
@@ -1651,6 +1800,10 @@ impl Session {
             src = src
                 .checked_add(m.output_arena as usize)
                 .ok_or_else(|| Error::runtime("batch output arena offset overflow"))?;
+        }
+        if let Some((start, dur_us)) = timing {
+            self.last_exec =
+                Some(ExecTiming::ConcurrentBatch { span: ExecSpan { start, dur_us, fw_us: us }, count: count as u32 });
         }
         self.pending = false;
         Ok(us)
@@ -1889,6 +2042,43 @@ fn update_inf_estimate(prev_us: u32, device_inf_us: u32) -> u32 {
     }
 }
 
+/// Capture `(start, elapsed_us)` strictly around a driver execute ioctl when profiling is enabled.
+/// When `enabled` is false, executes `f` directly with zero clock calls and returns `None`.
+#[inline]
+fn measure_exec<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, Option<(std::time::Instant, f64)>) {
+    if !enabled {
+        return (f(), None);
+    }
+    let start = std::time::Instant::now();
+    let out = f();
+    (out, Some((start, start.elapsed().as_secs_f64() * 1e6)))
+}
+
+/// Measure only the `EXEC_SUBMIT` and `EXEC_WAIT` ioctl boundaries in async-reap mode, excluding
+/// the userspace reap sleep/spin between them and completion parsing afterward.
+#[inline]
+fn measure_async_ioctls<G, E>(
+    enabled: bool,
+    submit: impl FnOnce() -> std::result::Result<G, E>,
+    reap_wait: impl FnOnce(),
+    wait: impl FnOnce(G) -> std::result::Result<(), E>,
+) -> std::result::Result<Option<(std::time::Instant, f64)>, E> {
+    if !enabled {
+        let guard = submit()?;
+        reap_wait();
+        wait(guard)?;
+        return Ok(None);
+    }
+    let submit_start = std::time::Instant::now();
+    let guard = submit()?;
+    let submit_dur = submit_start.elapsed();
+    reap_wait();
+    let wait_start = std::time::Instant::now();
+    wait(guard)?;
+    let wait_dur = wait_start.elapsed();
+    Ok(Some((submit_start, (submit_dur + wait_dur).as_secs_f64() * 1e6)))
+}
+
 /// Host pre-wait before `EXEC_WAIT` for a single-graph async submission, or `0` to stay on `EXEC_SYNC`.
 /// Clamped to `MAX_ADAPTIVE_REAP_US` so a corrupted or unusually large firmware timestamp cannot stall `EXEC_WAIT`.
 fn async_reap_wait_us(prev_inf_us: u32, spin_us: u32, async_margin_us: u32) -> u32 {
@@ -2022,5 +2212,58 @@ mod tests {
         // After fast mode prepared non-coherent graph 1 and map_window failed, legacy fallback
         // prepares the remaining unprepared graphs (0 and 2) without duplicating graph 1.
         assert_eq!(unprepared_graphs(&[false, true, false], None), vec![0, 2]);
+    }
+
+    #[test]
+    fn exec_timing_measures_ioctl_only_and_is_noop_when_disabled() {
+        let mut recorded: Option<ExecTiming> = None;
+        let (v, timing) = measure_exec(false, || 42u32);
+        if let Some((start, dur_us)) = timing {
+            recorded = Some(ExecTiming::Single(ExecSpan { start, dur_us, fw_us: 0 }));
+        }
+        assert_eq!(v, 42);
+        assert!(timing.is_none(), "disabled exec timing must return None without reading the clock");
+        assert!(recorded.is_none(), "disabled exec timing must not write timing state");
+
+        // Surround a fast execute closure with slow host fill/read work and verify
+        // start is recorded after fill completes and dur_us excludes both fill and read.
+        std::thread::sleep(Duration::from_millis(6));
+        let fill_done = std::time::Instant::now();
+        let (v2, timing2) = measure_exec(true, || 7u32);
+        let exec_done = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(6));
+        assert_eq!(v2, 7);
+        let (start, us) = timing2.expect("enabled exec timing must return Some");
+        assert!(start >= fill_done, "dispatch start timestamp must be captured after host fill");
+        assert!(start <= exec_done, "dispatch start timestamp must precede execute return");
+        assert!((0.0..2000.0).contains(&us), "ioctl timing must exclude surrounding host fill/read: got {us} us");
+    }
+
+    #[test]
+    fn async_ioctl_timing_excludes_userspace_reap_wait() {
+        // Disabled mode skips timing and returns None.
+        let disabled = measure_async_ioctls(false, || Ok::<(), ()>(()), || {}, |()| Ok(())).unwrap();
+        assert!(disabled.is_none());
+
+        // Enabled mode with a 7 ms userspace reap delay between no-op submit and wait ioctls
+        // must measure only the ioctl boundaries, excluding the 7 ms userspace wait.
+        let deadline = std::time::Instant::now() + Duration::from_millis(7);
+        let t_before = std::time::Instant::now();
+        let timing = measure_async_ioctls(
+            true,
+            || Ok::<(), ()>(()),
+            || wait_until_reap_deadline(deadline, 7000, 0),
+            |()| Ok(()),
+        )
+        .unwrap()
+        .expect("enabled async timing must return Some");
+        let total_ms = t_before.elapsed().as_secs_f64() * 1e3;
+        assert!(total_ms >= 5.0, "test must actually wait in userspace: got {total_ms} ms");
+        assert!(timing.0 >= t_before, "async start must be captured at EXEC_SUBMIT");
+        assert!(
+            (0.0..2000.0).contains(&timing.1),
+            "async ioctl timing must exclude userspace reap wait: got {} us",
+            timing.1
+        );
     }
 }

@@ -20,6 +20,7 @@ mod spinkv;
 pub mod vla;
 pub mod vlm;
 
+pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, Submission};
 
 use std::time::Instant;
@@ -289,6 +290,113 @@ pub trait Engine {
         self.reset_vision_cursor();
         Ok(())
     }
+    /// Attach or detach an optional profiler. Passing `None` keeps hot paths zero-cost.
+    fn set_profiler(&mut self, _profiler: Option<std::sync::Arc<dx_profiler::Profiler>>) {}
+}
+
+/// Record a single-graph NPU dispatch using the exact ioctl-boundary timestamp and duration
+/// captured by [`dx_rt::Session::last_exec`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_single_exec(
+    profiler: &dx_profiler::Profiler,
+    timing: Option<&dx_rt::ExecTiming>,
+    name: &str,
+    bytes: Option<(u64, u64, u64)>,
+    fallback_wall_us: f64,
+    fallback_fw_us: f64,
+    token_pos: Option<u32>,
+) {
+    let (start_us, wall_us, fw_us) = match timing {
+        Some(dx_rt::ExecTiming::Single(span)) => (profiler.us_since_origin(span.start), span.dur_us, span.fw_us as f64),
+        Some(dx_rt::ExecTiming::ConcurrentBatch { span, .. }) => {
+            (profiler.us_since_origin(span.start), span.dur_us, span.fw_us as f64)
+        }
+        _ => ((profiler.now_us() - fallback_wall_us).max(0.0), fallback_wall_us, fallback_fw_us),
+    };
+    if let Some((wb, rb, ib)) = bytes {
+        profiler.record_npu_call_with_bytes(name, start_us, wall_us, fw_us, wb, rb, ib, false, 1, token_pos);
+    } else {
+        profiler.record_npu_call(name, start_us, wall_us, fw_us, false, 1, token_pos);
+    }
+}
+
+/// Record a single or multi-graph NPU dispatch according to the actual execution mode reported
+/// by [`dx_rt::Session::last_exec`]:
+/// - [`dx_rt::ExecTiming::ConcurrentBatch`]: one concurrent `EXEC_BATCH` span starting at the
+///   exact `device.execute` boundary (after host fill, before host output processing).
+/// - [`dx_rt::ExecTiming::SerialBatch`]: one individual single-op span per shard with its own
+///   post-fill dispatch timestamp, ioctl duration, and firmware time (never mislabeled as `EXEC_BATCH`).
+/// - [`dx_rt::ExecTiming::Single`]: one single-op span from the exact dispatch boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_exec_timing(
+    profiler: &dx_profiler::Profiler,
+    timing: Option<&dx_rt::ExecTiming>,
+    batch_name: &str,
+    batch_bytes: Option<(u64, u64, u64)>,
+    graph_names: &[String],
+    fallback_name: &str,
+    fallback_wall_us: f64,
+    fallback_fw_us: f64,
+    token_pos: Option<u32>,
+) {
+    match timing {
+        Some(dx_rt::ExecTiming::ConcurrentBatch { span, count }) => {
+            let start_us = profiler.us_since_origin(span.start);
+            if let Some((wb, rb, ib)) = batch_bytes {
+                profiler.record_npu_call_with_bytes(
+                    batch_name,
+                    start_us,
+                    span.dur_us,
+                    span.fw_us as f64,
+                    wb,
+                    rb,
+                    ib,
+                    true,
+                    *count,
+                    token_pos,
+                );
+            } else {
+                profiler.record_npu_call(batch_name, start_us, span.dur_us, span.fw_us as f64, true, *count, token_pos);
+            }
+        }
+        Some(dx_rt::ExecTiming::SerialBatch(items)) => {
+            for &(graph_idx, span) in items {
+                let name = graph_names.get(graph_idx).map_or(fallback_name, String::as_str);
+                profiler.record_npu_call(
+                    name,
+                    profiler.us_since_origin(span.start),
+                    span.dur_us,
+                    span.fw_us as f64,
+                    false,
+                    1,
+                    token_pos,
+                );
+            }
+        }
+        Some(dx_rt::ExecTiming::Single(span)) => {
+            let start_us = profiler.us_since_origin(span.start);
+            if let Some((wb, rb, ib)) = batch_bytes {
+                profiler.record_npu_call_with_bytes(
+                    fallback_name,
+                    start_us,
+                    span.dur_us,
+                    span.fw_us as f64,
+                    wb,
+                    rb,
+                    ib,
+                    false,
+                    1,
+                    token_pos,
+                );
+            } else {
+                profiler.record_npu_call(fallback_name, start_us, span.dur_us, span.fw_us as f64, false, 1, token_pos);
+            }
+        }
+        None => {
+            let start_us = (profiler.now_us() - fallback_wall_us).max(0.0);
+            profiler.record_npu_call(fallback_name, start_us, fallback_wall_us, fallback_fw_us, false, 1, token_pos);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -330,5 +438,99 @@ mod kv_tests {
     #[test]
     fn parallel_positions_enables_short_context_multithreading() {
         assert_eq!(PARALLEL_POSITIONS, 64);
+    }
+
+    #[test]
+    fn profiler_event_timestamp_starts_at_execute_boundary_after_host_fill() {
+        let prof = dx_profiler::Profiler::new("dense");
+        prof.set_poll_temperature(false);
+        let pre_fill = std::time::Instant::now();
+        // Simulate an 8 ms host fill phase occurring BEFORE device.execute.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        let fill_done_us = prof.now_us();
+        let exec_start = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let exec_dur_us = exec_start.elapsed().as_secs_f64() * 1e6;
+        // Simulate an 8 ms host output unpack/argmax phase AFTER device.execute.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        let total_wall_us = pre_fill.elapsed().as_secs_f64() * 1e6;
+
+        let timing = dx_rt::ExecTiming::ConcurrentBatch {
+            span: dx_rt::ExecSpan { start: exec_start, dur_us: exec_dur_us, fw_us: 2200 },
+            count: 4,
+        };
+        record_exec_timing(
+            &prof,
+            Some(&timing),
+            "head_batch",
+            Some((30_000_000, 0, 0)),
+            &[],
+            "head",
+            total_wall_us,
+            2200.0,
+            Some(0),
+        );
+
+        let doc = prof.to_trace_document();
+        let ev = doc
+            .trace_events
+            .iter()
+            .find(|e| e.cat.as_deref() == Some("driver_ioctl"))
+            .expect("EXEC_BATCH event exported");
+        let ts = ev.ts.expect("ts present");
+        let dur = ev.dur.expect("dur present");
+        assert!(
+            ts >= fill_done_us - 50.0,
+            "driver event must not start before host fill finished: ts={ts}, fill_done={fill_done_us}"
+        );
+        assert!(
+            (dur - exec_dur_us).abs() < 1e-3 && dur < total_wall_us - 8000.0,
+            "driver event duration must cover execute only (excluding fill/read): dur={dur}, exec={exec_dur_us}, total={total_wall_us}"
+        );
+    }
+
+    #[test]
+    fn serial_fallback_batch_emits_individual_single_op_spans_not_exec_batch() {
+        let prof = dx_profiler::Profiler::new("dense");
+        prof.set_poll_temperature(false);
+        for name in ["head_00", "head_01", "head_02"] {
+            prof.register_graph(dx_profiler::GraphMeta {
+                name: name.into(),
+                weight_bytes: 10_000_000,
+                rmap_bytes: 0,
+                input_bytes: 0,
+                output_bytes: 0,
+                commands: 10,
+                is_batch: false,
+                batch_graphs: 1,
+            });
+        }
+        let graph_names: Vec<String> = vec!["head_00".into(), "head_01".into(), "head_02".into()];
+        let t0 = std::time::Instant::now();
+        let items = vec![
+            (0usize, dx_rt::ExecSpan { start: t0, dur_us: 550.0, fw_us: 500 }),
+            (1usize, dx_rt::ExecSpan { start: t0, dur_us: 600.0, fw_us: 520 }),
+            (2usize, dx_rt::ExecSpan { start: t0, dur_us: 580.0, fw_us: 510 }),
+        ];
+        let timing = dx_rt::ExecTiming::SerialBatch(items);
+        record_exec_timing(&prof, Some(&timing), "head_batch", None, &graph_names, "head", 2000.0, 1530.0, Some(0));
+
+        let doc = prof.to_trace_document();
+        assert!(
+            doc.trace_events.iter().all(|e| !e.name.starts_with("EXEC_BATCH")),
+            "serial fallback must never emit EXEC_BATCH"
+        );
+        let fw_events: Vec<_> = doc.trace_events.iter().filter(|e| e.cat.as_deref() == Some("npu_fw")).collect();
+        assert_eq!(fw_events.len(), 3, "serial fallback must emit one single-op span per shard");
+        for (ev, expected_name) in fw_events.iter().zip(["head_00", "head_01", "head_02"]) {
+            assert_eq!(ev.name, expected_name);
+            let args = ev.args.as_ref().unwrap();
+            assert_eq!(args["is_batch"].as_bool(), Some(false));
+            assert_eq!(args["batch_count"].as_u64(), Some(1));
+        }
+        let summary = prof.analyze();
+        assert!((summary.batch_wall_ms).abs() < 1e-9, "serial fallback must not enter concurrent batch_wall_ms");
+        assert!((summary.npu_fw_ms - 1.53).abs() < 1e-6);
+        assert!((summary.ioctl_gap_ms - 0.20).abs() < 1e-6);
     }
 }
