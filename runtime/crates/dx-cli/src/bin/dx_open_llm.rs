@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Greedy or sampled decoding, and teacher-forced logit traces, for DX-M1 LLM packs.
 
-use dx_llm::driver::{Options as RunOptions, number, run_prompt};
+use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt};
+use dx_llm::multimodal::{
+    AudioPreset, AudioSpec, EmbedSpec, MediaInputs, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
+    parse_splice_arg,
+};
 use dx_llm::sample::Mt19937_64;
 use dx_llm::{Engine, Error, Numerics, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
@@ -15,6 +19,9 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math] [--threads N]
             [--split|--v2|--fast] [--spin-us N] [--no-batch]
+            [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
+            [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
+            [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]
 ";
 
 #[derive(Debug)]
@@ -41,6 +48,7 @@ struct Options {
     submission: Submission,
     spin_us: u32,
     batch: bool,
+    media: MediaInputs,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -67,7 +75,18 @@ fn parse(args: &[String]) -> Result<Options> {
         submission: Submission::Automatic,
         spin_us: dx_rt_default_spin(),
         batch: true,
+        media: MediaInputs::default(),
     };
+    let mut pending_splice_token: Option<i64> = None;
+    let mut vision_graph: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut image_token: Option<i64> = None;
+    let mut vision_preset = VisionPreset::Lfm3Vl;
+    let mut audio_graph: Option<PathBuf> = None;
+    let mut audio_path: Option<PathBuf> = None;
+    let mut audio_token: Option<i64> = None;
+    let mut audio_preset = AudioPreset::Whisper;
+
     let mut i = 1;
     while i < args.len() {
         let option = args[i].as_str();
@@ -104,11 +123,59 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--embeds" => {
+                        o.media.embeds.push(EmbedSpec {
+                            token_id: pending_splice_token.take(),
+                            path: value.into(),
+                            deepstack: Vec::new(),
+                        });
+                    }
+                    "--splice-token" => {
+                        let tok = i64::from(number::<i32>(value)?);
+                        if let Some(last) = o.media.embeds.last_mut().filter(|e| e.token_id.is_none()) {
+                            last.token_id = Some(tok);
+                        } else {
+                            pending_splice_token = Some(tok);
+                        }
+                    }
+                    "--splice" => {
+                        let (tok, path) = parse_splice_arg(value)?;
+                        o.media.embeds.push(EmbedSpec { token_id: Some(tok), path, deepstack: Vec::new() });
+                    }
+                    "--deepstack" => {
+                        let pair = parse_deepstack_arg(value)?;
+                        let last = o
+                            .media
+                            .embeds
+                            .last_mut()
+                            .ok_or_else(|| Error::invalid("--deepstack must follow --embeds or --splice"))?;
+                        last.deepstack.push(pair);
+                    }
+                    "--vision-graph" => vision_graph = Some(value.into()),
+                    "--image" => image_path = Some(value.into()),
+                    "--image-token" => image_token = Some(i64::from(number::<i32>(value)?)),
+                    "--vision-preset" => vision_preset = VisionPreset::parse(value)?,
+                    "--audio-graph" => audio_graph = Some(value.into()),
+                    "--audio" => audio_path = Some(value.into()),
+                    "--audio-token" => audio_token = Some(i64::from(number::<i32>(value)?)),
+                    "--audio-preset" => audio_preset = AudioPreset::parse(value)?,
                     _ => return Err(Error::invalid(format!("unknown option: {option}"))),
                 }
             }
         }
         i += 1;
+    }
+    if vision_graph.is_some() != image_path.is_some() {
+        return Err(Error::invalid("--vision-graph and --image must be provided together"));
+    }
+    if let (Some(graph), Some(image)) = (vision_graph, image_path) {
+        o.media.vision = Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset });
+    }
+    if audio_graph.is_some() != audio_path.is_some() {
+        return Err(Error::invalid("--audio-graph and --audio must be provided together"));
+    }
+    if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
+        o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
     if o.plan {
         if !o.lfm3 || o.pack.is_none() || o.graphs.is_none() {
@@ -143,7 +210,7 @@ fn dx_rt_default_spin() -> u32 {
     dx_rt::DEFAULT_SPIN_US
 }
 
-fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
+fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Instant) -> Result<()> {
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
     let r = engine.residency();
@@ -173,7 +240,7 @@ fn run_all(engine: &mut dyn Engine, o: &Options, start: Instant) -> Result<()> {
     };
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
-        let result = run_prompt(engine, &options, ids, &mut rng)?;
+        let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
     }
@@ -197,11 +264,15 @@ fn run(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
     let start = Instant::now();
     let context = o.context as usize;
+    // Resolve precomputed embeddings and run any standalone vision/audio encoder before opening
+    // the resident decoder session so encoder DRAM is freed first.
+    let width = if o.lfm3 { lfm3::WIDTH } else { dense::Dimensions::load(&pack, context)?.width };
+    let splices = o.media.resolve(width, o.submission, o.spin_us)?;
     if o.lfm3 {
         let graphs = o.graphs.clone().unwrap_or_default();
         let mut engine =
             lfm3::Lfm3::new(&pack, &graphs, o.fp32.as_deref(), context, o.submission, o.spin_us, o.batch, o.prefill)?;
-        run_all(&mut engine, &o, start)
+        run_all(&mut engine, &o, &splices, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
         // --prefill-dir names the pXX folder; plain --prefill uses pXX graphs beside the decode ones.
@@ -211,7 +282,7 @@ fn run(args: &[String]) -> Result<()> {
         };
         let mut engine =
             dense::Decoder::with_prefill(&pack, &graphs, prefill, context, o.submission, o.spin_us, o.batch)?;
-        run_all(&mut engine, &o, start)
+        run_all(&mut engine, &o, &splices, start)
     }
 }
 

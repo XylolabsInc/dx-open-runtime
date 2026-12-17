@@ -12,7 +12,9 @@ repository.workspace = true
 
 [dependencies]
 dx-uapi.workspace = true
+dxnn.workspace = true
 dx-rt.workspace = true
+dx-pack.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 

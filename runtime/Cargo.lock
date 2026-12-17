@@ -129,6 +129,7 @@ dependencies = [
 name = "dx-cli"
 version = "3.1.0"
 dependencies = [
+ "bytemuck",
  "dx-llm",
  "dx-pack",
  "dx-rt",
@@ -140,8 +141,10 @@ name = "dx-llm"
 version = "3.1.0"
 dependencies = [
  "bytemuck",
+ "dx-pack",
  "dx-rt",
  "dx-uapi",
+ "dxnn",
  "rayon",
 ]
 

@@ -23,9 +23,10 @@
 //! output [operator output | B*x], which the host keeps in the layer's ring of B*x rows.
 
 use crate::kernels::{
-    attend_lfm3, attend_lfm3_f32, attend_lfm3_f32_on, bf16, dot_bf16, dot_f64, normalize, rms_f64, rms_f64_in_place,
+    attend_lfm3, attend_lfm3_f32, attend_lfm3_f32_on, dot_bf16, dot_f64, normalize, rms_f64, rms_f64_in_place,
     rms_fast, rms_in_place_fast, scaled_absmax, swiglu_lfm3,
 };
+use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16, floats, positive};
 use crate::prefill::{Rows, each_row};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
@@ -205,11 +206,6 @@ impl Backend {
         Ok(Self { session })
     }
 
-    fn run(&mut self, graph: usize, input: &[f32], output: &mut [f32]) -> Result<f64> {
-        Ok(f64::from(self.session.run_f32(graph, input, output)?.inf_time) / 1000.0)
-    }
-
-    /// Largest batch from `first` that fits the mapping, rounded to whole core triples.
     /// One projection with in-place input and output (see `Session::run_f32_with`).
     fn run_with(
         &mut self,
@@ -242,10 +238,6 @@ impl Backend {
             fit -= fit % 3;
         }
         Ok(fit.max(1))
-    }
-
-    fn run_shared(&mut self, first: usize, count: usize, input: &[f32], output: &mut [f32]) -> Result<f64> {
-        Ok(self.session.run_shared_f32(first, count, input, output)? as f64 / 1000.0)
     }
 
     /// A K-split pair `graph`, `graph + 1` as one batch: both read the normalised vector
@@ -582,8 +574,6 @@ pub struct Lfm3 {
     product: Vec<f32>,
     logits: Vec<f32>,
     probabilities: Vec<f32>,
-    scaled: Vec<f32>,
-    head_padded: Vec<f32>,
     graph: usize,
     scale: usize,
     next_position: usize,
@@ -873,8 +863,6 @@ impl Lfm3 {
             product: vec![0.0; FFN],
             logits: vec![0.0; VOCAB],
             probabilities: vec![0.0; context * HEADS],
-            scaled: vec![0.0; FFN],
-            head_padded: Vec::new(),
             graph: 0,
             scale: 0,
             next_position: 0,
@@ -942,18 +930,16 @@ impl Lfm3 {
             if use_batch && head_shards > 1 && backend.batch_limit(head_first, head_shards)? > 1 {
                 let offset = model.head_scale;
                 let first_in = &model.scales[offset..offset + WIDTH];
-                let (mut cursor, mut shared, mut total) = (offset, true, 0);
+                let (mut cursor, mut shared) = (offset, true);
                 for g in &model.graphs[head_first..] {
                     shared &= model.scales[cursor..cursor + g.input]
                         .iter()
                         .zip(first_in)
                         .all(|(a, b)| a.to_bits() == b.to_bits());
                     cursor += g.input + g.output;
-                    total += g.padded;
                 }
                 if shared {
                     model.batch_head = true;
-                    model.head_padded = vec![0.0; total];
                 }
             }
             model.backend = Some(backend);
@@ -1153,41 +1139,106 @@ impl Lfm3 {
     }
 
     fn project_head_batched(&mut self, time: &mut Timing) -> Result<()> {
-        let gain = normalize(&self.normalized, &self.scales[self.scale..self.scale + WIDTH], &mut self.scaled[..WIDTH]);
+        let in_scale_off = self.scale;
         let start = Instant::now();
-        let (mut fw, mut done, mut offset) = (0.0, 0, 0);
+        let (mut fw, mut done, mut out_off) = (0.0, 0, 0);
+        let mut scale_cursor = self.scale;
         let backend = self.backend.as_mut().expect("NPU backend");
         while done < self.head_shards {
             let first = self.head_first + done;
             let chunk = backend.batch_limit(first, self.head_shards - done)?;
-            let elems: usize = self.graphs[first..first + chunk].iter().map(|g| g.padded).sum();
-            let out = &mut self.head_padded[offset..offset + elems];
-            fw += if chunk > 1 {
-                backend.run_shared(first, chunk, &self.scaled[..WIDTH], out)?
-            } else {
-                backend.run(first, &self.scaled[..WIDTH], out)?
-            };
+            let gain = Cell::new(0.0f32);
+            let normalized = &self.normalized[..WIDTH];
+            let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
+            let graphs = &self.graphs[first..first + chunk];
+            let scales = &self.scales;
+            let logits = &mut self.logits;
+            let us = backend.session.run_shared_f32_with(
+                first,
+                chunk,
+                |dst| gain.set(normalize(normalized, in_s, dst)),
+                |local, src| {
+                    let g = &graphs[local];
+                    scale_cursor += g.input;
+                    let out_s = &scales[scale_cursor..scale_cursor + g.output];
+                    let gf = gain.get();
+                    for ((o, &p), &s) in logits[out_off..out_off + g.output].iter_mut().zip(&src[..g.output]).zip(out_s)
+                    {
+                        *o = p * (s * gf);
+                    }
+                    scale_cursor += g.output;
+                    out_off += g.output;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
             done += chunk;
-            offset += elems;
         }
         time.head_wall = ms(start);
         time.head_device = fw;
         time.runtime += time.head_wall;
         time.device += time.head_device;
-        let (mut out, mut padded) = (0, 0);
-        for g in &self.graphs[self.head_first..] {
-            self.scale += g.input;
-            let scale = &self.scales[self.scale..self.scale + g.output];
-            let src = &self.head_padded[padded..padded + g.output];
-            for ((o, &p), &s) in self.logits[out..out + g.output].iter_mut().zip(src).zip(scale) {
-                *o = p * (s * gain);
-            }
-            self.scale += g.output;
-            out += g.output;
-            padded += g.padded;
-        }
+        self.scale = scale_cursor;
         self.graph += self.head_shards;
         Ok(())
+    }
+
+    fn predict_next_argmax(&mut self, time: &mut Timing) -> Result<usize> {
+        let fast = self.fast;
+        rms3(fast, &self.hidden, &self.host[self.final_norm..self.final_norm + WIDTH], &mut self.normalized);
+        if self.dense.is_some() || !self.batch_head {
+            self.predict_next(time)?;
+            return Ok(crate::kernels::argmax(&self.logits));
+        }
+        let in_scale_off = self.scale;
+        let start = Instant::now();
+        let (mut fw, mut done, mut out_off) = (0.0, 0, 0);
+        let mut scale_cursor = self.scale;
+        let (mut best_idx, mut best_val, mut first_nan) = (0usize, f32::NEG_INFINITY, false);
+        let backend = self.backend.as_mut().expect("NPU backend");
+        while done < self.head_shards {
+            let first = self.head_first + done;
+            let chunk = backend.batch_limit(first, self.head_shards - done)?;
+            let gain = Cell::new(0.0f32);
+            let normalized = &self.normalized[..WIDTH];
+            let in_s = &self.scales[in_scale_off..in_scale_off + WIDTH];
+            let graphs = &self.graphs[first..first + chunk];
+            let scales = &self.scales;
+            let us = backend.session.run_shared_f32_with(
+                first,
+                chunk,
+                |dst| gain.set(normalize(normalized, in_s, dst)),
+                |local, src| {
+                    let shard_id = done + local;
+                    let g = &graphs[local];
+                    scale_cursor += g.input;
+                    let out_s = &scales[scale_cursor..scale_cursor + g.output];
+                    let (local_idx, local_val) = crate::host_simd::shard_argmax_scaled_in_shard(
+                        &src[..g.output],
+                        &[],
+                        out_s,
+                        gain.get(),
+                        shard_id == 0,
+                    );
+                    if shard_id == 0 && local_val.is_nan() {
+                        first_nan = true;
+                    } else if !first_nan && (shard_id == 0 || best_val < local_val) {
+                        best_val = local_val;
+                        best_idx = out_off + local_idx;
+                    }
+                    scale_cursor += g.output;
+                    out_off += g.output;
+                },
+            )?;
+            fw += us as f64 / 1000.0;
+            done += chunk;
+        }
+        time.head_wall = ms(start);
+        time.head_device = fw;
+        time.runtime += time.head_wall;
+        time.device += time.head_device;
+        self.scale = scale_cursor;
+        self.graph += self.head_shards;
+        Ok(if first_nan { 0 } else { best_idx })
     }
 
     /// Gated ShortConv. Taps are summed in ascending order per channel, vectorised over
@@ -1655,6 +1706,10 @@ impl Engine for Lfm3 {
         VOCAB
     }
 
+    fn width(&self) -> usize {
+        WIDTH
+    }
+
     fn stop(&self, token: u32) -> bool {
         token == EOS
     }
@@ -1700,6 +1755,18 @@ impl Engine for Lfm3 {
         start: usize,
         predict_last: bool,
         time: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
+        self.prefill_with_plan(tokens, &PromptPlan::empty(), start, predict_last, time, on_row)
+    }
+
+    fn prefill_with_plan(
+        &mut self,
+        tokens: &[i64],
+        plan: &PromptPlan,
+        start: usize,
+        predict_last: bool,
+        time: &mut Timing,
         mut on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
         let rows = self.prefill.rows;
@@ -1710,20 +1777,31 @@ impl Engine for Lfm3 {
         if n == 0 || start + n > self.context || (start != 0 && start != self.next_position) {
             return Err(Error::range("invalid LFM3 prefill range"));
         }
+        let plan_ref = (!plan.is_empty()).then_some(plan);
         for c0 in (0..n).step_by(rows) {
             let count = rows.min(n - c0);
             for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
                 if !(0..VOCAB as i64).contains(&token) {
                     return Err(Error::range("invalid LFM3 token"));
                 }
-                for (h, &b) in
-                    self.prefill.h[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(self.embedding.row(token as usize))
-                {
-                    *h = bf16(b);
+                let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
+                if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                    dst.copy_from_slice(embed);
+                } else {
+                    crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), dst, 1.0);
                 }
             }
             for i in 0..LAYERS {
                 self.prefill_layer(i, start + c0, count, time)?;
+                if let Some(pl) = plan_ref.filter(|pl| pl.has_deepstack()) {
+                    for r in 0..count {
+                        if let Some(ds) = pl.deepstack(start + c0 + r, i) {
+                            for (h, &v) in self.prefill.h[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(ds) {
+                                *h += v;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(cb) = on_row.as_mut() {
                 for r in 0..count {
@@ -1747,22 +1825,28 @@ impl Engine for Lfm3 {
     }
 
     fn forward(&mut self, token: i64, position: i64, predict: bool, time: &mut Timing) -> Result<()> {
+        if token < 0 || token >= VOCAB as i64 {
+            return Err(Error::range("invalid LFM3 token or position"));
+        }
+        let mut embed = [0.0f32; WIDTH];
+        crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), &mut embed, 1.0);
+        self.forward_embed(&embed, position, predict, time)
+    }
+
+    fn forward_embed(&mut self, embed: &[f32], position: i64, predict: bool, time: &mut Timing) -> Result<()> {
         let fast = self.fast;
-        if token < 0
-            || token >= VOCAB as i64
+        if embed.len() != WIDTH
             || position < 0
             || position >= self.context as i64
             || (position != 0 && position as usize != self.next_position)
         {
-            return Err(Error::range("invalid LFM3 token or position"));
+            return Err(Error::range("invalid LFM3 embedding width or position"));
         }
-        let (token, position) = (token as usize, position as usize);
+        let position = position as usize;
         self.next_position = position + 1;
         self.graph = 0;
         self.scale = 0;
-        for (h, &b) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
-            *h = bf16(b);
-        }
+        self.hidden.copy_from_slice(embed);
         let full = Rotary::new(&self.host[self.inv_freq..self.inv_freq + HEAD_DIM / 2], position);
         let sliding = Rotary::new(&self.host[self.inv_freq + HEAD_DIM / 2..self.inv_freq + HEAD_DIM], position);
         for i in 0..LAYERS {
@@ -1794,6 +1878,16 @@ impl Engine for Lfm3 {
             self.predict_next(time)?;
         }
         Ok(())
+    }
+
+    fn forward_greedy(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
+        if token < 0 || token >= VOCAB as i64 {
+            return Err(Error::range("invalid LFM3 token or position"));
+        }
+        let mut embed = [0.0f32; WIDTH];
+        crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), &mut embed, 1.0);
+        self.forward_embed(&embed, position, false, time)?;
+        self.predict_next_argmax(time)
     }
 }
 

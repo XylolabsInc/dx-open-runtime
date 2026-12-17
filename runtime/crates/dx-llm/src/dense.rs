@@ -37,6 +37,7 @@ use crate::kernels::{
     attend, attend_on, bf16, f16, normalize, rms, rms_fast, rms_in_place, rms_in_place_fast, rotate, swiglu,
     swiglu_lfm3,
 };
+use crate::multimodal::PromptPlan;
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{Rows, check_rows, each_row, project};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, ms};
@@ -1063,11 +1064,14 @@ impl Decoder {
         Ok(())
     }
 
-    /// Prefill `tokens` (already checked) at positions `start..` in batches of `p.rows`.
+    /// Prefill `tokens` (already checked) at positions `start..` in batches of `p.rows`,
+    /// optionally splicing soft-token embeddings from `plan`.
+    #[allow(clippy::too_many_arguments)]
     fn run_prefill(
         &mut self,
         p: &mut Prefill,
         tokens: &[i64],
+        plan: Option<&PromptPlan>,
         start: usize,
         predict_last: bool,
         timing: &mut Timing,
@@ -1077,12 +1081,26 @@ impl Decoder {
         for c0 in (0..n).step_by(p.rows) {
             let count = p.rows.min(n - c0);
             for (r, &token) in tokens[c0..c0 + count].iter().enumerate() {
-                for (h, &bits) in p.h[r * w..(r + 1) * w].iter_mut().zip(self.embedding.row(token as usize)) {
-                    *h = f16(bits);
+                let dst = &mut p.h[r * w..(r + 1) * w];
+                if let Some(embed) = plan.and_then(|pl| pl.embed(start + c0 + r)) {
+                    dst.copy_from_slice(embed);
+                } else {
+                    for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
+                        *h = f16(bits);
+                    }
                 }
             }
             for index in 0..self.dims.layers {
                 self.prefill_layer(p, index, start + c0, count, timing)?;
+                if let Some(pl) = plan.filter(|pl| pl.has_deepstack()) {
+                    for r in 0..count {
+                        if let Some(ds) = pl.deepstack(start + c0 + r, index) {
+                            for (h, &v) in p.h[r * w..(r + 1) * w].iter_mut().zip(ds) {
+                                *h += v;
+                            }
+                        }
+                    }
+                }
             }
             if let Some(sink) = on_row.as_mut() {
                 for r in 0..count {
@@ -1102,39 +1120,149 @@ impl Decoder {
         let w = self.dims.width;
         let final_norm = self.norms.len() - w;
         rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
-        let gain = if self.head_scale.is_empty() {
-            self.scaled[..w].copy_from_slice(&self.normalized);
-            1.0
-        } else {
-            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
-        };
         let start = Instant::now();
         let body_device = timing.device;
         let head = self.head;
-        let input = &self.scaled[..w];
+        let shards = self.dims.head_shards();
+        let shard_size = self.dims.shard;
+        let has_scale = !self.head_scale.is_empty();
         if self.head_batched() {
-            let us =
-                active(&mut self.session)?.run_shared_f32(head, self.dims.head_shards(), input, &mut self.logits)?;
+            let gain = Cell::new(1.0f32);
+            let normalized = &self.normalized[..w];
+            let head_scale = &self.head_scale;
+            let logits = &mut self.logits;
+            let us = active(&mut self.session)?.run_shared_f32_with(
+                head,
+                shards,
+                |dst| {
+                    if has_scale {
+                        gain.set(normalize(normalized, head_scale, dst));
+                    } else {
+                        dst.copy_from_slice(normalized);
+                    }
+                },
+                |s, src| {
+                    let off = s * shard_size;
+                    let n = shard_size.min(logits.len() - off);
+                    let g = gain.get();
+                    if has_scale {
+                        for (d, &v) in logits[off..off + n].iter_mut().zip(&src[..n]) {
+                            *d = v * g;
+                        }
+                    } else {
+                        logits[off..off + n].copy_from_slice(&src[..n]);
+                    }
+                },
+            )?;
             timing.head_wall = ms(start);
             timing.head_device = us as f64 / 1000.0;
             timing.runtime += timing.head_wall;
             timing.device += timing.head_device;
+            return Ok(());
+        }
+        let gain = if has_scale {
+            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
         } else {
-            for (s, shard) in self.logits.chunks_mut(self.dims.shard).enumerate() {
-                let t = Instant::now();
-                let r = active(&mut self.session)?.run_f32(head + s, input, shard)?;
-                timing.runtime += ms(t);
-                timing.device += f64::from(r.inf_time) / 1000.0;
-            }
-            timing.head_wall = ms(start);
-            timing.head_device = timing.device - body_device;
+            self.scaled[..w].copy_from_slice(&self.normalized);
+            1.0
+        };
+        let input = &self.scaled[..w];
+        for (s, shard) in self.logits.chunks_mut(shard_size).enumerate() {
+            let t = Instant::now();
+            let (r, ()) = active(&mut self.session)?.run_f32_with(
+                head + s,
+                |dst| dst.copy_from_slice(input),
+                |src| {
+                    if has_scale {
+                        for (d, &v) in shard.iter_mut().zip(src) {
+                            *d = v * gain;
+                        }
+                    } else {
+                        shard.copy_from_slice(&src[..shard.len()]);
+                    }
+                },
+            )?;
+            timing.runtime += ms(t);
+            timing.device += f64::from(r.inf_time) / 1000.0;
         }
-        if !self.head_scale.is_empty() {
-            for l in &mut self.logits {
-                *l *= gain;
-            }
-        }
+        timing.head_wall = ms(start);
+        timing.head_device = timing.device - body_device;
         Ok(())
+    }
+
+    fn predict_next_argmax(&mut self, timing: &mut Timing) -> Result<usize> {
+        let w = self.dims.width;
+        let final_norm = self.norms.len() - w;
+        rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        let start = Instant::now();
+        let body_device = timing.device;
+        let head = self.head;
+        let shards = self.dims.head_shards();
+        let shard_size = self.dims.shard;
+        let vocab = self.dims.vocab;
+        let has_scale = !self.head_scale.is_empty();
+        let (mut best_idx, mut best_val, mut first_nan) = (0usize, f32::NEG_INFINITY, false);
+        if self.head_batched() {
+            let gain = Cell::new(1.0f32);
+            let normalized = &self.normalized[..w];
+            let head_scale = &self.head_scale;
+            let us = active(&mut self.session)?.run_shared_f32_with(
+                head,
+                shards,
+                |dst| {
+                    if has_scale {
+                        gain.set(normalize(normalized, head_scale, dst));
+                    } else {
+                        dst.copy_from_slice(normalized);
+                    }
+                },
+                |s, src| {
+                    let off = s * shard_size;
+                    let n = shard_size.min(vocab - off);
+                    let (local_idx, local_val) =
+                        crate::host_simd::shard_argmax_uniform_in_shard(&src[..n], gain.get(), s == 0);
+                    if s == 0 && local_val.is_nan() {
+                        first_nan = true;
+                    } else if !first_nan && (s == 0 || best_val < local_val) {
+                        best_val = local_val;
+                        best_idx = off + local_idx;
+                    }
+                },
+            )?;
+            timing.head_wall = ms(start);
+            timing.head_device = us as f64 / 1000.0;
+            timing.runtime += timing.head_wall;
+            timing.device += timing.head_device;
+            return Ok(if first_nan { 0 } else { best_idx });
+        }
+        let gain = if has_scale {
+            normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w])
+        } else {
+            self.scaled[..w].copy_from_slice(&self.normalized);
+            1.0
+        };
+        let input = &self.scaled[..w];
+        for s in 0..shards {
+            let off = s * shard_size;
+            let n = shard_size.min(vocab - off);
+            let t = Instant::now();
+            let (r, (local_idx, local_val)) = active(&mut self.session)?.run_f32_with(
+                head + s,
+                |dst| dst.copy_from_slice(input),
+                |src| crate::host_simd::shard_argmax_uniform_in_shard(&src[..n], gain, s == 0),
+            )?;
+            timing.runtime += ms(t);
+            timing.device += f64::from(r.inf_time) / 1000.0;
+            if s == 0 && local_val.is_nan() {
+                first_nan = true;
+            } else if !first_nan && (s == 0 || best_val < local_val) {
+                best_val = local_val;
+                best_idx = off + local_idx;
+            }
+        }
+        timing.head_wall = ms(start);
+        timing.head_device = timing.device - body_device;
+        Ok(if first_nan { 0 } else { best_idx })
     }
 }
 
@@ -1160,6 +1288,10 @@ impl Engine for Decoder {
 
     fn vocab(&self) -> usize {
         self.dims.vocab
+    }
+
+    fn width(&self) -> usize {
+        self.dims.width
     }
 
     fn stop(&self, token: u32) -> bool {
@@ -1208,6 +1340,18 @@ impl Engine for Decoder {
         timing: &mut Timing,
         on_row: Option<RowSink<'_>>,
     ) -> Result<()> {
+        self.prefill_with_plan(tokens, &PromptPlan::empty(), start, predict_last, timing, on_row)
+    }
+
+    fn prefill_with_plan(
+        &mut self,
+        tokens: &[i64],
+        plan: &PromptPlan,
+        start: usize,
+        predict_last: bool,
+        timing: &mut Timing,
+        on_row: Option<RowSink<'_>>,
+    ) -> Result<()> {
         if self.prefill.is_none() {
             return Err(Error::runtime("batched prefill unavailable"));
         }
@@ -1219,7 +1363,8 @@ impl Engine for Decoder {
         }
         self.swap_bank(false)?;
         let mut p = self.prefill.take().expect("checked above");
-        let result = self.run_prefill(&mut p, tokens, start, predict_last, timing, on_row);
+        let plan_ref = (!plan.is_empty()).then_some(plan);
+        let result = self.run_prefill(&mut p, tokens, plan_ref, start, predict_last, timing, on_row);
         self.prefill = Some(p);
         result
     }
@@ -1244,6 +1389,37 @@ impl Engine for Decoder {
             self.predict_next(timing)?;
         }
         Ok(())
+    }
+
+    fn forward_embed(&mut self, embed: &[f32], position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
+        self.swap_bank(true)?;
+        if embed.len() != self.dims.width || position < 0 || position >= self.dims.context as i64 {
+            return Err(Error::range("input embedding width or position exceeds model limits"));
+        }
+        self.hidden.copy_from_slice(embed);
+        let position = position as usize;
+        for index in 0..self.dims.layers {
+            self.forward_layer(index, position, timing)?;
+        }
+        if predict {
+            self.predict_next(timing)?;
+        }
+        Ok(())
+    }
+
+    fn forward_greedy(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
+        self.swap_bank(true)?;
+        if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
+            return Err(Error::range("input token or position exceeds model limits"));
+        }
+        let (token, position) = (token as usize, position as usize);
+        for (h, &bits) in self.hidden.iter_mut().zip(self.embedding.row(token)) {
+            *h = f16(bits);
+        }
+        for index in 0..self.dims.layers {
+            self.forward_layer(index, position, timing)?;
+        }
+        self.predict_next_argmax(timing)
     }
 }
 
