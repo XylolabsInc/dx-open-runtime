@@ -3,8 +3,9 @@
 //! Gemma-4 text decoder: per-layer embeddings (PLE), sliding and global attention, KV
 //! sharing between layers, GeGLU.
 
-use super::math::{Rope, attend, gelu_tanh, rms, rms_in_place};
+use super::math::{Rope, RopeTable, attend_mode, gelu_tanh, rms_in_place_mode, rms_mode};
 use super::{Common, Projector, for_heads};
+use crate::multimodal::PromptPlan;
 use crate::pack::Table16;
 use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
@@ -41,7 +42,7 @@ pub struct Gemma4 {
     c: Common,
     ple: Table16,
     l: usize,
-    d: usize,
+    pub d: usize,
     h: usize,
     hd: usize,
     ghd: usize,
@@ -59,6 +60,8 @@ pub struct Gemma4 {
     final_norm: Vec<f32>,
     inv_s: Vec<f32>,
     inv_f: Vec<f32>,
+    rope_s_table: RopeTable,
+    rope_f_table: RopeTable,
     g_ple: usize,
     hidden: Vec<f32>,
     x: Vec<f32>,
@@ -143,6 +146,8 @@ impl Gemma4 {
         }
         let (final_norm, inv_s, inv_f) = (c.take(dm)?, c.take(hd / 2)?, c.take(ghd / 2)?);
         c.finish()?;
+        let rope_s_table = RopeTable::new(&inv_s[..hd / 2], context);
+        let rope_f_table = RopeTable::new(&inv_f[..ghd / 2], context);
         Ok(Self {
             c,
             ple,
@@ -165,6 +170,8 @@ impl Gemma4 {
             final_norm,
             inv_s,
             inv_f,
+            rope_s_table,
+            rope_f_table,
             g_ple,
             hidden: vec![0.0; dm],
             x: vec![0.0; dm],
@@ -185,43 +192,51 @@ impl Gemma4 {
     }
 
     fn set_ropes(&mut self, pos: usize) {
-        self.rope_s.set(&self.inv_s[..self.hd / 2], pos);
-        self.rope_f.set(&self.inv_f[..self.ghd / 2], pos);
+        self.rope_s_table.fill(pos, &self.inv_s[..self.hd / 2], &mut self.rope_s);
+        self.rope_f_table.fill(pos, &self.inv_f[..self.ghd / 2], &mut self.rope_f);
     }
 
     /// PLE inputs of one token: `ctx` (`per_layer_model_projection` of its embedding, `L x P`)
     /// is scaled and normed in place; `out` receives the combined per-layer inputs.
-    fn ple_combine(&self, token: usize, ctx: &mut [f32], out: &mut [f32]) {
+    fn ple_combine(&self, token: Option<usize>, ctx: &mut [f32], out: &mut [f32], fast: bool) {
         let pscale = 1.0 / (self.d as f32).sqrt();
-        let prow = self.ple.row(token);
+        let prow = token.map(|tok| self.ple.row(tok));
         let p = self.p;
         for l in 0..self.l {
             let pc = &mut ctx[l * p..(l + 1) * p];
             for v in pc.iter_mut() {
                 *v *= pscale;
             }
-            rms_in_place(pc, Some(&self.ple_norm), self.eps);
-            for ((o, &c), &b) in out[l * p..(l + 1) * p].iter_mut().zip(pc.iter()).zip(&prow[l * p..(l + 1) * p]) {
-                *o = crate::kernels::bf16(b).mul_add(self.ple_scale, c) * std::f32::consts::FRAC_1_SQRT_2;
+            rms_in_place_mode(fast, pc, Some(&self.ple_norm), self.eps);
+            if let Some(prow) = prow {
+                for ((o, &c), &b) in out[l * p..(l + 1) * p].iter_mut().zip(pc.iter()).zip(&prow[l * p..(l + 1) * p]) {
+                    *o = crate::kernels::bf16(b).mul_add(self.ple_scale, c) * std::f32::consts::FRAC_1_SQRT_2;
+                }
+            } else {
+                for (o, &c) in out[l * p..(l + 1) * p].iter_mut().zip(pc.iter()) {
+                    *o = c * std::f32::consts::FRAC_1_SQRT_2;
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decode_layer(
         &mut self,
         proj: &mut Projector,
         pool: Option<&ThreadPool>,
         l: usize,
         pos: usize,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
         let eps = self.eps;
         let rows = proj.graphs[self.layers[l].g_qkv].output;
-        rms(&self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
+        rms_mode(fast, &self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
         proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
         let (h, hd) = (self.h, self.layers[l].hd);
         let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
-        qkv_post(&mut self.layers[l], &mut self.qkv, h, rope, pos, eps);
+        qkv_post(&mut self.layers[l], &mut self.qkv, h, rope, pos, eps, fast);
         attention(
             &self.layers,
             l,
@@ -231,38 +246,75 @@ impl Gemma4 {
             self.w,
             &mut self.att[..h * hd],
             &mut self.probs,
+            fast,
             pool,
         );
         let y = &self.layers[l];
         proj.run(y.g_o, &self.att[..h * hd], &mut self.o, t)?;
-        rms_in_place(&mut self.o, Some(&y.post_attn), eps);
+        rms_in_place_mode(fast, &mut self.o, Some(&y.post_attn), eps);
         for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
             *v += o;
         }
-        rms(&self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
+        rms_mode(fast, &self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
         if let Some(g) = y.g_ffn {
             proj.run_raw(g, &self.x, &mut self.o, t)?;
         } else {
             let ff = proj.graphs[y.g_gu].output / 2;
             proj.run(y.g_gu, &self.x, &mut self.gu[..2 * ff], t)?;
-            for i in 0..ff {
-                self.prod[i] = gelu_tanh(self.gu[i]) * self.gu[ff + i];
+            if fast {
+                crate::host_simd::geglu_fast(&self.gu[..ff], &self.gu[ff..2 * ff], &mut self.prod[..ff]);
+            } else {
+                for i in 0..ff {
+                    self.prod[i] = gelu_tanh(self.gu[i]) * self.gu[ff + i];
+                }
             }
             proj.run(y.g_down, &self.prod[..ff], &mut self.o, t)?;
         }
-        rms_in_place(&mut self.o, Some(&y.post_ffn), eps);
+        rms_in_place_mode(fast, &mut self.o, Some(&y.post_ffn), eps);
         for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
             *v += o;
         }
         proj.run(y.g_pg, &self.hidden, &mut self.pg, t)?;
         let p = self.p;
-        for (g, &i) in self.pg.iter_mut().zip(&self.ple_in[l * p..(l + 1) * p]) {
-            *g = gelu_tanh(*g) * i;
+        if fast {
+            crate::host_simd::gelu_mul_in_place_fast(&mut self.pg, &self.ple_in[l * p..(l + 1) * p]);
+        } else {
+            for (g, &i) in self.pg.iter_mut().zip(&self.ple_in[l * p..(l + 1) * p]) {
+                *g = gelu_tanh(*g) * i;
+            }
         }
         proj.run(y.g_pu, &self.pg, &mut self.pu, t)?;
-        rms_in_place(&mut self.pu, Some(&y.post_ple), eps);
+        rms_in_place_mode(fast, &mut self.pu, Some(&y.post_ple), eps);
         for (v, &u) in self.hidden.iter_mut().zip(&self.pu) {
             *v = (*v + u) * y.scalar;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prepared(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        ple_token: Option<usize>,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        proj.run(self.g_ple, &self.emb, &mut self.ple_ctx, t)?;
+        let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
+        self.ple_combine(ple_token, &mut ctx, &mut pin, fast);
+        (self.ple_ctx, self.ple_in) = (ctx, pin);
+        self.hidden.copy_from_slice(&self.emb);
+        self.set_ropes(pos);
+        for l in 0..self.l {
+            self.decode_layer(proj, pool, l, pos, fast, t)?;
+            if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
+                for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
         }
         Ok(())
     }
@@ -275,25 +327,68 @@ impl Gemma4 {
         logits: &mut [f32],
         token: usize,
         pos: usize,
+        plan: Option<&PromptPlan>,
         predict: bool,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
-        self.c.lookup(token, &mut self.emb, self.embed_scale)?;
-        proj.run(self.g_ple, &self.emb, &mut self.ple_ctx, t)?;
-        let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
-        self.ple_combine(token, &mut ctx, &mut pin);
-        (self.ple_ctx, self.ple_in) = (ctx, pin);
-        self.hidden.copy_from_slice(&self.emb);
-        self.set_ropes(pos);
-        for l in 0..self.l {
-            self.decode_layer(proj, pool, l, pos, t)?;
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.emb.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.emb, self.embed_scale)?;
         }
+        self.forward_prepared(proj, pool, Some(token), pos, plan, fast, t)?;
         if predict {
             // The final softcap is monotonic; the scorer applies it, argmax does not need it.
-            rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embed(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        logits: &mut [f32],
+        embed: &[f32],
+        pos: usize,
+        predict: bool,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<()> {
+        if embed.len() != self.d {
+            return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
+        }
+        self.emb.copy_from_slice(embed);
+        self.forward_prepared(proj, pool, None, pos, None, fast, t)?;
+        if predict {
+            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            proj.head(&self.x, logits, t)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.emb.copy_from_slice(embed);
+        } else {
+            self.c.lookup(token, &mut self.emb, self.embed_scale)?;
+        }
+        self.forward_prepared(proj, pool, Some(token), pos, plan, fast, t)?;
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        proj.head_argmax(&self.x, t)
     }
 
     /// Layers before the first KV-shared one; only they fill KV caches.
@@ -303,12 +398,15 @@ impl Gemma4 {
 
     /// Batched prefill of the layers before KV sharing (they fill the caches); the shared
     /// layers matter only for the last prompt token and run once with the decode graphs.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_chunk(
         &mut self,
         proj: &mut Projector,
         pool: Option<&ThreadPool>,
         tokens: &[usize],
+        plan: Option<&PromptPlan>,
         p0: usize,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
         let n = tokens.len();
@@ -329,11 +427,16 @@ impl Gemma4 {
         let mut pg = vec![0.0f32; n * p];
         let mut pu = vec![0.0f32; n * d];
         for (r, &tok) in tokens.iter().enumerate() {
-            self.c.lookup(tok, &mut hs[r * d..(r + 1) * d], self.embed_scale)?;
+            let dst = &mut hs[r * d..(r + 1) * d];
+            if let Some(embed) = plan.and_then(|pl| pl.embed(p0 + r)) {
+                dst.copy_from_slice(embed);
+            } else {
+                self.c.lookup(tok, dst, self.embed_scale)?;
+            }
         }
         proj.run_batch(proj.id(&format!("ple_proj{sfx}"))?, &hs, n, &mut pc, t)?;
         for (r, &tok) in tokens.iter().enumerate() {
-            self.ple_combine(tok, &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp]);
+            self.ple_combine(Some(tok), &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp], fast);
         }
         for l in 0..split {
             let b = format!("l{l:02}");
@@ -341,37 +444,51 @@ impl Gemma4 {
             let (qw, ff) = (proj.graphs[gq].output, proj.graphs[gg].output / 2);
             let aw = h * self.layers[l].hd;
             for r in 0..n {
-                rms(&hs[r * d..(r + 1) * d], Some(&self.layers[l].in_norm), &mut xs[r * d..(r + 1) * d], eps);
+                rms_mode(
+                    fast,
+                    &hs[r * d..(r + 1) * d],
+                    Some(&self.layers[l].in_norm),
+                    &mut xs[r * d..(r + 1) * d],
+                    eps,
+                );
             }
             proj.run_batch(gq, &xs, n, &mut q, t)?;
             for pos in 0..n {
                 self.set_ropes(p0 + pos);
                 let row = &mut q[pos * qw..(pos + 1) * qw];
                 let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
-                qkv_post(&mut self.layers[l], row, h, rope, p0 + pos, eps);
+                qkv_post(&mut self.layers[l], row, h, rope, p0 + pos, eps, fast);
                 let out = &mut a[pos * aw..(pos + 1) * aw];
-                attention(&self.layers, l, row, p0 + pos, self.context, self.w, out, &mut self.probs, pool);
+                attention(&self.layers, l, row, p0 + pos, self.context, self.w, out, &mut self.probs, fast, pool);
             }
             let y = &self.layers[l];
             proj.run_batch(proj.id(&format!("{b}_o{sfx}"))?, &a, n, &mut o, t)?;
             for r in 0..n {
                 let o_r = &mut o[r * d..(r + 1) * d];
-                rms_in_place(o_r, Some(&y.post_attn), eps);
+                rms_in_place_mode(fast, o_r, Some(&y.post_attn), eps);
                 for (v, &x) in hs[r * d..(r + 1) * d].iter_mut().zip(o_r.iter()) {
                     *v += x;
                 }
-                rms(&hs[r * d..(r + 1) * d], Some(&y.pre_ffn), &mut xs[r * d..(r + 1) * d], eps);
+                rms_mode(fast, &hs[r * d..(r + 1) * d], Some(&y.pre_ffn), &mut xs[r * d..(r + 1) * d], eps);
             }
             proj.run_batch(gg, &xs, n, &mut gu, t)?;
             for r in 0..n {
-                for i in 0..ff {
-                    pr[r * ff + i] = gelu_tanh(gu[r * 2 * ff + i]) * gu[r * 2 * ff + ff + i];
+                if fast {
+                    crate::host_simd::geglu_fast(
+                        &gu[r * 2 * ff..r * 2 * ff + ff],
+                        &gu[r * 2 * ff + ff..(r + 1) * 2 * ff],
+                        &mut pr[r * ff..(r + 1) * ff],
+                    );
+                } else {
+                    for i in 0..ff {
+                        pr[r * ff + i] = gelu_tanh(gu[r * 2 * ff + i]) * gu[r * 2 * ff + ff + i];
+                    }
                 }
             }
             proj.run_batch(proj.id(&format!("{b}_down{sfx}"))?, &pr, n, &mut o, t)?;
             for r in 0..n {
                 let o_r = &mut o[r * d..(r + 1) * d];
-                rms_in_place(o_r, Some(&y.post_ffn), eps);
+                rms_in_place_mode(fast, o_r, Some(&y.post_ffn), eps);
                 for (v, &x) in hs[r * d..(r + 1) * d].iter_mut().zip(o_r.iter()) {
                     *v += x;
                 }
@@ -379,16 +496,29 @@ impl Gemma4 {
             proj.run_batch(proj.id(&format!("{b}_ple_gate{sfx}"))?, &hs, n, &mut pg, t)?;
             for r in 0..n {
                 let pin = &pi[r * lp + l * p..r * lp + (l + 1) * p];
-                for (g, &i) in pg[r * p..(r + 1) * p].iter_mut().zip(pin) {
-                    *g = gelu_tanh(*g) * i;
+                if fast {
+                    crate::host_simd::gelu_mul_in_place_fast(&mut pg[r * p..(r + 1) * p], pin);
+                } else {
+                    for (g, &i) in pg[r * p..(r + 1) * p].iter_mut().zip(pin) {
+                        *g = gelu_tanh(*g) * i;
+                    }
                 }
             }
             proj.run_batch(proj.id(&format!("{b}_ple_up{sfx}"))?, &pg, n, &mut pu, t)?;
             for r in 0..n {
                 let pu_r = &mut pu[r * d..(r + 1) * d];
-                rms_in_place(pu_r, Some(&y.post_ple), eps);
+                rms_in_place_mode(fast, pu_r, Some(&y.post_ple), eps);
                 for (v, &u) in hs[r * d..(r + 1) * d].iter_mut().zip(pu_r.iter()) {
                     *v = (*v + u) * y.scalar;
+                }
+            }
+            if let Some(pl) = plan.filter(|pl| pl.has_deepstack()) {
+                for r in 0..n {
+                    if let Some(ds) = pl.deepstack(p0 + r, l) {
+                        for (v, &d_val) in hs[r * d..(r + 1) * d].iter_mut().zip(ds) {
+                            *v += d_val;
+                        }
+                    }
                 }
             }
         }
@@ -397,12 +527,14 @@ impl Gemma4 {
         Ok(())
     }
 
-    pub fn prefill(
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_body(
         &mut self,
         proj: &mut Projector,
-        logits: &mut [f32],
         pool: Option<&ThreadPool>,
         tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
         t: &mut Timing,
     ) -> Result<bool> {
         let sq = proj.prefill_seq;
@@ -410,26 +542,65 @@ impl Gemma4 {
             return Ok(false);
         }
         for (i, chunk) in tokens.chunks(sq).enumerate() {
-            self.prefill_chunk(proj, pool, chunk, i * sq, t)?;
+            self.prefill_chunk(proj, pool, chunk, plan, i * sq, fast, t)?;
         }
         let last = tokens.len() - 1;
         self.set_ropes(last);
         for l in self.split()..self.l {
-            self.decode_layer(proj, pool, l, last, t)?;
+            self.decode_layer(proj, pool, l, last, fast, t)?;
+            if let Some(ds) = plan.and_then(|p| p.deepstack(last, l)) {
+                for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                    *h += v;
+                }
+            }
         }
-        rms(&self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill(
+        &mut self,
+        proj: &mut Projector,
+        logits: &mut [f32],
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<bool> {
+        if !self.prefill_body(proj, pool, tokens, plan, fast, t)? {
+            return Ok(false);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head(&self.x, logits, t)?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        tokens: &[usize],
+        plan: Option<&PromptPlan>,
+        fast: bool,
+        t: &mut Timing,
+    ) -> Result<Option<usize>> {
+        if !self.prefill_body(proj, pool, tokens, plan, fast, t)? {
+            return Ok(None);
+        }
+        rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+        Ok(Some(proj.head_argmax(&self.x, t)?))
     }
 }
 
 /// q norm and RoPE in place for one `qkv` row; for a layer with its own cache, k norm and
 /// RoPE, an unweighted v norm, and both stored in the ring slot of `pos`.
-fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usize, eps: f32) {
+fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usize, eps: f32, fast: bool) {
     let hd = y.hd;
     let (q, rest) = qkv.split_at_mut(heads * hd);
     for qi in q.chunks_exact_mut(hd) {
-        rms_in_place(qi, Some(&y.q_norm), eps);
+        rms_in_place_mode(fast, qi, Some(&y.q_norm), eps);
         rope.apply(qi);
     }
     if y.shared {
@@ -438,11 +609,11 @@ fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usiz
     let row = y.kvh * hd;
     let (k, v) = rest.split_at_mut(row);
     for ki in k.chunks_exact_mut(hd) {
-        rms_in_place(ki, Some(&y.k_norm), eps);
+        rms_in_place_mode(fast, ki, Some(&y.k_norm), eps);
         rope.apply(ki);
     }
     for vi in v[..row].chunks_exact_mut(hd) {
-        rms_in_place(vi, None, eps);
+        rms_in_place_mode(fast, vi, None, eps);
     }
     let slot = pos % y.slots * row;
     y.k[slot..slot + row].copy_from_slice(k);
@@ -461,6 +632,7 @@ fn attention(
     window: usize,
     out: &mut [f32],
     probs: &mut [f32],
+    fast: bool,
     pool: Option<&ThreadPool>,
 ) {
     let y = &layers[l];
@@ -470,6 +642,18 @@ fn attention(
     let heads = out.len() / hd;
     for_heads(pool, out, hd, probs, context, |i, o, p| {
         let g = i / (heads / kvh) * hd;
-        attend(&q[i * hd..(i + 1) * hd], &kvl.k[g..], &kvl.v[g..], kvh * hd, kvl.slots, pos, window, 1.0, p, o);
+        attend_mode(
+            fast,
+            &q[i * hd..(i + 1) * hd],
+            &kvl.k[g..],
+            &kvl.v[g..],
+            kvh * hd,
+            kvl.slots,
+            pos,
+            window,
+            1.0,
+            p,
+            o,
+        );
     });
 }

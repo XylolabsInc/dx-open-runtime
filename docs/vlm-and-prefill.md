@@ -13,12 +13,23 @@
 
 Pack tables ([`vlm/mod.rs`](../runtime/crates/dx-llm/src/vlm/mod.rs)): `graphs.txt` (`NAME IN OUT`), `ffn.txt` (`lLL_ffn D F`, disabled by `--no-fused-ffn`), `graph_map.txt` (`NAME FILE [BITS]`), `raw.txt` (raw norm input / real output).
 
-## Standalone vision encoders
+## Multimodal input and encoders
 
-- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): C++ runner, 448 × 448 input, four FP32 outputs of 196 × 2,048 (image embeddings + 3 DeepStack features).
-- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): C++ runner, 384 × 384 input, 144 × 2,048 embeddings post-projector.
+- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): 448 × 448 input, four FP32 outputs of 196 × 2,048 (image embeddings + 3 DeepStack features).
+- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): 384 × 384 input, 144 × 2,048 embeddings post-projector.
 
-Rust text CLIs accept token IDs only; image-feature injection and end-to-end image-to-token runs remain open.
+Both `dx_open_vlm` (`qwen3`, `qwen35`, `gemma4`) and `dx_open_llm` (`dense`, `--lfm3`) accept multimodal soft-token inputs alongside token prompts ([`multimodal.rs`](../runtime/crates/dx-llm/src/multimodal.rs)):
+
+- Precomputed embeddings: `--embeds FILE --splice-token ID` or repeatable `--splice ID:FILE` (`.f32`, `.bf16`, or NumPy `.npy`), plus `--deepstack LAYER:FILE` for per-layer Qwen3-VL visual residuals. Multiple placeholder token IDs (image and audio) can be spliced into one prompt in both decode and batched prefill.
+- Scoped DX-M1 encoders: `--vision-graph FILE --image FILE [--image-token ID] [--vision-preset qwen3-vl|lfm3-vl|lfm25-vl|gemma4|siglip]` for `.ppm` or pre-normalized tensors, and `--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset qwen3-asr|whisper|gemma4]` for `.wav` or precomputed Mel tensors. Each encoder honors `.dxnn` v9 `xylo_ext` `IoHints` when present, runs in a scoped session, and releases device DRAM before the resident LLM decoder loads.
+
+## Host math and dispatch paths
+
+Default runs keep the reference reduction order and bit-exact greedy argmax. `dx_open_vlm` and `dx_open_llm` share three host-side optimizations ([`host_simd.rs`](../runtime/crates/dx-llm/src/host_simd.rs), [`session.rs`](../runtime/crates/dx-rt/src/session.rs)):
+
+- Zero-copy projection and head dispatch: `Projector::run`, `Projector::run_raw`, `Projector::head`, `dense`, and `lfm3` write normalized inputs and read outputs directly in the coherent window via `Session::run_f32_with` and `Session::run_shared_f32_with`. Greedy decoding without `--trace` fuses output scaling with argmax (`head_argmax`) without writing or rescanning the full logit vector.
+- Exact structural speedups: precomputed `RopeTable` caches `sincosf` values once at open, and `vlm::math::attend` splits ring-buffer KV slices into contiguous spans using 4-way `dot4`.
+- Optional `--fast-math` (`Numerics::Fast`): enables NEON (`aarch64`) and runtime-dispatched AVX2+FMA (`x86_64`) 4-way attention, SIMD RMSNorm, branchless Cephes SwiGLU/GeGLU/SiLU/sigmoid activations, and SIMD BF16 dots (`cargo run --release -p dx-llm --example host_bench`).
 
 ## Prompt graph sets
 
