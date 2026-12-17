@@ -30,7 +30,7 @@ use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::{Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
 use dx_profiler::{GraphMeta, HostOpKind, Profiler};
-use dx_rt::{DType, Model, Residency, Session, Submission};
+use dx_rt::{DType, Model, Residency, Session, SessionPlan, Submission};
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -306,18 +306,18 @@ pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
     Ok(GraphPlan::load(pack, graphs)?.graphs)
 }
 
-fn align(bytes: u64) -> u64 {
-    bytes.div_ceil(PAGE) * PAGE
-}
-
 /// Device bytes needed to keep all graphs resident (checked against 3.5 GiB).
 pub fn resident_bytes(graphs: &[Projection]) -> Result<u64> {
+    Ok(session_plan(graphs)?.memory().device_bytes())
+}
+
+fn session_plan(graphs: &[Projection]) -> Result<SessionPlan> {
     if graphs.is_empty() {
         return Err(Error::invalid("empty LFM3 graph list"));
     }
-    let (mut weights_commands, mut arena) = (0u64, 0u64);
-    for g in graphs {
-        let m = dx_rt::inspect(&g.path)?;
+    let paths: Vec<&Path> = graphs.iter().map(|g| g.path.as_path()).collect();
+    let plan = SessionPlan::open(&paths)?;
+    for (g, m) in graphs.iter().zip(plan.models()) {
         // A K-split projection reads its input vector from several FP32 tensors.
         let inputs: usize = m.inputs.iter().map(|t| t.elements()).sum();
         if g.input != 0
@@ -330,14 +330,11 @@ pub fn resident_bytes(graphs: &[Projection]) -> Result<u64> {
         {
             return Err(Error::runtime(format!("unexpected LFM3 DXNN I/O in {}", g.path.display())));
         }
-        weights_commands += align(u64::from(m.weight.size)) + align(u64::from(m.rmap.size));
-        arena = arena.max(u64::from(m.input_bytes) + u64::from(m.output_arena));
     }
-    let resident = PAGE + align(arena) + weights_commands;
-    if resident >= RESIDENT_LIMIT {
+    if plan.memory().device_bytes() >= RESIDENT_LIMIT {
         return Err(Error::runtime("LFM3 residency exceeds the 3.5 GiB limit"));
     }
-    Ok(resident)
+    Ok(plan)
 }
 
 /// The NPU side of LFM3: one session over all projections.
@@ -358,13 +355,7 @@ impl Backend {
         submission: Submission,
         spin_us: u32,
     ) -> Result<Self> {
-        resident_bytes(graphs)?;
-        let paths: Vec<&Path> = graphs.iter().map(|g| g.path.as_path()).collect();
-        let session = if groups.is_empty() {
-            Session::new(&paths, submission, spin_us)?
-        } else {
-            Session::with_groups(&paths, submission, spin_us, groups)?
-        };
+        let session = session_plan(graphs)?.load_with_groups(submission, spin_us, groups)?;
         Ok(Self { session })
     }
 

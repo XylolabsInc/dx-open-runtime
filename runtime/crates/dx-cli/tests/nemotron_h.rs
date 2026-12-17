@@ -182,7 +182,7 @@ fn native_nemotron_h_fixture() {
         assert_eq!(budgets.len(), 1);
         assert_eq!(
             budgets[0],
-            "nemotron_h_budget ctx=64 device_graph_bytes=0 device_io_bytes=0 device_reserved_bytes=0 \
+            "nemotron_h_budget ctx=64 device_graph_bytes=0 device_shared_weight_bytes=0 device_io_bytes=0 device_reserved_bytes=0 \
             device_total_bytes=0 device_margin_bytes=3758096384 device_limit_bytes=3758096384 host_kv_bytes=65536 \
             host_mamba_state_bytes=31488 host_embedding_bytes=131072 host_f32_bytes=17440 host_outlier_bytes=0"
         );

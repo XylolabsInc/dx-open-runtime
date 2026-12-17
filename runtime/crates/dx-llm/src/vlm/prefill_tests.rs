@@ -198,7 +198,7 @@ impl Fixture {
             Projector::open(&self.dir, VOCAB, WIDTH, &options).unwrap()
         } else {
             let mut models = Vec::new();
-            let (mut proj, _) = Projector::plan(&self.dir, VOCAB, WIDTH, &options, |_, graph| {
+            let (mut proj, _) = Projector::plan(&self.dir, VOCAB, WIDTH, &options, false, |_, graph| {
                 let model = mock_model(graph);
                 models.push(model.clone());
                 Ok(model)
@@ -376,13 +376,12 @@ fn dual_prefill_loads_both_sets_and_pins_the_128_row_range() {
 fn residency_limit_counts_both_prefill_sets() {
     for sets in [Sets::Legacy, Sets::Packed, Sets::Both] {
         let f = Fixture::new(false, sets);
-        let planned = Projector::plan(&f.dir, VOCAB, WIDTH, &f.options(), |_, graph| {
-            let mut model = mock_model(graph);
-            if graph.seq > 1 {
-                model.weight.size = 192 << 20;
-            }
-            Ok(model)
-        });
+        let (mut proj, _) =
+            Projector::plan(&f.dir, VOCAB, WIDTH, &f.options(), false, |_, g| Ok(mock_model(g))).unwrap();
+        let prompt_graphs = proj.graphs.iter().filter(|g| g.seq > 1).count() as u64;
+        let memory =
+            dx_rt::SessionMemory { graph_bytes: prompt_graphs * (192 << 20), io_bytes: 0, shared_weight_bytes: 0 };
+        let planned = proj.check_device_memory(memory, false);
         if matches!(sets, Sets::Both) {
             assert!(planned.unwrap_err().to_string().contains("3.5 GiB residency limit"));
         } else {
