@@ -38,7 +38,7 @@ done
 Stop all clients first. `--recover` issues `DXRT_CMD_RECOVERY` without initial `IDENTIFY` (resetting DMA and rebooting firmware), retries `IDENTIFY` for up to 5 s, and checks visible open holders (run as root; avoid `--force` normally; [`device.rs`](../runtime/crates/dx-rt/src/device.rs)):
 
 ```sh
-sudo dx_open_rt --recover /dev/dxrt0
+sudo /tmp/dx-build/release/dx_open_rt --recover /dev/dxrt0
 dx_open_rt --info
 dx_open_rt --caps
 ```
