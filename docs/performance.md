@@ -2,7 +2,7 @@
 
 # Performance measurements
 
-TTFT is wall time from prompt start to first generated token; TPOT is mean wall time over later tokens (127 steps for 128 generated tokens). Model load and bank swaps are timed separately. CSV columns: `npu_ms` (firmware sum), `head_ms` (elapsed head), `head_npu_sum_ms` (summed shard firmware), `host_cpu_ms` (calling thread, includes spin; [`driver.rs`](../runtime/crates/dx-llm/src/driver.rs), [`dx_open_vlm.rs`](../runtime/crates/dx-cli/src/bin/dx_open_vlm.rs)).
+TTFT is wall time from prompt start to first generated token; TPOT is mean wall time over later tokens (127 steps for 128 generated tokens). Model load and bank swaps are timed separately. CSV columns: `npu_ms` (firmware sum), `head_ms` (elapsed head), `head_npu_sum_ms` (summed shard firmware), `host_cpu_ms` (all process threads via `CLOCK_PROCESS_CPUTIME_ID`, includes spin; [`driver.rs`](../runtime/crates/dx-llm/src/driver.rs), [`dx_open_vlm.rs`](../runtime/crates/dx-cli/src/bin/dx_open_vlm.rs)).
 
 ## Released text and VLM packs
 
