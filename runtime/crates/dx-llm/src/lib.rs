@@ -21,7 +21,7 @@ pub mod vla;
 pub mod vlm;
 
 pub use dx_profiler::Profiler;
-pub use dx_rt::{Error, ErrorKind, Residency, Result, Submission};
+pub use dx_rt::{Error, ErrorKind, Residency, Result, SharedWeightReport, Submission};
 
 use std::time::Instant;
 
@@ -170,6 +170,10 @@ pub trait Engine {
     /// Logits of the last predicting step.
     fn output(&self) -> &[f32];
     fn residency(&self) -> Residency;
+    /// Read back the shared weights of the currently resident graphs.
+    fn verify_shared_weights(&mut self) -> Result<SharedWeightReport> {
+        Ok(SharedWeightReport::default())
+    }
     fn kv_bytes(&self) -> u64;
     fn head_shards(&self) -> usize;
     fn head_batched(&self) -> bool;

@@ -20,6 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16 | --host-fp32 weights.f32) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only] [--fast-math]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
+        [--verify-shared-weights]
         [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]
         [--mamba-naive] [--compare-prefill] [--prefill-seq 16|128]
         [--temperature T] [--seed N]
@@ -45,6 +46,7 @@ struct Options {
     ignore_eos: bool,
     fast_math: bool,
     batch: bool,
+    verify_shared_weights: bool,
     prefill: bool,
     prefill_reference: bool,
     prefill_chunked: bool,
@@ -80,6 +82,7 @@ fn parse() -> Result<Options> {
         ignore_eos: false,
         fast_math: false,
         batch: true,
+        verify_shared_weights: std::env::var("DX_VERIFY_SHARED_WEIGHTS").as_deref() == Ok("1"),
         prefill: false,
         prefill_reference: false,
         prefill_chunked: false,
@@ -115,6 +118,7 @@ fn parse() -> Result<Options> {
             "--ignore-eos" => o.ignore_eos = true,
             "--fast-math" => o.fast_math = true,
             "--no-batch" => o.batch = false,
+            "--verify-shared-weights" => o.verify_shared_weights = true,
             "--prefill" => o.prefill = true,
             "--prefill-reference" => o.prefill_reference = true,
             "--prefill-chunked" => o.prefill_chunked = true,
@@ -574,9 +578,15 @@ fn run() -> Result<()> {
             b.host_outliers,
         );
     }
+    if o.verify_shared_weights {
+        m.proj.verify_shared_weights()?.check("post_load")?;
+    }
     for rep in 0..o.repeat {
         for ids in &o.ids {
             run_prompt(&mut m, &o, ids, &splices, rep)?;
+            if o.verify_shared_weights {
+                m.proj.verify_shared_weights()?.check("post_run")?;
+            }
         }
     }
     Ok(())

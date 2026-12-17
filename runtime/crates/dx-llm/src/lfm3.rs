@@ -2068,6 +2068,10 @@ impl Engine for Lfm3 {
         self.backend.as_ref().map(|b| b.session.residency()).unwrap_or_default()
     }
 
+    fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        self.backend.as_mut().map_or_else(|| Ok(Default::default()), |b| b.session.verify_shared_weights())
+    }
+
     fn kv_bytes(&self) -> u64 {
         self.cache_bytes
     }

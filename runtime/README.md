@@ -104,6 +104,7 @@ Common flags:
 - `--fast`: require execution ABI 3 (default probes).
 - `--spin-us N`: completion spin budget in µs (`0..2000`, default `250`; on 3.1.0+ use `>=` longest graph time, e.g. `2000`, for reply-slot polling).
 - `--no-batch`: run LM-head shards serially instead of 3-core `EXEC_BATCH`.
+- `--verify-shared-weights` (or `DX_VERIFY_SHARED_WEIGHTS=1`): read back shared weight payloads after load and after each prompt. Available in `dx_open_llm` and `dx_open_vlm`.
 - `--plan`: print graph count and LPDDR5 footprint without opening `/dev/dxrt0` (`--lfm3`).
 - `--trace` / `--continuation-only`: teacher-forced logit dump; `--ref-topk DIR` scores against `DIR/<stem>.lp16` (FP16 log-softmax) + `.arg` (i32 argmax) and writes `<stem>.stats` (rows, KL sum, top-1, NLL sum).
 - `--prefill`: load `pXX_*` prefill graphs (LFM3: 32 or 128 rows; dense: `pXX_{qkv,o,mlp_in,mlp_out}`, any row count `> 1`); CSV writes one `first` row for the prompt. With `--trace --continuation-only`, only the prompt runs through prefill.
@@ -117,6 +118,15 @@ Common flags:
 - `--async-reap`: opt-in adaptive `EXEC_SUBMIT`/`EXEC_WAIT` reaping on `dxm1-open 3.2+` (off by default; default stays synchronous `EXEC_SYNC`/`EXEC_BATCH`).
 - `--threads N`: parallelize attention heads (`>= 64` live positions dense, `>= 4` LFM3) and `--prefill` scaling, SwiGLU, INT8 quant, FFN slice sums, and LFM3 mixers; bit-exact.
 - `--profile TRACE.json` / `--profile-summary` / `--profile-json SUMMARY.json` / `--profile-label LABEL` / `--peak-bw-gbs GB/s`: export Chrome Trace / Perfetto JSON separating single-op NPU firmware spans, driver/IRQ ioctl gaps (timestamps and durations captured strictly at the driver ioctl boundaries for `EXEC_SYNC`/`EXEC_BATCH`, excluding host fill/read and completion parsing; under `--async-reap`, `EXEC_SUBMIT` and `EXEC_WAIT` export as two separate spans at their measured timestamps without a fabricated `npu_fw` start slice, firmware duration and traffic metadata attach once to `EXEC_WAIT`, their sum gives aggregate ioctl duration, `wall_bw_gbs` divides by the elapsed `EXEC_SUBMIT` start to `EXEC_WAIT` end interval, and the async driver/IRQ gap is reported as `n/a`), concurrent `EXEC_BATCH` wall spans with summed member work (`fw_work_us`, gap reported as `n/a`; serial fallbacks emit individual single-op spans), host CPU ops, and telemetry counters (`temp_c`, `lpddr5_mib`, `tpot_ms`, `tok_per_sec`), and print or save the achieved LPDDR5 bandwidth and top-10 hotspot summary (zero clock calls and zero timing-state writes when omitted; defaults `metadata.model` to `"dense"` or `"lfm3"` without copying `--pack` paths, accepts an explicit `[A-Za-z0-9_-]` label via `--profile-label`, and omits `% peak` unless `--peak-bw-gbs` provides a measured reference peak). Offline inspection: `dx_open_prof report TRACE.json [--peak-bw-gbs GB/s]` or `python3 tools/dx_profile_report.py TRACE.json [--peak-bw-gbs GB/s]`.
+
+Weight sharing assumes that each graph writes only to its declared I/O and
+activation arena. The runtime passes the graph commands to firmware without
+checking their write addresses. Use `--verify-shared-weights` on DX-M1 to check
+a pack with the prompt and decode paths you intend to run. The check uses
+`READ_MEM` and reports regions, payload bytes, matches and mismatches at each
+checkpoint. A mismatch exits with an error. Changes that a graph restores
+between checks escape detection. Set `DX_NO_WEIGHT_SHARE=1` to allocate a
+separate weight region per graph.
 
 ### Pack layouts
 
