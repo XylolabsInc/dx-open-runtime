@@ -10,24 +10,26 @@
 
 <h1 align="center">dx-open-runtime</h1>
 
-<p align="center">Open-source Rust runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code>.</p>
+<p align="center"><b>Rust runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code></b></p>
+
+<p align="center"><a href="docs/README.md">Docs</a> · <a href="runtime/README.md">CLI &amp; API</a> · <a href="https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md">Benchmarks</a> · <a href="https://huggingface.co/collections/Xylolabs/deepx-npu">DEEPX NPU weights</a></p>
 
 Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) or DX-COM on [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`): text LLMs up to Qwen3-4B, VLMs, speech, embeddings, vision, and openpilot.
 
-## vs Stock DX-RT
+## vs stock DX-RT
 
 Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
 
 | Workload | Metric | Stock DX-RT | Open runtime | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) | Decode (tokens/s) | 12.45 | 17.77 (`3.0.0`, INT8) | 1.43× |
-| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55× (`3.0.0`) / 1.80× (`3.2.2`) |
-| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DEEPX) | Decode (tokens/s) | 35.94 | 63.69 (`3.0.0`) / ~85 (`3.2.2`, 11.74 ms) | 1.77× (`3.0.0`) |
-| Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14× |
-| ResNet-50 / MobileNetV2 / YOLO11n | FPS (1 stream) | 415.7 / 987.0 / 73.7 | 464.0 / 1,234.3 / 96.0 | 1.12 to 1.30× |
-| openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24× |
+| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) | Decode (tokens/s) | 12.45 | 17.77 (`3.0.0`, INT8) | 1.43x |
+| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55x (`3.0.0`) / 1.80x (`3.2.2`) |
+| [SmolLM2-135M-Instruct](https://huggingface.co/Xylolabs/SmolLM2-135M-Instruct-DEEPX) | Decode (tokens/s) | 35.94 | 63.69 (`3.0.0`) / ~85 (`3.2.2`, 11.74 ms) | 1.77x (`3.0.0`) |
+| Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14x |
+| ResNet-50 / MobileNetV2 / YOLO11n | FPS (1 stream) | 415.7 / 987.0 / 73.7 | 464.0 / 1,234.3 / 96.0 | 1.12 to 1.30x |
+| openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24x |
 
-## LLM and VLM Benchmarks
+## LLM and VLM benchmarks
 
 Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attention, and sampling run on host CPU. `*` swaps prefill graphs out for the decode bank.
 
@@ -56,9 +58,7 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 | [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-DEEPX) (VLM) | `3.1.0` C++20 | 2.93 GiB | 882.0 | 16.49 |
 | [Gemma-4-E2B-it](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX) (VLM) | `3.1.0` C++20 | 2.68 GiB | 483.2 | 12.02 |
 
-CSVs and accuracy: [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md) · Weights: [DEEPX NPU collection](https://huggingface.co/collections/Xylolabs/deepx-npu).
-
-## Quickstart
+## Quick start
 
 ```sh
 # 1. Install driver (dxm1-open 3.2.2)
@@ -72,11 +72,11 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 
-API and CLI usage: [runtime/README.md](runtime/README.md). [Engineering documentation](docs/README.md). Unified `.dxpack` (`DXPK` v1) shared-weight bundles and optional `.dxnn` v9 `xylo_ext` sections run through `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`).
+`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). See [runtime/README.md](runtime/README.md) and [docs/README.md](docs/README.md) for CLI and C/Python API details.
 
 ## License
 
-[Apache-2.0](LICENSE) · [NOTICE](NOTICE)
+[Apache-2.0](LICENSE) · [NOTICE](NOTICE). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 ## Trademarks
 
