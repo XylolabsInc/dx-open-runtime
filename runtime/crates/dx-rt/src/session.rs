@@ -801,31 +801,36 @@ impl Session {
         self.graphs[index].request.req_id = self.serial;
         self.pending = true;
         let response = if self.device.os.window_len() != 0 && index < self.fast_count {
-            let g_t0 = std::time::Instant::now();
-            let prev = self.last_inf_us[index];
-            let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
-            if self.async_ok && self.async_reap && self.spin >= 600 && prev > self.spin && margin >= 300 {
-                let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                let wait_us = prev.saturating_sub(margin);
-                if wait_us >= 100 {
-                    let dur = Duration::from_micros(u64::from(wait_us));
-                    if wait_us <= self.async_spin_cap_us {
-                        while g_t0.elapsed() < dur {
-                            std::hint::spin_loop();
+            if self.async_ok && self.async_reap {
+                let g_t0 = std::time::Instant::now();
+                let prev = self.last_inf_us[index];
+                let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
+                if self.spin >= 600 && prev > self.spin && margin >= 300 {
+                    let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
+                    let wait_us = prev.saturating_sub(margin);
+                    if wait_us >= 100 {
+                        let dur = Duration::from_micros(u64::from(wait_us));
+                        if wait_us <= self.async_spin_cap_us {
+                            while g_t0.elapsed() < dur {
+                                std::hint::spin_loop();
+                            }
+                        } else {
+                            std::thread::sleep(dur);
                         }
-                    } else {
-                        std::thread::sleep(dur);
                     }
+                    guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+                } else {
+                    self.device.execute(index as u32, false)?;
                 }
-                guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+                let r = self.device.result(0)?;
+                let cur = g_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                self.last_inf_us[index] =
+                    if prev == 0 || cur < prev { cur } else { prev.saturating_add((cur - prev) >> 3) };
+                r
             } else {
                 self.device.execute(index as u32, false)?;
+                self.device.result(0)?
             }
-            let r = self.device.result(0)?;
-            let cur = g_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-            self.last_inf_us[index] =
-                if prev == 0 || cur < prev { cur } else { prev.saturating_add((cur - prev) >> 3) };
-            r
         } else {
             let request = self.graphs[index].request;
             let cmd = if self.submission == Submission::Split {
@@ -1501,29 +1506,33 @@ impl Session {
         let win_in = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
         self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
         self.pending = true;
-        let b_t0 = std::time::Instant::now();
-        let prev_b = self.last_batch_wall_us;
-        let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
-        if self.async_ok && self.async_reap && self.spin >= 600 && prev_b > self.spin && margin >= 300 {
-            let guard = self.device.os.submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-            let wait_us = prev_b.saturating_sub(margin);
-            if wait_us >= 100 {
-                let dur = Duration::from_micros(u64::from(wait_us));
-                if wait_us <= self.async_spin_cap_us {
-                    while b_t0.elapsed() < dur {
-                        std::hint::spin_loop();
+        if self.async_ok && self.async_reap {
+            let b_t0 = std::time::Instant::now();
+            let prev_b = self.last_batch_wall_us;
+            let margin = self.async_margin_us.min(self.spin.saturating_sub(300));
+            if self.spin >= 600 && prev_b > self.spin && margin >= 300 {
+                let guard = self.device.os.submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
+                let wait_us = prev_b.saturating_sub(margin);
+                if wait_us >= 100 {
+                    let dur = Duration::from_micros(u64::from(wait_us));
+                    if wait_us <= self.async_spin_cap_us {
+                        while b_t0.elapsed() < dur {
+                            std::hint::spin_loop();
+                        }
+                    } else {
+                        std::thread::sleep(dur);
                     }
-                } else {
-                    std::thread::sleep(dur);
                 }
+                guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+            } else {
+                self.device.execute(slot, true)?;
             }
-            guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+            let cur_b = b_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+            self.last_batch_wall_us =
+                if prev_b == 0 || cur_b < prev_b { cur_b } else { prev_b.saturating_add((cur_b - prev_b) >> 3) };
         } else {
             self.device.execute(slot, true)?;
         }
-        let cur_b = b_t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        self.last_batch_wall_us =
-            if prev_b == 0 || cur_b < prev_b { cur_b } else { prev_b.saturating_add((cur_b - prev_b) >> 3) };
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut best_idx = 0usize;

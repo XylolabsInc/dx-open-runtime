@@ -500,6 +500,7 @@ fn extension_frequencies(table: &[f32], d: &Dimensions) -> Vec<f32> {
 
 /// ShortConv filters from `short_conv.f32` order (per layer, `channel * filter + tap`) to tap-major
 /// order (`tap * width + channel`), so each tap is one contiguous row.
+#[cfg(test)]
 fn tap_major(filters: &[f32], width: usize, filter: usize) -> Vec<f32> {
     let n = width * filter;
     filters.chunks_exact(n).flat_map(|block| (0..n).map(move |j| block[j % width * filter + j / width])).collect()
@@ -691,6 +692,42 @@ pub struct Decoder {
     conv_past: Vec<f32>,
 }
 
+/// Load raw channel-major ShortConv filter weights (`short_conv.f32`: per conv layer,
+/// `channel * filter + tap`). `ShortConv::new` performs the single transpose to tap-major order.
+fn load_conv_filters(pack: &Path, d: &Dimensions) -> Result<Vec<f32>> {
+    if d.conv_layers() != 0 {
+        floats(&pack.join("short_conv.f32"), d.conv_layers() * d.width * d.filter)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Build per-layer KV / ShortConv state from raw channel-major `conv_filters`.
+fn build_layers(d: &Dimensions, conv_filters: &[f32], compact: bool) -> Vec<Layer> {
+    let mut layers = Vec::with_capacity(d.layers);
+    let (mut norm, mut scale, mut kernels) = (0, 0, conv_filters);
+    for i in 0..d.layers {
+        let conv = d.convolution[i].then(|| {
+            let (kernel, rest) = kernels.split_at(d.width * d.filter);
+            kernels = rest;
+            ShortConv::new(kernel, d.width, d.filter)
+        });
+        let kv = if conv.is_some() { 0 } else { d.context * d.kv_width() };
+        layers.push(Layer {
+            keys: vec![0.0; kv],
+            values: vec![0.0; kv],
+            keys_bf16: Vec::new(),
+            values_bf16: Vec::new(),
+            conv,
+            norm,
+            scale,
+        });
+        norm += d.norms_per_layer(i);
+        scale += d.scales_per_layer(i, compact);
+    }
+    layers
+}
+
 /// `balanced_prefill.f32` (positive, laid out like `balanced.f32`), or none without the file.
 fn prefill_scales(pack: &Path, d: &Dimensions, compact: bool) -> Result<Option<Vec<f32>>> {
     let file = pack.join("balanced_prefill.f32");
@@ -814,11 +851,7 @@ impl Decoder {
         } else {
             Vec::new()
         };
-        let conv_filters = if d.conv_layers() != 0 {
-            tap_major(&floats(&pack.join("short_conv.f32"), d.conv_layers() * d.width * d.filter)?, d.width, d.filter)
-        } else {
-            Vec::new()
-        };
+        let conv_filters = load_conv_filters(pack, &d)?;
         // Zoo packs always carry head scales; a Llama-style pack may add them (per-token head input).
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
@@ -925,7 +958,7 @@ impl Decoder {
             rotary_base: Vec::new(),
             conv_past: Vec::new(),
         };
-        decoder.init_layers(&conv_filters, compact);
+        decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_bank()?;
         Ok(decoder)
     }
@@ -956,30 +989,6 @@ impl Decoder {
             return Err(Error::runtime(format!("unexpected fused graph layout at {graph}")));
         }
         Ok(())
-    }
-
-    fn init_layers(&mut self, conv_filters: &[f32], compact: bool) {
-        let d = &self.dims;
-        let (mut norm, mut scale, mut kernels) = (0, 0, conv_filters);
-        for i in 0..d.layers {
-            let conv = d.convolution[i].then(|| {
-                let (kernel, rest) = kernels.split_at(d.width * d.filter);
-                kernels = rest;
-                ShortConv::new(kernel, d.width, d.filter)
-            });
-            let kv = if conv.is_some() { 0 } else { d.context * d.kv_width() };
-            self.layers.push(Layer {
-                keys: vec![0.0; kv],
-                values: vec![0.0; kv],
-                keys_bf16: Vec::new(),
-                values_bf16: Vec::new(),
-                conv,
-                norm,
-                scale,
-            });
-            norm += d.norms_per_layer(i);
-            scale += d.scales_per_layer(i, compact);
-        }
     }
 
     fn gather_mega_o_scales(&self) -> Vec<f32> {
@@ -2812,6 +2821,73 @@ mod tests {
                     sum += ring_ref[t % filter * width + i] * kernel[i * filter + t + filter - 1 - position];
                 }
                 assert_eq!(o.to_bits(), (input[width + i] * sum).to_bits(), "position {position} channel {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn shortconv_pack_load_does_not_double_transpose() {
+        for filter in [3usize, 4usize] {
+            let (p, mut d) = tiny_pack(&format!("shortconv-load-f{filter}"));
+            d.width = 37;
+            d.layers = 3;
+            d.convolution = vec![true, false, true];
+            d.filter = filter;
+            let value = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 97.0;
+            let filters: Vec<f32> = (0..d.conv_layers() * d.width * d.filter).map(|i| value(i + 5)).collect();
+            let raw_bytes: Vec<u8> = filters.iter().flat_map(|x| x.to_le_bytes()).collect();
+            p.write("short_conv.f32", &raw_bytes);
+
+            let loaded = load_conv_filters(&p.0, &d).unwrap();
+            assert_eq!(loaded, filters);
+            let mut layers = build_layers(&d, &loaded, false);
+            assert!(layers[0].conv.is_some());
+            assert!(layers[1].conv.is_none());
+            assert!(layers[2].conv.is_some());
+
+            let mut layers_chain = build_layers(&d, &loaded, false);
+            // Verify both conv layers (including the second conv layer past an attention layer)
+            // match the legacy tap_major + short_conv_row and per-channel loop bit-for-bit,
+            // covering both unfused ShortConv::short_conv and chain/mega sum_past + push_slot.
+            let ref_taps = tap_major(&filters, d.width, d.filter);
+            for (conv_ord, layer_idx) in [(0usize, 0usize), (1usize, 2usize)] {
+                let kernel_ref = &filters[conv_ord * d.width * d.filter..(conv_ord + 1) * d.width * d.filter];
+                let taps_ref = &ref_taps[conv_ord * d.width * d.filter..(conv_ord + 1) * d.width * d.filter];
+                let mut ring_ref = vec![0.0f32; d.width * d.filter];
+                let mut out_ref = vec![0.0f32; d.width];
+                let mut out_actual = vec![0.0f32; d.width];
+                let chain_conv = layers_chain[layer_idx].conv.as_mut().unwrap();
+                let mut s_past = vec![0.0f32; d.width];
+                let mut bx = vec![0.0f32; d.width];
+                let conv = layers[layer_idx].conv.as_mut().unwrap();
+                assert_eq!(conv.kernel_t(), taps_ref, "double-transpose or layout mismatch at layer {layer_idx}");
+
+                for position in 0..(2 * d.filter + 3) {
+                    let input: Vec<f32> = (0..3 * d.width).map(|i| value(i * 3 + position * 11 + conv_ord)).collect();
+                    short_conv_row(&mut ring_ref, taps_ref, &input, &mut out_ref, position);
+                    conv.short_conv(position, &input, &mut out_actual);
+                    for i in 0..d.width {
+                        assert_eq!(
+                            out_actual[i].to_bits(),
+                            out_ref[i].to_bits(),
+                            "unfused mismatch filter={filter} layer={layer_idx} pos={position} ch={i}"
+                        );
+                    }
+
+                    // Also verify chain/mega sum_past + push_slot produces bit-exact output.
+                    chain_conv.sum_past(position, &mut s_past);
+                    for i in 0..d.width {
+                        bx[i] = input[i] * input[2 * d.width + i];
+                        let last_tap = kernel_ref[i * d.filter + d.filter - 1];
+                        let y = input[d.width + i] * (s_past[i] + bx[i] * last_tap);
+                        assert_eq!(
+                            y.to_bits(),
+                            out_ref[i].to_bits(),
+                            "chain sum_past mismatch filter={filter} layer={layer_idx} pos={position} ch={i}"
+                        );
+                    }
+                    chain_conv.push_slot(position, &bx);
+                }
             }
         }
     }
