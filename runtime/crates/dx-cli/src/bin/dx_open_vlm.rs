@@ -558,7 +558,7 @@ fn run() -> Result<()> {
         m.proj.ffn_graphs,
         m.proj.prefill_rows()
     );
-    if let Some(b) = m.nemotron_budget()? {
+    if let Some(b) = m.nemotron_budget() {
         println!(
             "nemotron_h_budget ctx={} device_graph_bytes={} device_shared_weight_bytes={} device_io_bytes={} device_reserved_bytes={} \
              device_total_bytes={} device_margin_bytes={} device_limit_bytes={} host_kv_bytes={} \
