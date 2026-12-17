@@ -4,10 +4,12 @@
 use super::*;
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::os::unix::fs::FileExt as _;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MEM_SIZE: u64 = 256 * PAGE;
+const RMAP: [u8; 960] = [3; 960];
 
 struct Fixture(PathBuf);
 
@@ -23,29 +25,16 @@ impl Fixture {
         Self(dir)
     }
 
-    fn graphs(&self, weights: &[(&[u8], u32)]) -> (Vec<Container>, Vec<Model>) {
+    fn graphs(&self, weights: &[(&[u8], u32)]) -> Vec<PathBuf> {
         weights
             .iter()
             .enumerate()
             .map(|(i, &(bytes, rows))| {
-                let path = self.0.join(format!("graph{i}"));
-                let mut file = fs::File::create(&path).unwrap();
-                // Give every graph a different file offset and the same command bytes.
-                file.write_all(&vec![0; i]).unwrap();
-                file.write_all(b"rmap").unwrap();
-                file.write_all(bytes).unwrap();
-                let model = Model {
-                    rmap: Blob { offset: i as u64, size: 4 },
-                    weight: Blob { offset: i as u64 + 4, size: bytes.len() as u32 },
-                    commands: 1,
-                    input_bytes: rows * 64,
-                    output_bytes: rows * 128,
-                    output_arena: rows * 128,
-                    ..Model::default()
-                };
-                (Container::open(&path).unwrap(), model)
+                let path = self.0.join(format!("graph{i}.dxnn"));
+                write_graph(&path, bytes, rows);
+                path
             })
-            .unzip()
+            .collect()
     }
 }
 
@@ -55,25 +44,65 @@ impl Drop for Fixture {
     }
 }
 
+fn write_graph(path: &Path, weights: &[u8], rows: u32) {
+    let memory = |name: &str, bytes| format!(r#"{{"name":"{name}","type":"DRAM","offset":0,"size":{bytes}}}"#);
+    let tensor = |name: &str, channels, region: &str| {
+        format!(
+            r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{region},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
+        )
+    };
+    let input = memory("INPUT", rows as usize * 64);
+    let output = memory("OUTPUT", rows as usize * 128);
+    let weight = memory("WEIGHT", weights.len());
+    let rmap = memory("RMAP", RMAP.len());
+    let temp = memory("TEMP", 0);
+    let graph =
+        r#"{"graphs":[{"name":"linear","device":"NPU"}],"toposort_order":["linear"],"inputs":["x"],"outputs":["y"]}"#;
+    let info = format!(
+        r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":1}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{}],"outputs":[{}]}}"#,
+        tensor("x", 16, &input),
+        tensor("y", 32, &output)
+    );
+    let mut size = 0;
+    let mut section = |kind: &str, len| {
+        let offset = size;
+        size += len;
+        format!(r#"{{"type":"{kind}","offset":{offset},"size":{len}}}"#)
+    };
+    let graph_meta = section("str", graph.len());
+    let info_meta = section("str", info.len());
+    let weight_blob = section("bytes", weights.len());
+    let rmap_blob = section("bytes", RMAP.len());
+    let mut offset = 32;
+    let header = loop {
+        let text = format!(
+            r#"{{"version":9,"schema_version":1,"payload_offset":{offset},"payload_size":{size},"hw_config":{{"chip_version":"M1A","mac":4}},"data":{{"graph_info":{graph_meta},"compiled_data":{{"M1A_4K":{{"linear":{{"rmap_info":{info_meta},"rmap":{rmap_blob},"weight":{weight_blob}}}}}}}}}}}"#
+        );
+        if offset == 32 + text.len() {
+            break text;
+        }
+        offset = 32 + text.len();
+    };
+    let mut file = fs::File::create(path).unwrap();
+    for word in [u32::from_le_bytes(*b"DXNN"), 9, header.len() as u32, 0, dxnn::crc32(header.as_bytes()), 0, 0, 0] {
+        file.write_all(&word.to_le_bytes()).unwrap();
+    }
+    for bytes in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights, &RMAP] {
+        file.write_all(bytes).unwrap();
+    }
+}
+
 #[derive(Default)]
 struct MockDevice {
     uploads: Vec<(u32, Vec<u8>)>,
 }
 
 impl MockDevice {
-    fn load(
-        &mut self,
-        files: &mut [Container],
-        models: Vec<Model>,
-        weights: &WeightLayout,
-        mem_size: u64,
-    ) -> Result<(Vec<ResidentGraph>, u64)> {
-        let mut graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
-        let top = place_graphs(&mut graphs, weights, mem_size)?;
-        upload_graphs(&mut graphs, files, weights, |file, blob, offset| {
-            let mut bytes = vec![0; blob.size as usize];
-            file.read(blob, &mut bytes)?;
-            self.uploads.push((offset, bytes));
+    fn load(&mut self, plan: &SessionPlan, mem_size: u64) -> Result<(Vec<ResidentGraph>, u64)> {
+        let mut graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
+        let top = place_graphs(&mut graphs, &plan.weights, mem_size)?;
+        upload_graphs(&mut graphs, &plan.paths, &plan.weights, |bytes, offset| {
+            self.uploads.push((offset, bytes.to_vec()));
             Ok(())
         })?;
         Ok((graphs, top))
@@ -84,10 +113,10 @@ impl MockDevice {
 fn same_weights_upload_once_with_separate_commands() {
     let f = Fixture::new();
     let bytes = b"identical weights";
-    let (mut files, models) = f.graphs(&[(bytes, 1), (bytes, 16)]);
-    let weights = WeightLayout::new(&mut files, &models, true).unwrap();
+    let files = f.graphs(&[(bytes, 1), (bytes, 16)]);
+    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
     let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&mut files, models, &weights, MEM_SIZE).unwrap();
+    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
     let (decode, prompt) = (graphs[0].request, graphs[1].request);
     assert_eq!(decode.weight_offset, prompt.weight_offset);
     assert_eq!((decode.weight_offset2, prompt.weight_offset2), (0, 0));
@@ -95,47 +124,77 @@ fn same_weights_upload_once_with_separate_commands() {
     assert_eq!(
         device.uploads,
         [
-            (decode.cmd_offset, b"rmap".to_vec()),
+            (decode.cmd_offset, RMAP.to_vec()),
             (decode.weight_offset, bytes.to_vec()),
-            (prompt.cmd_offset, b"rmap".to_vec())
+            (prompt.cmd_offset, RMAP.to_vec())
         ]
     );
 }
 
 #[test]
-fn same_sample_with_different_weights_stays_separate() {
+fn different_weights_stay_separate() {
     let f = Fixture::new();
-    let bytes = vec![5; (256 << 10) + 128];
+    let bytes = vec![5; CHUNK_BYTES + 128];
     let mut other = bytes.clone();
     let different = other.len() - 48;
     other[different] ^= 1;
-    let (mut files, models) = f.graphs(&[(&bytes, 1), (&other, 1), (&bytes, 16), (&other, 16)]);
-    let weights = WeightLayout::new(&mut files, &models, true).unwrap();
+    let files = f.graphs(&[(&bytes, 1), (&other, 1), (&bytes, 16), (&other, 16)]);
+    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
     let mut device = MockDevice::default();
-    let (graphs, _) = device.load(&mut files, models, &weights, MEM_SIZE).unwrap();
+    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
     let offsets: Vec<_> = graphs.iter().map(|g| g.request.weight_offset).collect();
     assert_ne!(offsets[0], offsets[1]);
     assert_eq!(&offsets[..2], &offsets[2..]);
-    assert_eq!(device.uploads.len(), 6);
-    assert_eq!(device.uploads[1], (offsets[0], bytes));
-    assert_eq!(device.uploads[3], (offsets[1], other));
+    assert_eq!(device.uploads.len(), 8);
+    for (uploads, offset, expected) in
+        [(&device.uploads[1..3], offsets[0], bytes), (&device.uploads[4..6], offsets[1], other)]
+    {
+        let got: Vec<_> = uploads.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect();
+        assert_eq!(uploads[0].0, offset);
+        assert_eq!(uploads[1].0, offset + CHUNK_BYTES as u32);
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn weight_edit_after_planning_cannot_change_shared_upload() {
+    let f = Fixture::new();
+    let bytes = vec![7; CHUNK_BYTES + 9];
+    let files = f.graphs(&[(&bytes, 1), (&bytes, 16)]);
+    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
+    let weight = plan.models()[0].weight;
+    fs::OpenOptions::new().write(true).open(&files[0]).unwrap().write_all_at(b"edited", weight.offset).unwrap();
+
+    let mut device = MockDevice::default();
+    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let offset = graphs[0].request.weight_offset;
+    assert_eq!(offset, graphs[1].request.weight_offset);
+    assert_eq!(
+        device.uploads,
+        [
+            (graphs[0].request.cmd_offset, RMAP.to_vec()),
+            (offset, bytes[..CHUNK_BYTES].to_vec()),
+            (offset + CHUNK_BYTES as u32, bytes[CHUNK_BYTES..].to_vec()),
+            (graphs[1].request.cmd_offset, RMAP.to_vec())
+        ]
+    );
 }
 
 #[test]
 fn three_graphs_share_one_resident_weight_blob() {
     let f = Fixture::new();
     let bytes = vec![7; PAGE as usize + 1];
-    let (mut files, models) = f.graphs(&[(&bytes, 1), (&bytes, 16), (&bytes, 128)]);
-    let weights = WeightLayout::new(&mut files, &models, true).unwrap();
-    let memory = weights.memory;
+    let files = f.graphs(&[(&bytes, 1), (&bytes, 16), (&bytes, 128)]);
+    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
+    let memory = plan.memory();
     assert_eq!(memory.shared_weight_bytes, 4 * PAGE);
     assert_eq!(memory.graph_bytes, 5 * PAGE);
     assert_eq!(memory.io_bytes, 6 * PAGE);
     assert_eq!(memory.device_bytes(), 12 * PAGE);
     let mut device = MockDevice::default();
-    assert!(device.load(&mut files, models.clone(), &weights, 11 * PAGE).is_err());
+    assert!(device.load(&plan, 11 * PAGE).is_err());
     assert!(device.uploads.is_empty());
-    let (graphs, top) = device.load(&mut files, models, &weights, 12 * PAGE).unwrap();
+    let (graphs, top) = device.load(&plan, 12 * PAGE).unwrap();
     assert_eq!(top - PAGE, memory.io_bytes);
     assert!(graphs.iter().all(|g| g.request.weight_offset == graphs[0].request.weight_offset));
     assert_eq!(device.uploads.len(), 4);
@@ -145,7 +204,7 @@ fn three_graphs_share_one_resident_weight_blob() {
 fn opt_out_restores_original_memory_map() {
     if std::env::var("DX_NO_WEIGHT_SHARE").as_deref() != Ok("1") {
         let name = concat!(module_path!(), "::opt_out_restores_original_memory_map").split_once("::").unwrap().1;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name])
             .env("DX_NO_WEIGHT_SHARE", "1")
             .output()
@@ -156,12 +215,12 @@ fn opt_out_restores_original_memory_map() {
     }
     let f = Fixture::new();
     let bytes = vec![3; PAGE as usize + 1];
-    let (files, models) = f.graphs(&[(&bytes, 1), (&bytes, 16), (&bytes, 128)]);
-    let SessionPlan { mut files, models, weights } = SessionPlan::prepare(files, models).unwrap();
-    assert_eq!(weights.memory.shared_weight_bytes, 0);
-    assert_eq!(weights.memory.device_bytes(), 16 * PAGE);
+    let files = f.graphs(&[(&bytes, 1), (&bytes, 16), (&bytes, 128)]);
+    let plan = SessionPlan::open(&files).unwrap();
+    assert_eq!(plan.memory().shared_weight_bytes, 0);
+    assert_eq!(plan.memory().device_bytes(), 16 * PAGE);
     let mut device = MockDevice::default();
-    let (graphs, top) = device.load(&mut files, models, &weights, MEM_SIZE).unwrap();
+    let (graphs, top) = device.load(&plan, MEM_SIZE).unwrap();
     assert_eq!(top, MEM_SIZE - 9 * PAGE);
     for (i, graph) in graphs.iter().enumerate() {
         let weight = MEM_SIZE - (3 * i as u64 + 2) * PAGE;
@@ -169,4 +228,39 @@ fn opt_out_restores_original_memory_map() {
         assert_eq!(u64::from(graph.request.cmd_offset), weight - PAGE);
     }
     assert_eq!(device.uploads.len(), 6);
+}
+
+#[test]
+fn planning_and_upload_open_one_graph_at_a_time() {
+    let marker = "DX_TEST_LOW_NOFILE";
+    if std::env::var_os(marker).is_none() {
+        let name =
+            concat!(module_path!(), "::planning_and_upload_open_one_graph_at_a_time").split_once("::").unwrap().1;
+        for disabled in ["0", "1"] {
+            let output = Command::new("sh")
+                .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(marker, "1")
+                .env("DX_NO_WEIGHT_SHARE", disabled)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+    let f = Fixture::new();
+    let payloads: Vec<_> = (0..114).map(|i| [i; 128]).collect();
+    let files = f.graphs(&payloads.iter().map(|p| (p.as_slice(), 1)).collect::<Vec<_>>());
+    let plan = SessionPlan::open(&files).unwrap();
+    let mut device = MockDevice::default();
+    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    assert_eq!(graphs.len(), 114);
+    assert_eq!(plan.memory().shared_weight_bytes, 0);
+    assert_eq!(device.uploads.len(), 228);
 }
