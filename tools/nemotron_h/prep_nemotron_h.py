@@ -41,6 +41,11 @@ def load_checkpoint(path):
         raise ValueError(f"incomplete Nemotron-H checkpoint load: {problems}")
     if any(param.device.type != "cpu" or param.dtype != torch.float32 for param in model.parameters()):
         raise ValueError("Nemotron-H reference requires CPU FP32 parameters")
+    # Some Transformers releases clamp the Mamba2 step at time_step_min instead of using time_step_limit.
+    limit = tuple(model.config.time_step_limit)
+    mixers = [layer.mixer for layer in model.model.layers if hasattr(layer.mixer, "time_step_limit")]
+    if any(tuple(m.time_step_limit) != limit for m in mixers):
+        raise ValueError(f"Mamba2 step limit differs from the config's {limit}; use Transformers 5.27.1 or later")
     return model.eval()
 
 
