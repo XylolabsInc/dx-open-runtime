@@ -96,7 +96,7 @@ Projections and LM-head shards stay resident in DX-M1 LPDDR5 (`NPU 1 / CPU 0`); 
 python3 examples/generate.py model/runtime model/build/baseline --prompt 'The capital of France is'
 ```
 
-`--ids` reads prompt token IDs from line 1 (line 2 = reference continuation for `--trace`). Outputs: `<stem>.tokens`, `<stem>.csv` (`wall_ms`, `npu_ms`, `runtime_ms`, `head_ms`, `host_cpu_ms`), and `<stem>.logits.f32` (`--trace`).
+`--ids` reads prompt token IDs from line 1 (line 2 = reference continuation for `--trace`). Outputs: `<stem>.tokens`, `<stem>.csv` (`wall_ms`, `npu_ms`, `runtime_ms`, `head_ms`, `host_cpu_ms`), and `<stem>.logits.f32` (`--trace`). `host_cpu_ms` sums CPU time across all process threads via `CLOCK_PROCESS_CPUTIME_ID` (including spin workers).
 
 Common flags:
 
