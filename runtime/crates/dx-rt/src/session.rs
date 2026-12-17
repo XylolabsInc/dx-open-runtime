@@ -134,6 +134,10 @@ pub struct Session {
     chained_pairs: BTreeMap<(usize, usize), (u32, u32)>,
     /// Next plan slot to allocate from the top down (`max_plans - 1` downward).
     top_slot: usize,
+    /// When enabled by a profiler, measure driver execute/wait ioctl duration only.
+    exec_timing: bool,
+    /// Elapsed microseconds of the most recent driver execute/wait ioctl when `exec_timing` is true.
+    last_exec_us: Option<f64>,
 }
 
 /// One installed shared-input group (see [`Session::with_groups`]).
@@ -273,6 +277,8 @@ impl Session {
             groups: Vec::new(),
             chained_pairs: BTreeMap::new(),
             top_slot: 0,
+            exec_timing: false,
+            last_exec_us: None,
         };
         s.load(&mut files, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
@@ -558,6 +564,22 @@ impl Session {
         self.groups.iter().position(|g| g.first == first)
     }
 
+    /// Enable or disable per-dispatch driver ioctl timing for profiling.
+    /// Disabled by default so unprofiled runs incur zero clock calls.
+    pub fn set_exec_timing(&mut self, enabled: bool) {
+        self.exec_timing = enabled;
+        if !enabled {
+            self.last_exec_us = None;
+        }
+    }
+
+    /// Elapsed microseconds spent inside the most recent driver execute/wait ioctl
+    /// (excluding host input pack/normalize and host output unpack/post-processing),
+    /// when `set_exec_timing(true)` is enabled.
+    pub fn last_exec_us(&self) -> Option<f64> {
+        self.last_exec_us
+    }
+
     /// Run group `id` as one batch. `fill` writes the shared input area (encoded layout of the
     /// first member); `read` gets the members' models, the output area (driver-written extent)
     /// and each member's output offset in it. Returns the summed firmware microseconds (the
@@ -576,7 +598,9 @@ impl Session {
             (g.first, g.count, g.slot, g.input, g.output, g.input_bytes, g.extent);
         fill(&self.graphs[first].model, host_mut(&mut self.device.os, input, input_bytes))?;
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, exec_us) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        self.last_exec_us = exec_us;
+        exec_res?;
         let mut us = 0u64;
         for i in 0..count {
             us += u64::from(self.device.result(i)?.inf_time);
@@ -793,43 +817,48 @@ impl Session {
         }
         self.graphs[index].request.req_id = self.serial;
         self.pending = true;
-        let response = if self.device.os.window_len() != 0 && index < self.fast_count {
-            if self.async_ok && self.async_reap {
-                let prev = self.last_inf_us[index];
-                let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
-                if wait_us > 0 {
-                    let deadline = std::time::Instant::now() + Duration::from_micros(u64::from(wait_us));
-                    let guard = self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
-                    wait_until_reap_deadline(deadline, wait_us, self.async_spin_cap_us);
-                    guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+        let (response, exec_us) = measure_exec(self.exec_timing, || -> Result<Response> {
+            if self.device.os.window_len() != 0 && index < self.fast_count {
+                if self.async_ok && self.async_reap {
+                    let prev = self.last_inf_us[index];
+                    let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
+                    if wait_us > 0 {
+                        let deadline = std::time::Instant::now() + Duration::from_micros(u64::from(wait_us));
+                        let guard =
+                            self.device.os.submit(index as u32).map_err(|e| Error::system("EXEC_SUBMIT", &e))?;
+                        wait_until_reap_deadline(deadline, wait_us, self.async_spin_cap_us);
+                        guard.wait().map_err(|e| Error::system("EXEC_WAIT", &e))?;
+                    } else {
+                        self.device.execute(index as u32, false)?;
+                    }
+                    let r = self.device.result(0)?;
+                    self.last_inf_us[index] = update_inf_estimate(prev, r.inf_time);
+                    Ok(r)
                 } else {
                     self.device.execute(index as u32, false)?;
+                    self.device.result(0)
                 }
-                let r = self.device.result(0)?;
-                self.last_inf_us[index] = update_inf_estimate(prev, r.inf_time);
-                r
             } else {
-                self.device.execute(index as u32, false)?;
-                self.device.result(0)?
+                let request = self.graphs[index].request;
+                let cmd = if self.submission == Submission::Split {
+                    self.device.write_mem(in_host, request.input.offset, request.input.size)?;
+                    Command::NpuRunReq
+                } else {
+                    Command::WriteInputDmaCh0
+                };
+                let r = self
+                    .device
+                    .os
+                    .run_legacy(cmd, &request, in_host, out_host)
+                    .map_err(|(c, e)| Error::system(&format!("DXRT command {}", c as i32), &e))?;
+                if r.status != 0 || r.req_id != request.req_id || r.proc_id != request.proc_id || r.dma_ch != 0 {
+                    return Err(Error::runtime(format!("unexpected completion id={} status={}", r.req_id, r.status)));
+                }
+                Ok(r)
             }
-        } else {
-            let request = self.graphs[index].request;
-            let cmd = if self.submission == Submission::Split {
-                self.device.write_mem(in_host, request.input.offset, request.input.size)?;
-                Command::NpuRunReq
-            } else {
-                Command::WriteInputDmaCh0
-            };
-            let r = self
-                .device
-                .os
-                .run_legacy(cmd, &request, in_host, out_host)
-                .map_err(|(c, e)| Error::system(&format!("DXRT command {}", c as i32), &e))?;
-            if r.status != 0 || r.req_id != request.req_id || r.proc_id != request.proc_id || r.dma_ch != 0 {
-                return Err(Error::runtime(format!("unexpected completion id={} status={}", r.req_id, r.status)));
-            }
-            r
-        };
+        });
+        self.last_exec_us = exec_us;
+        let response = response?;
         self.pending = false;
         Ok(response)
     }
@@ -1065,7 +1094,13 @@ impl Session {
         {
             let mut mid = vec![0.0f32; mid_len];
             let (r0, ()) = self.run_f32_with(first, fill, |y| mid.copy_from_slice(&y[..mid_len]))?;
+            let t0 = self.last_exec_us;
             let (r1, res) = self.run_f32_with(second, |dst| dst.copy_from_slice(&mid), read)?;
+            let t1 = self.last_exec_us;
+            self.last_exec_us = match (t0, t1) {
+                (Some(a), Some(b)) => Some(a + b),
+                _ => None,
+            };
             return Ok((r0, r1, res));
         }
         let (slot_a, slot_b) = match self.chained_pairs.get(&(first, second)).copied() {
@@ -1112,10 +1147,15 @@ impl Session {
         let dma = host_mut(&mut self.device.os, Host::Window(PAGE as usize), a_in as usize);
         fill(bytemuck::try_cast_slice_mut(&mut dma[in_range]).map_err(|_| Error::runtime("misaligned transfer area"))?);
         self.pending = true;
-        self.device.execute(slot_a, false)?;
-        let r0 = self.device.result(0)?;
-        self.device.execute(slot_b, false)?;
-        let r1 = self.device.result(0)?;
+        let (pair_res, exec_us) = measure_exec(self.exec_timing, || -> Result<(Response, Response)> {
+            self.device.execute(slot_a, false)?;
+            let r0 = self.device.result(0)?;
+            self.device.execute(slot_b, false)?;
+            let r1 = self.device.result(0)?;
+            Ok((r0, r1))
+        });
+        self.last_exec_us = exec_us;
+        let (r0, r1) = pair_res?;
         self.pending = false;
         let dma = host(&self.device.os, Host::Window(PAGE as usize + b_in as usize), b_out as usize);
         let out = bytemuck::try_cast_slice(&dma[out_range]).map_err(|_| Error::runtime("misaligned transfer area"))?;
@@ -1217,7 +1257,9 @@ impl Session {
         let (start, input) = (PAGE as usize, input as usize);
         fill(&mut self.device.os.window_mut()[start..start + input]);
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, exec_us) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        self.last_exec_us = exec_us;
+        exec_res?;
         let mut us = 0u64;
         for i in 0..count {
             us += u64::from(self.device.result(i)?.inf_time);
@@ -1274,6 +1316,7 @@ impl Session {
         direct &= arena_end <= PAGE + self.device_available;
         if !direct {
             let mut us = 0u64;
+            let mut exec_us = 0.0f64;
             let mut current = input.to_vec();
             for (i, &index) in graphs.iter().enumerate() {
                 let bytes = self.model(index)?.outputs[0].logical_bytes();
@@ -1284,7 +1327,11 @@ impl Session {
                     us += u64::from(self.run(index, &[&current], &mut [&mut next])?.inf_time);
                     current = next;
                 }
+                if let Some(t) = self.last_exec_us {
+                    exec_us += t;
+                }
             }
+            self.last_exec_us = self.exec_timing.then_some(exec_us);
             return Ok(ChainResult { firmware_us: us, device_resident: false });
         }
         let base = self.graphs.len() + 1; // The slot before is the shared-input batch plan.
@@ -1322,11 +1369,16 @@ impl Session {
         let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + first_bytes];
         self.graphs[graphs[0]].model.inputs[0].pack(input, window)?;
         self.pending = true;
-        let mut us = 0u64;
-        for i in 0..graphs.len() {
-            self.device.execute((base + i) as u32, false)?;
-            us += u64::from(self.device.result(0)?.inf_time);
-        }
+        let (chain_us, exec_us) = measure_exec(self.exec_timing, || -> Result<u64> {
+            let mut us = 0u64;
+            for i in 0..graphs.len() {
+                self.device.execute((base + i) as u32, false)?;
+                us += u64::from(self.device.result(0)?.inf_time);
+            }
+            Ok(us)
+        });
+        self.last_exec_us = exec_us;
+        let us = chain_us?;
         let tensor = &self.graphs[graphs[graphs.len() - 1]].model.outputs[0];
         tensor.unpack(&self.device.os.window()[start..start + last_out], output)?;
         self.pending = false;
@@ -1375,13 +1427,18 @@ impl Session {
             || required + PAGE > window
         {
             let mut us = 0u64;
+            let mut exec_us = 0.0f64;
             let mut rest = output;
             for i in 0..count {
                 let n = self.graphs[first + i].model.outputs[0].elements();
                 let (head, tail) = rest.split_at_mut(n);
                 us += u64::from(self.run_f32(first + i, input, head)?.inf_time);
+                if let Some(t) = self.last_exec_us {
+                    exec_us += t;
+                }
                 rest = tail;
             }
+            self.last_exec_us = self.exec_timing.then_some(exec_us);
             return Ok(us);
         }
         let slot = self.graphs.len() as u32;
@@ -1404,7 +1461,9 @@ impl Session {
         let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
         self.graphs[first].model.inputs[0].pack_f32(input, window)?;
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, exec_us) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        self.last_exec_us = exec_us;
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut rest = output;
@@ -1497,7 +1556,9 @@ impl Session {
         self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
         self.pending = true;
         // Multi-graph batch plans always execute via EXEC_BATCH (never EXEC_SUBMIT).
-        self.device.execute(slot, true)?;
+        let (exec_res, exec_us) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        self.last_exec_us = exec_us;
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut best_idx = 0usize;
@@ -1578,10 +1639,15 @@ impl Session {
             let mut input = vec![0.0f32; input_elems];
             fill(&mut input);
             let mut us = 0u64;
+            let mut exec_us = 0.0f64;
             for i in 0..count {
                 let (r, ()) = self.run_f32_with(first + i, |dst| dst.copy_from_slice(&input), |y| read(i, y))?;
                 us += u64::from(r.inf_time);
+                if let Some(t) = self.last_exec_us {
+                    exec_us += t;
+                }
             }
+            self.last_exec_us = self.exec_timing.then_some(exec_us);
             return Ok(us);
         }
         let slot = self.graphs.len() as u32;
@@ -1620,7 +1686,9 @@ impl Session {
             self.graphs[first].model.inputs[0].pack_f32(&input, window)?;
         }
         self.pending = true;
-        self.device.execute(slot, true)?;
+        let (exec_res, exec_us) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        self.last_exec_us = exec_us;
+        exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
         let mut scratch = Vec::new();
@@ -1889,6 +1957,18 @@ fn update_inf_estimate(prev_us: u32, device_inf_us: u32) -> u32 {
     }
 }
 
+/// Measure elapsed microseconds strictly around a driver execute/wait closure when profiling is enabled.
+/// When `enabled` is false, executes `f` directly with zero clock calls and returns `None`.
+#[inline]
+fn measure_exec<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, Option<f64>) {
+    if !enabled {
+        return (f(), None);
+    }
+    let start = std::time::Instant::now();
+    let out = f();
+    (out, Some(start.elapsed().as_secs_f64() * 1e6))
+}
+
 /// Host pre-wait before `EXEC_WAIT` for a single-graph async submission, or `0` to stay on `EXEC_SYNC`.
 /// Clamped to `MAX_ADAPTIVE_REAP_US` so a corrupted or unusually large firmware timestamp cannot stall `EXEC_WAIT`.
 fn async_reap_wait_us(prev_inf_us: u32, spin_us: u32, async_margin_us: u32) -> u32 {
@@ -2022,5 +2102,21 @@ mod tests {
         // After fast mode prepared non-coherent graph 1 and map_window failed, legacy fallback
         // prepares the remaining unprepared graphs (0 and 2) without duplicating graph 1.
         assert_eq!(unprepared_graphs(&[false, true, false], None), vec![0, 2]);
+    }
+
+    #[test]
+    fn exec_timing_measures_ioctl_only_and_is_noop_when_disabled() {
+        let (v, elapsed) = measure_exec(false, || 42u32);
+        assert_eq!(v, 42);
+        assert!(elapsed.is_none(), "disabled exec timing must return None without reading the clock");
+
+        // Surround a fast execute closure with slow host fill/read work and verify
+        // only the execute closure's duration is captured.
+        std::thread::sleep(Duration::from_millis(4));
+        let (v2, ioctl_us) = measure_exec(true, || 7u32);
+        std::thread::sleep(Duration::from_millis(4));
+        assert_eq!(v2, 7);
+        let us = ioctl_us.expect("enabled exec timing must return Some");
+        assert!((0.0..2000.0).contains(&us), "ioctl timing must exclude surrounding host fill/read: got {us} us");
     }
 }

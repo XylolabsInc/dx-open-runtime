@@ -20,6 +20,7 @@ mod spinkv;
 pub mod vla;
 pub mod vlm;
 
+pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, Submission};
 
 use std::time::Instant;
@@ -289,6 +290,8 @@ pub trait Engine {
         self.reset_vision_cursor();
         Ok(())
     }
+    /// Attach or detach an optional profiler. Passing `None` keeps hot paths zero-cost.
+    fn set_profiler(&mut self, _profiler: Option<std::sync::Arc<dx_profiler::Profiler>>) {}
 }
 
 #[cfg(test)]

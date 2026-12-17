@@ -3,6 +3,7 @@
 //! The same causal ring serves host prefill, host decode and single-token ShortConv graphs.
 
 use crate::{Error, Result, Timing, ms, scaled_input};
+use dx_profiler::Profiler;
 use dx_rt::Session;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -207,9 +208,11 @@ impl ShortConv {
         scales: &[f32],
         add_projection: impl FnOnce(&[f32]),
         time: &mut Timing,
+        profiler: Option<(&Profiler, &str, Option<u32>)>,
     ) -> Result<()> {
         let w = self.width;
         let (past, slot) = self.step(position);
+        let prof_start = profiler.map(|(p, _, _)| p.now_us());
         let start = Instant::now();
         let (r, ()) = session.run_f32_with(
             graph,
@@ -223,8 +226,14 @@ impl ShortConv {
                 slot.copy_from_slice(&y[w..2 * w]);
             },
         )?;
-        time.runtime += ms(start);
-        time.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        time.runtime += wall_ms;
+        time.device += fw_us / 1000.0;
+        if let (Some((p, name, pos)), Some(s_us)) = (profiler, prof_start) {
+            let exec_us = session.last_exec_us().unwrap_or(wall_ms * 1000.0);
+            p.record_npu_call(name, s_us, exec_us, fw_us, false, 1, pos);
+        }
         Ok(())
     }
 
@@ -240,11 +249,13 @@ impl ShortConv {
         out_hidden: &mut [f32],
         mut next_out: Option<(&mut [f32], usize)>,
         time: &mut Timing,
+        profiler: Option<(&Profiler, &str, Option<u32>)>,
     ) -> Result<()> {
         let w = self.width;
         let in_elems: usize = session.model(graph)?.inputs.iter().map(|t| t.elements()).sum();
         let (past, slot) = self.step(position);
         let next_pad = next_out.as_ref().map_or(0, |(_, p)| *p);
+        let prof_start = profiler.map(|(p, _, _)| p.now_us());
         let start = Instant::now();
         let (r, ()) = session.run_f32_with(
             graph,
@@ -264,8 +275,14 @@ impl ShortConv {
                 slot.copy_from_slice(&y[next_pad + w..next_pad + 2 * w]);
             },
         )?;
-        time.runtime += ms(start);
-        time.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        time.runtime += wall_ms;
+        time.device += fw_us / 1000.0;
+        if let (Some((p, name, pos)), Some(s_us)) = (profiler, prof_start) {
+            let exec_us = session.last_exec_us().unwrap_or(wall_ms * 1000.0);
+            p.record_npu_call(name, s_us, exec_us, fw_us, false, 1, pos);
+        }
         Ok(())
     }
 }
