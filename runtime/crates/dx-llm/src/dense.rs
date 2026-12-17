@@ -27,7 +27,7 @@ use crate::{
     Engine, Error, KvDtype, Numerics, Result, RowSink, Timing, add_residual, flag, fused_ffn as run_fused_ffn, ms,
     scaled_input,
 };
-use dx_rt::{DType, Model, Residency, Session, Submission};
+use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -428,11 +428,6 @@ fn mega_input(dst: &mut [f32], attention: &[f32], scale: &[f32], hidden: &[f32])
     residual.copy_from_slice(hidden);
 }
 
-fn estimate_resident_bytes(paths: &[PathBuf]) -> Result<u64> {
-    let models: Vec<Model> = paths.iter().map(|p| dx_rt::inspect(p)).collect::<Result<_>>()?;
-    Ok(resident_bytes(&models))
-}
-
 /// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn`).
 pub fn has_prefill(folder: &Path) -> bool {
     folder.join("p00_qkv.dxnn").is_file()
@@ -443,16 +438,9 @@ pub fn prefill_paths(folder: &Path, d: &Dimensions) -> Vec<PathBuf> {
     (0..d.layers).flat_map(|i| KINDS.map(|kind| folder.join(format!("p{i:02}_{kind}.dxnn")))).collect()
 }
 
-/// Device bytes that `models` need when resident together: page-aligned weights and commands
-/// plus the largest transfer area.
-fn resident_bytes(models: &[Model]) -> u64 {
-    let align = |bytes: u32| u64::from(bytes).div_ceil(PAGE) * PAGE;
-    let (mut weights, mut arena) = (0u64, 1u64 << 20);
-    for m in models {
-        weights += align(m.weight.size) + align(m.rmap.size);
-        arena = arena.max(PAGE + (u64::from(m.input_bytes) + u64::from(m.output_arena)).div_ceil(PAGE) * PAGE);
-    }
-    weights + arena
+/// Co-resident device bytes with at least 1 MiB for the first page and activations.
+fn resident_bytes(memory: SessionMemory) -> u64 {
+    memory.graph_bytes + (PAGE + memory.io_bytes).max(1 << 20)
 }
 
 /// RoPE cosine/sine rows; positions past the pack's table continue its frequencies (see
@@ -738,17 +726,16 @@ fn prefill_scales(pack: &Path, d: &Dimensions, compact: bool) -> Result<Option<V
     positive(&file, d.scale_count(compact)).map(Some)
 }
 
-/// Inspect the prefill graphs: all present, the same S > 1 rows, FP32 inputs and outputs of
-/// the projection widths.
+/// Plan the combined banks and validate the prefill graphs' rows and projection widths.
 #[cfg(test)]
-fn prefill_models(paths: &[PathBuf], d: &Dimensions) -> Result<Vec<Model>> {
+fn prefill_plan(paths: &[PathBuf], decode_paths: &[PathBuf], d: &Dimensions) -> Result<(SessionPlan, usize)> {
     if let Some(missing) = paths.iter().find(|path| !path.is_file()) {
         return Err(Error::invalid(format!("missing prefill graph {}", missing.display())));
     }
-    let mut models: Vec<Model> = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
-        let m = dx_rt::inspect(path)?;
-        let rows = models.first().unwrap_or(&m).inputs.first().map_or(0, |t| t.rows);
+    let plan = SessionPlan::open(&[decode_paths, paths].concat())?;
+    let models = &plan.models()[decode_paths.len()..];
+    let rows = models.first().and_then(|m| m.inputs.first()).map_or(0, |t| t.rows);
+    for (index, (path, m)) in paths.iter().zip(models).enumerate() {
         let layer = index / GRAPHS_PER_LAYER;
         let (k, n) = match index % GRAPHS_PER_LAYER {
             0 => (d.width, d.operator_in(layer)),
@@ -756,12 +743,11 @@ fn prefill_models(paths: &[PathBuf], d: &Dimensions) -> Result<Vec<Model>> {
             2 => (d.width, 2 * d.ffn),
             _ => (d.ffn, d.width),
         };
-        if rows < 2 || !crate::prefill::check_rows(&m, rows, k, n) {
+        if rows < 2 || !crate::prefill::check_rows(m, rows, k, n) {
             return Err(Error::runtime(format!("prefill tensor size or type mismatch in {}", path.display())));
         }
-        models.push(m);
     }
-    Ok(models)
+    Ok((plan, rows))
 }
 
 /// The session, or an error after a failed bank swap.
@@ -857,7 +843,6 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
-
         let mut prefill_bank = Vec::new();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
@@ -865,23 +850,24 @@ impl Decoder {
         let session = if pf.paths.is_empty() {
             Session::new(&decode.paths, submission, spin_us)?
         } else {
-            let first = dx_rt::inspect(&pf.paths[0])?;
-            pf_rows = first.inputs.first().map_or(0, |t| t.rows);
-            if pf_rows <= 1 {
-                return Err(Error::runtime("prefill graph has rows <= 1"));
-            }
             let mut combined = decode.paths.clone();
             combined.extend_from_slice(&pf.paths);
             if decode.fused_head {
                 combined.extend_from_slice(&decode.head_paths);
             }
-            if estimate_resident_bytes(&combined)? <= CO_RESIDENT_LIMIT {
+            let plan = SessionPlan::open(&combined)?;
+            pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
+            if pf_rows <= 1 {
+                return Err(Error::runtime("prefill graph has rows <= 1"));
+            }
+            if resident_bytes(plan.memory()) <= CO_RESIDENT_LIMIT {
                 pf_first = decode.paths.len();
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
-                Session::new(&combined, submission, spin_us)?
+                plan.load(submission, spin_us)?
             } else {
+                drop(plan);
                 head_offset = pf.paths.len();
                 prefill_bank = decode.prefill_bank(pf.paths);
                 Session::new(&prefill_bank, submission, spin_us)?
@@ -2913,7 +2899,7 @@ mod tests {
         p.write("p00_qkv.dxnn", []);
         assert!(has_prefill(&p.0));
         // A missing graph is reported before anything is parsed.
-        let err = prefill_models(&prefill_paths(&p.0, &d), &d).unwrap_err();
+        let err = prefill_plan(&prefill_paths(&p.0, &d), &[], &d).unwrap_err();
         assert!(err.to_string().contains("p00_o.dxnn"), "{err}");
         // Decode graphs (four per layer, then the head shards) are unchanged.
         let decode = graph_paths(&p.0, &d);
@@ -2954,18 +2940,10 @@ mod tests {
 
     #[test]
     fn co_residency_estimate() {
-        let model = |weight: u32, rmap: u32, input: u32, output: u32| {
-            let mut m = Model { input_bytes: input, output_arena: output, ..Model::default() };
-            m.weight.size = weight;
-            m.rmap.size = rmap;
-            m
-        };
-        // Weights and commands round up to pages; the arena is the largest transfer area
-        // (at least 1 MiB) plus one page.
-        let models = [model(1, 4096, 100, 100), model(8192, 1, 3 << 20, 1)];
-        let arena = PAGE + ((3u64 << 20) + 1).div_ceil(PAGE) * PAGE;
-        assert_eq!(resident_bytes(&models), 4096 + 4096 + 8192 + 4096 + arena);
-        assert_eq!(resident_bytes(&models[..1]), 2 * 4096 + (1 << 20));
+        let mut memory = SessionMemory { graph_bytes: 5 * PAGE, io_bytes: 3 << 20, shared_weight_bytes: 2 * PAGE };
+        assert_eq!(resident_bytes(memory), 6 * PAGE + (3 << 20));
+        memory.io_bytes = PAGE;
+        assert_eq!(resident_bytes(memory), 5 * PAGE + (1 << 20));
     }
 
     /// A `[cos | sin]` table of `rows` rows for inverse frequencies `inverse` (computed in f64).

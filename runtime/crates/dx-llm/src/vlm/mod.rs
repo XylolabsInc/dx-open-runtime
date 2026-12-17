@@ -43,7 +43,7 @@ mod qwen35;
 use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16};
 use crate::{Error, Numerics, Result, RowSink, Timing, ms};
-use dx_rt::{Residency, Session, Submission};
+use dx_rt::{Residency, Session, SessionMemory, SessionPlan, Submission};
 use math::nth_element;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -227,7 +227,7 @@ pub struct Projector {
     scales: Vec<f32>,
     scale_off: Vec<usize>,
     session: Option<Session>,
-    device_storage: Option<DeviceStorage>,
+    device_storage: Option<SessionMemory>,
     #[cfg(test)]
     mock: Option<prefill_tests::MockDevice>,
     #[cfg(test)]
@@ -287,22 +287,18 @@ pub struct ProjectorOptions {
     pub fused_ffn: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct DeviceStorage {
-    graphs: u64,
-    io: u64,
-}
-
 impl Projector {
     pub fn open(pack: &Path, vocab: usize, width: usize, o: &ProjectorOptions) -> Result<Self> {
-        let (mut p, paths) = Self::plan(pack, vocab, width, o, |path, _| dx_rt::inspect(path))?;
+        let strict = Dims::open(&pack.join("dims.txt")).and_then(|d| d.text("kind")).is_ok_and(|k| k == "nemotron_h");
+        let (mut p, paths) = Self::plan(pack, vocab, width, o, strict, |path, _| dx_rt::inspect(path))?;
         if p.dense.is_some() || p.fp32.is_some() {
             return Ok(p);
         }
+        let plan = p.plan_device(&paths, strict)?;
         p.session = Some(if let Some(range) = p.pinned_graphs() {
-            Session::with_pinned_io(&paths, o.submission, o.spin_us, range, project::DMA_BUDGET)?
+            plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
         } else {
-            Session::new(&paths, o.submission, o.spin_us)?
+            plan.load(o.submission, o.spin_us)?
         });
         if std::env::var_os("ZOO_ZERO").is_some() {
             p.zero_offsets()?;
@@ -328,12 +324,31 @@ impl Projector {
         self.fast = fast;
     }
 
-    /// Resolve manifests and check the full session's residency before opening the device.
+    fn plan_device(&mut self, paths: &[PathBuf], strict: bool) -> Result<SessionPlan> {
+        let plan = SessionPlan::open(paths)?;
+        self.check_device_memory(plan.memory(), strict)?;
+        Ok(plan)
+    }
+
+    fn check_device_memory(&mut self, memory: SessionMemory, strict: bool) -> Result<()> {
+        let resident = memory.device_bytes();
+        if !strict {
+            eprintln!("planned_device_bytes={resident}");
+        }
+        if resident >= RESIDENT_LIMIT {
+            return Err(Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({resident} bytes)")));
+        }
+        self.device_storage = Some(memory);
+        Ok(())
+    }
+
+    /// Resolve manifests and validate the graphs without opening the device.
     fn plan(
         pack: &Path,
         vocab: usize,
         width: usize,
         o: &ProjectorOptions,
+        strict: bool,
         mut inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
     ) -> Result<(Self, Vec<PathBuf>)> {
         let mut p = Self {
@@ -377,7 +392,6 @@ impl Projector {
             sid: Vec::new(),
             ffn_graphs: 0,
         };
-        let strict = Dims::open(&pack.join("dims.txt")).and_then(|d| d.text("kind")).is_ok_and(|k| k == "nemotron_h");
         if strict && o.dense.is_some() {
             return Err(Error::invalid("nemotron_h has an untied head; use --host-fp32 instead of --fp32"));
         }
@@ -559,7 +573,6 @@ impl Projector {
             Err(_) => HashMap::new(),
         };
         let mut paths = Vec::new();
-        let (mut weights, mut arena) = (0u64, 0u64);
         let (mut batch_in, mut batch_out) = (0, 0);
         p.row_io.resize(p.graphs.len(), None);
         for (idx, g) in p.graphs.iter_mut().enumerate() {
@@ -599,19 +612,8 @@ impl Projector {
                 p.row_io[idx] = row_io;
                 p.prefill_seq = if strict { p.prefill_seq.max(s) } else { s };
             }
-            weights += align(u64::from(m.weight.size), PAGE) + align(u64::from(m.rmap.size), PAGE);
-            arena = arena.max(u64::from(m.input_bytes) + u64::from(m.output_arena));
             paths.push(path);
         }
-        let io = align(arena, PAGE);
-        let resident = PAGE + io + weights;
-        if !strict {
-            eprintln!("planned_device_bytes={resident}");
-        }
-        if resident >= RESIDENT_LIMIT {
-            return Err(Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({resident} bytes)")));
-        }
-        p.device_storage = Some(DeviceStorage { graphs: weights, io });
         p.batch_in = prefill::prefault(batch_in, 0.0);
         p.batch_out = prefill::prefault(batch_out, 0.0);
         p.gains = prefill::prefault(p.prefill_seq, 0.0);
@@ -1655,6 +1657,7 @@ enum Kind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NemotronBudget {
     pub device_graphs: u64,
+    pub device_shared_weight_bytes: u64,
     pub device_io: u64,
     pub device_reserved: u64,
     pub device_total: u64,
@@ -1751,12 +1754,13 @@ impl Vlm {
 
     pub fn nemotron_budget(&self) -> Option<NemotronBudget> {
         let Kind::NemotronH(model) = &self.model else { return None };
-        let (graphs, io, reserved) = self.proj.device_storage.map_or((0, 0, 0), |d| (d.graphs, d.io, PAGE));
-        let total = graphs + io + reserved;
+        let memory = self.proj.device_storage;
+        let total = memory.map_or(0, SessionMemory::device_bytes);
         Some(NemotronBudget {
-            device_graphs: graphs,
-            device_io: io,
-            device_reserved: reserved,
+            device_graphs: memory.map_or(0, |m| m.graph_bytes),
+            device_shared_weight_bytes: memory.map_or(0, |m| m.shared_weight_bytes),
+            device_io: memory.map_or(0, |m| m.io_bytes),
+            device_reserved: if memory.is_some() { PAGE } else { 0 },
             device_total: total,
             device_margin: RESIDENT_LIMIT - total,
             device_limit: RESIDENT_LIMIT,
