@@ -294,12 +294,16 @@ impl Projector {
         if p.dense.is_some() || p.fp32.is_some() {
             return Ok(p);
         }
-        let plan = p.plan_device(&paths, strict)?;
-        p.session = Some(if let Some(range) = p.pinned_graphs() {
+        let plan = p.plan_device(&paths, strict, o.submission)?;
+        let session = if let Some(range) = p.pinned_graphs() {
             plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
         } else {
             plan.load(o.submission, o.spin_us)?
-        });
+        };
+        if let Some(memory) = &mut p.device_storage {
+            memory.io_bytes = session.residency().device_bytes - PAGE - memory.graph_bytes;
+        }
+        p.session = Some(session);
         if std::env::var_os("ZOO_ZERO").is_some() {
             p.zero_offsets()?;
         }
@@ -324,9 +328,9 @@ impl Projector {
         self.fast = fast;
     }
 
-    fn plan_device(&mut self, paths: &[PathBuf], strict: bool) -> Result<SessionPlan> {
+    fn plan_device(&mut self, paths: &[PathBuf], strict: bool, submission: Submission) -> Result<SessionPlan> {
         let plan = SessionPlan::open(paths)?;
-        self.check_device_memory(plan.memory(), strict)?;
+        self.check_device_memory(plan.memory_for(submission, &[], self.pinned_graphs().as_ref())?, strict)?;
         Ok(plan)
     }
 

@@ -29,7 +29,6 @@ use crate::{
 };
 use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission};
-use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -440,9 +439,8 @@ pub fn prefill_paths(folder: &Path, d: &Dimensions) -> Vec<PathBuf> {
     (0..d.layers).flat_map(|i| KINDS.map(|kind| folder.join(format!("p{i:02}_{kind}.dxnn")))).collect()
 }
 
-/// Co-resident device bytes with at least 1 MiB for the first page and activations.
-fn resident_bytes(memory: SessionMemory) -> u64 {
-    memory.graph_bytes + (PAGE + memory.io_bytes).max(1 << 20)
+fn co_resident(memory: SessionMemory) -> bool {
+    memory.device_bytes() <= CO_RESIDENT_LIMIT
 }
 
 /// RoPE cosine/sine rows; positions past the pack's table continue its frequencies (see
@@ -869,7 +867,7 @@ impl Decoder {
             if pf_rows <= 1 {
                 return Err(Error::runtime("prefill graph has rows <= 1"));
             }
-            if resident_bytes(plan.memory()) <= CO_RESIDENT_LIMIT {
+            if co_resident(plan.memory_for(submission, &[], None)?) {
                 pf_first = decode.paths.len();
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
@@ -3431,10 +3429,14 @@ mod tests {
 
     #[test]
     fn co_residency_estimate() {
-        let mut memory = SessionMemory { graph_bytes: 5 * PAGE, io_bytes: 3 << 20, shared_weight_bytes: 2 * PAGE };
-        assert_eq!(resident_bytes(memory), 6 * PAGE + (3 << 20));
-        memory.io_bytes = PAGE;
-        assert_eq!(resident_bytes(memory), 5 * PAGE + (1 << 20));
+        let page = dx_uapi::PAGE;
+        let memory = SessionMemory {
+            graph_bytes: CO_RESIDENT_LIMIT.next_multiple_of(page) - 3 * page,
+            io_bytes: page,
+            shared_weight_bytes: 2 * page,
+        };
+        assert!(co_resident(memory));
+        assert!(!co_resident(SessionMemory { io_bytes: 2 * page, ..memory }));
     }
 
     /// A `[cos | sin]` table of `rows` rows for inverse frequencies `inverse` (computed in f64).

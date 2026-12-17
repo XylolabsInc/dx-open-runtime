@@ -16,7 +16,9 @@
 //! the channel-to-core mapping is unknown).
 
 use crate::device::{Device, MapOutcome};
-use crate::session_plan::{CHUNK_BYTES, WeightLayout, align_page, chunks, read_chunk, reopen};
+use crate::session_plan::{
+    CHUNK_BYTES, WeightLayout, align_page, batch_window, chunks, group_extent, read_chunk, reopen,
+};
 use crate::{Error, Result, SessionPlan};
 use dx_uapi::{
     BufferId, Command, Direction, DmaBuffer, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT,
@@ -428,7 +430,8 @@ impl Session {
             Submission::Combined | Submission::Split => Default::default(),
             _ => self.device.capabilities()?,
         };
-        let mut fast = caps.version != 0 && fast_end <= caps.max_plans as usize;
+        let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
+        let mut fast = caps.version != 0 && fast_end <= max_plans;
         if fast && spin_us > caps.max_spin_us {
             return Err(Error::invalid("spin budget too large"));
         }
@@ -449,7 +452,7 @@ impl Session {
         // (matching dxm1-open 3.2.0's 4 MiB -> single -> 1 MiB -> PAGE fallback).
         // A successful mmap makes REGISTER_BUFFER unavailable, so register any graphs
         // (and non-window shared-input groups) before calling mmap.
-        let batches = fast_end > 1 && fast_end < caps.max_plans as usize && caps.channels == 3;
+        let batches = fast_end > 1 && fast_end < max_plans && caps.channels == 3;
         let mapping_size =
             |g: &ResidentGraph| align_page(PAGE + u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes));
         let mut coherent = vec![false; self.graphs.len()];
@@ -490,7 +493,7 @@ impl Session {
                 let mut group_ok = true;
                 let room = (top - PAGE).min(bytes.saturating_sub(PAGE));
                 for (first, count) in self.group_specs.clone() {
-                    let (input, arena, extent) = self.group_extent(first, count)?;
+                    let (input, arena, extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
                     let window = any_coh && coherent[first..first + count].iter().all(|&c| c);
                     if !(window && input + arena <= room && PAGE + extent <= bytes) {
                         let extent =
@@ -547,16 +550,15 @@ impl Session {
         let any_coherent = coherent[..fast_end].iter().any(|&c| c);
         self.spin = spin_us;
         self.fast_count = fast_end;
-        self.max_plans = caps.max_plans as usize;
+        self.max_plans = max_plans;
         self.top_slot = self.max_plans;
         self.coherent = coherent;
         let window = self.device.os.window_len() as u64;
-        if any_coherent && batches && window > PAGE {
+        if batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE {
             self.batch_capacity = caps.max_ops;
             // Batched outputs follow the input in the mapping, below the first command blob.
             self.available = self.available.min(window - PAGE);
-            self.used += activation_end.max(PAGE + self.available) - activation_end;
-            self.arena_end = activation_end.max(PAGE + self.available);
+            self.account_arena(PAGE + self.available);
         }
         let base = self.device.info.mem_addr;
         for i in 0..fast_end {
@@ -587,30 +589,17 @@ impl Session {
         Ok(())
     }
 
-    /// Input bytes, output arena sum and written-back extent of graphs `first..first + count`,
-    /// after checking that they form a valid group.
-    fn group_extent(&self, first: usize, count: usize) -> Result<(u64, u64, u64)> {
-        if !(2..=dx_uapi::MAX_OPS).contains(&count) || first >= self.graphs.len() || count > self.graphs.len() - first {
-            return Err(Error::invalid("invalid graph group"));
-        }
-        let m0 = &self.graphs[first].model;
-        let (mut arena, mut extent) = (0u64, 0u64);
-        for (k, g) in self.graphs[first..first + count].iter().enumerate() {
-            let m = &g.model;
-            if m.input_bytes != m0.input_bytes || m.inputs != m0.inputs {
-                return Err(Error::invalid("graph group members need identical inputs"));
-            }
-            arena += u64::from(m.output_arena);
-            extent += u64::from(if k + 1 < count { m.output_arena } else { m.output_bytes });
-        }
-        Ok((u64::from(m0.input_bytes), arena, extent))
+    fn account_arena(&mut self, end: u64) {
+        let end = self.arena_end.max(end);
+        self.used += end - self.arena_end;
+        self.arena_end = end;
     }
 
     fn install_group(&mut self, first: usize, count: usize) -> Result<()> {
         if self.device.info.num_dma_ch < 3 {
             return Err(Error::runtime("graph groups need three DMA channels"));
         }
-        let (input, arena, extent) = self.group_extent(first, count)?;
+        let (input, arena, extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
         if input + arena > self.device_available {
             return Err(Error::runtime("graph group exceeds the device activation space"));
         }
@@ -664,6 +653,7 @@ impl Session {
             extent: extent as usize,
             offsets,
         });
+        self.account_arena(PAGE + align_page(input + arena));
         Ok(())
     }
 
@@ -1508,10 +1498,7 @@ impl Session {
             }
             self.chain = graphs.to_vec();
         }
-        if arena_end > self.arena_end {
-            self.used += arena_end - self.arena_end;
-            self.arena_end = arena_end;
-        }
+        self.account_arena(arena_end);
         // The mapping mirrors each plan: result page, that plan's input, then its output.
         let last = &self.graphs[graphs[graphs.len() - 1]].model;
         let (first_bytes, start, last_out) = (
