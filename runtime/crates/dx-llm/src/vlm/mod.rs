@@ -1791,13 +1791,15 @@ impl Vlm {
         })
     }
 
-    pub fn nemotron_budget(&self) -> Result<Option<NemotronBudget>> {
-        let Kind::NemotronH(model) = &self.model else { return Ok(None) };
+    pub fn nemotron_budget(&self) -> Option<NemotronBudget> {
+        let Kind::NemotronH(model) = &self.model else { return None };
         let memory = self.proj.device_storage;
         let total = memory.map_or(0, SessionMemory::device_bytes);
-        let device_margin = if total < RESIDENT_LIMIT { RESIDENT_LIMIT.checked_sub(total) } else { None }
-            .ok_or_else(|| Error::runtime(format!("graph set exceeds the 3.5 GiB residency limit ({total} bytes)")))?;
-        Ok(Some(NemotronBudget {
+        if total >= RESIDENT_LIMIT {
+            return None;
+        }
+        let device_margin = RESIDENT_LIMIT.checked_sub(total)?;
+        Some(NemotronBudget {
             device_graphs: memory.map_or(0, |m| m.graph_bytes),
             device_shared_weight_bytes: memory.map_or(0, |m| m.shared_weight_bytes),
             device_io: memory.map_or(0, |m| m.io_bytes),
@@ -1810,7 +1812,7 @@ impl Vlm {
             host_embedding: model.embedding_bytes,
             host_weights: model.host_bytes,
             host_outliers: self.proj.outlier_map.as_ref().map_or(0, |t| 2 * t.width as u64),
-        }))
+        })
     }
 
     /// Host arithmetic mode (`Numerics::Fast` enables SIMD fast-math norms, attention, and activations).
