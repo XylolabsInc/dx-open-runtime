@@ -17,13 +17,18 @@ python3 tools/compile_vision.py yolo11n data /tmp/dxm1-models/yolo11n
 
 ## LFM3-1.7B
 
-Exports and compiles 114 `NPU 1 / CPU 0` DXNN v9 graphs (18 SmoothQuant-aligned LM-head shards for `EXEC_BATCH`) and compares logits against PyTorch FP32:
+Exports and compiles 114 single-subgraph DXNN v9 graphs with no CPU fallback (18 SmoothQuant-aligned LM-head shards for `EXEC_BATCH`) and compares logits and greedy outputs across all eight fixtures against PyTorch FP32:
 
 ```sh
 python3 tools/lfm3/reference.py /path/to/LFM3-1.7B /tmp/lfm3-work
+set --
+for f in /tmp/lfm3-work/fixtures/*.ids; do set -- "$@" --ids "$f"; done
 /tmp/dx-build/release/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
-  --pack /tmp/lfm3-work/artifacts/pack --ctx 128 --max-new 16 \
-  --ids /tmp/lfm3-work/fixtures/en_capital.ids --trace --output /tmp/lfm3-work/fp32-trace
+  --pack /tmp/lfm3-work/artifacts/pack --ctx 128 --max-new 16 "$@" \
+  --trace --output /tmp/lfm3-work/fp32-trace
+/tmp/dx-build/release/dx_open_llm --lfm3 --fp32 /tmp/lfm3-work/layers.f32 \
+  --pack /tmp/lfm3-work/artifacts/pack --ctx 128 --max-new 16 "$@" \
+  --output /tmp/lfm3-work/fp32-greedy
 python3 tools/lfm3/evaluate.py /tmp/lfm3-work/fixtures /tmp/lfm3-work/fp32-trace \
   --generation /tmp/lfm3-work/fp32-greedy --fp32-gate --output /tmp/lfm3-work/artifacts/fp32-parity.json
 python3 tools/lfm3/compile.py compile --work /tmp/lfm3-work --head-shards 18 --mlp-shards 1 --workers 4
@@ -95,7 +100,7 @@ tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
 - `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]`: compares traced logits and 64 greedy tokens (`OPTS`: comma list of `prefill`, `outliers`).
 - Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`).
 
-Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](../runtime/README.md#host-math)).
+Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](../docs/runtime-reference.md#host-math)).
 
 ## Profiler report
 
