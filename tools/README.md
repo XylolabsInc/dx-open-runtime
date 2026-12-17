@@ -95,7 +95,7 @@ tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
 - `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]`: compares traced logits and 64 greedy tokens (`OPTS`: comma list of `prefill`, `outliers`).
 - Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`).
 
-Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](../runtime/README.md#host-math)).
+Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](../docs/runtime-reference.md#host-math)).
 
 ## Profiler report
 

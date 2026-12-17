@@ -42,7 +42,7 @@ Prefill runs fixed-row chunks (padding the final tail), updates host state on re
 | VLM static copies (`prefill.txt`) | `NAME_pS IN OUT S` (typically 16 rows) + `scales_prefill.f32`; scaled twin of a `raw.txt` decode graph divides its input scale by the norm-folded scale |
 | Qwen VLM 128-row (`prefill128.txt`) | 128-row in/out projections + fused FFN (`inv_x`, low-plane scale) + `scales_prefill128.f32`, over registered I/O |
 
-When both `prefill.txt` and `prefill128.txt` are present, `--prefill-split-rows T` (default 64; `0` = 128-only, `129` = 16-only) routes full 128-token chunks to 128-row graphs and tails `< T` to 16-row graphs ([pack layouts](../runtime/README.md#pack-layouts), [`vlm/mod.rs`](../runtime/crates/dx-llm/src/vlm/mod.rs)). On Qwen3.5-0.8B, 128-row graphs cut 128-token TTFT from 478 to 303 ms, while pure 128-row graphs raised 25-token TTFT from 115 to 191 ms ([performance.md](performance.md#prompt-size-and-graph-size)).
+When both `prefill.txt` and `prefill128.txt` are present, `--prefill-split-rows T` (default 64; `0` = 128-only, `129` = 16-only) routes full 128-token chunks to 128-row graphs and tails `< T` to 16-row graphs ([pack layouts](runtime-reference.md#pack-layouts), [`vlm/mod.rs`](../runtime/crates/dx-llm/src/vlm/mod.rs)). On Qwen3.5-0.8B, 128-row graphs cut 128-token TTFT from 478 to 303 ms, while pure 128-row graphs raised 25-token TTFT from 115 to 191 ms ([performance.md](performance.md#prompt-size-and-graph-size)).
 
 ## Qwen prompt mixers
 

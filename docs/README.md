@@ -11,6 +11,7 @@ Start with [runtime/README.md](../runtime/README.md) and [dx-open-driver#install
 | ioctl paths, DMA buffers, queues, core selection | [Device interface](device-interface.md) |
 | Dispatch timing, batching, hardware limits | [Execution and latency](execution-and-latency.md) |
 | Dense/LFM3 decode flow, KV state, LM heads | [LLM decode](llm-decode.md) |
+| Pack layouts, host math, profiler spans, 3.0 parity | [Runtime reference](runtime-reference.md) |
 | VLM text decode, prompt graph sets, accuracy | [VLM and prefill](vlm-and-prefill.md) |
 | Packed weights, activation scaling, FFN choices | [Quantization](quantization.md) |
 | TTFT, TPOT, FPS, measurement conditions | [Performance](performance.md) |
