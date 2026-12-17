@@ -5,7 +5,7 @@ use super::*;
 use crate::device::mock::{Call, MEM_SIZE, MockCard};
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -170,6 +170,74 @@ fn weight_edit_after_planning_cannot_change_shared_upload() {
             (graphs[1].request.cmd_offset, RMAP.to_vec())
         ]
     );
+}
+
+#[test]
+fn unavailable_snapshot_storage_keeps_the_unshared_layout() {
+    const FIXTURE: &str = "DX_TEST_SNAPSHOT_FIXTURE";
+    if let Some(dir) = std::env::var_os(FIXTURE) {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "dxnn"))
+            .collect();
+        paths.sort();
+        let plan = SessionPlan::open(&paths).unwrap();
+        let unshared = SessionPlan::open_with_sharing(&paths, false).unwrap();
+        assert_eq!(plan.memory(), unshared.memory());
+        let uploads = |plan: SessionPlan| {
+            let card = MockCard::fresh();
+            let _session = plan.load(Submission::Combined, DEFAULT_SPIN_US).unwrap();
+            card.lock().unwrap().uploads.clone()
+        };
+        assert_eq!(uploads(plan), uploads(unshared));
+        return;
+    }
+
+    let f = Fixture::new();
+    let read_only = f.0.join("read-only");
+    fs::create_dir(&read_only).unwrap();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = read_only.join("probe");
+    let tmpdir = if fs::File::create(&probe).is_ok() {
+        // A privileged test process can bypass directory mode bits.
+        fs::remove_file(&probe).unwrap();
+        f.0.join("missing")
+    } else {
+        read_only.clone()
+    };
+    let exe = std::env::current_exe().unwrap();
+    let name =
+        concat!(module_path!(), "::unavailable_snapshot_storage_keeps_the_unshared_layout").split_once("::").unwrap().1;
+    let run = |mut command: ProcessCommand, tmpdir: &Path| {
+        let output = command
+            .args(["--exact", name, "--nocapture"])
+            .env(FIXTURE, &f.0)
+            .env("TMPDIR", tmpdir)
+            .env_remove("DX_NO_WEIGHT_SHARE")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+        stderr
+    };
+    let check_note = |stderr: String| {
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.starts_with("weight sharing is off (weight snapshot: "), "{stderr}");
+    };
+    f.graphs(&[(b"same", 1), (b"diff", 16)]);
+    assert_eq!(run(ProcessCommand::new(&exe), &tmpdir), "");
+    f.graphs(&[(b"same", 1), (b"same", 16)]);
+    check_note(run(ProcessCommand::new(&exe), &tmpdir));
+    assert_eq!(fs::read_dir(&read_only).unwrap().count(), 0);
+
+    // Let the first shared blob fit, then hit the file size limit on the second one.
+    let larger = [7; 4096];
+    f.graphs(&[(b"same", 1), (b"same", 16), (&larger, 1), (&larger, 16)]);
+    let mut limited = ProcessCommand::new("sh");
+    limited.args(["-c", "trap '' XFSZ && ulimit -f 1 && exec \"$@\"", "sh"]).arg(&exe);
+    check_note(run(limited, &f.0));
 }
 
 const READ_MEM: Call = Call::Message(Command::ReadMem, 0);

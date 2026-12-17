@@ -9,6 +9,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Write as _};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ impl SessionMemory {
     }
 }
 
-/// Parsed model metadata and a snapshot of the weight blobs compared for sharing.
+/// Parsed model metadata and a snapshot of any shared weight blobs.
 #[derive(Debug)]
 pub struct SessionPlan {
     pub(crate) paths: Vec<PathBuf>,
@@ -48,6 +49,7 @@ pub struct SessionPlan {
 impl SessionPlan {
     /// Inspect the graphs and identify byte-identical weight blobs without opening a device.
     /// Set `DX_NO_WEIGHT_SHARE=1` to allocate and upload each graph's weights separately.
+    /// The plan also uses separate weights if temporary snapshot storage is unavailable.
     pub fn open<P: AsRef<Path>>(paths: &[P]) -> Result<Self> {
         let share = std::env::var_os("DX_NO_WEIGHT_SHARE").as_deref() != Some("1".as_ref());
         Self::open_with_sharing(paths, share)
@@ -160,7 +162,19 @@ pub(crate) struct WeightLayout {
 impl WeightLayout {
     fn new(paths: &[PathBuf], models: &[Model], share: bool) -> Result<Self> {
         let mut owners: Vec<_> = (0..models.len()).collect();
-        let snapshots = if share { WeightSnapshots::capture(paths, models, &mut owners)? } else { None };
+        let snapshots = if share {
+            match WeightSnapshots::capture(paths, models, &mut owners) {
+                Ok(snapshots) => snapshots,
+                Err(CaptureError::Source(error)) => return Err(error),
+                Err(CaptureError::Storage(error)) => {
+                    owners.iter_mut().enumerate().for_each(|(i, owner)| *owner = i);
+                    let _ = writeln!(io::stderr().lock(), "weight sharing is off ({})", snapshot_error(error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut memory = SessionMemory { graph_bytes: 0, io_bytes: 0, shared_weight_bytes: 0 };
         for (i, m) in models.iter().enumerate() {
             let weight = align_page(u64::from(m.weight.size));
@@ -214,7 +228,7 @@ pub(crate) fn read_chunk(file: &mut Container, blob: Blob, at: u32, bytes: &mut 
     Ok(file.read(Blob { offset: blob.offset + u64::from(at), size: bytes.len() as u32 }, bytes)?)
 }
 
-/// Model files are reopened one at a time. Check the extents and I/O before using the layout.
+/// Recheck the model's extents and I/O when reopening it to use the layout.
 pub(crate) fn reopen(path: &Path, model: &Model) -> Result<Container> {
     let mut file = Container::open(path)?;
     if dxnn::parse(&mut file)? != *model {
@@ -226,7 +240,7 @@ pub(crate) fn reopen(path: &Path, model: &Model) -> Result<Container> {
 #[derive(Debug)]
 struct WeightSnapshots {
     file: File,
-    /// Captured owner blobs. Size-unique weights need no snapshot.
+    /// Captured blobs for the owners of shared weights.
     blobs: Vec<Option<SnapshotBlob>>,
     hasher: RandomState,
 }
@@ -237,8 +251,27 @@ struct SnapshotBlob {
     digest: u64,
 }
 
+enum CaptureError {
+    Source(Error),
+    Storage(io::Error),
+}
+
+impl From<Error> for CaptureError {
+    fn from(error: Error) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl From<io::Error> for CaptureError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+type CaptureResult<T> = std::result::Result<T, CaptureError>;
+
 impl WeightSnapshots {
-    fn capture(paths: &[PathBuf], models: &[Model], owners: &mut [usize]) -> Result<Option<Self>> {
+    fn capture(paths: &[PathBuf], models: &[Model], owners: &mut [usize]) -> CaptureResult<Option<Self>> {
         let mut sizes = BTreeMap::<u32, Vec<usize>>::new();
         for (i, m) in models.iter().enumerate() {
             sizes.entry(m.weight.size).or_default().push(i);
@@ -248,50 +281,84 @@ impl WeightSnapshots {
             return Ok(None);
         }
 
-        let file = snapshot_file()?;
-        let mut blobs: Vec<Option<SnapshotBlob>> = vec![None; models.len()];
+        let mut snapshots: Option<Self> = None;
         let mut buffers = [vec![0; CHUNK_BYTES], vec![0; CHUNK_BYTES]];
         let hasher = RandomState::new();
         let mut end = 0;
         for (size, indices) in sizes {
             let mut by_digest = BTreeMap::<u64, Vec<usize>>::new();
             for i in indices {
+                let weight = models[i].weight;
                 let mut source = reopen(&paths[i], &models[i])?;
                 let mut hash = hasher.build_hasher();
                 for (at, len) in chunks(size) {
                     let bytes = &mut buffers[0][..len];
-                    read_chunk(&mut source, models[i].weight, at, bytes)?;
+                    read_chunk(&mut source, weight, at, bytes)?;
                     hash.write(bytes);
-                    file.write_all_at(bytes, end + u64::from(at)).map_err(snapshot_error)?;
                 }
 
-                let digest = hash.finish();
-                let candidates = by_digest.entry(digest).or_default();
+                let candidates = by_digest.entry(hash.finish()).or_default();
                 for &owner in candidates.iter() {
-                    let offset = blobs[owner].expect("captured owner").offset;
-                    if snapshots_equal(&file, offset, end, size, &mut buffers)? {
+                    if let Some(snapshot) = &snapshots
+                        && let Some(blob) = snapshot.blobs[owner]
+                    {
+                        if weights_equal(&mut source, weight, &mut buffers, |at, bytes| {
+                            Ok(snapshot.file.read_exact_at(bytes, blob.offset + u64::from(at))?)
+                        })? {
+                            owners[i] = owner;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let mut original = reopen(&paths[owner], &models[owner])?;
+                    let mut read_owner =
+                        |at, bytes: &mut [u8]| read_chunk(&mut original, models[owner].weight, at, bytes);
+                    if !weights_equal(&mut source, weight, &mut buffers, |at, bytes| Ok(read_owner(at, bytes)?))? {
+                        continue;
+                    }
+
+                    let snapshot = match &mut snapshots {
+                        Some(snapshot) => snapshot,
+                        None => snapshots.insert(Self {
+                            file: snapshot_file()?,
+                            blobs: vec![None; models.len()],
+                            hasher: hasher.clone(),
+                        }),
+                    };
+                    // Compare the exact bytes written to the snapshot in case either source changed.
+                    let mut hash = hasher.build_hasher();
+                    if weights_equal(&mut source, weight, &mut buffers, |at, bytes| {
+                        read_owner(at, bytes)?;
+                        snapshot.file.write_all_at(bytes, end + u64::from(at))?;
+                        hash.write(bytes);
+                        Ok(())
+                    })? {
+                        snapshot.blobs[owner] = Some(SnapshotBlob { offset: end, digest: hash.finish() });
+                        end += u64::from(size);
                         owners[i] = owner;
                         break;
                     }
+                    snapshot.file.set_len(end)?;
                 }
                 if owners[i] == i {
                     candidates.push(i);
-                    blobs[i] = Some(SnapshotBlob { offset: end, digest });
-                    end += u64::from(size);
-                } else {
-                    file.set_len(end).map_err(snapshot_error)?;
                 }
             }
         }
-        Ok(Some(Self { file, blobs, hasher }))
+        Ok(snapshots.filter(|_| end != 0))
     }
 }
 
-fn snapshots_equal(file: &File, a: u64, b: u64, size: u32, [left, right]: &mut [Vec<u8>; 2]) -> Result<bool> {
-    for (at, len) in chunks(size) {
-        let at = u64::from(at);
-        file.read_exact_at(&mut left[..len], a + at).map_err(snapshot_error)?;
-        file.read_exact_at(&mut right[..len], b + at).map_err(snapshot_error)?;
+fn weights_equal(
+    source: &mut Container,
+    weight: Blob,
+    [left, right]: &mut [Vec<u8>; 2],
+    mut read_owner: impl FnMut(u32, &mut [u8]) -> CaptureResult<()>,
+) -> CaptureResult<bool> {
+    for (at, len) in chunks(weight.size) {
+        read_chunk(source, weight, at, &mut left[..len])?;
+        read_owner(at, &mut right[..len])?;
         if left[..len] != right[..len] {
             return Ok(false);
         }
@@ -299,11 +366,11 @@ fn snapshots_equal(file: &File, a: u64, b: u64, size: u32, [left, right]: &mut [
     Ok(true)
 }
 
-fn snapshot_error(error: std::io::Error) -> Error {
+fn snapshot_error(error: io::Error) -> Error {
     Error::system("weight snapshot", &error)
 }
 
-fn snapshot_file() -> Result<File> {
+fn snapshot_file() -> io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir();
     loop {
@@ -312,11 +379,11 @@ fn snapshot_file() -> Result<File> {
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(file) => {
                 // The snapshot is private to this plan and goes away when its descriptor closes.
-                std::fs::remove_file(&path).map_err(snapshot_error)?;
+                std::fs::remove_file(&path)?;
                 return Ok(file);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(snapshot_error(e)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
 }
