@@ -16,7 +16,8 @@ pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
 pub use session::{
-    ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming, Residency, Session, SingleExec, Submission,
+    ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming, Residency, Session, SharedWeightReport,
+    SingleExec, Submission,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 

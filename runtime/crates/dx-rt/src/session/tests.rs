@@ -181,6 +181,35 @@ fn weight_edit_after_planning_cannot_change_shared_upload() {
 }
 
 #[test]
+fn shared_weight_readback_reports_corruption() {
+    let f = Fixture::new();
+    let a = vec![7; CHUNK_BYTES + 9];
+    let b = vec![8; 5];
+    let private = [9];
+    let files = f.graphs(&[(&a, 1), (&b, 1), (&a, 16), (&b, 16), (&a, 128), (&private, 1)]);
+    let plan = SessionPlan::open_with_sharing(&files, true).unwrap();
+    let mut device = MockDevice::default();
+    let (graphs, _) = device.load(&plan, MEM_SIZE).unwrap();
+    let weights = SharedWeights::new(&graphs, &plan.weights).unwrap();
+    let verify = |device: &MockDevice| {
+        weights
+            .verify(|at, dst| {
+                let (_, bytes) = device.uploads.iter().find(|(offset, _)| *offset == at).expect("resident chunk");
+                dst.copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap()
+    };
+    let bytes = (a.len() + b.len()) as u64;
+    assert_eq!(verify(&device), SharedWeightReport { regions: 2, bytes, matches: 2, mismatches: 0 });
+    let payload = graphs[0].request.weight_offset + CHUNK_BYTES as u32;
+    device.uploads.iter_mut().find(|(at, _)| *at == payload).unwrap().1[0] ^= 1;
+    let report = verify(&device);
+    assert_eq!(report, SharedWeightReport { regions: 2, bytes, matches: 1, mismatches: 1 });
+    assert!(report.check("post_run").is_err());
+}
+
+#[test]
 fn three_graphs_share_one_resident_weight_blob() {
     let f = Fixture::new();
     let bytes = vec![7; PAGE as usize + 1];
