@@ -3,7 +3,7 @@
 
 # Runtime
 
-Rust workspace running DXNN v9 models on DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `libdx_open`, and Python `dx_open`.
+Rust workspace running DXNN v9 models on DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
 
 ## Build
 
@@ -14,7 +14,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
 /tmp/dx-build/release/dx_open_rt --caps
 ```
 
-`/tmp/dx-build/release/` holds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `libdx_open.so`, and `libdx_open.a`; C header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). x86-64 builds target `x86-64-v3` (AVX2/FMA, [`.cargo/config.toml`](../.cargo/config.toml)); set `RUSTFLAGS="-C target-cpu=native"` for local ISA (equivalent to C++ `DX_OPEN_NATIVE=ON`, same logits; on Ryzen 5 9600X AVX-512: -5 ms LFM3 prefill, -0.3 ms SmolLM2 TPOT). Raspberry Pi 5: `--target aarch64-unknown-linux-gnu`.
+`/tmp/dx-build/release/` holds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `dx_open_prof`, `libdx_open.so`, and `libdx_open.a`; C header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h), C++20 profiler header: [`include/dx_profiler.hpp`](include/dx_profiler.hpp). x86-64 builds target `x86-64-v3` (AVX2/FMA, [`.cargo/config.toml`](../.cargo/config.toml)); set `RUSTFLAGS="-C target-cpu=native"` for local ISA (equivalent to C++ `DX_OPEN_NATIVE=ON`, same logits; on Ryzen 5 9600X AVX-512: -5 ms LFM3 prefill, -0.3 ms SmolLM2 TPOT). Raspberry Pi 5: `--target aarch64-unknown-linux-gnu`.
 
 Python module (Python 3.11+):
 
@@ -36,8 +36,9 @@ cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 | `dxnn` | DXNN v9 container, JSON header subset, tensor encodings (`align_unit` 16 to 64). |
 | `dx-rt` | `Session` (resident multi-graph arena; 1 MiB coherent DMA window when I/O fits, registered buffers otherwise; `run_f32_with`, `run_raw_with`, `run_shared_f32`, `run_batch_raw_with`) and `Runtime` (single model, named buffers). |
 | `dx-pack` | Zero-copy `mmap` `.dxpack` (`DXPK` v1) loader, `.dxnn` `xylo_ext` reader, single-copy LPDDR5 `SharedWeightPlanner`, ABI 4 `ExecChainScheduler`, declarative `PrePostProcessor`, `HybridGraphExecutor`, `DeclarativeModelConfig`. |
+| `dx-profiler` | Perfetto / Chrome Trace JSON exporter (`M`/`X`/`C` spans separating NPU `fw_us`, `ioctl_us` gaps, host CPU ops, and counters) and LPDDR5 roofline / hotspot analyzer; mirrored for C++20 callers in [`include/dx_profiler.hpp`](include/dx_profiler.hpp). |
 | `dx-llm` | Decoders, host math, sampling, prompt driver. |
-| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`. |
+| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `dx_open_prof`. |
 | `dx-capi` | C ABI (`libdx_open`, cbindgen header). |
 | `dx-python` | Python `dx_open` module (pyo3). |
 
@@ -115,6 +116,7 @@ Common flags:
 - `--kv-dtype fp32|bf16|int8`: host KV-cache precision for dense decoders (default `fp32`). `bf16` and `int8` (`SpinKvPool`) are experimental opt-in modes pending full-vocab KL verification versus FP32 on DX-M1 (`--lfm3` supports `fp32` only).
 - `--async-reap`: opt-in adaptive `EXEC_SUBMIT`/`EXEC_WAIT` reaping on `dxm1-open 3.2+` (off by default; default stays synchronous `EXEC_SYNC`/`EXEC_BATCH`).
 - `--threads N`: parallelize attention heads (`>= 64` live positions dense, `>= 4` LFM3) and `--prefill` scaling, SwiGLU, INT8 quant, FFN slice sums, and LFM3 mixers; bit-exact.
+- `--profile TRACE.json` / `--profile-summary` / `--profile-json SUMMARY.json` / `--profile-label LABEL` / `--peak-bw-gbs GB/s`: export Chrome Trace / Perfetto JSON separating single-op NPU firmware spans, driver/IRQ ioctl gaps (timestamps and durations captured strictly at the driver ioctl boundaries for `EXEC_SYNC`/`EXEC_BATCH`, excluding host fill/read and completion parsing; under `--async-reap`, `EXEC_SUBMIT` and `EXEC_WAIT` export as two separate spans at their measured timestamps without a fabricated `npu_fw` start slice, firmware duration and traffic metadata attach once to `EXEC_WAIT`, their sum gives aggregate ioctl duration, `wall_bw_gbs` divides by the elapsed `EXEC_SUBMIT` start to `EXEC_WAIT` end interval, and the async driver/IRQ gap is reported as `n/a`), concurrent `EXEC_BATCH` wall spans with summed member work (`fw_work_us`, gap reported as `n/a`; serial fallbacks emit individual single-op spans), host CPU ops, and telemetry counters (`temp_c`, `lpddr5_mib`, `tpot_ms`, `tok_per_sec`), and print or save the achieved LPDDR5 bandwidth and top-10 hotspot summary (zero clock calls and zero timing-state writes when omitted; defaults `metadata.model` to `"dense"` or `"lfm3"` without copying `--pack` paths, accepts an explicit `[A-Za-z0-9_-]` label via `--profile-label`, and omits `% peak` unless `--peak-bw-gbs` provides a measured reference peak). Offline inspection: `dx_open_prof report TRACE.json [--peak-bw-gbs GB/s]` or `python3 tools/dx_profile_report.py TRACE.json [--peak-bw-gbs GB/s]`.
 
 ### Pack layouts
 

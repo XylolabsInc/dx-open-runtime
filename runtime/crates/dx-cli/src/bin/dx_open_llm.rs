@@ -8,10 +8,11 @@ use dx_llm::multimodal::{
     parse_splice_arg,
 };
 use dx_llm::sample::Mt19937_64;
-use dx_llm::{Engine, Error, KvDtype, Numerics, Result, Submission, dense, lfm3};
+use dx_llm::{Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
@@ -24,6 +25,7 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
             [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
             [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]
+            [--profile TRACE.json] [--profile-summary] [--profile-json SUMMARY.json] [--profile-label LABEL] [--peak-bw-gbs GB/s]
 ";
 
 #[derive(Debug)]
@@ -59,6 +61,11 @@ struct Options {
     mrope_grid: Option<[usize; 3]>,
     mrope_section: [usize; 3],
     media: MediaInputs,
+    profile_trace: Option<PathBuf>,
+    profile_summary: bool,
+    profile_json: Option<PathBuf>,
+    profile_label: Option<String>,
+    peak_bw_gbs: Option<f64>,
 }
 
 fn parse(args: &[String]) -> Result<Options> {
@@ -94,6 +101,11 @@ fn parse(args: &[String]) -> Result<Options> {
         mrope_grid: None,
         mrope_section: [24, 20, 20],
         media: MediaInputs::default(),
+        profile_trace: None,
+        profile_summary: false,
+        profile_json: None,
+        profile_label: None,
+        peak_bw_gbs: None,
     };
     let mut pending_splice_token: Option<i64> = None;
     let mut vision_graph: Option<PathBuf> = None;
@@ -122,6 +134,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--v2" => o.submission = Submission::Combined,
             "--no-batch" => o.batch = false,
             "--split" => o.submission = Submission::Split,
+            "--profile-summary" => o.profile_summary = true,
             _ => {
                 i += 1;
                 let value = args.get(i).ok_or_else(|| Error::invalid(format!("missing value for {option}")))?;
@@ -188,6 +201,20 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--audio" => audio_path = Some(value.into()),
                     "--audio-token" => audio_token = Some(i64::from(number::<i32>(value)?)),
                     "--audio-preset" => audio_preset = AudioPreset::parse(value)?,
+                    "--profile" => o.profile_trace = Some(value.into()),
+                    "--profile-json" => o.profile_json = Some(value.into()),
+                    "--profile-label" => {
+                        let label =
+                            dx_profiler::sanitize_model_label(value).map_err(|e| Error::invalid(e.to_string()))?;
+                        o.profile_label = Some(label);
+                    }
+                    "--peak-bw-gbs" => {
+                        let v = number::<f64>(value)?;
+                        if !v.is_finite() || v <= 0.0 {
+                            return Err(Error::invalid("--peak-bw-gbs must be finite and positive"));
+                        }
+                        o.peak_bw_gbs = Some(v);
+                    }
                     _ => return Err(Error::invalid(format!("unknown option: {option}"))),
                 }
             }
@@ -259,6 +286,10 @@ fn read_f32_file(path: &std::path::Path) -> Result<Vec<f32>> {
     Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
+fn resolve_profile_label(o: &Options) -> String {
+    o.profile_label.clone().unwrap_or_else(|| if o.lfm3 { "lfm3".into() } else { "dense".into() })
+}
+
 fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Instant) -> Result<()> {
     engine.set_async_reap(o.async_reap);
     engine.set_numerics(o.numerics);
@@ -301,6 +332,17 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
     if let Some(grid) = o.mrope_grid {
         engine.set_mrope(grid, o.mrope_section)?;
     }
+    let profiling = o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some();
+    let profiler = if profiling {
+        let model_label = resolve_profile_label(o);
+        let p = Arc::new(Profiler::new(model_label));
+        p.set_peak_bw_gbs(o.peak_bw_gbs);
+        engine.set_profiler(Some(Arc::clone(&p)));
+        Some(p)
+    } else {
+        engine.set_profiler(None);
+        None
+    };
     let r = engine.residency();
     println!(
         "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} head_shards={} batch_capacity={} ctx={} fp32_kv_bytes={}",
@@ -325,12 +367,24 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         fixed_length: o.fixed_length,
         prefill: o.prefill,
         reference: o.reference.clone(),
+        profiler: profiler.clone(),
     };
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
+    }
+    if let Some(p) = profiler {
+        if let Some(path) = &o.profile_trace {
+            p.write_perfetto_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if let Some(path) = &o.profile_json {
+            p.write_summary_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if o.profile_summary {
+            print!("{}", p.analyze().format_table());
+        }
     }
     Ok(())
 }
@@ -537,5 +591,64 @@ mod tests {
             assert_eq!(eng.calls.last().map(String::as_str), Some(expect_last));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_profile_flags_without_breaking_defaults() {
+        let base = parse(&args(&[])).unwrap();
+        assert!(base.profile_trace.is_none());
+        assert!(!base.profile_summary);
+        assert!(base.profile_json.is_none());
+        assert!(base.peak_bw_gbs.is_none());
+
+        let prof = parse(&args(&[
+            "--profile",
+            "/tmp/trace.json",
+            "--profile-summary",
+            "--profile-json",
+            "/tmp/summary.json",
+            "--peak-bw-gbs",
+            "50.0",
+        ]))
+        .unwrap();
+        assert_eq!(prof.profile_trace.as_deref(), Some(std::path::Path::new("/tmp/trace.json")));
+        assert!(prof.profile_summary);
+        assert_eq!(prof.profile_json.as_deref(), Some(std::path::Path::new("/tmp/summary.json")));
+        assert_eq!(prof.peak_bw_gbs, Some(50.0));
+
+        assert!(parse(&args(&["--peak-bw-gbs", "0"])).is_err());
+    }
+
+    #[test]
+    fn profile_label_defaults_to_family_and_never_copies_pack_basename() {
+        let canary_args: Vec<String> = vec![
+            "dx_open_llm",
+            "--pack",
+            "/tmp/review-node.invalid_review_canary_value",
+            "--graphs",
+            "graphs",
+            "--output",
+            "out",
+            "--ids",
+            "p.ids",
+            "--profile-summary",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let dense_opt = parse(&canary_args).unwrap();
+        assert_eq!(resolve_profile_label(&dense_opt), "dense");
+
+        let mut lfm3_args = canary_args.clone();
+        lfm3_args.push("--lfm3".into());
+        let lfm3_opt = parse(&lfm3_args).unwrap();
+        assert_eq!(resolve_profile_label(&lfm3_opt), "lfm3");
+
+        let explicit = parse(&args(&["--profile-label", "qwen3_06b-int8"])).unwrap();
+        assert_eq!(resolve_profile_label(&explicit), "qwen3_06b-int8");
+
+        assert!(parse(&args(&["--profile-label", "node.invalid"])).is_err());
+        assert!(parse(&args(&["--profile-label", "a/b"])).is_err());
+        assert!(parse(&args(&["--profile-label", ""])).is_err());
     }
 }

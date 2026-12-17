@@ -4,6 +4,7 @@
 
 use crate::kernels::{rms, rms_fast, scaled_absmax};
 use crate::{Error, Result, Timing, ms};
+use dx_profiler::Profiler;
 use dx_rt::{DType, Model, Session};
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -66,6 +67,9 @@ pub(crate) fn prefill_project(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
+    graph_name: Option<&str>,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
     scales: &[f32],
     gain: &mut [f32],
     io: Rows<'_>,
@@ -158,8 +162,14 @@ pub(crate) fn prefill_project(
             })
         },
     )?;
-    time.runtime += ms(start);
-    time.device += f64::from(r.inf_time) / 1000.0;
+    let wall_ms = ms(start);
+    let fw_us = f64::from(r.inf_time);
+    time.runtime += wall_ms;
+    time.device += fw_us / 1000.0;
+    if let Some(p) = profiler {
+        let name = graph_name.unwrap_or("prefill_graph");
+        crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+    }
     Ok(())
 }
 
@@ -258,6 +268,9 @@ pub(crate) fn prefill_project_fused(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
+    graph_name: Option<&str>,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
     scales: &[f32],
     gain: &mut [f32],
     io: Rows<'_>,
@@ -371,13 +384,31 @@ pub(crate) fn prefill_project_fused(
                 })
             },
         )?;
-        time.runtime += ms(start);
-        time.device += f64::from(r.inf_time) / 1000.0;
+        let wall_ms = ms(start);
+        let fw_us = f64::from(r.inf_time);
+        time.runtime += wall_ms;
+        time.device += fw_us / 1000.0;
+        if let Some(p) = profiler {
+            let name = graph_name.unwrap_or("prefill_graph");
+            crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+        }
         return Ok(());
     }
     // Fallback for multi-input (K > 4096): not used with rms_cfg or add_to_y on dense LFM2.5.
     debug_assert!(rms_cfg.is_none() && !add_to_y);
-    prefill_project(session, pool, graph, scales, gain, Rows { x, xs, k, y, ys, n }, count, time)
+    prefill_project(
+        session,
+        pool,
+        graph,
+        graph_name,
+        profiler,
+        token_pos,
+        scales,
+        gain,
+        Rows { x, xs, k, y, ys, n },
+        count,
+        time,
+    )
 }
 
 /// Fused prefill FFN with on-the-fly RMSNorm `(norm_w, eps, fast)` from `x` directly into DMA input
@@ -387,6 +418,9 @@ pub(crate) fn prefill_fused_ffn_rms(
     session: &mut Session,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
+    graph_name: Option<&str>,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
     norm_w: &[f32],
     eps: f32,
     fast: bool,
@@ -466,8 +500,14 @@ pub(crate) fn prefill_fused_ffn_rms(
             })
         },
     )?;
-    time.runtime += ms(start);
-    time.device += f64::from(r.inf_time) / 1000.0;
+    let wall_ms = ms(start);
+    let fw_us = f64::from(r.inf_time);
+    time.runtime += wall_ms;
+    time.device += fw_us / 1000.0;
+    if let Some(p) = profiler {
+        let name = graph_name.unwrap_or("prefill_graph");
+        crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+    }
     Ok(())
 }
 

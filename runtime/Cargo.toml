@@ -7,6 +7,7 @@ members = [
     "crates/dxnn",
     "crates/dx-rt",
     "crates/dx-pack",
+    "crates/dx-profiler",
     "crates/dx-llm",
     "crates/dx-cli",
     "crates/dx-capi",
@@ -18,6 +19,7 @@ default-members = [
     "crates/dxnn",
     "crates/dx-rt",
     "crates/dx-pack",
+    "crates/dx-profiler",
     "crates/dx-llm",
     "crates/dx-cli",
     "crates/dx-capi",
@@ -36,6 +38,7 @@ dx-uapi = { path = "crates/dx-uapi", version = "3.1.0" }
 dxnn = { path = "crates/dxnn", version = "3.1.0" }
 dx-rt = { path = "crates/dx-rt", version = "3.1.0" }
 dx-pack = { path = "crates/dx-pack", version = "3.1.0" }
+dx-profiler = { path = "crates/dx-profiler", version = "3.1.0" }
 dx-llm = { path = "crates/dx-llm", version = "3.1.0" }
 libc = "0.2"
 bytemuck = "1.25"
