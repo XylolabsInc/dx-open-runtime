@@ -209,6 +209,8 @@ pub const DXRT_IOCTL_EXEC_BATCH: u32 = ioc(IOC_NONE, b'D', 0x43, 0);
 /// dxm1-open 3.2 extension record (`FAST_CAPS_V2`). `FAST_CAPS` stays at version 3 for
 /// clients that test it for equality.
 pub const EXTENSION_VERSION: u32 = 4;
+/// Maximum coherent mapping in bytes for the execution ABI 4 extension.
+pub const FAST_V2_MAX_MAPPING: u32 = 4 << 20;
 /// Most plans one `EXEC_CHAIN` runs.
 pub const MAX_CHAIN: usize = 8;
 /// `CapabilitiesV2::features` bits: `EXEC_SUBMIT`/`EXEC_WAIT`, polled scatter-gather DMA

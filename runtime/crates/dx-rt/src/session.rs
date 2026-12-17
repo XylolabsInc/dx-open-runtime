@@ -17,7 +17,8 @@
 
 use crate::device::{BufferId, Device, Host, MapOutcome, OsDevice};
 use crate::session_plan::{
-    CHUNK_BYTES, WeightLayout, align_page, batch_window, chunks, group_extent, read_chunk, reopen,
+    CHUNK_BYTES, WeightLayout, align_page, batch_window, chunks, compute_window_bytes, group_extent, mapping_size,
+    read_chunk, reopen,
 };
 use crate::{Error, Result, SessionPlan};
 use dx_uapi::{Command, Direction, DmaBuffer, FastGraph, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
@@ -457,8 +458,6 @@ impl Session {
         // A successful mmap makes REGISTER_BUFFER unavailable, so register any graphs
         // (and non-window shared-input groups) before calling mmap.
         let batches = fast_end > 1 && fast_end < max_plans && caps.channels == 3;
-        let mapping_size =
-            |g: &ResidentGraph| align_page(PAGE + u64::from(g.model.input_bytes) + u64::from(g.model.output_bytes));
         let mut coherent = vec![false; self.graphs.len()];
         let mut prepared = vec![false; self.graphs.len()];
         let ext = if fast { self.device.extensions()? } else { Default::default() };
@@ -477,8 +476,8 @@ impl Session {
             let mut mapped = false;
             loop {
                 for i in 0..fast_end {
-                    coherent[i] =
-                        mapping_size(&self.graphs[i]) <= bytes && !pinned_io.as_ref().is_some_and(|r| r.contains(&i));
+                    coherent[i] = mapping_size(&self.graphs[i].model) <= bytes
+                        && !pinned_io.as_ref().is_some_and(|r| r.contains(&i));
                 }
                 let to_prep = unprepared_graphs(&prepared, Some(&coherent));
                 let pinned = if !to_prep.is_empty() {
@@ -2041,52 +2040,6 @@ fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
 /// every graph that has not yet been prepared is selected.
 fn unprepared_graphs(prepared: &[bool], coherent: Option<&[bool]>) -> Vec<usize> {
     (0..prepared.len()).filter(|&i| !prepared[i] && !coherent.is_some_and(|c| c[i])).collect()
-}
-
-/// Size the coherent execution window for both single-graph execution and all valid raw batches
-/// (`run_batch_raw_with`), including heterogeneous input sizes and non-FP32/multi-tensor graphs.
-fn compute_window_bytes(
-    models: &[&Model],
-    fast_end: usize,
-    batches: bool,
-    max_ops: usize,
-    max_map: u64,
-    available: u64,
-    pinned_io: Option<&Range<usize>>,
-) -> (u64, u64) {
-    let mut single = PAGE;
-    let mut batch_bytes = PAGE;
-    for (i, m) in models.iter().enumerate().take(fast_end) {
-        if pinned_io.is_some_and(|r| r.contains(&i)) {
-            continue;
-        }
-        let need = align_page(PAGE + u64::from(m.input_bytes) + u64::from(m.output_bytes));
-        if need <= max_map {
-            single = single.max(need);
-        }
-        if !batches {
-            continue;
-        }
-        let mut max_in = 0u64;
-        let mut out_arena = 0u64;
-        for (j, mj) in models.iter().enumerate().take(fast_end.min(i + max_ops)).skip(i) {
-            if pinned_io.is_some_and(|r| r.contains(&j)) {
-                break;
-            }
-            max_in = max_in.max(u64::from(mj.input_bytes));
-            let extent = max_in + out_arena + u64::from(mj.output_bytes);
-            out_arena += u64::from(mj.output_arena);
-            let required = max_in + out_arena;
-            let batch_need = align_page(PAGE + required.max(extent));
-            if batch_need > max_map || required > available {
-                break;
-            }
-            if j != i {
-                batch_bytes = batch_bytes.max(batch_need);
-            }
-        }
-    }
-    (single, single.max(batch_bytes))
 }
 
 /// Validate producer and consumer layouts for `run_f32_pair_chained` before dispatching either graph.

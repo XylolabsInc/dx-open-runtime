@@ -3544,6 +3544,27 @@ mod tests {
     }
 
     #[test]
+    fn abi4_batch_window_affects_co_residency_decision() {
+        let p = TestPack::new("abi4-coresident");
+        // Put the combined graph footprint just below CO_RESIDENT_LIMIT - 1 MiB so an old
+        // 1 MiB window cap would keep it co-resident, while the ABI 4 batch window (1,310,720 B)
+        // pushes it over CO_RESIDENT_LIMIT and forces separate banks.
+        let page = dx_uapi::PAGE;
+        let target = CO_RESIDENT_LIMIT - (CO_RESIDENT_LIMIT % page);
+        let large_command = ((target - u64::from(dx_uapi::FAST_MAX_MAPPING) - 5 * page) / 960 * 960) as u32;
+        let paths = [p.0.join("g0.dxnn"), p.0.join("g1.dxnn")];
+        write_dxnn(&paths[0], 4096, 16, 32, b"a", large_command);
+        write_dxnn(&paths[1], 4096, 16, 32, b"b", 960);
+        let plan = SessionPlan::open(&paths).unwrap();
+        let combined = plan.memory_for(Submission::Combined, &[], None).unwrap();
+        let auto = plan.memory_for(Submission::Automatic, &[], None).unwrap();
+        assert!(co_resident(combined));
+        assert!(combined.graph_bytes + u64::from(dx_uapi::FAST_MAX_MAPPING) <= CO_RESIDENT_LIMIT);
+        assert_eq!(auto.io_bytes, 1_310_720);
+        assert!(!co_resident(auto));
+    }
+
+    #[test]
     fn fast_prefill_separates_banks_above_the_plan_limit() {
         let (p, d) = bank_pack("split-bank", 128, 1);
         let decode = graph_paths(&p.0, &d);
