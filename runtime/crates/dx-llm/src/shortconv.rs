@@ -99,6 +99,9 @@ impl Past<'_> {
 }
 
 impl ShortConv {
+    /// Build a causal ShortConv state from raw channel-major filter weights
+    /// (`short_conv.f32` order: `channel * filter + tap`), transposing once to tap-major
+    /// (`tap * width + channel`) for contiguous per-tap inner loops.
     pub(crate) fn new(kernel: &[f32], width: usize, filter: usize) -> Self {
         let kernel_t = (0..width * filter).map(|i| kernel[i % width * filter + i / width]).collect();
         Self { width, history: vec![0.0; width * filter], kernel_t }

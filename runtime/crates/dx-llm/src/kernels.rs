@@ -268,13 +268,21 @@ pub fn attend(
     if fast && heads > kv_heads && kv_heads > 0 {
         let group = heads / kv_heads;
         let block = keys.len() / kv_heads;
-        let mut gprobs = vec![0.0f32; group * positions];
+        let need = group * positions;
+        let mut stack = [0.0f32; 4096];
+        let mut heap = Vec::new();
+        let gprobs: &mut [f32] = if need <= stack.len() {
+            &mut stack[..need]
+        } else {
+            heap.resize(need, 0.0);
+            &mut heap[..need]
+        };
         for g in 0..kv_heads {
             let k = &keys[g * block..g * block + positions * head_dim];
             let v = &values[g * block..g * block + positions * head_dim];
             let qs = &queries[g * group * head_dim..(g + 1) * group * head_dim];
             let os = &mut out[g * group * head_dim..(g + 1) * group * head_dim];
-            attend_group_fast(qs, k, v, positions, head_dim, &mut gprobs, os);
+            attend_group_fast(qs, k, v, positions, head_dim, gprobs, os);
         }
         return;
     }
@@ -357,9 +365,8 @@ fn attend_group_fast(
             *x = exp_cephes(*x - high);
             total += *x;
         }
-        let inv = 1.0 / total;
         for x in p.iter_mut() {
-            *x *= inv;
+            *x /= total;
         }
     }
     out.fill(0.0);
@@ -1816,5 +1823,28 @@ mod tests {
     fn argmax_takes_the_first_peak() {
         assert_eq!(argmax(&[1.0, 3.0, 3.0, -1.0]), 1);
         assert_eq!(argmax(&[5.0]), 0);
+    }
+
+    #[test]
+    fn attend_fast_grouped_is_bit_exact_with_attend_head() {
+        for (heads, kv_heads, hd, positions) in [(16, 8, 128, 37), (14, 2, 64, 53)] {
+            let ctx = positions + 7;
+            let val = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 313.0;
+            let q: Vec<f32> = (0..heads * hd).map(|i| val(i + 1)).collect();
+            let k: Vec<f32> = (0..kv_heads * ctx * hd).map(|i| val(i + 101)).collect();
+            let v: Vec<f32> = (0..kv_heads * ctx * hd).map(|i| val(i + 211)).collect();
+            let mut probs_ref = vec![0.0f32; positions];
+            let mut out_ref = vec![0.0f32; heads * hd];
+            for (head, res) in out_ref.chunks_exact_mut(hd).enumerate() {
+                let (kh, vh) = head_kv(&k, &v, heads, kv_heads, hd, positions, head);
+                attend_head(&q[head * hd..(head + 1) * hd], kh, vh, &mut probs_ref, res, true);
+            }
+            let mut probs_fast = vec![0.0f32; positions];
+            let mut out_fast = vec![0.0f32; heads * hd];
+            attend(&q, &k, &v, &mut probs_fast, &mut out_fast, kv_heads, hd, true);
+            for i in 0..out_ref.len() {
+                assert_eq!(out_fast[i].to_bits(), out_ref[i].to_bits(), "mismatch at ({heads},{kv_heads},{hd})[{i}]");
+            }
+        }
     }
 }
