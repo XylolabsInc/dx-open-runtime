@@ -5,7 +5,7 @@
 use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
 use crate::{Error, Result, Timing, kernels, ms};
-use dx_rt::{DType, RowInputConversion, Session, Submission, Tensor, VlaRowInput};
+use dx_rt::{DType, RowInputConversion, Session, SessionPlan, Submission, Tensor, VlaRowInput};
 use dx_uapi::PAGE;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -226,7 +226,7 @@ impl Manifest {
 
     fn load(mut self, layout: &Layout) -> Result<(Session, Vec<Graph>)> {
         let (mut paths, mut groups) = (Vec::new(), Vec::new());
-        let (mut contents, mut arena) = (0u64, 0u64);
+        let mut arena = 0u64;
         let align = |n: u64| n.div_ceil(PAGE) * PAGE;
         for (id, (g, op)) in self.graphs.iter_mut().zip(&layout.ops).enumerate() {
             g.first = paths.len();
@@ -268,7 +268,6 @@ impl Manifest {
                 shared_input = Some(input);
                 output_extent = outputs + u64::from(model.output_bytes);
                 outputs += u64::from(model.output_arena);
-                contents += align(u64::from(model.weight.size)) + align(u64::from(model.rmap.size));
                 paths.push(tile.path.as_path());
             }
             arena = arena.max(u64::from(input_bytes) + outputs);
@@ -278,10 +277,11 @@ impl Manifest {
                 groups.push((g.first, g.tiles.len()));
             }
         }
-        if PAGE + align(arena) + contents >= 7 << 29 {
+        let plan = SessionPlan::open(&paths)?;
+        if PAGE + align(arena) + plan.memory().graph_bytes >= 7 << 29 {
             return Err(Error::invalid("VLA graph set exceeds the 3.5 GiB residency limit"));
         }
-        let device = Session::with_groups(&paths, Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)?;
+        let device = plan.load_with_groups(Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)?;
         Ok((device, self.graphs))
     }
 }

@@ -713,7 +713,8 @@ fn ssd_head_params(
 mod tests {
     use super::*;
     use crate::Submission;
-    use crate::vlm::{ProjectorOptions, Vlm};
+    use crate::vlm::{Graph, PAGE, ProjectorOptions, RESIDENT_LIMIT, Vlm};
+    use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -730,6 +731,65 @@ mod tests {
     fn floats(path: &Path, values: &[f32]) {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Synthetic DXNN metadata and weight bytes with a sparse command section.
+    fn write_dxnn(path: &Path, g: &Graph, weights: &[u8], command_bytes: u32) {
+        let rows = g.seq;
+        let memory = |region: &str, bytes| format!(r#"{{"name":"{region}","type":"DRAM","offset":0,"size":{bytes}}}"#);
+        let tensor = |name: &str, channels, memory: &str| {
+            format!(
+                r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{memory},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
+            )
+        };
+        let input = memory("INPUT", 4 * rows * g.input.next_multiple_of(16));
+        let output = memory("OUTPUT", 4 * rows * g.output.next_multiple_of(16));
+        let rmap = memory("RMAP", command_bytes as usize);
+        let weight = memory("WEIGHT", weights.len());
+        let temp = memory("TEMP", 0);
+        let graph = r#"{"graphs":[{"name":"linear","device":"NPU"}],"toposort_order":["linear"],"inputs":["x"],"outputs":["y"]}"#;
+        let info = format!(
+            r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":{}}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{}],"outputs":[{}]}}"#,
+            command_bytes / 960,
+            tensor("x", g.input, &input),
+            tensor("y", g.output, &output)
+        );
+        let mut payload_size = 0;
+        let mut section = |kind: &str, size| {
+            let offset = payload_size;
+            payload_size += size;
+            format!(r#"{{"type":"{kind}","offset":{offset},"size":{size}}}"#)
+        };
+        let graph_section = section("str", graph.len());
+        let info_section = section("str", info.len());
+        let weight_section = section("bytes", weights.len());
+        let rmap_section = section("bytes", command_bytes as usize);
+        let mut offset = 32;
+        let header = loop {
+            let header = format!(
+                r#"{{"version":9,"schema_version":1,"payload_offset":{offset},"payload_size":{payload_size},"hw_config":{{"chip_version":"M1A","mac":4}},"data":{{"graph_info":{graph_section},"compiled_data":{{"M1A_4K":{{"linear":{{"rmap_info":{info_section},"rmap":{rmap_section},"weight":{weight_section}}}}}}}}}}}"#
+            );
+            if offset == 32 + header.len() {
+                break header;
+            }
+            offset = 32 + header.len();
+        };
+        let crc = !header.bytes().fold(!0u32, |mut crc, byte| {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+            }
+            crc
+        });
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        for word in [u32::from_le_bytes(*b"DXNN"), 9, header.len() as u32, 0, crc, 0, 0, 0] {
+            file.write_all(&word.to_le_bytes()).unwrap();
+        }
+        for data in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights] {
+            file.write_all(data).unwrap();
+        }
+        file.set_len((offset + payload_size) as u64).unwrap();
     }
     fn random(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1129,54 +1189,35 @@ mod tests {
         }
 
         // Verify the same manifests using DXNN metadata, without opening a session.
-        let model = |graph: &super::super::Graph| {
-            let tensor = |channels| dx_rt::Tensor {
-                name: String::new(),
-                shape: vec![],
-                offset: 0,
-                bytes: (4 * graph.seq * channels) as u32,
-                batch: 1,
-                rows: graph.seq,
-                channels,
-                stride: 4 * channels,
-                dtype: dx_rt::DType::F32,
-                transpose: graph.seq > 1,
-                blocked: false,
-            };
-            let (input, output) = (tensor(graph.input), tensor(graph.output));
-            let mut model = dx_rt::Model {
-                input_bytes: input.bytes + 64,
-                output_bytes: output.bytes,
-                output_arena: output.bytes + 4096,
-                inputs: vec![input],
-                outputs: vec![output],
-                ..dx_rt::Model::default()
-            };
-            model.weight.size = 4097;
-            model.rmap.size = 100;
-            model
-        };
         std::fs::write(f.path.join("ffn.txt"), "l02_ffn 8 12\nl04_ffn 8 12\n").unwrap();
         std::fs::write(f.path.join("graph_map.txt"), "l04_ffn weights/fused.dxnn\n").unwrap();
         opts.host_fp32 = None;
         opts.graphs = Some(f.path.clone());
         opts.fused_ffn = true;
-        let (device, paths) = Projector::plan(&f.path, 11, 8, &opts, |_, g| Ok(model(g))).unwrap();
+        let mut id = 0;
+        let (mut device, paths) = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
+            write_dxnn(path, g, &[id; 4097], 960);
+            id += 1;
+            dx_rt::inspect(path)
+        })
+        .unwrap();
         assert_eq!(device.fused_ffn(2), None);
         assert!(paths.contains(&f.path.join("l02_down.dxnn")));
         assert!(paths.contains(&f.path.join("weights/fused.dxnn")));
         assert!(!paths.contains(&f.path.join("l04_down.dxnn")));
         assert!(paths.contains(&f.path.join("l04_down_p128.dxnn")));
+        device.plan_device(&paths, true).unwrap();
         let budget = Vlm::open(&f.path, device, 160, 1).unwrap().nemotron_budget().unwrap();
         assert_eq!(paths.len(), 31);
         assert_eq!(budget.device_graphs, 31 * 12288);
-        assert_eq!(budget.device_io, 28672);
+        assert_eq!(budget.device_shared_weight_bytes, 0);
+        assert_eq!(budget.device_io, 24576);
         assert_eq!(budget.device_total, budget.device_graphs + budget.device_io + 4096);
         assert_eq!(budget.device_total + budget.device_margin, budget.device_limit);
         assert_eq!(budget.host_kv, 2 * 160 * 2 * 2 * 2);
 
-        let error = Projector::plan(&f.path, 11, 8, &opts, |_, g| {
-            let mut m = model(g);
+        let error = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
+            let mut m = dx_rt::inspect(path)?;
             if g.name == "l02_down" {
                 m.inputs[0].dtype = dx_rt::DType::I8;
                 m.inputs[0].blocked = true;
@@ -1185,6 +1226,80 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("unexpected DXNN I/O"));
+    }
+
+    #[test]
+    fn sharing_fits_decode_and_both_prompt_graph_sets() {
+        let marker = "DX_TEST_NEMOTRON_RESIDENCY";
+        if std::env::var_os(marker).is_none() {
+            let name =
+                concat!(module_path!(), "::sharing_fits_decode_and_both_prompt_graph_sets").split_once("::").unwrap().1;
+            for disabled in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name])
+                    .env(marker, "1")
+                    .env("DX_NO_WEIGHT_SHARE", disabled)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "sharing disabled={disabled}: {stdout}"
+                );
+            }
+            return;
+        }
+
+        let f = fixture();
+        let mut opts = options(&f);
+        opts.graphs = Some(f.path.clone());
+        opts.host_fp32 = None;
+        let manifest = std::fs::read_to_string(f.path.join("graphs.txt")).unwrap();
+        let mut ids = std::collections::HashMap::new();
+        let mut prompt = Vec::new();
+        let (mut decode_scales, mut prompt_scales) = (0, 0);
+        for (id, line) in manifest.lines().enumerate() {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next().unwrap();
+            let input = fields.next().unwrap().parse::<usize>().unwrap();
+            let output = fields.next().unwrap().parse::<usize>().unwrap();
+            ids.insert(name, id as u8);
+            decode_scales += input + output;
+            if !name.starts_with("head") {
+                for rows in [16, 128] {
+                    writeln!(prompt, "{name}_p{rows} {input} {output} {rows}").unwrap();
+                    prompt_scales += input + output;
+                }
+            }
+        }
+        std::fs::write(f.path.join("prefill.txt"), prompt).unwrap();
+        floats(&f.path.join("scales.f32"), &vec![1.0; decode_scales]);
+        floats(&f.path.join("scales_prefill.f32"), &vec![1.0; prompt_scales]);
+
+        // Bring the pack to the device limit with a sparse command blob. The test only reads
+        // metadata and small weights, and exercises the real on-disk equality check.
+        let large_command = ((RESIDENT_LIMIT - 128 * PAGE) / 960 * 960) as u32;
+        let (mut proj, paths) = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
+            let name = if g.seq == 1 { &g.name } else { g.name.rsplit_once("_p").unwrap().0 };
+            let commands = if g.name == "l00_in" { large_command } else { 960 };
+            write_dxnn(path, g, &[ids[name]; 16385], commands);
+            dx_rt::inspect(path)
+        })
+        .unwrap();
+        assert_eq!(proj.prefill_rows(), "16+128");
+        let plan = proj.plan_device(&paths, true);
+        if std::env::var("DX_NO_WEIGHT_SHARE").as_deref() == Ok("1") {
+            assert!(plan.unwrap_err().to_string().contains("3.5 GiB residency limit"));
+        } else {
+            let memory = plan.unwrap().memory();
+            let budget = Vlm::open(&f.path, proj, 160, 1).unwrap().nemotron_budget().unwrap();
+            assert_eq!(budget.device_shared_weight_bytes, 20 * 5 * PAGE);
+            assert_eq!(budget.device_graphs, u64::from(large_command).next_multiple_of(PAGE) + (31 + 12 * 5) * PAGE);
+            assert_eq!(budget.device_total, memory.device_bytes());
+            assert_eq!(budget.device_total + budget.device_margin, RESIDENT_LIMIT);
+            assert!(budget.device_total < RESIDENT_LIMIT);
+            assert!(budget.device_total + budget.device_shared_weight_bytes >= RESIDENT_LIMIT);
+        }
     }
 
     #[test]
