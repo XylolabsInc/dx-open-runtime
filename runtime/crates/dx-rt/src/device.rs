@@ -4,10 +4,8 @@
 
 use crate::{Error, Result};
 use dx_uapi::{
-    BufferId, Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, DmaBuffer, Host, PAGE, Plan,
-    Response,
+    BufferId, Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, Host, PAGE, Plan, Response,
 };
-use dxnn::{Blob, Container};
 use std::path::Path;
 
 pub(crate) const DEVICE: &str = "/dev/dxrt0";
@@ -242,13 +240,12 @@ impl Device {
             .map_err(|e| Error::system(&command(Command::ReadMem), &e))
     }
 
-    /// Copy one section of a model file to device memory.
-    pub fn upload(&mut self, file: &mut Container, blob: Blob, offset: u32) -> Result<()> {
-        self.check_range(offset, blob.size)?;
-        let mut staging = DmaBuffer::new(blob.size as usize).map_err(|e| Error::system("DMA allocation", &e))?;
-        file.read(blob, staging.as_mut_slice())?;
+    /// Copy a staged section of a model file to device memory.
+    pub fn upload(&mut self, bytes: &[u8], offset: u32) -> Result<()> {
+        let size = u32::try_from(bytes.len()).map_err(|_| Error::invalid("DMA transfer too large"))?;
+        self.check_range(offset, size)?;
         self.os
-            .write_mem_from(staging.as_slice(), self.info.mem_addr, offset)
+            .write_mem_from(bytes, self.info.mem_addr, offset)
             .map_err(|e| Error::system(&command(Command::WriteMem), &e))
     }
 }

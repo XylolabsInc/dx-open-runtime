@@ -16,13 +16,15 @@
 //! the channel-to-core mapping is unknown).
 
 use crate::device::{Device, MapOutcome};
-use crate::session_plan::{WeightLayout, align_page};
+use crate::session_plan::{CHUNK_BYTES, WeightLayout, align_page, chunks, read_chunk, reopen};
 use crate::{Error, Result, SessionPlan};
-use dx_uapi::{BufferId, Command, Direction, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
-use dxnn::{Blob, Container, DType, Model};
+use dx_uapi::{
+    BufferId, Command, Direction, DmaBuffer, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT,
+};
+use dxnn::{DType, Model};
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -124,17 +126,27 @@ fn place_graphs(graphs: &mut [ResidentGraph], weights: &WeightLayout, mem_size: 
 
 fn upload_graphs(
     graphs: &mut [ResidentGraph],
-    files: &mut [Container],
+    paths: &[PathBuf],
     weights: &WeightLayout,
-    mut upload: impl FnMut(&mut Container, Blob, u32) -> Result<()>,
+    mut upload: impl FnMut(&[u8], u32) -> Result<()>,
 ) -> Result<()> {
     let pid = std::process::id();
-    for (i, (g, file)) in graphs.iter_mut().zip(files).enumerate() {
+    let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
+    for (i, (g, path)) in graphs.iter_mut().zip(paths).enumerate() {
+        let mut file = reopen(path, &g.model)?;
         g.request.proc_id = pid;
         g.request.model_cmds = g.model.commands;
-        upload(file, g.model.rmap, g.request.cmd_offset)?;
+        for (at, len) in chunks(g.model.rmap.size) {
+            let bytes = &mut staging.as_mut_slice()[..len];
+            read_chunk(&mut file, g.model.rmap, at, bytes)?;
+            upload(bytes, g.request.cmd_offset + at)?;
+        }
         if weights.owners[i] == i {
-            upload(file, g.model.weight, g.request.weight_offset)?;
+            for (at, len) in chunks(g.model.weight.size) {
+                let bytes = &mut staging.as_mut_slice()[..len];
+                weights.read_weight(i, &mut file, g.model.weight, at, bytes)?;
+                upload(bytes, g.request.weight_offset + at)?;
+            }
         }
     }
     Ok(())
@@ -298,7 +310,7 @@ impl Session {
         groups: &[(usize, usize)],
         pinned_io: Option<(Range<usize>, usize)>,
     ) -> Result<Self> {
-        let SessionPlan { mut files, models, weights } = plan;
+        let SessionPlan { paths, models, weights } = plan;
         let graphs = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
@@ -335,13 +347,13 @@ impl Session {
             chained_pairs: BTreeMap::new(),
             top_slot: 0,
         };
-        s.load(&mut files, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
+        s.load(&paths, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
     }
 
     fn load(
         &mut self,
-        files: &mut [Container],
+        paths: &[PathBuf],
         weights: &WeightLayout,
         spin_us: u32,
         fast_graphs: usize,
@@ -368,7 +380,7 @@ impl Session {
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
-        upload_graphs(&mut self.graphs, files, weights, |file, blob, offset| self.device.upload(file, blob, offset))?;
+        upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
         self.device.schedule()?;
 
         // Compute required coherent window size and gracefully step down on ENOMEM
