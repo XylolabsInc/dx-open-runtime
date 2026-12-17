@@ -4,12 +4,17 @@ Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 # Nemotron-H FP32 checkpoint gate
 
 Run from the patched repository root on x86-64 Linux. The exporter uses
-native Transformers `NemotronHForCausalLM` and CPU PyTorch. The pinned
-BF16 checkpoint widens to 15,894,227,328 bytes of FP32 parameters
-(14.80 GiB). The runtime maps 14,244,765,696 bytes of FP32 projections
-(13.27 GiB), plus the BF16 embedding and host state. Run export and
-comparison sequentially. Allow 32 GiB of RAM for weights, cache and
-working tensors, and at least 32 GiB of free disk for the checkpoint,
+native Transformers `NemotronHForCausalLM` and CPU PyTorch. Use
+Transformers 5.27.1 or later: 5.22.1 sets each Mamba2 mixer's step limit
+to `(time_step_min, inf)` and so clamps the step at 0.001, while this
+checkpoint's `time_step_limit` is `[0, infinity)`. The exporter refuses a
+model whose mixers disagree with the config.
+
+The pinned BF16 checkpoint widens to 15,894,227,328 bytes of FP32
+parameters (14.80 GiB). The runtime maps 14,244,765,696 bytes of FP32
+projections (13.27 GiB), plus the BF16 embedding and host state. Run
+export and comparison sequentially. Allow 32 GiB of RAM for weights, cache
+and working tensors, and at least 32 GiB of free disk for the checkpoint,
 export and traces. Choose a disk-backed temporary directory.
 
 ```sh
@@ -19,7 +24,7 @@ export UV_CACHE_DIR="$NEMOTRON_GATE/uv-cache"
 uv venv --python 3.14 "$NEMOTRON_GATE/venv"
 NEMOTRON_PY="$NEMOTRON_GATE/venv/bin/python"
 uv pip install --python "$NEMOTRON_PY" --index https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu'
-uv pip install --python "$NEMOTRON_PY" 'transformers==5.22.1' 'numpy==2.5.5'
+uv pip install --python "$NEMOTRON_PY" 'transformers==5.27.1' 'numpy==2.5.5'
 export CUDA_VISIBLE_DEVICES="" TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=16 MKL_NUM_THREADS=16 OPENBLAS_NUM_THREADS=16 RAYON_NUM_THREADS=16
 
