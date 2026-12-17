@@ -12,7 +12,8 @@
 //! normalisation (zoo packs always have it). `outlier_k.txt` + `down_wt.bf16` split the top
 //! `k <= 16` down-projection outliers onto the host. Batched prefill has its own graph layout
 //! (optionally using `balanced_prefill.f32`) and shares the KV cache, convolution rings and
-//! LM head with decode, swapping banks when combined residency exceeds ~3.82 GiB.
+//! LM head with decode, swapping banks when combined graphs exceed ~3.82 GiB or need more
+//! slots than execution ABI 3 allows in fast mode.
 
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
@@ -723,14 +724,36 @@ fn prefill_scales(pack: &Path, d: &Dimensions, compact: bool) -> Result<Option<V
     positive(&file, d.scale_count(compact)).map(Some)
 }
 
-/// Plan the combined banks and validate the prefill graphs' rows and projection widths.
+/// Plan the initial session. The bank paths are set when prefill runs in a separate session.
 #[cfg(test)]
-fn prefill_plan(paths: &[PathBuf], decode_paths: &[PathBuf], d: &Dimensions) -> Result<(SessionPlan, usize)> {
+fn prefill_plan(
+    paths: &[PathBuf],
+    decode_paths: &[PathBuf],
+    d: &Dimensions,
+    submission: Submission,
+) -> Result<(SessionPlan, usize, Vec<PathBuf>)> {
     if let Some(missing) = paths.iter().find(|path| !path.is_file()) {
         return Err(Error::invalid(format!("missing prefill graph {}", missing.display())));
     }
-    let plan = SessionPlan::open(&[decode_paths, paths].concat())?;
-    let models = &plan.models()[decode_paths.len()..];
+    if submission != Submission::Fast || decode_paths.len() + paths.len() <= dx_uapi::FAST_MAX_PLANS as usize {
+        let plan = SessionPlan::open(&[decode_paths, paths].concat())?;
+        if co_resident(plan.memory_for(submission, &[], None)?) {
+            let rows = prefill_rows(paths, &plan.models()[decode_paths.len()..], d)?;
+            return Ok((plan, rows, Vec::new()));
+        }
+    }
+
+    SessionPlan::open(decode_paths)?.memory_for(submission, &[], None)?;
+    let decode_head = decode_paths.len() - d.head_shards();
+    let bank = [paths, &decode_paths[decode_head..]].concat();
+    let plan = SessionPlan::open(&bank)?;
+    plan.memory_for(submission, &[], None)?;
+    let rows = prefill_rows(paths, &plan.models()[..paths.len()], d)?;
+    Ok((plan, rows, bank))
+}
+
+#[cfg(test)]
+fn prefill_rows(paths: &[PathBuf], models: &[dx_rt::Model], d: &Dimensions) -> Result<usize> {
     let rows = models.first().and_then(|m| m.inputs.first()).map_or(0, |t| t.rows);
     for (index, (path, m)) in paths.iter().zip(models).enumerate() {
         let layer = index / GRAPHS_PER_LAYER;
@@ -744,7 +767,7 @@ fn prefill_plan(paths: &[PathBuf], decode_paths: &[PathBuf], d: &Dimensions) -> 
             return Err(Error::runtime(format!("prefill tensor size or type mismatch in {}", path.display())));
         }
     }
-    Ok((plan, rows))
+    Ok(rows)
 }
 
 /// The session, or an error after a failed bank swap.
@@ -867,29 +890,43 @@ impl Decoder {
             plan.with_weight_verification(device.verify_shared_weights).load(device.submission, device.spin_us)
         };
         let session = if pf.paths.is_empty() {
-            load(SessionPlan::open(&decode.paths)?)?
+            let plan = SessionPlan::open(&decode.paths)?;
+            plan.memory_for(device.submission, &[], None)?;
+            load(plan)?
         } else {
             let mut combined = decode.paths.clone();
             combined.extend_from_slice(&pf.paths);
             if decode.fused_head {
                 combined.extend_from_slice(&decode.head_paths);
             }
-            let plan = SessionPlan::open(&combined)?;
-            pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
-            if pf_rows <= 1 {
-                return Err(Error::runtime("prefill graph has rows <= 1"));
+            let mut co_plan = None;
+            if device.submission != Submission::Fast || combined.len() <= dx_uapi::FAST_MAX_PLANS as usize {
+                let plan = SessionPlan::open(&combined)?;
+                if co_resident(plan.memory_for(device.submission, &[], None)?) {
+                    co_plan = Some(plan);
+                }
             }
-            if co_resident(plan.memory_for(device.submission, &[], None)?) {
+            if let Some(plan) = co_plan {
+                pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
+                if pf_rows <= 1 {
+                    return Err(Error::runtime("prefill graph has rows <= 1"));
+                }
                 pf_first = decode.paths.len();
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
                 load(plan)?
             } else {
-                drop(plan);
+                SessionPlan::open(&decode.paths)?.memory_for(device.submission, &[], None)?;
                 head_offset = pf.paths.len();
                 prefill_bank = decode.prefill_bank(pf.paths);
-                load(SessionPlan::open(&prefill_bank)?)?
+                let plan = SessionPlan::open(&prefill_bank)?;
+                plan.memory_for(device.submission, &[], None)?;
+                pf_rows = plan.models()[0].inputs.first().map_or(0, |t| t.rows);
+                if pf_rows <= 1 {
+                    return Err(Error::runtime("prefill graph has rows <= 1"));
+                }
+                load(plan)?
             }
         };
 
@@ -1134,7 +1171,9 @@ impl Decoder {
             session.close_and_verify_shared_weights()?.check("exit")?;
         }
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
-        let mut session = SessionPlan::open(paths)?
+        let plan = SessionPlan::open(paths)?;
+        plan.memory_for(self.device.submission, &[], None)?;
+        let mut session = plan
             .with_weight_verification(self.device.verify_shared_weights)
             .load(self.device.submission, self.device.spin_us)?;
         if self.device.verify_shared_weights {
@@ -2764,6 +2803,8 @@ mod tests {
 
     use super::*;
     use crate::TestPack;
+    use crate::test_dxnn::write_dxnn;
+    use std::fs;
 
     #[test]
     fn wide_shards_are_independent_of_model_shape() {
@@ -2916,6 +2957,41 @@ mod tests {
         p
     }
 
+    fn bank_pack(name: &str, layers: usize, head_shards: usize) -> (TestPack, Dimensions) {
+        let p = TestPack::new(name);
+        let vocab = head_shards * 16;
+        p.write("dims.txt", format!("{layers} 16 16 1 1 16 {vocab} 16 16 0 1e-06 1 1"));
+        p.write("zoo.txt", format!("0{}", " 0".repeat(layers)));
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        p.write("embed_head.f16", vec![0; 2 * d.vocab * d.width]);
+        let write_floats = |name, count| p.write(name, bytemuck::cast_slice::<f32, u8>(&vec![1.0; count]));
+        write_floats("norms.f32", d.norm_count());
+        write_floats("balanced.f32", d.scale_count(false));
+        write_floats("rotary.f32", d.rotary_rows * d.head_dim);
+        write_floats("head_scale.f32", d.width);
+
+        let decode = graph_paths(&p.0, &d);
+        let prefill = prefill_paths(&p.0, &d);
+        let (decode, heads) = decode.split_at(layers * GRAPHS_PER_LAYER);
+        let widths = [(d.width, d.qkv_width()), (d.query_width(), d.width), (d.width, 2 * d.ffn), (d.ffn, d.width)];
+        for (rows, paths) in [(1, decode), (2, &prefill)] {
+            for (index, (input, output)) in widths.into_iter().enumerate() {
+                let mut layers = paths[index..].iter().step_by(GRAPHS_PER_LAYER);
+                let first = layers.next().unwrap();
+                write_dxnn(first, rows, input, output, &[index as u8], 960);
+                for path in layers {
+                    fs::hard_link(first, path).unwrap();
+                }
+            }
+        }
+        let (first, others) = heads.split_first().unwrap();
+        write_dxnn(first, 1, d.width, d.shard, b"h", 960);
+        for path in others {
+            fs::hard_link(first, path).unwrap();
+        }
+        (p, d)
+    }
+
     #[test]
     fn zoo_context_may_pass_the_rope_table() {
         let p = zoo_pack("context");
@@ -2944,7 +3020,7 @@ mod tests {
         p.write("p00_qkv.dxnn", []);
         assert!(has_prefill(&p.0));
         // A missing graph is reported before anything is parsed.
-        let err = prefill_plan(&prefill_paths(&p.0, &d), &[], &d).unwrap_err();
+        let err = prefill_plan(&prefill_paths(&p.0, &d), &[], &d, Submission::Fast).unwrap_err();
         assert!(err.to_string().contains("p00_o.dxnn"), "{err}");
         // Decode graphs (four per layer, then the head shards) are unchanged.
         let decode = graph_paths(&p.0, &d);
@@ -2993,6 +3069,60 @@ mod tests {
         };
         assert!(co_resident(memory));
         assert!(!co_resident(SessionMemory { io_bytes: 2 * page, ..memory }));
+    }
+
+    #[test]
+    fn fast_prefill_separates_banks_above_the_plan_limit() {
+        let (p, d) = bank_pack("split-bank", 128, 1);
+        let decode = graph_paths(&p.0, &d);
+        let prefill = prefill_paths(&p.0, &d);
+        let (plan, rows, bank) = prefill_plan(&prefill, &decode, &d, Submission::Fast).unwrap();
+        assert_eq!((prefill.len() + decode.len(), decode.len(), bank.len()), (1025, 513, 513));
+        assert_eq!(&bank[..prefill.len()], prefill.as_slice());
+        assert_eq!(bank.last(), decode.last());
+        assert_eq!(plan.models().len(), bank.len());
+        assert_eq!(rows, 2);
+        let share = std::env::var("DX_NO_WEIGHT_SHARE").as_deref() != Ok("1");
+        assert_eq!(plan.memory().shared_weight_bytes > 0, share);
+        drop(plan);
+
+        #[cfg(target_os = "macos")]
+        {
+            let error = Decoder::with_prefill(&p.0, &p.0, Some(&p.0), 16, Submission::Fast, 0, false).unwrap_err();
+            assert!(error.to_string().contains("the DX-M1 driver requires Linux"), "{error}");
+        }
+    }
+
+    #[test]
+    fn fast_prefill_keeps_a_combined_bank_at_the_plan_limit() {
+        let (p, d) = bank_pack("combined-bank", 127, 8);
+        let decode = graph_paths(&p.0, &d);
+        let prefill = prefill_paths(&p.0, &d);
+        let (plan, rows, bank) = prefill_plan(&prefill, &decode, &d, Submission::Fast).unwrap();
+        assert_eq!(plan.models().len(), dx_uapi::FAST_MAX_PLANS as usize);
+        assert_eq!(rows, 2);
+        assert!(bank.is_empty());
+    }
+
+    #[test]
+    fn fast_prefill_rejects_an_oversized_individual_bank() {
+        let (p, d) = bank_pack("oversized-bank", 128, 513);
+        let prefill = prefill_paths(&p.0, &d);
+        let decode = graph_paths(&p.0, &d);
+        let check_limit = |decode| {
+            let error = prefill_plan(&prefill, decode, &d, Submission::Fast).unwrap_err();
+            assert_eq!(error.to_string(), "graph set exceeds the execution ABI 3 plan limit");
+        };
+        assert_eq!(decode.len(), 1025);
+        check_limit(&decode);
+
+        let head = &decode[prefill.len()];
+        for layer in 0..d.layers {
+            fs::hard_link(head, p.0.join(format!("l{layer:02}_ffn.dxnn"))).unwrap();
+        }
+        let decode = graph_paths(&p.0, &d);
+        assert_eq!((decode.len(), prefill.len() + d.head_shards()), (897, 1025));
+        check_limit(&decode);
     }
 
     /// A `[cos | sin]` table of `rows` rows for inverse frequencies `inverse` (computed in f64).
@@ -3236,8 +3366,7 @@ mod tests {
                 logits: vec![0.0; d.vocab],
                 session: None,
                 prefill_bank: Vec::new(),
-                submission: Submission::Automatic,
-                spin_us: 0,
+                device: DeviceOptions { submission: Submission::Automatic, spin_us: 0, verify_shared_weights: false },
                 decode_resident: true,
                 head_offset: 0,
                 prefill: PrefillBufs::default(),

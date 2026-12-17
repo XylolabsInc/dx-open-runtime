@@ -17,6 +17,8 @@ mod quant;
 pub mod sample;
 mod shortconv;
 mod spinkv;
+#[cfg(test)]
+mod test_dxnn;
 pub mod vla;
 pub mod vlm;
 

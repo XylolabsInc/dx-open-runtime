@@ -713,7 +713,8 @@ fn ssd_head_params(
 mod tests {
     use super::*;
     use crate::Submission;
-    use crate::vlm::{Graph, PAGE, ProjectorOptions, RESIDENT_LIMIT, Vlm};
+    use crate::test_dxnn::write_dxnn;
+    use crate::vlm::{PAGE, ProjectorOptions, RESIDENT_LIMIT, Vlm};
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -733,64 +734,6 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
-    /// Synthetic DXNN metadata and weight bytes with a sparse command section.
-    fn write_dxnn(path: &Path, g: &Graph, weights: &[u8], command_bytes: u32) {
-        let rows = g.seq;
-        let memory = |region: &str, bytes| format!(r#"{{"name":"{region}","type":"DRAM","offset":0,"size":{bytes}}}"#);
-        let tensor = |name: &str, channels, memory: &str| {
-            format!(
-                r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{memory},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
-            )
-        };
-        let input = memory("INPUT", 4 * rows * g.input.next_multiple_of(16));
-        let output = memory("OUTPUT", 4 * rows * g.output.next_multiple_of(16));
-        let rmap = memory("RMAP", command_bytes as usize);
-        let weight = memory("WEIGHT", weights.len());
-        let temp = memory("TEMP", 0);
-        let graph = r#"{"graphs":[{"name":"linear","device":"NPU"}],"toposort_order":["linear"],"inputs":["x"],"outputs":["y"]}"#;
-        let info = format!(
-            r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":{}}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{}],"outputs":[{}]}}"#,
-            command_bytes / 960,
-            tensor("x", g.input, &input),
-            tensor("y", g.output, &output)
-        );
-        let mut payload_size = 0;
-        let mut section = |kind: &str, size| {
-            let offset = payload_size;
-            payload_size += size;
-            format!(r#"{{"type":"{kind}","offset":{offset},"size":{size}}}"#)
-        };
-        let graph_section = section("str", graph.len());
-        let info_section = section("str", info.len());
-        let weight_section = section("bytes", weights.len());
-        let rmap_section = section("bytes", command_bytes as usize);
-        let mut offset = 32;
-        let header = loop {
-            let header = format!(
-                r#"{{"version":9,"schema_version":1,"payload_offset":{offset},"payload_size":{payload_size},"hw_config":{{"chip_version":"M1A","mac":4}},"data":{{"graph_info":{graph_section},"compiled_data":{{"M1A_4K":{{"linear":{{"rmap_info":{info_section},"rmap":{rmap_section},"weight":{weight_section}}}}}}}}}}}"#
-            );
-            if offset == 32 + header.len() {
-                break header;
-            }
-            offset = 32 + header.len();
-        };
-        let crc = !header.bytes().fold(!0u32, |mut crc, byte| {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
-            }
-            crc
-        });
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut file = std::fs::File::create(path).unwrap();
-        for word in [u32::from_le_bytes(*b"DXNN"), 9, header.len() as u32, 0, crc, 0, 0, 0] {
-            file.write_all(&word.to_le_bytes()).unwrap();
-        }
-        for data in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights] {
-            file.write_all(data).unwrap();
-        }
-        file.set_len((offset + payload_size) as u64).unwrap();
-    }
     fn random(seed: &mut u32) -> f32 {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((*seed >> 8) as f32 / 16_777_216.0 - 0.5) * 2.0
@@ -1196,7 +1139,7 @@ mod tests {
         opts.fused_ffn = true;
         let mut id = 0;
         let (mut device, paths) = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
-            write_dxnn(path, g, &[id; 4097], 960);
+            write_dxnn(path, g.seq, g.input, g.output, &[id; 4097], 960);
             id += 1;
             dx_rt::inspect(path)
         })
@@ -1234,8 +1177,9 @@ mod tests {
         let mut projector = Projector::open(&f.path, 11, 8, &options(&f)).unwrap();
         let paths = [f.path.join("large.dxnn"), f.path.join("small.dxnn")];
         let large_command = ((RESIDENT_LIMIT - 128 * PAGE) / 960 * 960) as u32;
-        write_dxnn(&paths[0], &projector.graphs[0], b"a", large_command);
-        write_dxnn(&paths[1], &projector.graphs[1], b"bc", 960);
+        let (large, small) = (&projector.graphs[0], &projector.graphs[1]);
+        write_dxnn(&paths[0], large.seq, large.input, large.output, b"a", large_command);
+        write_dxnn(&paths[1], small.seq, small.input, small.output, b"bc", 960);
         let plan = projector.plan_device(&paths, true, Submission::Combined).unwrap();
         assert!(plan.memory().device_bytes() < RESIDENT_LIMIT);
         let error = projector.plan_device(&paths, true, Submission::Automatic).unwrap_err();
@@ -1296,7 +1240,7 @@ mod tests {
         let (mut proj, paths) = Projector::plan(&f.path, 11, 8, &opts, true, |path, g| {
             let name = if g.seq == 1 { &g.name } else { g.name.rsplit_once("_p").unwrap().0 };
             let commands = if g.name == "l00_in" { large_command } else { 960 };
-            write_dxnn(path, g, &[ids[name]; 16385], commands);
+            write_dxnn(path, g.seq, g.input, g.output, &[ids[name]; 16385], commands);
             dx_rt::inspect(path)
         })
         .unwrap();
