@@ -9,6 +9,7 @@ mod device;
 mod error;
 mod runtime;
 mod session;
+mod session_plan;
 
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
@@ -17,6 +18,7 @@ pub use runtime::Runtime;
 pub use session::{
     ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming, Residency, Session, SingleExec, Submission,
 };
+pub use session_plan::{SessionMemory, SessionPlan};
 
 use dx_uapi::{Direction, Host};
 use std::path::Path;

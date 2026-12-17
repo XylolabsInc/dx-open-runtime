@@ -5,6 +5,7 @@
 //!
 //! Device memory map: page 0 is unused, the activation arena (largest input plus output
 //! arena) follows, and command and weight blobs are packed downwards from the top.
+//! Graphs with byte-identical weights use the same resident weight blob.
 //! With execution ABI 3, graphs whose input and output fit the 1 MiB coherent window are
 //! packed and unpacked in place there; larger graphs and legacy submission stage each
 //! transfer through registered host buffers. Both kinds share one file descriptor.
@@ -15,13 +16,17 @@
 //! the channel-to-core mapping is unknown).
 
 use crate::device::{Device, MapOutcome};
-use crate::{Error, Result};
+use crate::session_plan::{WeightLayout, align_page};
+use crate::{Error, Result, SessionPlan};
 use dx_uapi::{BufferId, Command, Direction, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
-use dxnn::{Container, DType, Model};
+use dxnn::{Blob, Container, DType, Model};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
+
+#[cfg(test)]
+mod tests;
 
 /// How graphs are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +73,13 @@ struct ResidentGraph {
     vector: Option<VectorIo>,
 }
 
+impl ResidentGraph {
+    fn new(model: Model) -> Self {
+        let vector = VectorIo::new(&model);
+        Self { model, request: Request::default(), input: Host::Window(0), output: Host::Window(0), vector }
+    }
+}
+
 /// Where an FP32 projection's logical vectors sit in its transfer areas.
 #[derive(Debug)]
 struct VectorIo {
@@ -90,8 +102,42 @@ impl VectorIo {
     }
 }
 
-fn align_page(bytes: u64) -> u64 {
-    bytes.div_ceil(PAGE) * PAGE
+fn place_graphs(graphs: &mut [ResidentGraph], weights: &WeightLayout, mem_size: u64) -> Result<u64> {
+    if mem_size < weights.memory.device_bytes() {
+        return Err(Error::runtime("resident graphs exceed device memory"));
+    }
+    let mut top = mem_size;
+    for (i, &owner) in weights.owners.iter().enumerate() {
+        let weight_offset = if owner == i {
+            top -= align_page(u64::from(graphs[i].model.weight.size));
+            top as u32
+        } else {
+            graphs[owner].request.weight_offset
+        };
+        let g = &mut graphs[i];
+        g.request.weight_offset = weight_offset;
+        top -= align_page(u64::from(g.model.rmap.size));
+        g.request.cmd_offset = top as u32;
+    }
+    Ok(top)
+}
+
+fn upload_graphs(
+    graphs: &mut [ResidentGraph],
+    files: &mut [Container],
+    weights: &WeightLayout,
+    mut upload: impl FnMut(&mut Container, Blob, u32) -> Result<()>,
+) -> Result<()> {
+    let pid = std::process::id();
+    for (i, (g, file)) in graphs.iter_mut().zip(files).enumerate() {
+        g.request.proc_id = pid;
+        g.request.model_cmds = g.model.commands;
+        upload(file, g.model.rmap, g.request.cmd_offset)?;
+        if weights.owners[i] == i {
+            upload(file, g.model.weight, g.request.weight_offset)?;
+        }
+    }
+    Ok(())
 }
 
 /// Timing captured strictly around one driver execute/wait ioctl boundary (excluding host fill/read
@@ -219,6 +265,37 @@ fn dense(t: &dxnn::Tensor) -> bool {
         && t.bytes as usize == t.logical_bytes()
 }
 
+impl SessionPlan {
+    /// Load a prepared layout without comparing the weight blobs again.
+    pub fn load(self, submission: Submission, spin_us: u32) -> Result<Session> {
+        Session::open(self, submission, spin_us, 0, &[], None)
+    }
+
+    /// Load with shared-input groups (see [`Session::with_groups`]).
+    pub fn load_with_groups(self, submission: Submission, spin_us: u32, groups: &[(usize, usize)]) -> Result<Session> {
+        Session::open(self, submission, spin_us, 0, groups, None)
+    }
+
+    /// Load with a range of registered buffers (see [`Session::with_pinned_io`]).
+    pub fn load_with_pinned_io(
+        self,
+        submission: Submission,
+        spin_us: u32,
+        pinned: Range<usize>,
+        dma_budget: usize,
+    ) -> Result<Session> {
+        check_pinned_io(&pinned, self.models.len())?;
+        Session::open(self, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
+    }
+}
+
+fn check_pinned_io(pinned: &Range<usize>, count: usize) -> Result<()> {
+    if pinned.is_empty() || pinned.end > count {
+        return Err(Error::invalid("invalid pinned graph range"));
+    }
+    Ok(())
+}
+
 impl Session {
     /// Load `graphs` resident on the device.
     pub fn new<P: AsRef<Path>>(graphs: &[P], submission: Submission, spin_us: u32) -> Result<Self> {
@@ -233,7 +310,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
     ) -> Result<Self> {
-        Self::open(paths, submission, spin_us, fast_graphs, &[], None)
+        Self::open(SessionPlan::open(paths)?, submission, spin_us, fast_graphs, &[], None)
     }
 
     /// Like [`Session::new`], plus shared-input groups: each `(first, count)` runs graphs
@@ -248,7 +325,7 @@ impl Session {
         spin_us: u32,
         groups: &[(usize, usize)],
     ) -> Result<Self> {
-        Self::open(paths, submission, spin_us, 0, groups, None)
+        SessionPlan::open(paths)?.load_with_groups(submission, spin_us, groups)
     }
 
     /// Like [`Session::new`], but the specified graph range always uses registered
@@ -261,36 +338,20 @@ impl Session {
         pinned: Range<usize>,
         dma_budget: usize,
     ) -> Result<Self> {
-        if pinned.is_empty() || pinned.end > paths.len() {
-            return Err(Error::invalid("invalid pinned graph range"));
-        }
-        Self::open(paths, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
+        check_pinned_io(&pinned, paths.len())?;
+        Self::open(SessionPlan::open(paths)?, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
     }
 
-    fn open<P: AsRef<Path>>(
-        paths: &[P],
+    fn open(
+        plan: SessionPlan,
         submission: Submission,
         spin_us: u32,
         fast_graphs: usize,
         groups: &[(usize, usize)],
         pinned_io: Option<(Range<usize>, usize)>,
     ) -> Result<Self> {
-        if paths.is_empty() {
-            return Err(Error::invalid("a session needs at least one graph"));
-        }
-        let mut files = paths.iter().map(|p| Container::open(p.as_ref())).collect::<dxnn::Result<Vec<_>>>()?;
-        let mut graphs = Vec::with_capacity(files.len());
-        for file in &mut files {
-            let model = dxnn::parse(file)?;
-            let vector = VectorIo::new(&model);
-            graphs.push(ResidentGraph {
-                model,
-                request: Request::default(),
-                input: Host::Window(0),
-                output: Host::Window(0),
-                vector,
-            });
-        }
+        let SessionPlan { mut files, models, weights } = plan;
+        let graphs = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
         let mut s = Session {
@@ -328,13 +389,14 @@ impl Session {
             exec_timing: false,
             last_exec: None,
         };
-        s.load(&mut files, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
+        s.load(&mut files, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
         Ok(s)
     }
 
     fn load(
         &mut self,
         files: &mut [Container],
+        weights: &WeightLayout,
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
@@ -351,38 +413,16 @@ impl Session {
         if fast && spin_us > caps.max_spin_us {
             return Err(Error::invalid("spin budget too large"));
         }
-        let mut arena = 0u64;
-        for g in &self.graphs {
-            arena = arena.max(u64::from(g.model.input_bytes) + u64::from(g.model.output_arena));
-        }
-        let activation_end = PAGE + align_page(arena);
-        let mem_size = self.device.info.mem_size;
-        let mut top = mem_size;
-        for g in &mut self.graphs {
-            let weights = align_page(u64::from(g.model.weight.size));
-            let commands = align_page(u64::from(g.model.rmap.size));
-            if top < activation_end + weights + commands {
-                return Err(Error::runtime("resident graphs exceed device memory"));
-            }
-            top -= weights;
-            g.request.weight_offset = top as u32;
-            top -= commands;
-            g.request.cmd_offset = top as u32;
-        }
+        let activation_end = PAGE + weights.memory.io_bytes;
+        let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
         self.available = top - PAGE;
         self.device_available = self.available;
         self.arena_end = activation_end;
-        self.used = activation_end + mem_size - top;
+        self.used = weights.memory.device_bytes();
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
-        let pid = std::process::id();
-        for (g, file) in self.graphs.iter_mut().zip(files.iter_mut()) {
-            g.request.proc_id = pid;
-            g.request.model_cmds = g.model.commands;
-            self.device.upload(file, g.model.rmap, g.request.cmd_offset)?;
-            self.device.upload(file, g.model.weight, g.request.weight_offset)?;
-        }
+        upload_graphs(&mut self.graphs, files, weights, |file, blob, offset| self.device.upload(file, blob, offset))?;
         self.device.schedule()?;
 
         // Compute required coherent window size and gracefully step down on ENOMEM
