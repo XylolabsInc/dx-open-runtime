@@ -146,6 +146,10 @@ pub struct Response {
 /// Execution ABI 3 version and plan limits.
 pub const FAST_VERSION: u32 = 3;
 pub const MAX_OPS: usize = 32;
+/// Maximum number of installed plans for the synchronous execution ABI 3.
+pub const FAST_MAX_PLANS: u32 = 1024;
+/// Maximum coherent mapping in bytes for the synchronous execution ABI 3.
+pub const FAST_MAX_MAPPING: u32 = 1 << 20;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

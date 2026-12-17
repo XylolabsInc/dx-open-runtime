@@ -230,6 +230,28 @@ fn three_graphs_share_one_resident_weight_blob() {
 }
 
 #[test]
+fn arena_budget_includes_the_batch_window_and_registered_groups() {
+    let f = Fixture::new();
+    let rows = 3000;
+    let paths = f.graphs(&[(b"a", rows), (b"b", rows), (b"c", rows)]);
+    let plan = SessionPlan::open(&paths).unwrap();
+    let single = align_page(u64::from(rows) * (64 + 128));
+    let group = align_page(u64::from(rows) * (64 + 3 * 128));
+    let batch = u64::from(dx_uapi::FAST_MAX_MAPPING) - PAGE;
+    assert!(single < batch && group > batch);
+    for submission in [Submission::Combined, Submission::Split] {
+        assert_eq!(plan.memory_for(submission, &[], None).unwrap().io_bytes, single);
+    }
+    for submission in [Submission::Automatic, Submission::Fast] {
+        assert_eq!(plan.memory_for(submission, &[], None).unwrap().io_bytes, batch);
+        assert_eq!(plan.memory_for(submission, &[], Some(&(0..3))).unwrap().io_bytes, single);
+        assert_eq!(plan.memory_for(submission, &[(0, 3)], None).unwrap().io_bytes, group);
+    }
+    let singleton = SessionPlan::open(&paths[..1]).unwrap();
+    assert_eq!(singleton.memory_for(Submission::Fast, &[], None).unwrap().io_bytes, single);
+}
+
+#[test]
 fn opt_out_restores_original_memory_map() {
     if std::env::var("DX_NO_WEIGHT_SHARE").as_deref() != Ok("1") {
         let name = concat!(module_path!(), "::opt_out_restores_original_memory_map").split_once("::").unwrap().1;

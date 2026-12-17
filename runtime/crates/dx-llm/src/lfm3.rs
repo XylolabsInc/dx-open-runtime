@@ -307,10 +307,14 @@ pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
 
 /// Device bytes needed to keep all graphs resident (checked against 3.5 GiB).
 pub fn resident_bytes(graphs: &[Projection]) -> Result<u64> {
-    Ok(session_plan(graphs)?.memory().device_bytes())
+    Ok(session_plan(graphs, Submission::Automatic, &[])?.1)
 }
 
-fn session_plan(graphs: &[Projection]) -> Result<SessionPlan> {
+fn session_plan(
+    graphs: &[Projection],
+    submission: Submission,
+    groups: &[(usize, usize)],
+) -> Result<(SessionPlan, u64)> {
     if graphs.is_empty() {
         return Err(Error::invalid("empty LFM3 graph list"));
     }
@@ -330,10 +334,11 @@ fn session_plan(graphs: &[Projection]) -> Result<SessionPlan> {
             return Err(Error::runtime(format!("unexpected LFM3 DXNN I/O in {}", g.path.display())));
         }
     }
-    if plan.memory().device_bytes() >= RESIDENT_LIMIT {
+    let bytes = plan.memory_for(submission, groups, None)?.device_bytes();
+    if bytes >= RESIDENT_LIMIT {
         return Err(Error::runtime("LFM3 residency exceeds the 3.5 GiB limit"));
     }
-    Ok(plan)
+    Ok((plan, bytes))
 }
 
 /// The NPU side of LFM3: one session over all projections.
@@ -354,7 +359,8 @@ impl Backend {
         submission: Submission,
         spin_us: u32,
     ) -> Result<Self> {
-        let session = session_plan(graphs)?.load_with_groups(submission, spin_us, groups)?;
+        let (plan, _) = session_plan(graphs, submission, groups)?;
+        let session = plan.load_with_groups(submission, spin_us, groups)?;
         Ok(Self { session })
     }
 
@@ -909,9 +915,10 @@ impl DeviceGraphs {
 }
 
 /// Graph count and device storage for the same resident set that inference loads.
-pub fn plan(pack: &Path, graph_dir: &Path, prefill_graphs: bool) -> Result<(usize, u64)> {
+pub fn plan(pack: &Path, graph_dir: &Path, prefill_graphs: bool, submission: Submission) -> Result<(usize, u64)> {
     let selected = DeviceGraphs::select(pack, graph_dir, prefill_graphs)?;
-    Ok((selected.plan.graphs.len(), resident_bytes(&selected.plan.graphs)?))
+    let (_, bytes) = session_plan(&selected.plan.graphs, submission, &selected.groups())?;
+    Ok((selected.plan.graphs.len(), bytes))
 }
 
 impl Lfm3 {
