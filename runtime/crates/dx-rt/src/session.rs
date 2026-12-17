@@ -15,14 +15,12 @@
 //! flight across the three firmware response channels (firmware assigns each response channel;
 //! the channel-to-core mapping is unknown).
 
-use crate::device::{Device, MapOutcome};
+use crate::device::{BufferId, Device, Host, MapOutcome, OsDevice};
 use crate::session_plan::{
     CHUNK_BYTES, WeightLayout, align_page, batch_window, chunks, group_extent, read_chunk, reopen,
 };
 use crate::{Error, Result, SessionPlan};
-use dx_uapi::{
-    BufferId, Command, Direction, DmaBuffer, FastGraph, Host, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT,
-};
+use dx_uapi::{Command, Direction, DmaBuffer, FastGraph, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
 use dxnn::{DType, Model};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -162,6 +160,7 @@ pub struct Session {
     device: Device,
     graphs: Vec<ResidentGraph>,
     shared_weights: Option<SharedWeights>,
+    post_load_weight_report: Option<SharedWeightReport>,
     weight_readback: Option<BufferId>,
     inputs: BTreeMap<u32, BufferId>,
     outputs: BTreeMap<u32, BufferId>,
@@ -317,14 +316,15 @@ impl Session {
         groups: &[(usize, usize)],
         pinned_io: Option<(Range<usize>, usize)>,
     ) -> Result<Self> {
-        let SessionPlan { paths, models, weights } = plan;
-        let graphs = models.into_iter().map(ResidentGraph::new).collect();
+        let SessionPlan { paths, models, weights, verify_shared_weights } = plan;
+        let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
         let mut s = Session {
             device,
             graphs,
             shared_weights: None,
+            post_load_weight_report: None,
             weight_readback: None,
             inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
@@ -356,7 +356,7 @@ impl Session {
             chained_pairs: BTreeMap::new(),
             top_slot: 0,
         };
-        s.load(&paths, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range))?;
+        s.load(&paths, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range), verify_shared_weights)?;
         Ok(s)
     }
 
@@ -367,6 +367,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
+        verify_shared_weights: bool,
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
@@ -393,6 +394,9 @@ impl Session {
         }
         upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
         self.device.schedule()?;
+        if verify_shared_weights {
+            self.post_load_weight_report = Some(self.verify_shared_weights()?);
+        }
 
         // Compute required coherent window size and gracefully step down on ENOMEM
         // (matching dxm1-open 3.2.0's 4 MiB -> single -> 1 MiB -> PAGE fallback).
@@ -1774,14 +1778,14 @@ fn bytes_f32_argmax(raw: &[u8]) -> (usize, f32) {
     (best_i, best_v)
 }
 
-fn host_mut(os: &mut dx_uapi::Device, host: Host, bytes: usize) -> &mut [u8] {
+fn host_mut(os: &mut OsDevice, host: Host, bytes: usize) -> &mut [u8] {
     match host {
         Host::Window(offset) => &mut os.window_mut()[offset..offset + bytes],
         Host::Buffer(id, offset) => &mut os.buffer_mut(id)[offset..offset + bytes],
     }
 }
 
-fn host(os: &dx_uapi::Device, host: Host, bytes: usize) -> &[u8] {
+fn host(os: &OsDevice, host: Host, bytes: usize) -> &[u8] {
     match host {
         Host::Window(offset) => &os.window()[offset..offset + bytes],
         Host::Buffer(id, offset) => &os.buffer(id)[offset..offset + bytes],
@@ -1962,7 +1966,7 @@ fn wait_until_reap_deadline(deadline: std::time::Instant, wait_us: u32, spin_cap
 }
 
 #[cfg(test)]
-mod tests {
+mod fast_tests {
     use super::*;
     use dxnn::{Blob, Tensor};
 

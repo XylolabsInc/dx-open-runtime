@@ -8,7 +8,7 @@ use dx_llm::multimodal::{
     parse_splice_arg,
 };
 use dx_llm::sample::Mt19937_64;
-use dx_llm::{Engine, Error, KvDtype, Numerics, Result, Submission, dense, lfm3};
+use dx_llm::{DeviceOptions, Engine, Error, KvDtype, Numerics, Result, Submission, dense, lfm3};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -320,7 +320,7 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         engine.kv_bytes()
     );
     if o.verify_shared_weights {
-        engine.verify_shared_weights()?.check("post_load")?;
+        engine.post_load_weight_report()?.check("post_load")?;
     }
     let options = RunOptions {
         output: o.output.clone().expect("validated"),
@@ -335,11 +335,14 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
-        if o.verify_shared_weights {
+        if o.verify_shared_weights && engine.residency().mapped_bytes == 0 {
             engine.verify_shared_weights()?.check("post_run")?;
         }
         let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         println!("done={stem} prompt_tokens={}", result.prompt_tokens);
+    }
+    if o.verify_shared_weights {
+        engine.close_and_verify_shared_weights()?.check("exit")?;
     }
     Ok(())
 }
@@ -364,10 +367,12 @@ fn run(args: &[String]) -> Result<()> {
     // the resident decoder session so encoder DRAM is freed first.
     let width = if o.lfm3 { lfm3::WIDTH } else { dense::Dimensions::load(&pack, context)?.width };
     let splices = o.media.resolve(width, o.submission, o.spin_us)?;
+    let device =
+        DeviceOptions { submission: o.submission, spin_us: o.spin_us, verify_shared_weights: o.verify_shared_weights };
     if o.lfm3 {
         let graphs = o.graphs.clone().unwrap_or_default();
         let mut engine =
-            lfm3::Lfm3::new(&pack, &graphs, o.fp32.as_deref(), context, o.submission, o.spin_us, o.batch, o.prefill)?;
+            lfm3::Lfm3::with_options(&pack, &graphs, o.fp32.as_deref(), context, o.batch, o.prefill, device)?;
         run_all(&mut engine, &o, &splices, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
@@ -376,11 +381,7 @@ fn run(args: &[String]) -> Result<()> {
             Some(dir) => Some(dir.as_path()),
             None => (o.prefill && dense::has_prefill(&graphs)).then_some(graphs.as_path()),
         };
-        let mut engine =
-            dense::Decoder::with_prefill(&pack, &graphs, prefill, context, o.submission, o.spin_us, o.batch)?;
-        if o.verify_shared_weights {
-            engine.verify_weight_bank_swaps();
-        }
+        let mut engine = dense::Decoder::with_prefill_options(&pack, &graphs, prefill, context, o.batch, device)?;
         run_all(&mut engine, &o, &splices, start)
     }
 }

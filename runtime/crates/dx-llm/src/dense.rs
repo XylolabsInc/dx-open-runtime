@@ -24,8 +24,8 @@ use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, pre
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::spinkv::SpinKvPool;
 use crate::{
-    Engine, Error, KvDtype, Numerics, Result, RowSink, Timing, add_residual, flag, fused_ffn as run_fused_ffn, ms,
-    scaled_input,
+    DeviceOptions, Engine, Error, KvDtype, Numerics, Result, RowSink, Timing, add_residual, flag,
+    fused_ffn as run_fused_ffn, ms, scaled_input,
 };
 use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission};
 use rayon::prelude::*;
@@ -655,9 +655,7 @@ pub struct Decoder {
     /// None only after a failed bank swap.
     session: Option<Session>,
     prefill_bank: Vec<PathBuf>,
-    verify_bank_swaps: bool,
-    submission: Submission,
-    spin_us: u32,
+    device: DeviceOptions,
     decode_resident: bool,
     head_offset: usize,
     prefill: PrefillBufs,
@@ -798,6 +796,25 @@ impl Decoder {
         spin_us: u32,
         batch: bool,
     ) -> Result<Self> {
+        Self::with_prefill_options(
+            pack,
+            graphs,
+            prefill_dir,
+            context,
+            batch,
+            DeviceOptions { submission, spin_us, verify_shared_weights: false },
+        )
+    }
+
+    /// Load a decoder with optional verification at load and around bank swaps.
+    pub fn with_prefill_options(
+        pack: &Path,
+        graphs: &Path,
+        prefill_dir: Option<&Path>,
+        context: usize,
+        batch: bool,
+        device: DeviceOptions,
+    ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
         let pf = match prefill_dir {
@@ -846,8 +863,11 @@ impl Decoder {
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
         let mut pf_rows = 0;
+        let load = |plan: SessionPlan| {
+            plan.with_weight_verification(device.verify_shared_weights).load(device.submission, device.spin_us)
+        };
         let session = if pf.paths.is_empty() {
-            Session::new(&decode.paths, submission, spin_us)?
+            load(SessionPlan::open(&decode.paths)?)?
         } else {
             let mut combined = decode.paths.clone();
             combined.extend_from_slice(&pf.paths);
@@ -859,17 +879,17 @@ impl Decoder {
             if pf_rows <= 1 {
                 return Err(Error::runtime("prefill graph has rows <= 1"));
             }
-            if co_resident(plan.memory_for(submission, &[], None)?) {
+            if co_resident(plan.memory_for(device.submission, &[], None)?) {
                 pf_first = decode.paths.len();
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
-                plan.load(submission, spin_us)?
+                load(plan)?
             } else {
                 drop(plan);
                 head_offset = pf.paths.len();
                 prefill_bank = decode.prefill_bank(pf.paths);
-                Session::new(&prefill_bank, submission, spin_us)?
+                load(SessionPlan::open(&prefill_bank)?)?
             }
         };
 
@@ -921,9 +941,7 @@ impl Decoder {
             session: Some(session),
             decode_resident: prefill_bank.is_empty(),
             prefill_bank,
-            verify_bank_swaps: false,
-            submission,
-            spin_us,
+            device,
             head_offset,
             prefill,
             batch,
@@ -994,7 +1012,7 @@ impl Decoder {
 
     /// Check shared weights before retiring a graph bank and after loading its replacement.
     pub fn verify_weight_bank_swaps(&mut self) {
-        self.verify_bank_swaps = true;
+        self.device.verify_shared_weights = true;
     }
 
     fn gather_qk_norms(&self) -> Vec<f32> {
@@ -1109,16 +1127,18 @@ impl Decoder {
 
     fn swap_bank(&mut self, decode: bool) -> Result<()> {
         let start = Instant::now();
-        if self.verify_bank_swaps
-            && let Some(session) = &mut self.session
+        // Release the old bank's file before opening the device to upload the next bank.
+        if let Some(session) = self.session.take()
+            && self.device.verify_shared_weights
         {
-            session.verify_shared_weights()?.check("post_run")?;
+            session.close_and_verify_shared_weights()?.check("exit")?;
         }
-        self.session = None;
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
-        let mut session = Session::new(paths, self.submission, self.spin_us)?;
-        if self.verify_bank_swaps {
-            session.verify_shared_weights()?.check("post_load")?;
+        let mut session = SessionPlan::open(paths)?
+            .with_weight_verification(self.device.verify_shared_weights)
+            .load(self.device.submission, self.device.spin_us)?;
+        if self.device.verify_shared_weights {
+            session.post_load_weight_report()?.check("post_load")?;
         }
         session.set_async_reap(self.async_reap);
         let r = session.residency();
@@ -2233,8 +2253,16 @@ impl Engine for Decoder {
         self.session.as_ref().map_or_else(Residency::default, Session::residency)
     }
 
+    fn post_load_weight_report(&self) -> Result<crate::SharedWeightReport> {
+        self.session.as_ref().ok_or_else(|| Error::runtime("no device session"))?.post_load_weight_report()
+    }
+
     fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
         active(&mut self.session)?.verify_shared_weights()
+    }
+
+    fn close_and_verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        self.session.take().ok_or_else(|| Error::runtime("no device session"))?.close_and_verify_shared_weights()
     }
 
     fn kv_bytes(&self) -> u64 {

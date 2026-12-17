@@ -28,7 +28,7 @@ use crate::pack::{MappedFloats, Table16, floats, positive};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
-use crate::{Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
+use crate::{DeviceOptions, Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
 use dx_rt::{DType, Model, Residency, Session, SessionPlan, Submission};
 use rayon::prelude::*;
 use std::cell::Cell;
@@ -357,8 +357,16 @@ impl Backend {
         submission: Submission,
         spin_us: u32,
     ) -> Result<Self> {
-        let (plan, _) = session_plan(graphs, submission, groups)?;
-        let session = plan.load_with_groups(submission, spin_us, groups)?;
+        Self::with_group_options(graphs, groups, DeviceOptions { submission, spin_us, verify_shared_weights: false })
+    }
+
+    fn with_group_options(graphs: &[Projection], groups: &[(usize, usize)], device: DeviceOptions) -> Result<Self> {
+        let (plan, _) = session_plan(graphs, device.submission, groups)?;
+        let session = plan.with_weight_verification(device.verify_shared_weights).load_with_groups(
+            device.submission,
+            device.spin_us,
+            groups,
+        )?;
         Ok(Self { session })
     }
 
@@ -881,6 +889,27 @@ impl Lfm3 {
         use_batch: bool,
         prefill_graphs: bool,
     ) -> Result<Self> {
+        Self::with_options(
+            pack,
+            graph_dir,
+            fp32,
+            context,
+            use_batch,
+            prefill_graphs,
+            DeviceOptions { submission, spin_us, verify_shared_weights: false },
+        )
+    }
+
+    /// Load an LFM3 decoder with optional shared-weight read-back at load.
+    pub fn with_options(
+        pack: &Path,
+        graph_dir: &Path,
+        fp32: Option<&Path>,
+        context: usize,
+        use_batch: bool,
+        prefill_graphs: bool,
+        device: DeviceOptions,
+    ) -> Result<Self> {
         if !(1..=MAX_CONTEXT).contains(&context) {
             return Err(Error::invalid("context exceeds LFM3 limits"));
         }
@@ -977,7 +1006,7 @@ impl Lfm3 {
             vision_cursor: 0,
         };
         if model.dense.is_none() {
-            let backend = Backend::with_groups(&model.plan.graphs, &groups, submission, spin_us)?;
+            let backend = Backend::with_group_options(&model.plan.graphs, &groups, device)?;
             model.ffn_slices = vec![None; model.plan.graphs.len()];
             for &(first, t) in &decode_groups {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
@@ -1804,8 +1833,16 @@ impl Engine for Lfm3 {
         self.backend.as_ref().map(|b| b.session.residency()).unwrap_or_default()
     }
 
+    fn post_load_weight_report(&self) -> Result<crate::SharedWeightReport> {
+        self.backend.as_ref().map_or_else(|| Ok(Default::default()), |b| b.session.post_load_weight_report())
+    }
+
     fn verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
         self.backend.as_mut().map_or_else(|| Ok(Default::default()), |b| b.session.verify_shared_weights())
+    }
+
+    fn close_and_verify_shared_weights(&mut self) -> Result<crate::SharedWeightReport> {
+        self.backend.take().map_or_else(|| Ok(Default::default()), |b| b.session.close_and_verify_shared_weights())
     }
 
     fn kv_bytes(&self) -> u64 {

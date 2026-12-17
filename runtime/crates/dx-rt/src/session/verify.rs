@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::{ResidentGraph, Session};
+use crate::device::{BufferId, Device, Host};
 use crate::session_plan::{CHUNK_BYTES, WeightLayout, chunks};
 use crate::{Error, Result};
-use dx_uapi::Host;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
@@ -58,15 +58,21 @@ impl SharedWeights {
         Some(Self { hasher, regions })
     }
 
-    pub(super) fn verify(&self, mut read: impl FnMut(u32, &mut [u8]) -> Result<()>) -> Result<SharedWeightReport> {
+    fn verify(&self, device: &mut Device, staging: &mut Option<BufferId>) -> Result<SharedWeightReport> {
+        let id = match *staging {
+            Some(id) => id,
+            None => {
+                let id = device.os.alloc(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
+                *staging = Some(id);
+                id
+            }
+        };
         let mut report = SharedWeightReport { regions: self.regions.len(), ..SharedWeightReport::default() };
-        let mut buffer = vec![0; CHUNK_BYTES];
         for region in &self.regions {
             let mut hash = self.hasher.build_hasher();
             for (at, len) in chunks(region.bytes) {
-                let bytes = &mut buffer[..len];
-                read(region.offset + at, bytes)?;
-                hash.write(bytes);
+                device.read_mem(Host::Buffer(id, 0), region.offset + at, len as u32)?;
+                hash.write(&device.os.buffer(id)[..len]);
             }
             report.bytes += u64::from(region.bytes);
             if hash.finish() == region.digest {
@@ -80,27 +86,37 @@ impl SharedWeights {
 }
 
 impl Session {
+    /// Return the report captured at load by [`crate::SessionPlan::with_weight_verification`].
+    pub fn post_load_weight_report(&self) -> Result<SharedWeightReport> {
+        self.post_load_weight_report
+            .ok_or_else(|| Error::runtime("enable shared-weight verification at load to get a post-load report"))
+    }
+
     /// Read every shared weight payload once and compare it with the hash captured at planning.
-    /// Call after loading and again after running a workload on the same session.
+    /// Available while the session uses legacy submission without an execution window.
     pub fn verify_shared_weights(&mut self) -> Result<SharedWeightReport> {
+        if self.device.os.window_len() != 0 {
+            return Err(Error::runtime(
+                "shared-weight read-back is unavailable while the execution window is mapped. It runs after load and at exit",
+            ));
+        }
         if self.pending {
             return Err(Error::runtime("previous request incomplete"));
         }
         let Some(weights) = &self.shared_weights else {
             return Ok(SharedWeightReport::default());
         };
-        let id = match self.weight_readback {
-            Some(id) => id,
-            None => {
-                let id = self.device.os.alloc(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
-                self.weight_readback = Some(id);
-                id
-            }
-        };
-        weights.verify(|offset, bytes| {
-            self.device.read_mem(Host::Buffer(id, 0), offset, bytes.len() as u32)?;
-            bytes.copy_from_slice(&self.device.os.buffer(id)[..bytes.len()]);
-            Ok(())
-        })
+        weights.verify(&mut self.device, &mut self.weight_readback)
+    }
+
+    /// Release the execution window and device file, then verify resident weights on a fresh
+    /// legacy file using the session's original planning hashes.
+    pub fn close_and_verify_shared_weights(mut self) -> Result<SharedWeightReport> {
+        let weights = self.shared_weights.take();
+        drop(self);
+        match weights {
+            Some(weights) => weights.verify(&mut Device::open()?, &mut None),
+            None => Ok(SharedWeightReport::default()),
+        }
     }
 }

@@ -158,6 +158,14 @@ impl KvDtype {
     }
 }
 
+/// Device session settings for an LLM decoder.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceOptions {
+    pub submission: Submission,
+    pub spin_us: u32,
+    pub verify_shared_weights: bool,
+}
+
 pub trait Engine {
     fn context(&self) -> usize;
     fn vocab(&self) -> usize;
@@ -169,8 +177,16 @@ pub trait Engine {
     /// Logits of the last predicting step.
     fn output(&self) -> &[f32];
     fn residency(&self) -> Residency;
-    /// Read back the shared weights of the currently resident graphs.
+    /// Report the read-back performed before the execution window was mapped.
+    fn post_load_weight_report(&self) -> Result<SharedWeightReport> {
+        Ok(SharedWeightReport::default())
+    }
+    /// Read back the shared weights of the currently resident graphs on a legacy session.
     fn verify_shared_weights(&mut self) -> Result<SharedWeightReport> {
+        Ok(SharedWeightReport::default())
+    }
+    /// Close the session and read back the shared weights through a fresh legacy file.
+    fn close_and_verify_shared_weights(&mut self) -> Result<SharedWeightReport> {
         Ok(SharedWeightReport::default())
     }
     fn kv_bytes(&self) -> u64;

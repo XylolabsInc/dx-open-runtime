@@ -15,10 +15,13 @@ pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
-pub use session::{ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, Residency, Session, SharedWeightReport, Submission};
+pub use session::{
+    ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, Residency, Session, SharedWeightReport, Submission,
+};
 pub use session_plan::{SessionMemory, SessionPlan};
 
-use dx_uapi::{Direction, Host};
+use device::Host;
+use dx_uapi::Direction;
 use std::path::Path;
 use std::time::Instant;
 
