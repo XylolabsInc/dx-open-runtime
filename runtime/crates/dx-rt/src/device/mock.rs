@@ -24,6 +24,8 @@ pub(crate) enum Call {
     Map,
     InstallPlan,
     Exec,
+    ExecSubmit,
+    ExecWait,
 }
 
 #[derive(Debug)]
@@ -32,6 +34,9 @@ pub(crate) struct MockCard {
     pub uploads: Vec<(u32, Vec<u8>)>,
     pub calls: Vec<Call>,
     pub max_v2_mapping: u32,
+    pub async_features: u32,
+    pub exec_inf_us: Option<u32>,
+    pub fail_next_wait: bool,
     open_files: usize,
     mapped: bool,
 }
@@ -47,6 +52,9 @@ impl MockCard {
             uploads: Vec::new(),
             calls: Vec::new(),
             max_v2_mapping,
+            async_features: 0,
+            exec_inf_us: None,
+            fail_next_wait: false,
             open_files: 0,
             mapped: false,
         }));
@@ -70,6 +78,7 @@ pub(crate) struct MockDevice {
     card: Arc<Mutex<MockCard>>,
     window: Vec<u8>,
     buffers: Vec<DmaBuffer>,
+    in_flight: Option<u32>,
 }
 
 fn busy() -> io::Error {
@@ -87,7 +96,7 @@ impl MockDevice {
             }
             card.open_files += 1;
         }
-        Ok(Self { card, window: Vec::new(), buffers: Vec::new() })
+        Ok(Self { card, window: Vec::new(), buffers: Vec::new(), in_flight: None })
     }
 
     pub fn try_lock(&self) -> io::Result<()> {
@@ -179,11 +188,16 @@ impl MockDevice {
     }
 
     pub fn fast_caps_v2(&self) -> io::Result<CapabilitiesV2> {
-        let max_mapping = self.card.lock().unwrap().max_v2_mapping;
-        if max_mapping == 0 {
+        let card = self.card.lock().unwrap();
+        if card.max_v2_mapping == 0 && card.async_features == 0 {
             Ok(CapabilitiesV2::default())
         } else {
-            Ok(CapabilitiesV2 { version: dx_uapi::EXTENSION_VERSION, max_mapping, ..CapabilitiesV2::default() })
+            Ok(CapabilitiesV2 {
+                version: dx_uapi::EXTENSION_VERSION,
+                max_mapping: card.max_v2_mapping,
+                features: card.async_features,
+                ..CapabilitiesV2::default()
+            })
         }
     }
 
@@ -203,17 +217,69 @@ impl MockDevice {
         Ok(())
     }
 
+    fn write_mock_response(&mut self, inf_us: u32) {
+        let size = std::mem::size_of::<Response>();
+        if self.window.len() >= size {
+            self.window[..size].fill(0);
+            self.window[0..4].copy_from_slice(&1u32.to_ne_bytes());
+            self.window[4..8].copy_from_slice(&inf_us.to_ne_bytes());
+            self.window[20..24].copy_from_slice(&std::process::id().to_ne_bytes());
+        }
+    }
+
     pub fn exec(&mut self, _slot: u32, _batch: bool) -> io::Result<()> {
-        self.card.lock().unwrap().calls.push(Call::Exec);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        let inf = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::Exec);
+            card.exec_inf_us
+        };
+        if let Some(inf_us) = inf {
+            if self.in_flight.is_some() {
+                return Err(busy());
+            }
+            self.write_mock_response(inf_us);
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     }
 
-    pub fn exec_submit(&mut self, _slot: u32) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn exec_submit(&mut self, slot: u32) -> io::Result<()> {
+        let enabled = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::ExecSubmit);
+            card.exec_inf_us.is_some()
+        };
+        if !enabled {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        if self.in_flight.is_some() {
+            return Err(busy());
+        }
+        self.in_flight = Some(slot);
+        Ok(())
     }
 
-    pub fn exec_wait(&mut self, _slot: u32) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn exec_wait(&mut self, slot: u32) -> io::Result<()> {
+        let (inf, fail) = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::ExecWait);
+            let fail = card.fail_next_wait;
+            card.fail_next_wait = false;
+            (card.exec_inf_us, fail)
+        };
+        let Some(inf_us) = inf else {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        };
+        if self.in_flight != Some(slot) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if fail {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        self.in_flight = None;
+        self.write_mock_response(inf_us);
+        Ok(())
     }
 
     pub fn exec_chain(&mut self, _chain: &Chain) -> io::Result<()> {
@@ -221,11 +287,12 @@ impl MockDevice {
     }
 
     pub fn in_flight(&self) -> Option<u32> {
-        None
+        self.in_flight
     }
 
-    pub fn submit(&mut self, _slot: u32) -> io::Result<MockSubmitted<'_>> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn submit(&mut self, slot: u32) -> io::Result<MockSubmitted<'_>> {
+        self.exec_submit(slot)?;
+        Ok(MockSubmitted { dev: self, slot, done: false })
     }
 
     pub fn window_len(&self) -> usize {
@@ -265,10 +332,23 @@ impl Drop for MockDevice {
     }
 }
 
-pub(crate) struct MockSubmitted<'a>(std::marker::PhantomData<&'a mut MockDevice>);
+pub(crate) struct MockSubmitted<'a> {
+    dev: &'a mut MockDevice,
+    slot: u32,
+    done: bool,
+}
 
 impl MockSubmitted<'_> {
-    pub fn wait(self) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn wait(mut self) -> io::Result<()> {
+        self.done = true;
+        self.dev.exec_wait(self.slot)
+    }
+}
+
+impl Drop for MockSubmitted<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.dev.exec_wait(self.slot);
+        }
     }
 }

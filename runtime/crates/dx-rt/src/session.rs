@@ -789,6 +789,11 @@ impl Session {
         self.graphs.is_empty()
     }
 
+    /// Number of graphs installed on the checked fast execution path (`0..fast_count`).
+    pub fn fast_count(&self) -> usize {
+        self.fast_count
+    }
+
     pub fn async_supported(&self) -> bool {
         self.async_ok
     }

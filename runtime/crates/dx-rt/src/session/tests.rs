@@ -509,3 +509,44 @@ fn planning_and_upload_open_one_graph_at_a_time() {
     assert_eq!(plan.memory().shared_weight_bytes, 0);
     assert_eq!(card.lock().unwrap().uploads.len(), 228);
 }
+
+#[test]
+fn fast_session_async_reap_completes_and_failed_wait_retains_in_flight_guard() {
+    let fixture = Fixture::new();
+    let paths = fixture.graphs(&[(&[7u8; 64], 1)]);
+    let card = MockCard::fresh_with_mem(MEM_SIZE, 1 << 20);
+    {
+        let mut c = card.lock().unwrap();
+        c.async_features = dx_uapi::FEATURE_ASYNC;
+        c.exec_inf_us = Some(2000);
+    }
+
+    let mut session = SessionPlan::open(&paths).unwrap().load(Submission::Fast, 1000).unwrap();
+    assert_eq!(session.fast_count(), 1);
+    assert!(session.async_supported());
+    session.set_async_reap(true);
+
+    // Call 1 warms the firmware estimate on EXEC_SYNC (prev == 0).
+    session.direct_input_f32_mut(0).unwrap().fill(1.0);
+    let r1 = session.submit_direct(0).unwrap();
+    assert_eq!(r1.inf_time, 2000);
+    assert!(!session.is_in_flight());
+
+    // Call 2 takes EXEC_SUBMIT + EXEC_WAIT and completes cleanly.
+    session.direct_input_f32_mut(0).unwrap().fill(2.0);
+    let r2 = session.submit_direct(0).unwrap();
+    assert_eq!(r2.inf_time, 2000);
+    assert!(!session.is_in_flight());
+    assert!(card.lock().unwrap().calls.contains(&Call::ExecSubmit));
+    assert!(card.lock().unwrap().calls.contains(&Call::ExecWait));
+
+    // Call 3 fails EXEC_WAIT: error propagates, session stays in-flight, and reuse is rejected.
+    card.lock().unwrap().fail_next_wait = true;
+    session.direct_input_f32_mut(0).unwrap().fill(3.0);
+    assert!(session.submit_direct(0).is_err());
+    assert!(session.is_in_flight());
+    assert!(session.direct_input_f32_mut(0).is_none());
+    assert!(session.submit_direct(0).is_err());
+    drop(session);
+    assert_eq!(card.lock().unwrap().calls.last(), Some(&Call::Close));
+}
