@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::*;
-use crate::device::mock::{Call, MEM_SIZE, MockCard};
+use crate::mock::{Call, DropEvent, MEM_SIZE, MockCard};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
@@ -508,4 +508,112 @@ fn planning_and_upload_open_one_graph_at_a_time() {
     assert_eq!(graphs.len(), 114);
     assert_eq!(plan.memory().shared_weight_bytes, 0);
     assert_eq!(card.lock().unwrap().uploads.len(), 228);
+}
+
+#[test]
+fn fast_session_async_reap_completes_and_failed_wait_retains_in_flight_guard() {
+    let fixture = Fixture::new();
+    let paths = fixture.graphs(&[(&[7u8; 64], 1)]);
+    let card = MockCard::fresh_with_mem(MEM_SIZE, 1 << 20);
+    {
+        let mut c = card.lock().unwrap();
+        c.async_features = dx_uapi::FEATURE_ASYNC;
+        c.exec_inf_us = Some(2000);
+    }
+
+    let mut session = SessionPlan::open(&paths).unwrap().load(Submission::Fast, 1000).unwrap();
+    assert_eq!(session.fast_count(), 1);
+    assert!(session.async_supported());
+    session.set_async_reap(true);
+
+    // Call 1 warms the firmware estimate on EXEC_SYNC (prev == 0).
+    session.direct_input_f32_mut(0).unwrap().fill(1.0);
+    let r1 = session.submit_direct(0).unwrap();
+    assert_eq!(r1.inf_time, 2000);
+    assert!(!session.is_in_flight());
+
+    // Call 2 takes EXEC_SUBMIT + EXEC_WAIT and completes cleanly.
+    session.direct_input_f32_mut(0).unwrap().fill(2.0);
+    let r2 = session.submit_direct(0).unwrap();
+    assert_eq!(r2.inf_time, 2000);
+    assert!(!session.is_in_flight());
+    assert!(card.lock().unwrap().calls.contains(&Call::ExecSubmit));
+    assert!(card.lock().unwrap().calls.contains(&Call::ExecWait));
+
+    // Call 3 fails EXEC_WAIT: error propagates, session stays in-flight, and reuse is rejected.
+    card.lock().unwrap().fail_next_wait = true;
+    session.direct_input_f32_mut(0).unwrap().fill(3.0);
+    let err = session.submit_direct(0).unwrap_err();
+    assert_eq!(err.kind, crate::ErrorKind::System(libc::ETIMEDOUT));
+    assert!(err.message.contains("EXEC_WAIT"), "unexpected error: {err}");
+    assert!(session.is_in_flight());
+    assert!(session.direct_input_f32_mut(0).is_none());
+    let reuse_err = session.submit_direct(0).unwrap_err();
+    assert_eq!(reuse_err.kind, crate::ErrorKind::Runtime);
+    assert!(reuse_err.message.contains("previous request incomplete"), "unexpected reuse error: {reuse_err}");
+    let calls_before_drop = card.lock().unwrap().calls.len();
+    drop(session);
+    let c = card.lock().unwrap();
+    assert_eq!(
+        c.calls[calls_before_drop..],
+        [Call::Message(Command::Schedule, dx_uapi::SCHEDULE_REMOVE), Call::ExecWait, Call::Close]
+    );
+    assert_eq!(
+        c.drop_events,
+        [
+            DropEvent::RetryWait {
+                slot: 0,
+                window_owned: true,
+                buffers_owned: false,
+                file_open: true,
+                succeeded: true,
+            },
+            DropEvent::UnmapWindow { buffers_owned: false, file_open: true },
+            DropEvent::Close { buffers_owned: false },
+        ]
+    );
+}
+
+#[test]
+fn load_checked_fast_rejects_abi3_before_upload_and_accepts_abi4_sync() {
+    let fixture = Fixture::new();
+    let paths = fixture.graphs(&[(&[9u8; 64], 1)]);
+
+    // ABI 3 (3.1.0, no FAST_CAPS_V2): rejected before upload and schedule.
+    let card_v3 = MockCard::fresh();
+    let err = SessionPlan::open(&paths).unwrap().load_checked_fast(DEFAULT_SPIN_US).unwrap_err();
+    assert_eq!(err.kind, crate::ErrorKind::Runtime);
+    assert!(err.message.contains("ABI 4"), "unexpected error: {err}");
+    assert!(card_v3.lock().unwrap().uploads.is_empty());
+    assert!(!card_v3.lock().unwrap().calls.contains(&Call::Message(Command::Schedule, dx_uapi::SCHEDULE_ADD)));
+
+    // ABI 4 without FEATURE_ASYNC: also rejected before upload.
+    let card_no_async = MockCard::fresh_with_mem(MEM_SIZE, dx_uapi::FAST_V2_MAX_MAPPING);
+    let err2 = SessionPlan::open(&paths).unwrap().load_checked_fast(DEFAULT_SPIN_US).unwrap_err();
+    assert_eq!(err2.kind, crate::ErrorKind::Runtime);
+    assert!(err2.message.contains("ABI 4"), "unexpected error: {err2}");
+    assert!(card_no_async.lock().unwrap().uploads.is_empty());
+
+    // ABI 4 with FEATURE_ASYNC: accepted, synchronous default (async_reap == false).
+    let card_v4 = MockCard::fresh_with_mem(MEM_SIZE, dx_uapi::FAST_V2_MAX_MAPPING);
+    card_v4.lock().unwrap().async_features = dx_uapi::FEATURE_ASYNC;
+    let session = SessionPlan::open(&paths).unwrap().load_checked_fast(DEFAULT_SPIN_US).unwrap();
+    assert_eq!(session.fast_count(), 1);
+    assert!(session.async_supported());
+    assert!(!session.async_reap());
+    {
+        let c = card_v4.lock().unwrap();
+        assert!(!c.uploads.is_empty());
+        assert_eq!(c.ext_probes_before_upload, 1);
+        assert_eq!(c.ext_probes_after_upload, 0);
+    }
+    drop(session);
+
+    // Non-checked fast load keeps the original post-upload FAST_CAPS_V2 probe order.
+    let (card_plain, _guard) = MockCard::install(MEM_SIZE, dx_uapi::FAST_V2_MAX_MAPPING);
+    card_plain.lock().unwrap().async_features = dx_uapi::FEATURE_ASYNC;
+    let _plain = SessionPlan::open(&paths).unwrap().load(Submission::Fast, DEFAULT_SPIN_US).unwrap();
+    let cp = card_plain.lock().unwrap();
+    assert_eq!(cp.ext_probes_before_upload, 0);
+    assert_eq!(cp.ext_probes_after_upload, 1);
 }

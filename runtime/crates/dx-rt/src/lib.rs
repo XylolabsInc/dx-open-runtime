@@ -11,6 +11,24 @@ mod runtime;
 mod session;
 mod session_plan;
 
+#[cfg(test)]
+#[path = "device/mock.rs"]
+pub(crate) mod mock;
+
+#[cfg(test)]
+mod os {
+    pub(crate) use crate::mock::{BufferId, Host, MockDevice as OsDevice, host_page_size};
+}
+
+#[cfg(not(test))]
+mod os {
+    pub(crate) use dx_uapi::{BufferId, Device as OsDevice, Host};
+
+    pub(crate) fn host_page_size() -> crate::Result<u64> {
+        Ok(dx_uapi::page_size().map_err(|e| crate::Error::system("page size", &e))? as u64)
+    }
+}
+
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};

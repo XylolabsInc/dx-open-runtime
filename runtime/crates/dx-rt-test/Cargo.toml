@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+[package]
+name = "dx-rt-test"
+description = "Dev-only mock-backed dx-rt session harness for downstream crate unit tests"
+version = "3.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+dx-uapi = { path = "../dx-uapi", version = "3.1.0" }
+dxnn = { path = "../dxnn", version = "3.1.0" }
+bytemuck = "1.25"
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"

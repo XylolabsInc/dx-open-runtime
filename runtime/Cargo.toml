@@ -14,6 +14,7 @@ members = [
     "crates/dx-python",
 ]
 # The Python extension needs a Python interpreter at build time; build it with maturin.
+exclude = ["crates/dx-rt-test"]
 default-members = [
     "crates/dx-uapi",
     "crates/dxnn",

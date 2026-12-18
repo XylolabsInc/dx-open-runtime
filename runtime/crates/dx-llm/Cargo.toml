@@ -19,5 +19,9 @@ dx-profiler.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 
+[dev-dependencies]
+dx-rt-test = { path = "../dx-rt-test" }
+libc.workspace = true
+
 [lints]
 workspace = true

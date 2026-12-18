@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(test)]
+#[path = "session/tests.rs"]
 mod tests;
+#[path = "session/verify.rs"]
 mod verify;
 pub use verify::SharedWeightReport;
 use verify::SharedWeights;
@@ -287,12 +289,20 @@ fn dense(t: &dxnn::Tensor) -> bool {
 impl SessionPlan {
     /// Load a prepared layout without comparing the weight blobs again.
     pub fn load(self, submission: Submission, spin_us: u32) -> Result<Session> {
-        Session::open(self, submission, spin_us, 0, &[], None)
+        Session::open(self, submission, spin_us, 0, &[], None, false)
+    }
+
+    /// Load graphs with checked execution ABI 4 (`dxm1-open` 3.2+: `FAST_CAPS_V2` with
+    /// `FEATURE_ASYNC` for bounded reply handling and safe retirement), rejecting older
+    /// ABI 3 drivers before uploading weights or scheduling the session. Synchronous
+    /// execution (`async_reap = false`) remains the default unless opted in.
+    pub fn load_checked_fast(self, spin_us: u32) -> Result<Session> {
+        Session::open(self, Submission::Fast, spin_us, 0, &[], None, true)
     }
 
     /// Load with shared-input groups (see [`Session::with_groups`]).
     pub fn load_with_groups(self, submission: Submission, spin_us: u32, groups: &[(usize, usize)]) -> Result<Session> {
-        Session::open(self, submission, spin_us, 0, groups, None)
+        Session::open(self, submission, spin_us, 0, groups, None, false)
     }
 
     /// Load with a range of registered buffers (see [`Session::with_pinned_io`]).
@@ -304,7 +314,7 @@ impl SessionPlan {
         dma_budget: usize,
     ) -> Result<Session> {
         check_pinned_io(&pinned, self.models.len())?;
-        Session::open(self, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
+        Session::open(self, submission, spin_us, 0, &[], Some((pinned, dma_budget)), false)
     }
 }
 
@@ -329,7 +339,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
     ) -> Result<Self> {
-        Self::open(SessionPlan::open(paths)?, submission, spin_us, fast_graphs, &[], None)
+        Self::open(SessionPlan::open(paths)?, submission, spin_us, fast_graphs, &[], None, false)
     }
 
     /// Like [`Session::new`], plus shared-input groups: each `(first, count)` runs graphs
@@ -358,7 +368,7 @@ impl Session {
         dma_budget: usize,
     ) -> Result<Self> {
         check_pinned_io(&pinned, paths.len())?;
-        Self::open(SessionPlan::open(paths)?, submission, spin_us, 0, &[], Some((pinned, dma_budget)))
+        Self::open(SessionPlan::open(paths)?, submission, spin_us, 0, &[], Some((pinned, dma_budget)), false)
     }
 
     fn open(
@@ -368,6 +378,7 @@ impl Session {
         fast_graphs: usize,
         groups: &[(usize, usize)],
         pinned_io: Option<(Range<usize>, usize)>,
+        require_abi4: bool,
     ) -> Result<Self> {
         let SessionPlan { paths, models, weights, verify_shared_weights } = plan;
         let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
@@ -411,7 +422,14 @@ impl Session {
             exec_timing: false,
             last_exec: None,
         };
-        s.load(&paths, &weights, spin_us, fast_graphs, pinned_io.map(|(range, _)| range), verify_shared_weights)?;
+        s.load(
+            &paths,
+            &weights,
+            spin_us,
+            fast_graphs,
+            pinned_io.map(|(range, _)| range),
+            (verify_shared_weights, require_abi4),
+        )?;
         Ok(s)
     }
 
@@ -422,7 +440,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        verify_shared_weights: bool,
+        (verify_shared_weights, require_abi4): (bool, bool),
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
@@ -447,6 +465,17 @@ impl Session {
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
+        let early_ext = if require_abi4 {
+            let ext = self.device.extensions()?;
+            if ext.version != dx_uapi::EXTENSION_VERSION || (ext.features & dx_uapi::FEATURE_ASYNC) == 0 {
+                return Err(Error::runtime(
+                    "dxm1-open 3.2+ ABI 4 driver (FAST_CAPS_V2 with bounded reply handling and safe retirement) required",
+                ));
+            }
+            Some(ext)
+        } else {
+            None
+        };
         upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
         self.device.schedule()?;
         if verify_shared_weights {
@@ -460,7 +489,11 @@ impl Session {
         let batches = fast_end > 1 && fast_end < max_plans && caps.channels == 3;
         let mut coherent = vec![false; self.graphs.len()];
         let mut prepared = vec![false; self.graphs.len()];
-        let ext = if fast { self.device.extensions()? } else { Default::default() };
+        let ext = match early_ext {
+            Some(ext) => ext,
+            None if fast => self.device.extensions()?,
+            None => Default::default(),
+        };
         let max_map = u64::from(caps.max_mapping.max(ext.max_mapping));
         if fast {
             let model_refs: Vec<&Model> = self.graphs.iter().map(|g| &g.model).collect();
@@ -787,6 +820,11 @@ impl Session {
 
     pub fn is_empty(&self) -> bool {
         self.graphs.is_empty()
+    }
+
+    /// Number of graphs installed on the checked fast execution path (`0..fast_count`).
+    pub fn fast_count(&self) -> usize {
+        self.fast_count
     }
 
     pub fn async_supported(&self) -> bool {
