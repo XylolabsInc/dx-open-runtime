@@ -3,7 +3,7 @@
 
 # Runtime
 
-Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
+Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
 
 ## Build
 
@@ -31,8 +31,8 @@ pip install /tmp/dx-build/wheels/dx_open-*.whl
 | `dx-rt` | Multi-graph `Session` (DMA window / registered buffers) and `Runtime`. |
 | `dx-pack` | Zero-copy `.dxpack` (`DXPK` v1), `xylo_ext`, `SharedWeightPlanner`, ABI 4 `ExecChainScheduler`, hybrid DAG. |
 | `dx-profiler` | Perfetto / Chrome Trace exporter and LPDDR5 roofline/hotspot analyzer. |
-| `dx-llm` | Dense, LFM3, VLM, Nemotron-H, and SmolVLA decoders, host math, sampling. |
-| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_pack`, `dx_open_prof`. |
+| `dx-llm` | Dense, LFM3, VLM, Nemotron-H, SmolVLA, and Qwen3-TTS decoders, host math, sampling. |
+| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`. |
 | `dx-capi` / `dx-python` | C ABI (`libdx_open`) and PyO3 `dx_open` module. |
 
 ## Device
@@ -131,6 +131,17 @@ Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 grap
 ## `dx_open_pack`
 
 `.dxpack` (`DXPK` v1) bundles run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Driver probes (`chain_test`, `map_probe`, `dispatch_bench`): [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark).
+
+## `dx_open_tts`
+
+Qwen3-TTS 12 Hz speech codec decoder (Talker + 5-layer Code Predictor, 16 codebooks per frame) in one resident DX-M1 session, supporting both 3-graph-per-layer and fused `mega` layouts (`--async-reap` opt-in, default off):
+
+```sh
+dx_open_tts --pack qwen3-tts/pack --graphs qwen3-tts/graphs --fast --plan
+dx_open_tts --pack qwen3-tts/pack --graphs qwen3-tts/graphs \
+  --prompt-embeds prompt_embeds.f32 --trailing trailing.f32 --pad-embed pad_embed.f32 \
+  --max-frames 128 --fast --output out
+```
 
 ## License
 
