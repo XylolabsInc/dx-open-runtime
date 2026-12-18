@@ -773,4 +773,99 @@ fn gemma4_multimodal_splice_greedy_and_fast_math() {
     assert!(fast_m.prefill_with_plan(&prompt, &plan, &mut Timing::default()).unwrap());
     let fast_err = diff(&fast_m.logits, &dec_first);
     assert!(fast_err < 1e-3, "Gemma-4 fast_err={fast_err}");
+
+    // Perturb ONLY PLE row 0 (pad) and verify logits move on every splice path, proving row 0 itself
+    // is read (not a uniform row 1 or None) across forward_planned, forward_embed, and prefill_with_plan.
+    let ple_path = dir.join("ple.bf16");
+    let orig_ple = fs::read(&ple_path).unwrap();
+    let row_bytes = l * ple_d * 2;
+    let mut row0_flipped = orig_ple.clone();
+    for (j, pair) in row0_flipped[..row_bytes].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let v = if j % 2 == 0 { 64.0f32 } else { -64.0f32 };
+        let bits = (v.to_bits() >> 16) as u16;
+        *pair = bits.to_le_bytes();
+    }
+    fs::write(&ple_path, &row0_flipped).unwrap();
+    let mut row0_dec = open();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        row0_dec.forward_planned(tok, pos, &plan, pos + 1 == prompt.len(), &mut Timing::default()).unwrap();
+    }
+    assert!(diff(&row0_dec.logits, &dec_first) > 1e-3, "Gemma-4 spliced PLE did not read pad row 0");
+    let mut row0_pf = open();
+    assert!(row0_pf.prefill_with_plan(&prompt, &plan, &mut Timing::default()).unwrap());
+    assert!(same(&row0_dec.logits, &row0_pf.logits), "Gemma-4 prefill_with_plan missed pad row 0");
+    let mut row0_emb = open();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let predict = pos + 1 == prompt.len();
+        if let Some(e) = plan.embed(pos) {
+            row0_emb.forward_embed(e, pos, predict, &mut Timing::default()).unwrap();
+        } else {
+            row0_emb.forward(tok, pos, predict, &mut Timing::default()).unwrap();
+        }
+    }
+    assert!(same(&row0_dec.logits, &row0_emb.logits), "Gemma-4 forward_embed missed pad row 0");
+
+    // Exercise forward_planned_greedy directly on a terminal spliced token with skewed placeholder PLE rows
+    // and verify it ignores placeholder rows (fails on greedy-only revert) and reads pad row 0 (fails on row 1).
+    let single_img = SoftTokens::new(1, d, (0..d).map(|i| ((i as f32 * 0.19).sin()) * 0.5).collect()).unwrap();
+    let term_p1 = [2i64, 7, 28];
+    let term_plan1 = PromptPlan::new(&term_p1, vec![Splice { token_id: 28, tokens: single_img.clone() }], d).unwrap();
+    let term_p2 = [2i64, 7, 30];
+    let term_plan2 = PromptPlan::new(&term_p2, vec![Splice { token_id: 30, tokens: single_img }], d).unwrap();
+    let run_planned_greedy = |tokens: &[i64], pl: &PromptPlan| -> usize {
+        let mut m = open();
+        for (pos, &tok) in tokens[..tokens.len() - 1].iter().enumerate() {
+            m.forward_planned(tok, pos, pl, false, &mut Timing::default()).unwrap();
+        }
+        m.forward_planned_greedy(*tokens.last().unwrap(), tokens.len() - 1, pl, &mut Timing::default()).unwrap()
+    };
+
+    // Sweep strong opposite PLE perturbations on placeholder rows 28/30 and row 0 so argmax separation is guaranteed.
+    let mut skewed_ple = orig_ple.clone();
+    fn write_row(buf: &mut [u8], row_bytes: usize, tok_idx: usize, pat: impl Fn(usize) -> f32) {
+        let base = tok_idx * row_bytes;
+        for (j, pair) in buf[base..base + row_bytes].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let bits = (pat(j).to_bits() >> 16) as u16;
+            *pair = bits.to_le_bytes();
+        }
+    }
+    write_row(&mut skewed_ple, row_bytes, 28, |j| if j % 2 == 0 { 64.0 } else { -64.0 });
+    write_row(&mut skewed_ple, row_bytes, 30, |j| if j % 2 == 0 { -64.0 } else { 64.0 });
+    fs::write(&ple_path, &skewed_ple).unwrap();
+    let mut term_ref = open();
+    for (pos, &tok) in term_p1.iter().enumerate() {
+        term_ref.forward_planned(tok, pos, &term_plan1, pos + 1 == term_p1.len(), &mut Timing::default()).unwrap();
+    }
+    let want_term = argmax(&term_ref.logits);
+    assert_eq!(
+        run_planned_greedy(&term_p1, &term_plan1),
+        want_term,
+        "Gemma-4 forward_planned_greedy diverged from pad row 0 on tok 28"
+    );
+    assert_eq!(
+        run_planned_greedy(&term_p2, &term_plan2),
+        want_term,
+        "Gemma-4 forward_planned_greedy leaked placeholder PLE row 30"
+    );
+
+    // Also verify greedy path itself depends on row 0 (not row 1): find a row-0 perturbation that moves argmax.
+    let mut row0_changed_argmax = false;
+    for sign in [1.0f32, -1.0, 2.0, -2.0] {
+        let mut r0 = orig_ple.clone();
+        write_row(&mut r0, row_bytes, 0, |j| sign * (((j * 13 + 3) % 7) as f32 - 3.0) * 32.0);
+        fs::write(&ple_path, &r0).unwrap();
+        let mut r0_ref = open();
+        for (pos, &tok) in term_p1.iter().enumerate() {
+            r0_ref.forward_planned(tok, pos, &term_plan1, pos + 1 == term_p1.len(), &mut Timing::default()).unwrap();
+        }
+        let r0_want = argmax(&r0_ref.logits);
+        let r0_got = run_planned_greedy(&term_p1, &term_plan1);
+        assert_eq!(r0_got, r0_want, "Gemma-4 forward_planned_greedy missed pad row 0 perturbation");
+        if r0_want != want_term {
+            row0_changed_argmax = true;
+            break;
+        }
+    }
+    assert!(row0_changed_argmax, "Gemma-4 fixture row-0 perturbation did not separate greedy argmax");
+    fs::write(&ple_path, &orig_ple).unwrap();
 }
