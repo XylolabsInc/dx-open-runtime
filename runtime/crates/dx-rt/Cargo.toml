@@ -10,6 +10,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+test-mock = []
+
 [dependencies]
 dx-uapi.workspace = true
 dxnn.workspace = true

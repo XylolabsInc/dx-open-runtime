@@ -147,6 +147,7 @@ dependencies = [
  "dx-rt",
  "dx-uapi",
  "dxnn",
+ "libc",
  "rayon",
 ]
 

@@ -19,6 +19,7 @@ mod shortconv;
 mod spinkv;
 #[cfg(test)]
 mod test_dxnn;
+pub mod tts;
 pub mod vla;
 pub mod vlm;
 

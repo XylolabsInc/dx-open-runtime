@@ -6,11 +6,11 @@ use crate::{Error, Result};
 use dx_uapi::{Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, PAGE, Plan, Response};
 use std::path::Path;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-mock"))]
 pub(crate) mod mock;
-#[cfg(test)]
-pub(crate) use self::mock::{BufferId, Host, MockDevice as OsDevice};
-#[cfg(not(test))]
+#[cfg(any(test, feature = "test-mock"))]
+pub(crate) use self::mock::{BufferId, Host, OsDevice};
+#[cfg(not(any(test, feature = "test-mock")))]
 pub(crate) use dx_uapi::{BufferId, Device as OsDevice, Host};
 
 pub(crate) const DEVICE: &str = "/dev/dxrt0";
@@ -129,9 +129,9 @@ impl Device {
             }
             Err(e) => return Err(Error::system("FAST_CAPS", &e)),
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-mock")))]
         let page = dx_uapi::page_size().map_err(|e| Error::system("page size", &e))? as u64;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-mock"))]
         let page = PAGE;
         let usable = caps.version == dx_uapi::FAST_VERSION
             && caps.max_ops as usize == dx_uapi::MAX_OPS

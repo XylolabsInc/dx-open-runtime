@@ -11,6 +11,12 @@ mod runtime;
 mod session;
 mod session_plan;
 
+#[cfg(any(test, feature = "test-mock"))]
+#[doc(hidden)]
+pub mod test_mock {
+    pub use crate::device::mock::{Call, DropEvent, MockCard, MockGuard};
+}
+
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};

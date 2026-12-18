@@ -19,5 +19,9 @@ dx-profiler.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
 
+[dev-dependencies]
+dx-rt = { workspace = true, features = ["test-mock"] }
+libc.workspace = true
+
 [lints]
 workspace = true
