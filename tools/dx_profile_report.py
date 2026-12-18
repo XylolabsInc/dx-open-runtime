@@ -4,7 +4,7 @@
 """Offline Perfetto / Chrome Trace roofline and hotspot analyzer for DEEPX DX-M1.
 
 Reads trace JSON emitted by Rust `dx_open_llm --profile <trace.json>`, `dx_open_prof`,
-or the C++20 header `runtime/include/dx_profiler.hpp` and produces:
+or `dx_open_prof` and produces:
   - NPU FW % vs Driver/PCIe/IRQ Gap % vs Host CPU Op % breakdown
   - Achieved LPDDR5 bandwidth in GB/s (and optional % of peak when `--peak-bw-gbs` is supplied)
   - Top-10 hotspot graphs and Top-10 host gaps (CPU ops + driver/IRQ gaps)

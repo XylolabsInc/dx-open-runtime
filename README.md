@@ -72,7 +72,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
   --ids prompt.ids --max-new 64 --ctx 1280 --output results
 ```
 
-`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 bandwidth reporting run via `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, `runtime/include/dx_profiler.hpp`, and `tools/dx_profile_report.py`. See [runtime/README.md](runtime/README.md) and [docs/README.md](docs/README.md) for CLI and C/Python API details.
+`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 bandwidth reporting run via `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, and `tools/dx_profile_report.py`. See [runtime/README.md](runtime/README.md) and [docs/README.md](docs/README.md) for CLI and C/Python API details.
 
 ## License
 

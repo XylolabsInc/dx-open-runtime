@@ -14,7 +14,7 @@ cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-bu
 cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 ```
 
-Outputs in `/tmp/dx-build/release/`: CLI binaries above, `libdx_open.so`, and `libdx_open.a`. Source headers: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h) (C) and [`include/dx_profiler.hpp`](include/dx_profiler.hpp) (C++20 profiler). Default x86-64 builds target `x86-64-v3` ([`.cargo/config.toml`](../.cargo/config.toml)); pass `RUSTFLAGS="-C target-cpu=native"` for the local ISA. Native Raspberry Pi 5 builds use the same command and output directory; cross-compiling with `--target aarch64-unknown-linux-gnu` writes binaries to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/` instead (use that directory for `PATH` and `sudo --recover`).
+Outputs in `/tmp/dx-build/release/`: CLI binaries above, `libdx_open.so`, and `libdx_open.a`. C ABI header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). Default x86-64 builds target `x86-64-v3` ([`.cargo/config.toml`](../.cargo/config.toml)); pass `RUSTFLAGS="-C target-cpu=native"` for the local ISA. Native Raspberry Pi 5 builds use the same command and output directory; cross-compiling with `--target aarch64-unknown-linux-gnu` writes binaries to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/` instead (use that directory for `PATH` and `sudo --recover`).
 
 Python wheel (3.11+):
 
