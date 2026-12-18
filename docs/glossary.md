@@ -12,7 +12,7 @@
 | H2D, D2H, SG | Host-to-device DMA, device-to-host DMA, scatter-gather ([device-interface.md](device-interface.md#memory-and-ownership)) |
 | `inf_time` | Firmware inference duration in microseconds ([execution-and-latency.md](execution-and-latency.md#what-the-traces-measure)) |
 | KV cache | Head-major FP32 keys and values for causal attention ([llm-decode.md](llm-decode.md#dense-decoder)) |
-| KL | `KL(FP32_ref || device)` logit divergence ([vlm-and-prefill.md](vlm-and-prefill.md#accuracy-checks)) |
+| KL | `KL(FP32_ref \|\| device)` logit divergence ([vlm-and-prefill.md](vlm-and-prefill.md#accuracy-checks)) |
 | LM head | Final projection to vocabulary logits, commonly sharded ([llm-decode.md](llm-decode.md#vocabulary-projection)) |
 | NPU_ALL | Common scheduling pool (bound value 0) ([device-interface.md](device-interface.md#core-scheduling-and-response-channels)) |
 | Outlier split | Move high-magnitude input channels to host BF16/FP32 ([quantization.md](quantization.md#int8-input-and-outliers)) |
