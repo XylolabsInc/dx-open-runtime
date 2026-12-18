@@ -12,7 +12,7 @@
 | H2D, D2H, SG | Host-to-device DMA, device-to-host DMA, scatter-gather ([device-interface.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/device-interface.md)) |
 | `inf_time` | Firmware inference duration in microseconds (execution-and-latency.md) |
 | KV cache | Head-major FP32 keys and values for causal attention ([llm-decode.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/llm-decode.md)) |
-| KL | `KL(FP32_ref || device)` logit divergence ([vlm-and-prefill.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)) |
+| KL | `KL(FP32_ref \|\| device)` logit divergence ([vlm-and-prefill.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)) |
 | LM head | Final projection to vocabulary logits, commonly sharded ([llm-decode.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/llm-decode.md)) |
 | NPU_ALL | Common scheduling pool (bound value 0) ([device-interface.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/device-interface.md)) |
 | Outlier split | Move high-magnitude input channels to host BF16/FP32 ([quantization.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/quantization.md)) |
