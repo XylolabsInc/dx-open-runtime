@@ -332,12 +332,15 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
-        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+        let ple_token = if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
             self.emb.copy_from_slice(embed);
+            // Gemma-4 replaces multimodal placeholder tokens with pad (id 0) before the PLE lookup.
+            Some(0)
         } else {
             self.c.lookup(token, &mut self.emb, self.embed_scale)?;
-        }
-        self.forward_prepared(proj, pool, Some(token), pos, plan, fast, t)?;
+            Some(token)
+        };
+        self.forward_prepared(proj, pool, ple_token, pos, plan, fast, t)?;
         if predict {
             // The final softcap is monotonic; the scorer applies it, argmax does not need it.
             rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
@@ -362,7 +365,7 @@ impl Gemma4 {
             return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
         }
         self.emb.copy_from_slice(embed);
-        self.forward_prepared(proj, pool, None, pos, None, fast, t)?;
+        self.forward_prepared(proj, pool, Some(0), pos, None, fast, t)?;
         if predict {
             rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
             proj.head(&self.x, logits, t)?;
@@ -381,12 +384,15 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<usize> {
-        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+        let ple_token = if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
             self.emb.copy_from_slice(embed);
+            // Gemma-4 replaces multimodal placeholder tokens with pad (id 0) before the PLE lookup.
+            Some(0)
         } else {
             self.c.lookup(token, &mut self.emb, self.embed_scale)?;
-        }
-        self.forward_prepared(proj, pool, Some(token), pos, plan, fast, t)?;
+            Some(token)
+        };
+        self.forward_prepared(proj, pool, ple_token, pos, plan, fast, t)?;
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head_argmax(&self.x, t)
     }
@@ -436,7 +442,8 @@ impl Gemma4 {
         }
         proj.run_batch(proj.id(&format!("ple_proj{sfx}"))?, &hs, n, &mut pc, t)?;
         for (r, &tok) in tokens.iter().enumerate() {
-            self.ple_combine(Some(tok), &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp], fast);
+            let ple_tok = if plan.and_then(|pl| pl.embed(p0 + r)).is_some() { 0 } else { tok };
+            self.ple_combine(Some(ple_tok), &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp], fast);
         }
         for l in 0..split {
             let b = format!("l{l:02}");
