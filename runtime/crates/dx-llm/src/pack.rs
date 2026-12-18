@@ -12,13 +12,28 @@ pub(crate) fn invalid(path: &Path) -> Error {
 
 /// Exactly `count` finite little-endian f32 values.
 pub(crate) fn floats(path: &Path, count: usize) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path).map_err(|_| invalid(path))?;
-    if bytes.len() != count * 4 {
+    let need = count
+        .checked_mul(4)
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| Error::invalid("float table byte size overflow"))?;
+    let meta = std::fs::metadata(path).map_err(|_| invalid(path))?;
+    if meta.len() != need as u64 {
         return Err(invalid(path));
     }
-    let values: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
-    if !values.iter().all(|v| v.is_finite()) {
+    let bytes = std::fs::read(path).map_err(|_| invalid(path))?;
+    if bytes.len() != need {
         return Err(invalid(path));
+    }
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Error::runtime(format!("failed to allocate float table ({need} B)")))?;
+    for &c in bytes.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(c);
+        if !v.is_finite() {
+            return Err(invalid(path));
+        }
+        values.push(v);
     }
     Ok(values)
 }
@@ -41,7 +56,12 @@ pub(crate) struct Table16 {
 
 impl Table16 {
     pub fn open(path: &Path, rows: usize, width: usize) -> Result<Self> {
-        let map = MappedFile::open(path, rows * width * 2).map_err(|_| invalid(path))?;
+        let bytes = rows
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(2))
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or_else(|| Error::invalid("embedding table byte size overflow"))?;
+        let map = MappedFile::open(path, bytes).map_err(|_| invalid(path))?;
         if map.as_bytes().as_ptr().align_offset(2) != 0 {
             return Err(invalid(path));
         }
@@ -70,7 +90,11 @@ pub(crate) struct MappedFloats {
 
 impl MappedFloats {
     pub fn open(path: &Path, count: usize) -> Result<Self> {
-        let map = MappedFile::open(path, count * 4).map_err(|_| invalid(path))?;
+        let bytes = count
+            .checked_mul(4)
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or_else(|| Error::invalid("mapped float table byte size overflow"))?;
+        let map = MappedFile::open(path, bytes).map_err(|_| invalid(path))?;
         Ok(Self { map })
     }
 

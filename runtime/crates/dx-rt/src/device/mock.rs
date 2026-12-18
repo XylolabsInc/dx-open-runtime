@@ -5,18 +5,25 @@ use dx_uapi::{
     Capabilities, CapabilitiesV2, Chain, Command, DeviceInfo, Direction, DmaBuffer, PAGE, Plan, Request, Response,
 };
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const MEM_SIZE: u64 = 256 * PAGE;
 
+pub(crate) fn host_page_size() -> crate::Result<u64> {
+    Ok(PAGE)
+}
+
+type EvalFn = Box<dyn FnMut(u32, &[u8], &mut [u8]) + Send>;
+
 thread_local! {
     static CARD: RefCell<Option<Arc<Mutex<MockCard>>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Call {
+pub enum Call {
     Open,
     Close,
     Message(Command, i32),
@@ -24,34 +31,114 @@ pub(crate) enum Call {
     Map,
     InstallPlan,
     Exec,
+    ExecSubmit,
+    ExecWait,
 }
 
-#[derive(Debug)]
-pub(crate) struct MockCard {
+/// Lifecycle events observed during `MockDevice::drop`, mirroring `dx_uapi::Device` (`os.rs:196-213`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropEvent {
+    /// Production `EXEC_WAIT` retry in `dx_uapi::Device::drop` while fd, window, and buffers are owned.
+    RetryWait { slot: u32, window_owned: bool, buffers_owned: bool, file_open: bool, succeeded: bool },
+    /// Coherent window unmapped (`Window::drop`) before fd close, while registered buffers stay owned.
+    UnmapWindow { buffers_owned: bool, file_open: bool },
+    /// Descriptor closed (`OwnedFd::drop`) while registered host DMA buffers are still owned.
+    Close { buffers_owned: bool },
+    /// Registered host DMA buffers freed (`Vec<DmaBuffer>::drop`) strictly after descriptor close.
+    FreeBuffers { count: usize },
+}
+
+pub struct MockCard {
     pub memory: Vec<u8>,
     pub uploads: Vec<(u32, Vec<u8>)>,
     pub calls: Vec<Call>,
+    pub drop_events: Vec<DropEvent>,
+    pub executed_slots: Vec<u32>,
+    pub ext_probes_before_upload: usize,
+    pub ext_probes_after_upload: usize,
+    pub fast_caps_supported: bool,
+    pub max_v1_mapping: u32,
     pub max_v2_mapping: u32,
+    pub async_features: u32,
+    pub exec_inf_us: Option<u32>,
+    pub fail_next_wait: bool,
+    pub fail_waits_remaining: usize,
+    pub eval: Option<EvalFn>,
     open_files: usize,
     mapped: bool,
 }
 
+impl std::fmt::Debug for MockCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockCard")
+            .field("mem_len", &self.memory.len())
+            .field("uploads", &self.uploads.len())
+            .field("calls", &self.calls)
+            .field("drop_events", &self.drop_events)
+            .field("ext_probes_before_upload", &self.ext_probes_before_upload)
+            .field("ext_probes_after_upload", &self.ext_probes_after_upload)
+            .field("fast_caps_supported", &self.fast_caps_supported)
+            .field("max_v1_mapping", &self.max_v1_mapping)
+            .field("max_v2_mapping", &self.max_v2_mapping)
+            .field("async_features", &self.async_features)
+            .field("exec_inf_us", &self.exec_inf_us)
+            .field("open_files", &self.open_files)
+            .field("mapped", &self.mapped)
+            .finish()
+    }
+}
+
+/// Scoped guard that uninstalls the thread-local [`MockCard`] on drop.
+#[derive(Debug)]
+pub struct MockGuard {
+    _private: (),
+}
+
+impl Drop for MockGuard {
+    fn drop(&mut self) {
+        CARD.with(|current| {
+            current.replace(None);
+        });
+    }
+}
+
 impl MockCard {
+    fn new_arc(mem_size: u64, max_v2_mapping: u32) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            memory: vec![0; mem_size as usize],
+            uploads: Vec::new(),
+            calls: Vec::new(),
+            drop_events: Vec::new(),
+            executed_slots: Vec::new(),
+            ext_probes_before_upload: 0,
+            ext_probes_after_upload: 0,
+            fast_caps_supported: true,
+            max_v1_mapping: dx_uapi::FAST_MAX_MAPPING,
+            max_v2_mapping,
+            async_features: 0,
+            exec_inf_us: None,
+            fail_next_wait: false,
+            fail_waits_remaining: 0,
+            eval: None,
+            open_files: 0,
+            mapped: false,
+        }))
+    }
+
     pub fn fresh() -> Arc<Mutex<Self>> {
         Self::fresh_with_mem(MEM_SIZE, 0)
     }
 
     pub fn fresh_with_mem(mem_size: u64, max_v2_mapping: u32) -> Arc<Mutex<Self>> {
-        let card = Arc::new(Mutex::new(Self {
-            memory: vec![0; mem_size as usize],
-            uploads: Vec::new(),
-            calls: Vec::new(),
-            max_v2_mapping,
-            open_files: 0,
-            mapped: false,
-        }));
+        let card = Self::new_arc(mem_size, max_v2_mapping);
         CARD.with(|current| current.replace(Some(Arc::clone(&card))));
         card
+    }
+
+    /// Install a fresh mock card on the current thread and clear it automatically when the guard drops.
+    pub fn install(mem_size: u64, max_v2_mapping: u32) -> (Arc<Mutex<Self>>, MockGuard) {
+        let card = Self::fresh_with_mem(mem_size, max_v2_mapping);
+        (card, MockGuard { _private: () })
     }
 }
 
@@ -64,12 +151,22 @@ pub(crate) enum Host {
     Window(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InstalledSlot {
+    input: Host,
+    input_bytes: usize,
+    output: Host,
+    output_bytes: usize,
+}
+
 /// A file on the mock card. Card memory persists across file lifetimes.
 #[derive(Debug)]
 pub(crate) struct MockDevice {
     card: Arc<Mutex<MockCard>>,
     window: Vec<u8>,
     buffers: Vec<DmaBuffer>,
+    installed: BTreeMap<u32, InstalledSlot>,
+    in_flight: Option<u32>,
 }
 
 fn busy() -> io::Error {
@@ -80,14 +177,14 @@ impl MockDevice {
     pub fn open(_path: &Path) -> io::Result<Self> {
         let card = CARD.with(|current| Arc::clone(current.borrow().as_ref().expect("mock card")));
         {
-            let mut card = card.lock().unwrap();
-            card.calls.push(Call::Open);
-            if card.mapped {
+            let mut c = card.lock().unwrap();
+            c.calls.push(Call::Open);
+            if c.mapped {
                 return Err(busy());
             }
-            card.open_files += 1;
+            c.open_files += 1;
         }
-        Ok(Self { card, window: Vec::new(), buffers: Vec::new() })
+        Ok(Self { card, window: Vec::new(), buffers: Vec::new(), installed: BTreeMap::new(), in_flight: None })
     }
 
     pub fn try_lock(&self) -> io::Result<()> {
@@ -96,6 +193,9 @@ impl MockDevice {
 
     fn message(&self, cmd: Command, sub_cmd: i32) -> io::Result<()> {
         self.card.lock().unwrap().calls.push(Call::Message(cmd, sub_cmd));
+        if self.in_flight.is_some() {
+            return Err(busy());
+        }
         if self.window_len() != 0 && (cmd, sub_cmd) != (Command::Schedule, dx_uapi::SCHEDULE_REMOVE) {
             return Err(busy());
         }
@@ -116,7 +216,7 @@ impl MockDevice {
         self.message(Command::Schedule, sub_cmd)
     }
 
-    pub fn register(&mut self, _id: BufferId, _size: usize, _dir: Direction) -> io::Result<()> {
+    pub fn register(&self, _id: BufferId, _bytes: usize, _dir: Direction) -> io::Result<()> {
         self.message(Command::RegisterBuffer, 0)
     }
 
@@ -167,23 +267,37 @@ impl MockDevice {
     }
 
     pub fn fast_caps(&self) -> io::Result<Capabilities> {
-        self.card.lock().unwrap().calls.push(Call::FastCaps);
+        let mut card = self.card.lock().unwrap();
+        card.calls.push(Call::FastCaps);
+        if !card.fast_caps_supported {
+            return Err(io::Error::from_raw_os_error(libc::ENOTTY));
+        }
         Ok(Capabilities {
             version: dx_uapi::FAST_VERSION,
             max_ops: dx_uapi::MAX_OPS as u32,
             max_plans: dx_uapi::FAST_MAX_PLANS,
-            max_mapping: dx_uapi::FAST_MAX_MAPPING,
+            max_mapping: card.max_v1_mapping,
             max_spin_us: 2000,
             channels: 3,
         })
     }
 
     pub fn fast_caps_v2(&self) -> io::Result<CapabilitiesV2> {
-        let max_mapping = self.card.lock().unwrap().max_v2_mapping;
-        if max_mapping == 0 {
+        let mut card = self.card.lock().unwrap();
+        if card.uploads.is_empty() {
+            card.ext_probes_before_upload += 1;
+        } else {
+            card.ext_probes_after_upload += 1;
+        }
+        if card.max_v2_mapping == 0 && card.async_features == 0 {
             Ok(CapabilitiesV2::default())
         } else {
-            Ok(CapabilitiesV2 { version: dx_uapi::EXTENSION_VERSION, max_mapping, ..CapabilitiesV2::default() })
+            Ok(CapabilitiesV2 {
+                version: dx_uapi::EXTENSION_VERSION,
+                max_mapping: card.max_v2_mapping,
+                features: card.async_features,
+                ..CapabilitiesV2::default()
+            })
         }
     }
 
@@ -198,22 +312,128 @@ impl MockDevice {
         Ok(())
     }
 
-    pub fn install_plan(&mut self, _plan: &Plan, _io: Option<(Host, Host)>) -> io::Result<()> {
+    pub fn install_plan(&mut self, plan: &Plan, io: Option<(Host, Host)>) -> io::Result<()> {
         self.card.lock().unwrap().calls.push(Call::InstallPlan);
+        let (input, output) = match io {
+            Some((in_h, out_h)) => (in_h, out_h),
+            None => (
+                Host::Window(plan.input_offset as usize),
+                Host::Window(plan.input_offset as usize + plan.input_bytes as usize),
+            ),
+        };
+        let out_bytes = if plan.count > 0 { plan.graph[0].output_bytes as usize } else { 0 };
+        self.installed.insert(
+            plan.slot,
+            InstalledSlot { input, input_bytes: plan.input_bytes as usize, output, output_bytes: out_bytes },
+        );
         Ok(())
     }
 
-    pub fn exec(&mut self, _slot: u32, _batch: bool) -> io::Result<()> {
-        self.card.lock().unwrap().calls.push(Call::Exec);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    fn read_host_slice(&self, host: Host, len: usize) -> Vec<u8> {
+        match host {
+            Host::Window(off) => self.window[off..off + len].to_vec(),
+            Host::Buffer(id, off) => self.buffers[id.0].as_slice()[off..off + len].to_vec(),
+        }
     }
 
-    pub fn exec_submit(&mut self, _slot: u32) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    fn write_host_slice(&mut self, host: Host, src: &[u8]) {
+        match host {
+            Host::Window(off) => self.window[off..off + src.len()].copy_from_slice(src),
+            Host::Buffer(id, off) => {
+                self.buffers[id.0].as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+            }
+        }
     }
 
-    pub fn exec_wait(&mut self, _slot: u32) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    fn run_mock_eval(&mut self, slot: u32) {
+        let mut eval = {
+            let mut card = self.card.lock().unwrap();
+            card.executed_slots.push(slot);
+            card.eval.take()
+        };
+        if let (Some(spec), Some(f)) = (self.installed.get(&slot).copied(), eval.as_mut()) {
+            let inp = self.read_host_slice(spec.input, spec.input_bytes);
+            let mut out = vec![0u8; spec.output_bytes];
+            f(slot, &inp, &mut out);
+            self.write_host_slice(spec.output, &out);
+        }
+        if let Some(f) = eval {
+            self.card.lock().unwrap().eval = Some(f);
+        }
+    }
+
+    fn write_mock_response(&mut self, inf_us: u32) {
+        let size = std::mem::size_of::<Response>();
+        if self.window.len() >= size {
+            self.window[..size].fill(0);
+            self.window[0..4].copy_from_slice(&1u32.to_ne_bytes());
+            self.window[4..8].copy_from_slice(&inf_us.to_ne_bytes());
+            self.window[20..24].copy_from_slice(&std::process::id().to_ne_bytes());
+        }
+    }
+
+    pub fn exec(&mut self, slot: u32, _batch: bool) -> io::Result<()> {
+        let inf = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::Exec);
+            card.exec_inf_us
+        };
+        if let Some(inf_us) = inf {
+            if self.in_flight.is_some() {
+                return Err(busy());
+            }
+            self.run_mock_eval(slot);
+            self.write_mock_response(inf_us);
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    pub fn exec_submit(&mut self, slot: u32) -> io::Result<()> {
+        let enabled = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::ExecSubmit);
+            card.exec_inf_us.is_some()
+        };
+        if !enabled {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        if self.in_flight.is_some() {
+            return Err(busy());
+        }
+        self.in_flight = Some(slot);
+        Ok(())
+    }
+
+    pub fn exec_wait(&mut self, slot: u32) -> io::Result<()> {
+        let (inf, fail) = {
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::ExecWait);
+            let fail = if card.fail_waits_remaining > 0 {
+                card.fail_waits_remaining -= 1;
+                true
+            } else if card.fail_next_wait {
+                card.fail_next_wait = false;
+                true
+            } else {
+                false
+            };
+            (card.exec_inf_us, fail)
+        };
+        let Some(inf_us) = inf else {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        };
+        if self.in_flight != Some(slot) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        if fail {
+            return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+        }
+        self.run_mock_eval(slot);
+        self.in_flight = None;
+        self.write_mock_response(inf_us);
+        Ok(())
     }
 
     pub fn exec_chain(&mut self, _chain: &Chain) -> io::Result<()> {
@@ -221,11 +441,12 @@ impl MockDevice {
     }
 
     pub fn in_flight(&self) -> Option<u32> {
-        None
+        self.in_flight
     }
 
-    pub fn submit(&mut self, _slot: u32) -> io::Result<MockSubmitted<'_>> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn submit(&mut self, slot: u32) -> io::Result<MockSubmitted<'_>> {
+        self.exec_submit(slot)?;
+        Ok(MockSubmitted { dev: self, slot, done: false })
     }
 
     pub fn window_len(&self) -> usize {
@@ -233,10 +454,12 @@ impl MockDevice {
     }
 
     pub fn window(&self) -> &[u8] {
+        assert!(self.in_flight.is_none(), "DMA plan in flight");
         &self.window
     }
 
     pub fn window_mut(&mut self) -> &mut [u8] {
+        assert!(self.in_flight.is_none(), "DMA plan in flight");
         &mut self.window
     }
 
@@ -246,29 +469,75 @@ impl MockDevice {
     }
 
     pub fn buffer(&self, id: BufferId) -> &[u8] {
+        assert!(self.in_flight.is_none(), "DMA plan in flight");
         self.buffers[id.0].as_slice()
     }
 
     pub fn buffer_mut(&mut self, id: BufferId) -> &mut [u8] {
+        assert!(self.in_flight.is_none(), "DMA plan in flight");
         self.buffers[id.0].as_mut_slice()
     }
 }
 
 impl Drop for MockDevice {
     fn drop(&mut self) {
-        let mut card = self.card.lock().unwrap();
-        card.calls.push(Call::Close);
-        if self.window_len() != 0 {
-            card.mapped = false;
+        // 1. Mirror dx_uapi::Device::drop (`os.rs:205`): retry EXEC_WAIT while fd, window, and
+        //    registered host DMA buffers are all still owned.
+        if let Some(slot) = self.in_flight {
+            let window_owned = !self.window.is_empty();
+            let buffers_owned = !self.buffers.is_empty();
+            let succeeded = self.exec_wait(slot).is_ok();
+            self.card.lock().unwrap().drop_events.push(DropEvent::RetryWait {
+                slot,
+                window_owned,
+                buffers_owned,
+                file_open: true,
+                succeeded,
+            });
         }
-        card.open_files -= 1;
+        // 2. Mirror field drop order in dx_uapi::Device (`os.rs:197-200`):
+        //    window (munmap) -> file (close) -> buffers (free registered DMA buffers).
+        if !self.window.is_empty() {
+            let buffers_owned = !self.buffers.is_empty();
+            {
+                let mut card = self.card.lock().unwrap();
+                card.drop_events.push(DropEvent::UnmapWindow { buffers_owned, file_open: true });
+                card.mapped = false;
+            }
+            self.window.clear();
+        }
+        {
+            let buffers_owned = !self.buffers.is_empty();
+            let mut card = self.card.lock().unwrap();
+            card.calls.push(Call::Close);
+            card.drop_events.push(DropEvent::Close { buffers_owned });
+            card.open_files -= 1;
+        }
+        if !self.buffers.is_empty() {
+            let count = self.buffers.len();
+            self.card.lock().unwrap().drop_events.push(DropEvent::FreeBuffers { count });
+            self.buffers.clear();
+        }
     }
 }
 
-pub(crate) struct MockSubmitted<'a>(std::marker::PhantomData<&'a mut MockDevice>);
+pub(crate) struct MockSubmitted<'a> {
+    dev: &'a mut MockDevice,
+    slot: u32,
+    done: bool,
+}
 
 impl MockSubmitted<'_> {
-    pub fn wait(self) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+    pub fn wait(mut self) -> io::Result<()> {
+        self.done = true;
+        self.dev.exec_wait(self.slot)
+    }
+}
+
+impl Drop for MockSubmitted<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.dev.exec_wait(self.slot);
+        }
     }
 }

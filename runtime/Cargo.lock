@@ -145,8 +145,10 @@ dependencies = [
  "dx-pack",
  "dx-profiler",
  "dx-rt",
+ "dx-rt-test",
  "dx-uapi",
  "dxnn",
+ "libc",
  "rayon",
 ]
 
@@ -187,6 +189,16 @@ dependencies = [
 
 [[package]]
 name = "dx-rt"
+version = "3.1.0"
+dependencies = [
+ "bytemuck",
+ "dx-uapi",
+ "dxnn",
+ "libc",
+]
+
+[[package]]
+name = "dx-rt-test"
 version = "3.1.0"
 dependencies = [
  "bytemuck",
