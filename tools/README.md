@@ -104,7 +104,7 @@ Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 (
 
 ## Profiler report
 
-`tools/dx_profile_report.py` parses Perfetto / Chrome Trace JSON exported by `dx_open_llm --profile`, `dx_open_prof`, or `runtime/include/dx_profiler.hpp` and prints achieved LPDDR5 bandwidth (omitting `% peak` unless `--peak-bw-gbs <GB/s>` supplies a measured reference peak), top-10 hotspot graphs, top-10 host gaps, TPOT percentiles, and bottleneck classification:
+`tools/dx_profile_report.py` parses Perfetto / Chrome Trace JSON exported by `dx_open_llm --profile` or `dx_open_prof` and prints achieved LPDDR5 bandwidth (omitting `% peak` unless `--peak-bw-gbs <GB/s>` supplies a measured reference peak), top-10 hotspot graphs, top-10 host gaps, TPOT percentiles, and bottleneck classification:
 
 ```sh
 python3 tools/dx_profile_report.py trace.json --json summary.json [--peak-bw-gbs <GB/s>]

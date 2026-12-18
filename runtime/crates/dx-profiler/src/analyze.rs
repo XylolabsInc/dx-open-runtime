@@ -495,7 +495,7 @@ pub fn analyze_records(
     }
 }
 
-/// Parse any Perfetto / Chrome Trace JSON exported by Rust `dx-profiler` or C++20 `dx_profiler.hpp`
+/// Parse any Perfetto / Chrome Trace JSON exported by Rust `dx-profiler`
 /// and compute its [`ProfileSummary`]. Uses `metadata.lpddr5_peak_bytes_per_sec` when present.
 pub fn analyze_trace_json(raw_json: &str) -> Result<ProfileSummary> {
     analyze_trace_json_with_peak(raw_json, None)

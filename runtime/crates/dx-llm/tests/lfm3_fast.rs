@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! The f32 LFM3 host kernels against `tests/data/lfm3_fast.golden`, produced from the AVX2
-//! code of the shipped LFM3 runtime (`tests/cpp/lfm3_fast.cpp`, `build_fast.sh`). Every value
+//! code of the archived LFM3 runtime (`cpp-runtime-3.0.0`). Every value
 //! must match bit for bit.
 
 use dx_llm::kernels::{attend_lfm3_f32, exp_cephes, swiglu_lfm3};
