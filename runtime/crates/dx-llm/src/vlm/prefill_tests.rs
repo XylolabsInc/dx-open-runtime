@@ -718,15 +718,44 @@ fn gemma4_multimodal_splice_greedy_and_fast_math() {
     let prompt = [2i64, 28, 28, 7, 29, 11, 4, 15, 9, 3, 12];
     let img = SoftTokens::new(2, d, (0..2 * d).map(|i| ((i as f32 * 0.13).sin()) * 0.5).collect()).unwrap();
     let aud = SoftTokens::new(1, d, (0..d).map(|i| ((i as f32 * 0.27).cos()) * 0.5).collect()).unwrap();
-    let plan =
-        PromptPlan::new(&prompt, vec![Splice { token_id: 28, tokens: img }, Splice { token_id: 29, tokens: aud }], d)
-            .unwrap();
+    let plan = PromptPlan::new(
+        &prompt,
+        vec![Splice { token_id: 28, tokens: img.clone() }, Splice { token_id: 29, tokens: aud.clone() }],
+        d,
+    )
+    .unwrap();
 
     let mut dec = open();
     for (pos, &tok) in prompt.iter().enumerate() {
         dec.forward_planned(tok, pos, &plan, pos + 1 == prompt.len(), &mut Timing::default()).unwrap();
     }
     let dec_first = dec.logits.clone();
+
+    // Spliced positions must look up pad token 0 in PLE, independent of the placeholder token ID.
+    let alt_prompt = [2i64, 30, 30, 7, 31, 11, 4, 15, 9, 3, 12];
+    let alt_plan = PromptPlan::new(
+        &alt_prompt,
+        vec![Splice { token_id: 30, tokens: img }, Splice { token_id: 31, tokens: aud }],
+        d,
+    )
+    .unwrap();
+    let mut alt_dec = open();
+    for (pos, &tok) in alt_prompt.iter().enumerate() {
+        alt_dec.forward_planned(tok, pos, &alt_plan, pos + 1 == alt_prompt.len(), &mut Timing::default()).unwrap();
+    }
+    assert!(same(&dec_first, &alt_dec.logits), "Gemma-4 spliced PLE leaked placeholder token ID");
+
+    // Standalone forward_embed must also use pad token 0 in PLE and match forward_planned bit-for-bit.
+    let mut emb_m = open();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let predict = pos + 1 == prompt.len();
+        if let Some(e) = plan.embed(pos) {
+            emb_m.forward_embed(e, pos, predict, &mut Timing::default()).unwrap();
+        } else {
+            emb_m.forward(tok, pos, predict, &mut Timing::default()).unwrap();
+        }
+    }
+    assert!(same(&dec_first, &emb_m.logits), "Gemma-4 forward_embed diverged from forward_planned");
 
     let mut pf = open();
     assert!(pf.prefill_with_plan(&prompt, &plan, &mut Timing::default()).unwrap());
