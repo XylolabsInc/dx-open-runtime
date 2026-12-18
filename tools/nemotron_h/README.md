@@ -1,21 +1,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0
-Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 # Nemotron-H FP32 checkpoint gate
 
-Run from the patched repository root on x86-64 Linux. The exporter uses
-native Transformers `NemotronHForCausalLM` and CPU PyTorch. Use
-Transformers 5.27.1 or later: 5.22.1 sets each Mamba2 mixer's step limit
-to `(time_step_min, inf)` and so clamps the step at 0.001, while this
-checkpoint's `time_step_limit` is `[0, infinity)`. The exporter refuses a
-model whose mixers disagree with the config.
+Run from the repository root on x86-64 Linux. The exporter uses native Transformers `NemotronHForCausalLM` on CPU PyTorch and requires Transformers 5.27.1+ (5.22.1 clamps Mamba2 `time_step_limit` to `(time_step_min, inf)` instead of this checkpoint's `[0, infinity)`, which the exporter rejects).
 
-The pinned BF16 checkpoint widens to 15,894,227,328 bytes of FP32
-parameters (14.80 GiB). The runtime maps 14,244,765,696 bytes of FP32
-projections (13.27 GiB), plus the BF16 embedding and host state. Run
-export and comparison sequentially. Allow 32 GiB of RAM for weights, cache
-and working tensors, and at least 32 GiB of free disk for the checkpoint,
-export and traces. Choose a disk-backed temporary directory.
+The pinned BF16 checkpoint widens to 15,894,227,328 bytes of FP32 parameters (14.80 GiB), and the runtime maps 14,244,765,696 bytes of FP32 projections (13.27 GiB) plus BF16 embeddings and host state. Run export and comparison sequentially with at least 32 GiB RAM and 32 GiB free space on a disk-backed temporary directory.
 
 ```sh
 set -eu
@@ -58,17 +48,6 @@ cargo build --locked --release --manifest-path runtime/Cargo.toml -p dx-cli --bi
   --output "$NEMOTRON_GATE/traces" --ctx 2048 --threads 16 --max-abs 2e-3 --max-rms 2e-4
 ```
 
-The exporter pins `dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f`. It can
-use a pre-staged Hub cache with `--cache-dir` and `--local-files-only`.
-Each WikiText-2 case uses the next tokens in the window as continuation
-targets. Each chat case uses greedy Transformers continuation tokens
-for the declared number of steps. The second line of an IDs file can
-also specify exact continuation targets for a WikiText-2 case. Its last
-ID labels the final row. [Checkpoint configuration](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/blob/dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f/config.json) · [WikiText-2 test data](https://huggingface.co/datasets/Salesforce/wikitext/tree/d2aad4e8c2e761345360926487e081c41c50d1e1/wikitext-2-raw-v1/test)
+The exporter pins `dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f` ([checkpoint config](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/blob/dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f/config.json), [WikiText-2 test split](https://huggingface.co/datasets/Salesforce/wikitext/tree/d2aad4e8c2e761345360926487e081c41c50d1e1/wikitext-2-raw-v1/test)) and supports a pre-staged Hub cache via `--cache-dir` and `--local-files-only`. WikiText-2 cases take the next tokens in the window (or an explicit second line in the IDs file, whose last ID labels the final row) as continuation targets; chat cases use greedy Transformers continuations.
 
-The checker runs the FP32 backend token by token, with p16, with p128,
-and with both sizes. It validates the executed stages and compares every
-prompt and cached decode row. The gate requires the expected shape,
-finite logits, absolute error at most `2e-3` at every logit, RMS error
-at most `2e-4` per row, and identical argmax in every row. A failed row
-or missing trace makes the command exit nonzero.
+The checker runs the FP32 backend token by token, with `p16`, with `p128`, and with both sizes, checking every prompt and cached decode row for expected shape, finite logits, max absolute error `<= 2e-3`, per-row RMS error `<= 2e-4`, and identical argmax. Any failed row or missing trace exits nonzero.

@@ -3,7 +3,7 @@
 
 # Runtime reference
 
-Detailed pack layouts, host math rules, evaluation/precision constraints, C/Python/Rust API examples, SmolVLA option semantics, profiler trace semantics, weight-sharing checks, and C++ 3.0 parity notes for [runtime/README.md](../runtime/README.md).
+Reference manual for [runtime/README.md](../runtime/README.md): pack layouts, host math, shared-weight checks, profiler spans, C/Python/Rust examples, SmolVLA flags, and C++ 3.0 parity.
 
 ## Pack layouts
 

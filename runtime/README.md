@@ -84,7 +84,7 @@ python3 examples/generate.py model/runtime model/build/baseline --prompt 'The ca
 
 `--ids` reads prompt IDs from line 1 (line 2 = reference continuation for `--trace`), writing `<stem>.tokens` and `<stem>.csv` (`wall_ms`, `npu_ms`, `runtime_ms`, `head_ms`, `host_cpu_ms`). With `--trace`, it writes `<stem>.logits.f32`, unless `--ref-topk DIR` is given (which scores against `DIR/<stem>.lp16` + `.arg` and writes `<stem>.stats` instead).
 
-Key flags:
+Flags:
 
 - Execution: `--fast` (ABI 3), `--spin-us N` (`0..2000`, default `250`; `2000` on 3.1.0+), `--no-batch`, `--async-reap` (ABI 4 on 3.2+), `--threads N` (bit-exact).
 - Sharing & plan: `--verify-shared-weights` (`DX_VERIFY_SHARED_WEIGHTS=1`, `READ_MEM` check in `dx_open_llm`/`dx_open_vlm`), `DX_NO_WEIGHT_SHARE=1`, `--plan` (offline LFM3 footprint).
@@ -92,13 +92,7 @@ Key flags:
 - Math & KV: `--ignore-eos` (`--fixed-length`), `--temperature T --seed S` (`0` = greedy), `--compat-3.0`, `--fast-math` (~1e-5 rel rounding; keeps FP32 KV default), `--kv-dtype fp32|bf16|int8` (dense only; `bf16`/`int8` experimental; `--lfm3` is `fp32` only).
 - Profiling: `--profile TRACE.json`, `--profile-summary`, `--profile-json SUMMARY.json`, `--profile-label LABEL`, `--peak-bw-gbs GB/s` (Perfetto JSON + LPDDR5 roofline; no profiler clock calls or timing-state writes when omitted). Offline: `dx_open_prof report TRACE.json [--peak-bw-gbs GB/s]` or `python3 tools/dx_profile_report.py TRACE.json`.
 
-### Pack layouts
-
-Moved to [runtime-reference.md](../docs/runtime-reference.md#pack-layouts).
-
-### Host math
-
-Moved to [runtime-reference.md](../docs/runtime-reference.md#host-math).
+Pack layouts, host math, profiler span semantics, and C++ 3.0 parity/migration notes live in [docs/runtime-reference.md](../docs/runtime-reference.md).
 
 ## C API
 
@@ -137,14 +131,6 @@ Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 grap
 ## `dx_open_pack`
 
 `.dxpack` (`DXPK` v1) bundles run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Driver probes (`chain_test`, `map_probe`, `dispatch_bench`): [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark).
-
-## Parity with 3.0
-
-Moved to [runtime-reference.md](../docs/runtime-reference.md#parity-with-30).
-
-## Migrating from 3.0
-
-Moved to [runtime-reference.md](../docs/runtime-reference.md#migrating-from-30).
 
 ## License
 

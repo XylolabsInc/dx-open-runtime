@@ -1,8 +1,9 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 # VLM text decode and prompt prefill
 
-`dx_open_vlm` (`dx-llm::vlm`) runs text-token decode and prefill: projections and LM head on DX-M1; embeddings, norms, RoPE, attention/recurrent state, and greedy selection on host. Standalone vision encoders run via `dx_open_rt` ([`dx_open_vlm.rs`](../runtime/crates/dx-cli/src/bin/dx_open_vlm.rs), [vision CLI](../runtime/README.md#vision-and-openpilot)).
+`dx_open_vlm` (`dx-llm::vlm`) runs VLM and hybrid text decode, batched prefill, and scoped vision or audio encoders: projections and LM head run on DX-M1, while embeddings, norms, RoPE, attention or recurrent state, and greedy selection run on host. Standalone vision encoders also run via `dx_open_rt` ([`dx_open_vlm.rs`](../runtime/crates/dx-cli/src/bin/dx_open_vlm.rs), [vision CLI](../runtime/README.md#vision-and-openpilot)).
 
 | Decoder | Host state and graph boundary |
 | --- | --- |
@@ -15,8 +16,8 @@ Pack tables ([`vlm/mod.rs`](../runtime/crates/dx-llm/src/vlm/mod.rs)): `graphs.t
 
 ## Multimodal input and encoders
 
-- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): 448 × 448 input, four FP32 outputs of 196 × 2,048 (image embeddings + 3 DeepStack features).
-- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): 384 × 384 input, 144 × 2,048 embeddings post-projector.
+- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): 448 x 448 input, four FP32 outputs of 196 x 2,048 (image embeddings + 3 DeepStack features).
+- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): 384 x 384 input, 144 x 2,048 embeddings post-projector.
 
 Both `dx_open_vlm` (`qwen3`, `qwen35`, `gemma4`) and `dx_open_llm` (`dense`, `--lfm3`) accept multimodal soft-token inputs alongside token prompts ([`multimodal.rs`](../runtime/crates/dx-llm/src/multimodal.rs)):
 

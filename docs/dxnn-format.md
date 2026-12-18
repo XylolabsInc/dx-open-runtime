@@ -1,4 +1,5 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 # DXNN format read by the runtime
 
@@ -37,6 +38,6 @@ Ranks 1 through 8, nonoverlapping extents, power-of-two `align_unit <= 64`. `ALI
 | `FLOAT32 ALIGNED` | FP32 copy/transpose with zeroed padding (`scale`/`bias` null) |
 | `UINT8 PRE_IM2COL` input | Packed RGB, rows padded to `align_unit` |
 | `UINT8 PRE_FORMATTER` input | Tightly packed RGB rows |
-| `FLOAT32 FORMATTED` input (`dtype_encoded = INT8`) | Scale near 1, bias −128, batch 1, channels divisible by 64; runtime type `I8`, index `((channel / 64) * rows + row) * 64 + channel % 64` (caller supplies codes) |
+| `FLOAT32 FORMATTED` input (`dtype_encoded = INT8`) | Scale near 1, bias -128, batch 1, channels divisible by 64; runtime type `I8`, index `((channel / 64) * rows + row) * 64 + channel % 64` (caller supplies codes) |
 
 `dx_open_rt --inspect` prints `npu=1 cpu=0 commands=<N>` and each input/output tensor's direction, name, dtype, logical shape, and logical byte size (`dx_open_pack inspect` reports `input`, `output`, and `output_arena` DMA extents plus optional `xylo_ext`, whose archive version is independent of DXNN; [`dx_open_rt.rs`](../runtime/crates/dx-cli/src/bin/dx_open_rt.rs), [`xylo_ext.rs`](../runtime/crates/dx-pack/src/xylo_ext.rs)).
