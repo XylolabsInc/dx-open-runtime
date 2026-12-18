@@ -12,9 +12,9 @@
 
 <p align="center"><b>Rust runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code></b></p>
 
-<p align="center"><a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md">Docs</a> · <a href="runtime/README.md">CLI &amp; API</a> · <a href="https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md">Benchmarks</a> · <a href="https://huggingface.co/collections/Xylolabs/deepx-npu">DEEPX NPU weights</a></p>
+<p align="center"><a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md">Docs</a> · <a href="runtime/README.md">CLI &amp; API</a> · <a href="https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md">Benchmarks</a> · <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5">DEEPX NPU weights</a></p>
 
-Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) or DX-COM on [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`): text LLMs up to Qwen3-4B, VLMs, speech, embeddings, vision, and openpilot.
+Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) or DX-COM on [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, packaged together in [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite)): LLMs up to Qwen3-4B, VLMs, SmolVLA, speech, embeddings, vision, and openpilot.
 
 ## vs stock DX-RT
 
