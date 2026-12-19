@@ -1030,58 +1030,361 @@ pub(crate) fn attend_q8_slice(
         attend_q8_g4_hd64(qs, k, ks, v, vs, positions, probs, out);
         return;
     }
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let mut q_stack = [0i8; 256 * 16];
-    let mut q_heap = Vec::new();
-    let q_i8: &mut [i8] = if qs.len() <= q_stack.len() {
-        &mut q_stack[..qs.len()]
-    } else {
-        q_heap.resize(qs.len(), 0);
-        &mut q_heap
-    };
-    let mut qsc_stack = [0.0f32; 16];
-    let mut qsc_heap = Vec::new();
-    let qsc: &mut [f32] = if group <= qsc_stack.len() {
-        &mut qsc_stack[..group]
-    } else {
-        qsc_heap.resize(group, 0.0);
-        &mut qsc_heap
-    };
-    for qh in 0..group {
-        qsc[qh] = quant_row_i8(&qs[qh * head_dim..(qh + 1) * head_dim], &mut q_i8[qh * head_dim..(qh + 1) * head_dim])
-            * scale;
+    if positions == 0 || head_dim == 0 {
+        out.fill(0.0);
+        return;
     }
-    for pos in 0..positions {
-        let kr = &k[pos * head_dim..(pos + 1) * head_dim];
-        let s = ks[pos];
-        for qh in 0..group {
-            let qr = &q_i8[qh * head_dim..(qh + 1) * head_dim];
-            probs[qh * positions + pos] = (dot_i8_vnni(qr, kr) as f32) * (qsc[qh] * s);
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    attend_q8_ring_scaled(qs, k, ks, v, vs, positions, positions - 1, positions, head_dim, scale, probs, out);
+}
+
+/// Grouped FP32-KV causal attention over one KV head's head-major ring buffer
+/// `[slots, head_dim]` with explicit `scale`, covering the last `min(pos + 1, window)` entries.
+/// Reuses 4 K/V rows across every query head in `qs` and shares the exact 4-way FMA dot,
+/// softmax, and AXPY order of [`crate::vlm::math::attend_fast`] (bit-exact).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_f32_ring_scaled(
+    qs: &[f32],
+    k: &[f32],
+    v: &[f32],
+    slots: usize,
+    pos: usize,
+    window: usize,
+    head_dim: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let count = (pos + 1).min(window);
+    if count == 0 || slots == 0 || head_dim == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let group = qs.len() / head_dim;
+    let start = pos + 1 - count;
+    let ring_start = start % slots;
+    let first = count.min(slots - ring_start);
+    let second = count - first;
+
+    let mut score_span = |base_slot: usize, dst_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            let ks = [
+                &k[s0 * head_dim..(s0 + 1) * head_dim],
+                &k[(s0 + 1) * head_dim..(s0 + 2) * head_dim],
+                &k[(s0 + 2) * head_dim..(s0 + 3) * head_dim],
+                &k[(s0 + 3) * head_dim..(s0 + 4) * head_dim],
+            ];
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                let d = crate::host_simd::dot4_f32_fast(q, ks);
+                let p = &mut probs[qh * count + dst_off + j..qh * count + dst_off + j + 4];
+                p[0] = d[0] * scale;
+                p[1] = d[1] * scale;
+                p[2] = d[2] * scale;
+                p[3] = d[3] * scale;
+            }
+            j += 4;
+        }
+        while j < len {
+            let s0 = base_slot + j;
+            let kr = &k[s0 * head_dim..(s0 + 1) * head_dim];
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                probs[qh * count + dst_off + j] = crate::host_simd::dot_f32_fast(q, kr) * scale;
+            }
+            j += 1;
+        }
+    };
+    score_span(ring_start, 0, first);
+    if second > 0 {
+        score_span(0, first, second);
+    }
+    for qh in 0..group {
+        crate::host_simd::softmax_fast_in_place(&mut probs[qh * count..(qh + 1) * count]);
+    }
+    out.fill(0.0);
+    let mut accum_span = |base_slot: usize, src_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            let vs = [
+                &v[s0 * head_dim..(s0 + 1) * head_dim],
+                &v[(s0 + 1) * head_dim..(s0 + 2) * head_dim],
+                &v[(s0 + 2) * head_dim..(s0 + 3) * head_dim],
+                &v[(s0 + 3) * head_dim..(s0 + 4) * head_dim],
+            ];
+            for qh in 0..group {
+                let base = qh * count + src_off + j;
+                let w = [probs[base], probs[base + 1], probs[base + 2], probs[base + 3]];
+                crate::host_simd::axpy4_f32(w, vs, &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            j += 4;
+        }
+        while j < len {
+            let s0 = base_slot + j;
+            let vr = &v[s0 * head_dim..(s0 + 1) * head_dim];
+            for qh in 0..group {
+                let w = probs[qh * count + src_off + j];
+                axpy(w, vr, &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            j += 1;
+        }
+    };
+    accum_span(ring_start, 0, first);
+    if second > 0 {
+        accum_span(0, first, second);
+    }
+}
+
+/// Unpack one INT8 head row into FP32 (vectorizes to `vpmovsxbd` + `vcvtdq2ps` on AVX2 / `sxtl` + `scvtf` on NEON).
+#[inline(always)]
+fn unpack_i8_slice(src: &[i8], dst: &mut [f32]) {
+    let n = src.len();
+    let (sc, st) = src.as_chunks::<LANES>();
+    let (dc, dt) = dst[..n].as_chunks_mut::<LANES>();
+    for (s, d) in sc.iter().zip(dc) {
+        for l in 0..LANES {
+            d[l] = f32::from(s[l]);
         }
     }
+    for (&s, d) in st.iter().zip(dt) {
+        *d = f32::from(s);
+    }
+}
+
+/// Grouped per-row symmetric INT8-KV causal attention over one KV head's ring buffer
+/// `[slots, head_dim]` with explicit `scale`, covering the last `min(pos + 1, window)` entries.
+/// Keeps queries in FP32 and unpacks 4 INT8 K/V rows once into L1 buffers reused across every
+/// query head in the GQA group via 4-way SIMD `dot4_f32` / `axpy4_f32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_q8_ring_scaled(
+    qs: &[f32],
+    k: &[i8],
+    ks: &[f32],
+    v: &[i8],
+    vs: &[f32],
+    slots: usize,
+    pos: usize,
+    window: usize,
+    head_dim: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let count = (pos + 1).min(window);
+    if count == 0 || slots == 0 || head_dim == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let group = qs.len() / head_dim;
+    let start = pos + 1 - count;
+    let ring_start = start % slots;
+    let first = count.min(slots - ring_start);
+    let second = count - first;
+
+    let mut b0_stack = [0.0f32; 512];
+    let mut b1_stack = [0.0f32; 512];
+    let mut b2_stack = [0.0f32; 512];
+    let mut b3_stack = [0.0f32; 512];
+    let mut b_heap = Vec::new();
+    let (b0, b1, b2, b3): (&mut [f32], &mut [f32], &mut [f32], &mut [f32]) = if head_dim <= 512 {
+        (&mut b0_stack[..head_dim], &mut b1_stack[..head_dim], &mut b2_stack[..head_dim], &mut b3_stack[..head_dim])
+    } else {
+        b_heap.resize(4 * head_dim, 0.0);
+        let (r0, rest) = b_heap.split_at_mut(head_dim);
+        let (r1, rest) = rest.split_at_mut(head_dim);
+        let (r2, r3) = rest.split_at_mut(head_dim);
+        (r0, r1, r2, r3)
+    };
+
+    let mut score_span = |base_slot: usize, dst_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            unpack_i8_slice(&k[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            unpack_i8_slice(&k[(s0 + 1) * head_dim..(s0 + 2) * head_dim], b1);
+            unpack_i8_slice(&k[(s0 + 2) * head_dim..(s0 + 3) * head_dim], b2);
+            unpack_i8_slice(&k[(s0 + 3) * head_dim..(s0 + 4) * head_dim], b3);
+            let ksc = [ks[s0] * scale, ks[s0 + 1] * scale, ks[s0 + 2] * scale, ks[s0 + 3] * scale];
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                let d = crate::host_simd::dot4_f32_fast(q, [b0, b1, b2, b3]);
+                let p = &mut probs[qh * count + dst_off + j..qh * count + dst_off + j + 4];
+                p[0] = d[0] * ksc[0];
+                p[1] = d[1] * ksc[1];
+                p[2] = d[2] * ksc[2];
+                p[3] = d[3] * ksc[3];
+            }
+            j += 4;
+        }
+        while j < len {
+            let s0 = base_slot + j;
+            unpack_i8_slice(&k[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            let ksc = ks[s0] * scale;
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                probs[qh * count + dst_off + j] = crate::host_simd::dot_f32_fast(q, b0) * ksc;
+            }
+            j += 1;
+        }
+    };
+    score_span(ring_start, 0, first);
+    if second > 0 {
+        score_span(0, first, second);
+    }
     for qh in 0..group {
-        let p = &mut probs[qh * positions..(qh + 1) * positions];
-        softmax_cephes_fast(p);
-        for (pv, &sv) in p.iter_mut().zip(&vs[..positions]) {
+        let p = &mut probs[qh * count..(qh + 1) * count];
+        crate::host_simd::softmax_fast_in_place(p);
+        for (pv, &sv) in p[..first].iter_mut().zip(&vs[ring_start..ring_start + first]) {
             *pv *= sv;
+        }
+        if second > 0 {
+            for (pv, &sv) in p[first..].iter_mut().zip(&vs[..second]) {
+                *pv *= sv;
+            }
         }
     }
     out.fill(0.0);
-    for pos in 0..positions {
-        let vr = &v[pos * head_dim..(pos + 1) * head_dim];
-        let (vcs, vtail) = vr.as_chunks::<LANES>();
-        for qh in 0..group {
-            let w = probs[qh * positions + pos];
-            let (ocs, otail) = out[qh * head_dim..(qh + 1) * head_dim].as_chunks_mut::<LANES>();
-            for (oc, vc) in ocs.iter_mut().zip(vcs) {
-                for l in 0..LANES {
-                    oc[l] = w.mul_add(f32::from(vc[l]), oc[l]);
-                }
+    let mut accum_span = |base_slot: usize, src_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            unpack_i8_slice(&v[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            unpack_i8_slice(&v[(s0 + 1) * head_dim..(s0 + 2) * head_dim], b1);
+            unpack_i8_slice(&v[(s0 + 2) * head_dim..(s0 + 3) * head_dim], b2);
+            unpack_i8_slice(&v[(s0 + 3) * head_dim..(s0 + 4) * head_dim], b3);
+            for qh in 0..group {
+                let base = qh * count + src_off + j;
+                let w = [probs[base], probs[base + 1], probs[base + 2], probs[base + 3]];
+                crate::host_simd::axpy4_f32(w, [b0, b1, b2, b3], &mut out[qh * head_dim..(qh + 1) * head_dim]);
             }
-            for (o, &vv) in otail.iter_mut().zip(vtail) {
-                *o = w.mul_add(f32::from(vv), *o);
-            }
+            j += 4;
         }
+        while j < len {
+            let s0 = base_slot + j;
+            unpack_i8_slice(&v[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            for qh in 0..group {
+                let w = probs[qh * count + src_off + j];
+                axpy(w, b0, &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            j += 1;
+        }
+    };
+    accum_span(ring_start, 0, first);
+    if second > 0 {
+        accum_span(0, first, second);
+    }
+}
+
+/// Grouped BF16-KV causal attention over one KV head's ring buffer `[slots, head_dim]`
+/// with explicit `scale`, covering the last `min(pos + 1, window)` entries.
+/// Unpacks 4 BF16 K/V rows once into L1 buffers reused across every query head in the group.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_bf16_ring_scaled(
+    qs: &[f32],
+    k: &[u16],
+    v: &[u16],
+    slots: usize,
+    pos: usize,
+    window: usize,
+    head_dim: usize,
+    scale: f32,
+    probs: &mut [f32],
+    out: &mut [f32],
+) {
+    let count = (pos + 1).min(window);
+    if count == 0 || slots == 0 || head_dim == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let group = qs.len() / head_dim;
+    let start = pos + 1 - count;
+    let ring_start = start % slots;
+    let first = count.min(slots - ring_start);
+    let second = count - first;
+
+    let mut b0_stack = [0.0f32; 512];
+    let mut b1_stack = [0.0f32; 512];
+    let mut b2_stack = [0.0f32; 512];
+    let mut b3_stack = [0.0f32; 512];
+    let mut b_heap = Vec::new();
+    let (b0, b1, b2, b3): (&mut [f32], &mut [f32], &mut [f32], &mut [f32]) = if head_dim <= 512 {
+        (&mut b0_stack[..head_dim], &mut b1_stack[..head_dim], &mut b2_stack[..head_dim], &mut b3_stack[..head_dim])
+    } else {
+        b_heap.resize(4 * head_dim, 0.0);
+        let (r0, rest) = b_heap.split_at_mut(head_dim);
+        let (r1, rest) = rest.split_at_mut(head_dim);
+        let (r2, r3) = rest.split_at_mut(head_dim);
+        (r0, r1, r2, r3)
+    };
+
+    let mut score_span = |base_slot: usize, dst_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            unpack_bf16_slice(&k[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            unpack_bf16_slice(&k[(s0 + 1) * head_dim..(s0 + 2) * head_dim], b1);
+            unpack_bf16_slice(&k[(s0 + 2) * head_dim..(s0 + 3) * head_dim], b2);
+            unpack_bf16_slice(&k[(s0 + 3) * head_dim..(s0 + 4) * head_dim], b3);
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                let d = crate::host_simd::dot4_f32_fast(q, [b0, b1, b2, b3]);
+                let p = &mut probs[qh * count + dst_off + j..qh * count + dst_off + j + 4];
+                p[0] = d[0] * scale;
+                p[1] = d[1] * scale;
+                p[2] = d[2] * scale;
+                p[3] = d[3] * scale;
+            }
+            j += 4;
+        }
+        while j < len {
+            let s0 = base_slot + j;
+            unpack_bf16_slice(&k[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            for qh in 0..group {
+                let q = &qs[qh * head_dim..(qh + 1) * head_dim];
+                probs[qh * count + dst_off + j] = crate::host_simd::dot_f32_fast(q, b0) * scale;
+            }
+            j += 1;
+        }
+    };
+    score_span(ring_start, 0, first);
+    if second > 0 {
+        score_span(0, first, second);
+    }
+    for qh in 0..group {
+        crate::host_simd::softmax_fast_in_place(&mut probs[qh * count..(qh + 1) * count]);
+    }
+    out.fill(0.0);
+    let mut accum_span = |base_slot: usize, src_off: usize, len: usize| {
+        let mut j = 0;
+        while j + 4 <= len {
+            let s0 = base_slot + j;
+            unpack_bf16_slice(&v[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            unpack_bf16_slice(&v[(s0 + 1) * head_dim..(s0 + 2) * head_dim], b1);
+            unpack_bf16_slice(&v[(s0 + 2) * head_dim..(s0 + 3) * head_dim], b2);
+            unpack_bf16_slice(&v[(s0 + 3) * head_dim..(s0 + 4) * head_dim], b3);
+            for qh in 0..group {
+                let base = qh * count + src_off + j;
+                let w = [probs[base], probs[base + 1], probs[base + 2], probs[base + 3]];
+                crate::host_simd::axpy4_f32(w, [b0, b1, b2, b3], &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            j += 4;
+        }
+        while j < len {
+            let s0 = base_slot + j;
+            unpack_bf16_slice(&v[s0 * head_dim..(s0 + 1) * head_dim], b0);
+            for qh in 0..group {
+                let w = probs[qh * count + src_off + j];
+                axpy(w, b0, &mut out[qh * head_dim..(qh + 1) * head_dim]);
+            }
+            j += 1;
+        }
+    };
+    accum_span(ring_start, 0, first);
+    if second > 0 {
+        accum_span(0, first, second);
     }
 }
 
@@ -1910,6 +2213,86 @@ mod tests {
             attend(&q, &k, &v, &mut probs_fast, &mut out_fast, kv_heads, hd, true);
             let max_err = out_ord.iter().zip(&out_fast).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(max_err < 1e-5, "fast vs ordered attention max_err={max_err} for ({heads},{kv_heads},{hd})");
+        }
+    }
+
+    #[test]
+    fn attend_ring_scaled_bf16_and_int8_match_fp32_including_wrap() {
+        for (group, hd, slots, window, pos, scale) in [
+            (4, 256, 32, 32, 19, 1.0f32),
+            (4, 256, 32, 32, 45, 1.0f32),
+            (4, 512, 48, 48, 37, 1.0f32),
+            (4, 128, 32, 32, 23, 1.0 / (128.0f32).sqrt()),
+        ] {
+            let val = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 800.0;
+            let q: Vec<f32> = (0..group * hd).map(|i| val(i + 17)).collect();
+            let k_fp32: Vec<f32> = (0..slots * hd).map(|i| val(i + 131)).collect();
+            let v_fp32: Vec<f32> = (0..slots * hd).map(|i| val(i + 257)).collect();
+            let k_bf16: Vec<u16> = k_fp32.iter().map(|&x| f32_to_bf16(x)).collect();
+            let v_bf16: Vec<u16> = v_fp32.iter().map(|&x| f32_to_bf16(x)).collect();
+            let mut k_i8 = vec![0i8; slots * hd];
+            let mut v_i8 = vec![0i8; slots * hd];
+            let mut ks = vec![0.0f32; slots];
+            let mut vs = vec![0.0f32; slots];
+            for s in 0..slots {
+                ks[s] = quant_row_i8(&k_fp32[s * hd..(s + 1) * hd], &mut k_i8[s * hd..(s + 1) * hd]);
+                vs[s] = quant_row_i8(&v_fp32[s * hd..(s + 1) * hd], &mut v_i8[s * hd..(s + 1) * hd]);
+            }
+            let count = (pos + 1).min(window);
+            let mut out_ref = vec![0.0f32; group * hd];
+            let mut p_ref = vec![0.0f32; count];
+            for g in 0..group {
+                crate::vlm::math::attend(
+                    &q[g * hd..(g + 1) * hd],
+                    &k_fp32,
+                    &v_fp32,
+                    hd,
+                    slots,
+                    pos,
+                    window,
+                    scale,
+                    &mut p_ref,
+                    &mut out_ref[g * hd..(g + 1) * hd],
+                );
+            }
+            let mut out_bf16 = vec![0.0f32; group * hd];
+            let mut p_bf16 = vec![0.0f32; group * count];
+            attend_bf16_ring_scaled(&q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, &mut p_bf16, &mut out_bf16);
+            let mut out_i8 = vec![0.0f32; group * hd];
+            let mut p_i8 = vec![0.0f32; group * count];
+            attend_q8_ring_scaled(
+                &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, &mut p_i8, &mut out_i8,
+            );
+            let max_bf16 = out_ref.iter().zip(&out_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let max_i8 = out_ref.iter().zip(&out_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_bf16 < 3e-3, "bf16 ring max_err={max_bf16} (hd={hd}, pos={pos})");
+            assert!(max_i8 < 1.5e-2, "int8 ring max_err={max_i8} (hd={hd}, pos={pos})");
+            let mut out_f32_fast = vec![0.0f32; group * hd];
+            let mut p_fast = vec![0.0f32; count];
+            for g in 0..group {
+                crate::vlm::math::attend_fast(
+                    &q[g * hd..(g + 1) * hd],
+                    &k_fp32,
+                    &v_fp32,
+                    hd,
+                    slots,
+                    pos,
+                    window,
+                    scale,
+                    &mut p_fast,
+                    &mut out_f32_fast[g * hd..(g + 1) * hd],
+                );
+            }
+            let mut out_f32_ring = vec![0.0f32; group * hd];
+            let mut p_ring = vec![0.0f32; group * count];
+            attend_f32_ring_scaled(&q, &k_fp32, &v_fp32, slots, pos, window, hd, scale, &mut p_ring, &mut out_f32_ring);
+            for i in 0..out_f32_fast.len() {
+                assert_eq!(
+                    out_f32_ring[i].to_bits(),
+                    out_f32_fast[i].to_bits(),
+                    "f32 ring bit mismatch at (hd={hd}, pos={pos})[{i}]"
+                );
+            }
         }
     }
 }

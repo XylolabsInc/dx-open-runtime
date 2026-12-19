@@ -189,6 +189,7 @@ impl Fixture {
             prefill: true,
             outliers: !dense,
             fused_ffn: false,
+            async_reap: false,
         }
     }
 
@@ -490,6 +491,7 @@ fn device_mixed_prefill_parity() {
         prefill: true,
         outliers: std::env::var("DX_PREFILL_OUTLIERS").as_deref() == Ok("1"),
         fused_ffn: true,
+        async_reap: false,
     };
     let proj = Projector::open(&pack, dims.usize("vocab").unwrap(), dims.usize("width").unwrap(), &options).unwrap();
     assert_eq!(proj.prefill_rows(), "16+128");
@@ -710,6 +712,7 @@ fn gemma4_multimodal_splice_greedy_and_fast_math() {
             prefill_size: None,
             outliers: false,
             fused_ffn: false,
+            async_reap: false,
         };
         let proj = Projector::open(&dir, vocab, d, &opts).unwrap();
         Vlm::open(&dir, proj, 64, 2).unwrap()
@@ -868,4 +871,71 @@ fn gemma4_multimodal_splice_greedy_and_fast_math() {
     }
     assert!(row0_changed_argmax, "Gemma-4 fixture row-0 perturbation did not separate greedy argmax");
     fs::write(&ple_path, &orig_ple).unwrap();
+
+    // Verify Gemma-4 Bf16 and Int8 KV cache parity against Fp32 across both sliding (wrapped) and
+    // global KV-shared layers, and bit-exact parity between single-threaded and 4-thread Gemma4SpinPool.
+    let open_t = |threads: usize| {
+        let opts = ProjectorOptions {
+            graphs: None,
+            dense: Some(dir.join("dense.bf16")),
+            host_fp32: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        let proj = Projector::open(&dir, vocab, d, &opts).unwrap();
+        Vlm::open(&dir, proj, 64, threads).unwrap()
+    };
+    let kv_seq = [2i64, 5, 7, 11, 3, 12, 4, 9, 15, 6, 8, 10, 1, 13, 14, 2, 7, 5, 9, 3];
+    let run_kv = |dtype: crate::KvDtype, fast: bool, threads: usize| -> (Vec<f32>, u64) {
+        let mut m = open_t(threads);
+        if fast {
+            m.set_numerics(crate::Numerics::Fast);
+        }
+        m.set_kv_dtype(dtype).unwrap();
+        for (pos, &tok) in kv_seq.iter().enumerate() {
+            m.forward(tok, pos, pos + 1 == kv_seq.len(), &mut Timing::default()).unwrap();
+        }
+        (m.logits.clone(), m.state_bytes)
+    };
+    let (logits_f32, bytes_f32) = run_kv(crate::KvDtype::Fp32, false, 1);
+    let (logits_f32_exact4, _) = run_kv(crate::KvDtype::Fp32, false, 4);
+    assert_eq!(
+        logits_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        logits_f32_exact4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "Gemma-4 exact FP32 threads=4 vs threads=1 mismatch"
+    );
+    let (logits_f32_fast1, _) = run_kv(crate::KvDtype::Fp32, true, 1);
+    let (logits_f32_fast4, _) = run_kv(crate::KvDtype::Fp32, true, 4);
+    assert_eq!(
+        logits_f32_fast1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        logits_f32_fast4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "Gemma-4 spin-pool FP32 threads=4 vs threads=1 mismatch"
+    );
+    let (logits_bf16, bytes_bf16) = run_kv(crate::KvDtype::Bf16, true, 1);
+    let (logits_bf16_4, _) = run_kv(crate::KvDtype::Bf16, true, 4);
+    assert_eq!(
+        logits_bf16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        logits_bf16_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "Gemma-4 spin-pool BF16 threads=4 vs threads=1 mismatch"
+    );
+    let (logits_i8, bytes_i8) = run_kv(crate::KvDtype::Int8, true, 1);
+    let (logits_i8_4, _) = run_kv(crate::KvDtype::Int8, true, 4);
+    assert_eq!(
+        logits_i8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        logits_i8_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "Gemma-4 spin-pool INT8 threads=4 vs threads=1 mismatch"
+    );
+    assert!(bytes_bf16 < bytes_f32 && bytes_i8 < bytes_bf16);
+    let max_bf16 = logits_f32.iter().zip(&logits_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let max_i8 = logits_f32.iter().zip(&logits_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_bf16 < 5e-2, "Gemma-4 bf16 KV logit diff too large: {max_bf16}");
+    assert!(max_i8 < 1.5e-1, "Gemma-4 int8 KV logit diff too large: {max_i8}");
+    assert_eq!(argmax(&logits_bf16), argmax(&logits_f32));
+    assert_eq!(argmax(&logits_i8), argmax(&logits_f32));
 }

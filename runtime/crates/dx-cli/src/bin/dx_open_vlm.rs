@@ -10,7 +10,7 @@ use dx_llm::multimodal::{
 };
 use dx_llm::sample::{Mt19937_64, sample};
 use dx_llm::vlm::{DEFAULT_PREFILL_SPLIT_ROWS, MAX_PREFILL_SPLIT_ROWS, Projector, ProjectorOptions, Vlm, fmt_g, math};
-use dx_llm::{Error, Numerics, Result, Submission, Timing};
+use dx_llm::{Error, KvDtype, Numerics, Result, Submission, Timing};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use std::time::Instant;
 
 const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16 | --host-fp32 weights.f32) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only] [--fast-math]
+        [--kv-dtype fp32|bf16|int8] [--async-reap]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
         [--verify-shared-weights]
         [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]
@@ -45,6 +46,8 @@ struct Options {
     continuation_only: bool,
     ignore_eos: bool,
     fast_math: bool,
+    kv_dtype: KvDtype,
+    async_reap: bool,
     batch: bool,
     verify_shared_weights: bool,
     prefill: bool,
@@ -64,6 +67,10 @@ struct Options {
 }
 
 fn parse() -> Result<Options> {
+    parse_args(std::env::args().skip(1))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut o = Options {
         pack: PathBuf::new(),
         graphs: None,
@@ -81,6 +88,8 @@ fn parse() -> Result<Options> {
         continuation_only: false,
         ignore_eos: false,
         fast_math: false,
+        kv_dtype: KvDtype::Fp32,
+        async_reap: dx_rt::DEFAULT_ASYNC_REAP,
         batch: true,
         verify_shared_weights: std::env::var("DX_VERIFY_SHARED_WEIGHTS").as_deref() == Ok("1"),
         prefill: false,
@@ -110,13 +119,13 @@ fn parse() -> Result<Options> {
 
     let usage = || Error::invalid(USAGE);
     let number = |v: &str| v.parse::<usize>().map_err(|_| usage());
-    let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--trace" => o.trace = true,
             "--continuation-only" => o.continuation_only = true,
             "--ignore-eos" => o.ignore_eos = true,
             "--fast-math" => o.fast_math = true,
+            "--async-reap" => o.async_reap = true,
             "--no-batch" => o.batch = false,
             "--verify-shared-weights" => o.verify_shared_weights = true,
             "--prefill" => o.prefill = true,
@@ -142,6 +151,7 @@ fn parse() -> Result<Options> {
                     "--max-new" => o.max_new = number(&v)?,
                     "--repeat" => o.repeat = number(&v)?,
                     "--threads" => o.threads = number(&v)?,
+                    "--kv-dtype" => o.kv_dtype = KvDtype::parse(&v)?,
                     "--prefill-split-rows" => {
                         let rows = number(&v)?;
                         if rows > MAX_PREFILL_SPLIT_ROWS {
@@ -524,12 +534,14 @@ fn run() -> Result<()> {
         prefill_size: o.prefill_size,
         outliers: o.outliers,
         fused_ffn: o.fused_ffn,
+        async_reap: o.async_reap,
     };
     let proj = Projector::open_with_weight_verification(&o.pack, vocab, width, &options, o.verify_shared_weights)?;
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
     if o.fast_math {
         m.set_numerics(Numerics::Fast);
     }
+    m.set_kv_dtype(o.kv_dtype)?;
     m.set_prefill_reference(o.prefill_reference);
     m.set_prefill_chunked(o.prefill_chunked);
     m.set_prefill_split_rows(o.prefill_split_rows);
@@ -606,5 +618,53 @@ fn main() -> ExitCode {
             eprintln!("dx_open_vlm: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_cli(args: &[&str]) -> Result<Options> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn async_reap_and_kv_dtype_default_and_opt_in() {
+        let base = parse_cli(&["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt"]).unwrap();
+        assert!(!base.async_reap);
+        assert_eq!(base.kv_dtype, KvDtype::Fp32);
+
+        let opt = parse_cli(&[
+            "--pack",
+            "p",
+            "--graphs",
+            "g",
+            "--output",
+            "o",
+            "--ids",
+            "i.txt",
+            "--async-reap",
+            "--kv-dtype",
+            "int8",
+        ])
+        .unwrap();
+        assert!(opt.async_reap);
+        assert_eq!(opt.kv_dtype, KvDtype::Int8);
+
+        let bf16 = parse_cli(&[
+            "--pack",
+            "p",
+            "--graphs",
+            "g",
+            "--output",
+            "o",
+            "--ids",
+            "i.txt",
+            "--kv-dtype",
+            "bf16",
+        ])
+        .unwrap();
+        assert_eq!(bf16.kv_dtype, KvDtype::Bf16);
     }
 }
