@@ -3,13 +3,16 @@
 //! Gemma-4 text decoder: per-layer embeddings (PLE), sliding and global attention, KV
 //! sharing between layers, GeGLU.
 
-use super::math::{Rope, RopeTable, attend_mode, gelu_tanh, rms_in_place_mode, rms_mode};
+use super::math::{Rope, RopeTable, attend, gelu_tanh, rms_in_place_mode, rms_mode};
 use super::{Common, Projector, for_heads};
+use crate::kernels::{attend_bf16_ring_scaled, attend_f32_ring_scaled, attend_q8_ring_scaled};
 use crate::multimodal::PromptPlan;
 use crate::pack::Table16;
-use crate::{Error, Result, Timing};
+use crate::spinkv::{Gemma4LayerKv, Gemma4SpinPool};
+use crate::{Error, KvDtype, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 struct Layer {
     full: bool,
@@ -17,7 +20,7 @@ struct Layer {
     hd: usize,
     kvh: usize,
     slots: usize,
-    src: usize,
+    kv_idx: usize,
     in_norm: Vec<f32>,
     post_attn: Vec<f32>,
     pre_ffn: Vec<f32>,
@@ -34,8 +37,6 @@ struct Layer {
     g_pu: usize,
     /// Fused feed-forward graph replacing `gate_up` and `down` in decoding.
     g_ffn: Option<usize>,
-    k: Vec<f32>,
-    v: Vec<f32>,
 }
 
 pub struct Gemma4 {
@@ -55,7 +56,10 @@ pub struct Gemma4 {
     pub vocab: usize,
     pub eos: Vec<i64>,
     pub state_bytes: u64,
+    kv_dtype: KvDtype,
     layers: Vec<Layer>,
+    kv_store: Arc<Vec<RwLock<Gemma4LayerKv>>>,
+    spin: Option<Gemma4SpinPool>,
     ple_norm: Vec<f32>,
     final_norm: Vec<f32>,
     inv_s: Vec<f32>,
@@ -81,7 +85,7 @@ pub struct Gemma4 {
 }
 
 impl Gemma4 {
-    pub fn open(pack: &Path, proj: &mut Projector, context: usize) -> Result<Self> {
+    pub fn open(pack: &Path, proj: &mut Projector, context: usize, threads: usize) -> Result<Self> {
         let mut c = Common::open(pack)?;
         let d = &c.dims;
         d.usize("ffn")?;
@@ -97,18 +101,30 @@ impl Gemma4 {
         let g_ple = proj.id("ple_proj")?;
         let (mut qkv_max, mut gu_max, mut state_bytes) = (0, 0, 0u64);
         let mut layers = Vec::with_capacity(l);
-        for i in 0..l {
+        let mut kv_entries = Vec::new();
+        let mut src_to_kv = vec![usize::MAX; l];
+        let mut raw_src = Vec::with_capacity(l);
+        let mut max_slots = 0usize;
+        for (i, kv_slot) in src_to_kv.iter_mut().enumerate() {
             let full = *types.as_bytes().get(i).ok_or_else(|| Error::runtime("layer_types too short"))? == b'F';
             let src = *source.get(i).ok_or_else(|| Error::runtime("kv_source too short"))?;
             let src = usize::try_from(src).ok().filter(|&s| s < l).ok_or_else(|| Error::runtime("bad kv_source"))?;
             let shared = src != i;
             let (lhd, kvh) = if full { (ghd, gkv) } else { (hd, kv) };
             let slots = if full { context } else { context.min(w) };
+            max_slots = max_slots.max(slots);
             let (in_norm, post_attn, pre_ffn, post_ffn, post_ple) =
                 (c.take(dm)?, c.take(dm)?, c.take(dm)?, c.take(dm)?, c.take(dm)?);
             let q_norm = c.take(lhd)?;
-            let (k_norm, cache) = if shared { (Vec::new(), 0) } else { (c.take(lhd)?, slots * kvh * lhd) };
-            state_bytes += 2 * cache as u64 * 4;
+            let k_norm = if shared {
+                Vec::new()
+            } else {
+                let kn = c.take(lhd)?;
+                *kv_slot = kv_entries.len();
+                state_bytes += 2 * (slots * kvh * lhd) as u64 * 4;
+                kv_entries.push(RwLock::new(Gemma4LayerKv::new(lhd, kvh, slots)));
+                kn
+            };
             let scalar = c.take(1)?[0];
             let b = format!("l{i:02}");
             let id = |s: &str| proj.id(&format!("{b}_{s}"));
@@ -118,7 +134,7 @@ impl Gemma4 {
                 hd: lhd,
                 kvh,
                 slots,
-                src,
+                kv_idx: 0,
                 in_norm,
                 post_attn,
                 pre_ffn,
@@ -134,16 +150,20 @@ impl Gemma4 {
                 g_pg: id("ple_gate")?,
                 g_pu: id("ple_up")?,
                 g_ffn: proj.fused_ffn(i),
-                k: vec![0.0; cache],
-                v: vec![0.0; cache],
             };
             qkv_max = qkv_max.max(proj.graphs[y.g_qkv].output);
             gu_max = gu_max.max(proj.graphs[y.g_gu].output);
+            raw_src.push(src);
             layers.push(y);
         }
-        if layers.iter().any(|y| layers[y.src].shared) {
-            return Err(Error::runtime("kv_source names a shared layer"));
+        for (i, &src) in raw_src.iter().enumerate() {
+            if layers[src].shared {
+                return Err(Error::runtime("kv_source names a shared layer"));
+            }
+            layers[i].kv_idx = src_to_kv[src];
         }
+        let kv_store = Arc::new(kv_entries);
+        let spin = Gemma4SpinPool::new(Arc::clone(&kv_store), h, hd.max(ghd), max_slots, threads);
         let (final_norm, inv_s, inv_f) = (c.take(dm)?, c.take(hd / 2)?, c.take(ghd / 2)?);
         c.finish()?;
         let rope_s_table = RopeTable::new(&inv_s[..hd / 2], context);
@@ -165,7 +185,10 @@ impl Gemma4 {
             vocab,
             eos,
             state_bytes,
+            kv_dtype: KvDtype::Fp32,
             layers,
+            kv_store,
+            spin,
             ple_norm,
             final_norm,
             inv_s,
@@ -189,6 +212,19 @@ impl Gemma4 {
             rope_s: Rope::default(),
             rope_f: Rope::default(),
         })
+    }
+
+    pub fn set_kv_dtype(&mut self, dtype: KvDtype) {
+        if self.kv_dtype == dtype {
+            return;
+        }
+        self.kv_dtype = dtype;
+        let mut bytes = 0u64;
+        for entry in self.kv_store.iter() {
+            let mut kv = entry.write().unwrap_or_else(|e| e.into_inner());
+            bytes += kv.set_dtype(dtype);
+        }
+        self.state_bytes = bytes;
     }
 
     fn set_ropes(&mut self, pos: usize) {
@@ -236,10 +272,11 @@ impl Gemma4 {
         proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
         let (h, hd) = (self.h, self.layers[l].hd);
         let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
-        qkv_post(&mut self.layers[l], &mut self.qkv, h, rope, pos, eps, fast);
+        qkv_post(&self.layers[l], &self.kv_store, &mut self.qkv, h, rope, pos, eps, fast, self.kv_dtype);
         attention(
-            &self.layers,
-            l,
+            &self.layers[l],
+            &self.kv_store,
+            self.spin.as_mut(),
             &self.qkv,
             pos,
             self.context,
@@ -247,6 +284,7 @@ impl Gemma4 {
             &mut self.att[..h * hd],
             &mut self.probs,
             fast,
+            self.kv_dtype,
             pool,
         );
         let y = &self.layers[l];
@@ -464,9 +502,22 @@ impl Gemma4 {
                 self.set_ropes(p0 + pos);
                 let row = &mut q[pos * qw..(pos + 1) * qw];
                 let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
-                qkv_post(&mut self.layers[l], row, h, rope, p0 + pos, eps, fast);
+                qkv_post(&self.layers[l], &self.kv_store, row, h, rope, p0 + pos, eps, fast, self.kv_dtype);
                 let out = &mut a[pos * aw..(pos + 1) * aw];
-                attention(&self.layers, l, row, p0 + pos, self.context, self.w, out, &mut self.probs, fast, pool);
+                attention(
+                    &self.layers[l],
+                    &self.kv_store,
+                    self.spin.as_mut(),
+                    row,
+                    p0 + pos,
+                    self.context,
+                    self.w,
+                    out,
+                    &mut self.probs,
+                    fast,
+                    self.kv_dtype,
+                    pool,
+                );
             }
             let y = &self.layers[l];
             proj.run_batch(proj.id(&format!("{b}_o{sfx}"))?, &a, n, &mut o, t)?;
@@ -603,7 +654,18 @@ impl Gemma4 {
 
 /// q norm and RoPE in place for one `qkv` row; for a layer with its own cache, k norm and
 /// RoPE, an unweighted v norm, and both stored in the ring slot of `pos`.
-fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usize, eps: f32, fast: bool) {
+#[allow(clippy::too_many_arguments)]
+fn qkv_post(
+    y: &Layer,
+    kv_store: &[RwLock<Gemma4LayerKv>],
+    qkv: &mut [f32],
+    heads: usize,
+    rope: &Rope,
+    pos: usize,
+    eps: f32,
+    fast: bool,
+    kv_dtype: KvDtype,
+) {
     let hd = y.hd;
     let (q, rest) = qkv.split_at_mut(heads * hd);
     for qi in q.chunks_exact_mut(hd) {
@@ -622,17 +684,18 @@ fn qkv_post(y: &mut Layer, qkv: &mut [f32], heads: usize, rope: &Rope, pos: usiz
     for vi in v[..row].chunks_exact_mut(hd) {
         rms_in_place_mode(fast, vi, None, eps);
     }
-    let slot = pos % y.slots * row;
-    y.k[slot..slot + row].copy_from_slice(k);
-    y.v[slot..slot + row].copy_from_slice(&v[..row]);
+    let slot_idx = pos % y.slots;
+    let mut kv = kv_store[y.kv_idx].write().unwrap_or_else(|e| e.into_inner());
+    kv.write_slot(slot_idx, k, &v[..row], kv_dtype);
 }
 
-/// Attention of layer `l`'s query heads over the cache of its KV source layer: the whole
-/// context for global layers, the last `window` positions for sliding ones, unscaled scores.
+/// Attention of layer `y`'s query heads over its KV source layer's head-major ring buffer:
+/// the whole context for global layers, the last `window` positions for sliding ones, unscaled scores.
 #[allow(clippy::too_many_arguments)]
 fn attention(
-    layers: &[Layer],
-    l: usize,
+    y: &Layer,
+    kv_store: &[RwLock<Gemma4LayerKv>],
+    spin: Option<&mut Gemma4SpinPool>,
     q: &[f32],
     pos: usize,
     context: usize,
@@ -640,27 +703,89 @@ fn attention(
     out: &mut [f32],
     probs: &mut [f32],
     fast: bool,
+    kv_dtype: KvDtype,
     pool: Option<&ThreadPool>,
 ) {
-    let y = &layers[l];
-    let kvl = &layers[y.src];
     let (hd, kvh) = (y.hd, y.kvh);
     let window = if y.full { context } else { window };
+    let count = (pos + 1).min(window);
+    if fast && count >= 16
+        && let Some(spin) = spin
+    {
+        spin.attend(y.kv_idx, kv_dtype, q, pos, window, out);
+        return;
+    }
+    let kvl = kv_store[y.kv_idx].read().unwrap_or_else(|e| e.into_inner());
     let heads = out.len() / hd;
-    for_heads(pool, out, hd, probs, context, |i, o, p| {
-        let g = i / (heads / kvh) * hd;
-        attend_mode(
-            fast,
-            &q[i * hd..(i + 1) * hd],
-            &kvl.k[g..],
-            &kvl.v[g..],
-            kvh * hd,
-            kvl.slots,
-            pos,
-            window,
-            1.0,
-            p,
-            o,
-        );
-    });
+    let group = heads / kvh;
+    let block = kvl.slots * hd;
+    match kv_dtype {
+        KvDtype::Fp32 if !fast => {
+            for_heads(pool, out, hd, probs, context, |i, o, p| {
+                let g = i / group;
+                attend(
+                    &q[i * hd..(i + 1) * hd],
+                    &kvl.k[g * block..(g + 1) * block],
+                    &kvl.v[g * block..(g + 1) * block],
+                    hd,
+                    kvl.slots,
+                    pos,
+                    window,
+                    1.0,
+                    p,
+                    o,
+                );
+            });
+        }
+        KvDtype::Fp32 => {
+            for g in 0..kvh {
+                attend_f32_ring_scaled(
+                    &q[g * group * hd..(g + 1) * group * hd],
+                    &kvl.k[g * block..(g + 1) * block],
+                    &kvl.v[g * block..(g + 1) * block],
+                    kvl.slots,
+                    pos,
+                    window,
+                    hd,
+                    1.0,
+                    &mut probs[..group * count],
+                    &mut out[g * group * hd..(g + 1) * group * hd],
+                );
+            }
+        }
+        KvDtype::Bf16 => {
+            for g in 0..kvh {
+                attend_bf16_ring_scaled(
+                    &q[g * group * hd..(g + 1) * group * hd],
+                    &kvl.k_bf16[g * block..(g + 1) * block],
+                    &kvl.v_bf16[g * block..(g + 1) * block],
+                    kvl.slots,
+                    pos,
+                    window,
+                    hd,
+                    1.0,
+                    &mut probs[..group * count],
+                    &mut out[g * group * hd..(g + 1) * group * hd],
+                );
+            }
+        }
+        KvDtype::Int8 => {
+            for g in 0..kvh {
+                attend_q8_ring_scaled(
+                    &q[g * group * hd..(g + 1) * group * hd],
+                    &kvl.k_i8[g * block..(g + 1) * block],
+                    &kvl.ks[g * kvl.slots..(g + 1) * kvl.slots],
+                    &kvl.v_i8[g * block..(g + 1) * block],
+                    &kvl.vs[g * kvl.slots..(g + 1) * kvl.slots],
+                    kvl.slots,
+                    pos,
+                    window,
+                    hd,
+                    1.0,
+                    &mut probs[..group * count],
+                    &mut out[g * group * hd..(g + 1) * group * hd],
+                );
+            }
+        }
+    }
 }

@@ -3,11 +3,15 @@
 //! Zero-futex spinning worker pool for short-context per-row symmetric INT8-KV attention in 100% safe Rust.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::kernels::{attend_lfm3_group_local, attend_q8_slice, quant_row_i8, rms_in_place_fast, rotate};
+use crate::KvDtype;
+use crate::kernels::{
+    attend_bf16_ring_scaled, attend_f32_ring_scaled, attend_lfm3_group_local, attend_q8_ring_scaled, attend_q8_slice,
+    f32_to_bf16, quant_row_i8, rms_in_place_fast, rotate,
+};
 
 /// Wall-clock spin window (15 ms) before parking cleanly on the condvar (covers 2.5-10 ms NPU layers & LM head).
 const SPIN_PARK_MS: u64 = 15;
@@ -1065,6 +1069,498 @@ fn lfm3_worker_loop(
             slot.store(val.to_bits(), Ordering::Relaxed);
         }
         s.done.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Head-major KV ring buffer for one unique KV-owning Gemma-4 layer (`[kvh, slots, hd]`).
+#[derive(Debug)]
+pub(crate) struct Gemma4LayerKv {
+    pub hd: usize,
+    pub kvh: usize,
+    pub slots: usize,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub k_bf16: Vec<u16>,
+    pub v_bf16: Vec<u16>,
+    pub k_i8: Vec<i8>,
+    pub v_i8: Vec<i8>,
+    pub ks: Vec<f32>,
+    pub vs: Vec<f32>,
+}
+
+impl Gemma4LayerKv {
+    pub fn new(hd: usize, kvh: usize, slots: usize) -> Self {
+        let cache = slots * kvh * hd;
+        Self {
+            hd,
+            kvh,
+            slots,
+            k: vec![0.0; cache],
+            v: vec![0.0; cache],
+            k_bf16: Vec::new(),
+            v_bf16: Vec::new(),
+            k_i8: Vec::new(),
+            v_i8: Vec::new(),
+            ks: Vec::new(),
+            vs: Vec::new(),
+        }
+    }
+
+    pub fn set_dtype(&mut self, dtype: KvDtype) -> u64 {
+        let cache = self.slots * self.kvh * self.hd;
+        let scales = self.slots * self.kvh;
+        self.k = Vec::new();
+        self.v = Vec::new();
+        self.k_bf16 = Vec::new();
+        self.v_bf16 = Vec::new();
+        self.k_i8 = Vec::new();
+        self.v_i8 = Vec::new();
+        self.ks = Vec::new();
+        self.vs = Vec::new();
+        match dtype {
+            KvDtype::Fp32 => {
+                self.k.resize(cache, 0.0);
+                self.v.resize(cache, 0.0);
+                2 * cache as u64 * 4
+            }
+            KvDtype::Bf16 => {
+                self.k_bf16.resize(cache, 0);
+                self.v_bf16.resize(cache, 0);
+                2 * cache as u64 * 2
+            }
+            KvDtype::Int8 => {
+                self.k_i8.resize(cache, 0);
+                self.v_i8.resize(cache, 0);
+                self.ks.resize(scales, 0.0);
+                self.vs.resize(scales, 0.0);
+                2 * cache as u64 + 2 * scales as u64 * 4
+            }
+        }
+    }
+
+    pub fn write_slot(&mut self, slot_idx: usize, k: &[f32], v: &[f32], dtype: KvDtype) {
+        let (hd, block) = (self.hd, self.slots * self.hd);
+        match dtype {
+            KvDtype::Fp32 => {
+                for g in 0..self.kvh {
+                    let dst_off = g * block + slot_idx * hd;
+                    self.k[dst_off..dst_off + hd].copy_from_slice(&k[g * hd..(g + 1) * hd]);
+                    self.v[dst_off..dst_off + hd].copy_from_slice(&v[g * hd..(g + 1) * hd]);
+                }
+            }
+            KvDtype::Bf16 => {
+                for g in 0..self.kvh {
+                    let dst_off = g * block + slot_idx * hd;
+                    for (d, &s) in self.k_bf16[dst_off..dst_off + hd].iter_mut().zip(&k[g * hd..(g + 1) * hd]) {
+                        *d = f32_to_bf16(s);
+                    }
+                    for (d, &s) in self.v_bf16[dst_off..dst_off + hd].iter_mut().zip(&v[g * hd..(g + 1) * hd]) {
+                        *d = f32_to_bf16(s);
+                    }
+                }
+            }
+            KvDtype::Int8 => {
+                for g in 0..self.kvh {
+                    let s_off = g * self.slots + slot_idx;
+                    let r_off = g * block + slot_idx * hd;
+                    self.ks[s_off] = quant_row_i8(&k[g * hd..(g + 1) * hd], &mut self.k_i8[r_off..r_off + hd]);
+                    self.vs[s_off] = quant_row_i8(&v[g * hd..(g + 1) * hd], &mut self.v_i8[r_off..r_off + hd]);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_attend_q_range_f32(
+    kv: &Gemma4LayerKv,
+    heads: usize,
+    q_start: usize,
+    q_end: usize,
+    q_slice: &[f32],
+    pos: usize,
+    window: usize,
+    probs: &mut [f32],
+    out_slice: &mut [f32],
+) {
+    let (hd, kvh, slots) = (kv.hd, kv.kvh, kv.slots);
+    let group = heads / kvh;
+    let block = slots * hd;
+    let count = (pos + 1).min(window);
+    let mut cur = q_start;
+    while cur < q_end {
+        let g = cur / group;
+        let sub_end = q_end.min((g + 1) * group);
+        let sub_n = sub_end - cur;
+        let loc_off = (cur - q_start) * hd;
+        attend_f32_ring_scaled(
+            &q_slice[loc_off..loc_off + sub_n * hd],
+            &kv.k[g * block..(g + 1) * block],
+            &kv.v[g * block..(g + 1) * block],
+            slots,
+            pos,
+            window,
+            hd,
+            1.0,
+            &mut probs[..sub_n * count],
+            &mut out_slice[loc_off..loc_off + sub_n * hd],
+        );
+        cur = sub_end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemma4_attend_kv_range(
+    kv: &Gemma4LayerKv,
+    dtype: KvDtype,
+    heads: usize,
+    kv_start: usize,
+    kv_end: usize,
+    q_slice: &[f32],
+    pos: usize,
+    window: usize,
+    probs: &mut [f32],
+    out_slice: &mut [f32],
+) {
+    let (hd, kvh, slots) = (kv.hd, kv.kvh, kv.slots);
+    let group = heads / kvh;
+    let block = slots * hd;
+    let count = (pos + 1).min(window);
+    for gi in 0..(kv_end - kv_start) {
+        let g = kv_start + gi;
+        let q_off = gi * group * hd;
+        let qs = &q_slice[q_off..q_off + group * hd];
+        let os = &mut out_slice[q_off..q_off + group * hd];
+        match dtype {
+            KvDtype::Fp32 => attend_f32_ring_scaled(
+                qs,
+                &kv.k[g * block..(g + 1) * block],
+                &kv.v[g * block..(g + 1) * block],
+                slots,
+                pos,
+                window,
+                hd,
+                1.0,
+                &mut probs[..group * count],
+                os,
+            ),
+            KvDtype::Bf16 => attend_bf16_ring_scaled(
+                qs,
+                &kv.k_bf16[g * block..(g + 1) * block],
+                &kv.v_bf16[g * block..(g + 1) * block],
+                slots,
+                pos,
+                window,
+                hd,
+                1.0,
+                &mut probs[..group * count],
+                os,
+            ),
+            KvDtype::Int8 => attend_q8_ring_scaled(
+                qs,
+                &kv.k_i8[g * block..(g + 1) * block],
+                &kv.ks[g * slots..(g + 1) * slots],
+                &kv.v_i8[g * block..(g + 1) * block],
+                &kv.vs[g * slots..(g + 1) * slots],
+                slots,
+                pos,
+                window,
+                hd,
+                1.0,
+                &mut probs[..group * count],
+                os,
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Gemma4SpinShared {
+    epoch: Aligned<AtomicU64>,
+    done: Aligned<AtomicU32>,
+    parked: AtomicU32,
+    stop: AtomicBool,
+    panicked: AtomicBool,
+    kv_idx: AtomicU32,
+    pos: AtomicU32,
+    window: AtomicU32,
+    mode: AtomicU32, // 0 = Fp32 (q-sharded), 1 = Bf16 (kv-sharded), 2 = Int8 (kv-sharded)
+    active: AtomicU32,
+    kv_store: Arc<Vec<RwLock<Gemma4LayerKv>>>,
+    q_buf: Vec<AtomicU64>,
+    o_buf: Vec<AtomicU64>,
+    mu: Mutex<()>,
+    cv: Condvar,
+}
+
+/// Persistent zero-futex spinning attention pool for Gemma-4 (100% safe Rust, zero duplicate KV RAM).
+/// Shards FP32 attention across query-head chunks (up to 4 threads, bit-exact with `attend_fast`)
+/// and BF16/INT8 attention across KV heads (unpacking each KV row once per GQA group).
+#[derive(Debug)]
+pub(crate) struct Gemma4SpinPool {
+    shared: Arc<Gemma4SpinShared>,
+    workers: Vec<JoinHandle<()>>,
+    epoch: u64,
+    heads: usize,
+    n_parts: usize,
+    probs0: Vec<f32>,
+}
+
+impl Gemma4SpinPool {
+    pub fn new(
+        kv_store: Arc<Vec<RwLock<Gemma4LayerKv>>>,
+        heads: usize,
+        max_hd: usize,
+        max_slots: usize,
+        threads: usize,
+    ) -> Option<Self> {
+        let n_parts = threads.min(heads).min(4);
+        if n_parts < 2 || !heads.is_multiple_of(n_parts) || !max_hd.is_multiple_of(2) || kv_store.is_empty() {
+            return None;
+        }
+        let pairs = heads * max_hd / 2;
+        let shared = Arc::new(Gemma4SpinShared {
+            epoch: Aligned(AtomicU64::new(0)),
+            done: Aligned(AtomicU32::new(0)),
+            parked: AtomicU32::new(0),
+            stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            kv_idx: AtomicU32::new(0),
+            pos: AtomicU32::new(0),
+            window: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
+            active: AtomicU32::new(0),
+            kv_store,
+            q_buf: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
+            o_buf: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(n_parts - 1);
+        for tid in 1..n_parts {
+            let s = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name("dx-g4spin".into())
+                .spawn(move || gemma4_worker_loop(s, tid, n_parts, heads, max_hd, max_slots))
+                .ok()?;
+            workers.push(handle);
+        }
+        Some(Self { shared, workers, epoch: 0, heads, n_parts, probs0: vec![0.0; heads * max_slots] })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend(
+        &mut self,
+        kv_idx: usize,
+        dtype: KvDtype,
+        q: &[f32],
+        pos: usize,
+        window: usize,
+        out: &mut [f32],
+    ) {
+        let s = &self.shared;
+        if s.panicked.load(Ordering::Acquire) {
+            panic!("dx-g4spin: worker thread panicked in a previous step");
+        }
+        let guard = s.kv_store[kv_idx].read().unwrap_or_else(|e| e.into_inner());
+        let (hd, kvh) = (guard.hd, guard.kvh);
+        let group = self.heads / kvh;
+        if dtype != KvDtype::Fp32 && kvh < 2 {
+            gemma4_attend_kv_range(&guard, dtype, self.heads, 0, kvh, q, pos, window, &mut self.probs0, out);
+            return;
+        }
+        let (mode, active, main_q_end) = match dtype {
+            KvDtype::Fp32 => (0u32, self.n_parts, self.heads / self.n_parts),
+            KvDtype::Bf16 | KvDtype::Int8 => {
+                let act = self.n_parts.min(kvh);
+                let (kv0_start, kv0_end) = split_range(kvh, act, 0);
+                debug_assert_eq!(kv0_start, 0);
+                (if dtype == KvDtype::Bf16 { 1u32 } else { 2u32 }, act, kv0_end * group)
+            }
+        };
+        let q0_end = main_q_end * hd;
+        let q_total = self.heads * hd;
+        for (slot, pair) in s.q_buf[q0_end / 2..q_total / 2].iter().zip(q[q0_end..q_total].as_chunks::<2>().0) {
+            slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+        }
+        s.kv_idx.store(kv_idx as u32, Ordering::Relaxed);
+        s.pos.store(pos as u32, Ordering::Relaxed);
+        s.window.store(window as u32, Ordering::Relaxed);
+        s.mode.store(mode, Ordering::Relaxed);
+        s.active.store(active as u32, Ordering::Relaxed);
+        s.done.0.store(0, Ordering::Relaxed);
+
+        self.epoch += 1;
+        s.epoch.0.store(self.epoch, Ordering::SeqCst);
+        if s.parked.load(Ordering::SeqCst) > 0 {
+            let _lock = s.mu.lock().unwrap_or_else(|e| e.into_inner());
+            s.cv.notify_all();
+        }
+
+        if mode == 0 {
+            gemma4_attend_q_range_f32(
+                &guard,
+                self.heads,
+                0,
+                main_q_end,
+                &q[..q0_end],
+                pos,
+                window,
+                &mut self.probs0,
+                &mut out[..q0_end],
+            );
+        } else {
+            let (_, kv0_end) = split_range(kvh, active, 0);
+            gemma4_attend_kv_range(
+                &guard,
+                dtype,
+                self.heads,
+                0,
+                kv0_end,
+                &q[..q0_end],
+                pos,
+                window,
+                &mut self.probs0,
+                &mut out[..q0_end],
+            );
+        }
+        drop(guard);
+
+        let target = (active - 1) as u32;
+        wait_workers_done(&s.done.0, &s.panicked, target, WORKER_WAIT_TIMEOUT, "dx-g4spin");
+        for (pair, slot) in out[q0_end..q_total].as_chunks_mut::<2>().0.iter_mut().zip(&s.o_buf[q0_end / 2..q_total / 2]) {
+            let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+            pair[0] = a;
+            pair[1] = b;
+        }
+    }
+}
+
+impl Drop for Gemma4SpinPool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let _lock = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[inline]
+fn split_range(total: usize, parts: usize, idx: usize) -> (usize, usize) {
+    let base = total / parts;
+    let rem = total % parts;
+    let start = idx * base + idx.min(rem);
+    let len = base + usize::from(idx < rem);
+    (start, start + len)
+}
+
+fn gemma4_worker_loop(
+    s: Arc<Gemma4SpinShared>,
+    tid: usize,
+    n_parts: usize,
+    heads: usize,
+    max_hd: usize,
+    max_slots: usize,
+) {
+    let _panic_guard = PanicGuard(&s.panicked);
+    let mut q_loc = vec![0.0f32; heads * max_hd];
+    let mut o_loc = vec![0.0f32; heads * max_hd];
+    let mut probs = vec![0.0f32; heads * max_slots];
+    let mut seen = 0u64;
+
+    loop {
+        if s.epoch.0.load(Ordering::Acquire) == seen {
+            let spin_start = Instant::now();
+            while s.epoch.0.load(Ordering::Acquire) == seen {
+                if s.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if spin_start.elapsed() >= Duration::from_millis(SPIN_PARK_MS) {
+                    let mut guard = s.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    s.parked.fetch_add(1, Ordering::SeqCst);
+                    while s.epoch.0.load(Ordering::SeqCst) == seen && !s.stop.load(Ordering::SeqCst) {
+                        guard = s.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(guard);
+                    s.parked.fetch_sub(1, Ordering::SeqCst);
+                    if s.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        seen = s.epoch.0.load(Ordering::Acquire);
+        let active = s.active.load(Ordering::Relaxed) as usize;
+        if tid >= active {
+            continue;
+        }
+        let kv_idx = s.kv_idx.load(Ordering::Relaxed) as usize;
+        let pos = s.pos.load(Ordering::Relaxed) as usize;
+        let window = s.window.load(Ordering::Relaxed) as usize;
+        let mode = s.mode.load(Ordering::Relaxed);
+        let guard = s.kv_store[kv_idx].read().unwrap_or_else(|e| e.into_inner());
+        let (hd, kvh) = (guard.hd, guard.kvh);
+        if mode == 0 {
+            let q_chunk = heads / n_parts;
+            let (q_start, q_end) = (tid * q_chunk, (tid + 1) * q_chunk);
+            let off = q_start * hd;
+            let len = q_chunk * hd;
+            for (pair, slot) in q_loc[..len].as_chunks_mut::<2>().0.iter_mut().zip(&s.q_buf[off / 2..(off + len) / 2]) {
+                let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                pair[0] = a;
+                pair[1] = b;
+            }
+            gemma4_attend_q_range_f32(
+                &guard,
+                heads,
+                q_start,
+                q_end,
+                &q_loc[..len],
+                pos,
+                window,
+                &mut probs,
+                &mut o_loc[..len],
+            );
+            drop(guard);
+            for (slot, pair) in s.o_buf[off / 2..(off + len) / 2].iter().zip(o_loc[..len].as_chunks::<2>().0) {
+                slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+            }
+            s.done.0.fetch_add(1, Ordering::Release);
+        } else {
+            let dtype = if mode == 1 { KvDtype::Bf16 } else { KvDtype::Int8 };
+            let group = heads / kvh;
+            let (kv_start, kv_end) = split_range(kvh, active, tid);
+            let off = kv_start * group * hd;
+            let len = (kv_end - kv_start) * group * hd;
+            for (pair, slot) in q_loc[..len].as_chunks_mut::<2>().0.iter_mut().zip(&s.q_buf[off / 2..(off + len) / 2]) {
+                let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
+                pair[0] = a;
+                pair[1] = b;
+            }
+            gemma4_attend_kv_range(
+                &guard,
+                dtype,
+                heads,
+                kv_start,
+                kv_end,
+                &q_loc[..len],
+                pos,
+                window,
+                &mut probs,
+                &mut o_loc[..len],
+            );
+            drop(guard);
+            for (slot, pair) in s.o_buf[off / 2..(off + len) / 2].iter().zip(o_loc[..len].as_chunks::<2>().0) {
+                slot.store(pack_f32x2(pair[0], pair[1]), Ordering::Relaxed);
+            }
+            s.done.0.fetch_add(1, Ordering::Release);
+        }
     }
 }
 

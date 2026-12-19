@@ -5,8 +5,9 @@
 use super::math::{Rope, RopeTable, attend_mode, rms_in_place_mode, rms_mode, silu};
 use super::prefill::{self, Attention, PrefillSets, prefault};
 use super::{Common, Projector, for_heads};
+use crate::kernels::{attend_bf16_ring_scaled, attend_q8_ring_scaled, f32_to_bf16, quant_row_i8};
 use crate::multimodal::PromptPlan;
-use crate::{Error, Result, Timing};
+use crate::{Error, KvDtype, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
 
@@ -23,6 +24,12 @@ struct Layer {
     g_ffn: Option<usize>,
     k: Vec<f32>,
     v: Vec<f32>,
+    k_bf16: Vec<u16>,
+    v_bf16: Vec<u16>,
+    k_i8: Vec<i8>,
+    v_i8: Vec<i8>,
+    ks: Vec<f32>,
+    vs: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +53,7 @@ fn attention(
     rope: &Rope,
     probs: &mut [f32],
     fast: bool,
+    kv_dtype: KvDtype,
     pool: Option<&ThreadPool>,
 ) {
     let (h, kv, hd, ctx) = (s.h, s.kv, s.hd, s.context);
@@ -59,14 +67,122 @@ fn attention(
         rms_in_place_mode(fast, ki, Some(&y.k_norm), s.eps);
         rope.apply(ki);
     }
-    y.k[pos * kv * hd..(pos + 1) * kv * hd].copy_from_slice(k);
-    y.v[pos * kv * hd..(pos + 1) * kv * hd].copy_from_slice(&v[..kv * hd]);
     let scale = 1.0 / (hd as f32).sqrt();
-    let (keys, values, q) = (&y.k, &y.v, &*q);
-    for_heads(pool, &mut att[..h * hd], hd, probs, ctx, |i, out, p| {
-        let g = i / (h / kv) * hd;
-        attend_mode(fast, &q[i * hd..(i + 1) * hd], &keys[g..], &values[g..], kv * hd, ctx, pos, ctx, scale, p, out);
-    });
+    let group = h / kv;
+    match kv_dtype {
+        KvDtype::Fp32 => {
+            y.k[pos * kv * hd..(pos + 1) * kv * hd].copy_from_slice(k);
+            y.v[pos * kv * hd..(pos + 1) * kv * hd].copy_from_slice(&v[..kv * hd]);
+            let (keys, values, q) = (&y.k, &y.v, &*q);
+            for_heads(pool, &mut att[..h * hd], hd, probs, ctx, |i, out, p| {
+                let g = i / group * hd;
+                attend_mode(
+                    fast,
+                    &q[i * hd..(i + 1) * hd],
+                    &keys[g..],
+                    &values[g..],
+                    kv * hd,
+                    ctx,
+                    pos,
+                    ctx,
+                    scale,
+                    p,
+                    out,
+                );
+            });
+        }
+        KvDtype::Bf16 => {
+            let block = ctx * hd;
+            for g in 0..kv {
+                let off = g * block + pos * hd;
+                for (d, &s) in y.k_bf16[off..off + hd].iter_mut().zip(&k[g * hd..(g + 1) * hd]) {
+                    *d = f32_to_bf16(s);
+                }
+                for (d, &s) in y.v_bf16[off..off + hd].iter_mut().zip(&v[g * hd..(g + 1) * hd]) {
+                    *d = f32_to_bf16(s);
+                }
+            }
+            let (keys, values, q) = (&y.k_bf16, &y.v_bf16, &*q);
+            let run_group = |g: usize, os: &mut [f32], gp: &mut [f32]| {
+                attend_bf16_ring_scaled(
+                    &q[g * group * hd..(g + 1) * group * hd],
+                    &keys[g * block..(g + 1) * block],
+                    &values[g * block..(g + 1) * block],
+                    ctx,
+                    pos,
+                    ctx,
+                    hd,
+                    scale,
+                    gp,
+                    os,
+                );
+            };
+            match pool.filter(|_| kv >= 2 && pos + 1 >= 64) {
+                Some(pool) => {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        att[..h * hd]
+                            .par_chunks_mut(group * hd)
+                            .zip(probs[..h * ctx].par_chunks_mut(group * ctx))
+                            .enumerate()
+                            .for_each(|(g, (os, gp))| run_group(g, os, gp));
+                    });
+                }
+                None => {
+                    for (g, (os, gp)) in
+                        att[..h * hd].chunks_mut(group * hd).zip(probs[..h * ctx].chunks_mut(group * ctx)).enumerate()
+                    {
+                        run_group(g, os, gp);
+                    }
+                }
+            }
+        }
+        KvDtype::Int8 => {
+            let block = ctx * hd;
+            for g in 0..kv {
+                let s_off = g * ctx + pos;
+                let r_off = g * block + pos * hd;
+                y.ks[s_off] = quant_row_i8(&k[g * hd..(g + 1) * hd], &mut y.k_i8[r_off..r_off + hd]);
+                y.vs[s_off] = quant_row_i8(&v[g * hd..(g + 1) * hd], &mut y.v_i8[r_off..r_off + hd]);
+            }
+            let (keys, ks, values, vs, q) = (&y.k_i8, &y.ks, &y.v_i8, &y.vs, &*q);
+            let run_group = |g: usize, os: &mut [f32], gp: &mut [f32]| {
+                attend_q8_ring_scaled(
+                    &q[g * group * hd..(g + 1) * group * hd],
+                    &keys[g * block..(g + 1) * block],
+                    &ks[g * ctx..(g + 1) * ctx],
+                    &values[g * block..(g + 1) * block],
+                    &vs[g * ctx..(g + 1) * ctx],
+                    ctx,
+                    pos,
+                    ctx,
+                    hd,
+                    scale,
+                    gp,
+                    os,
+                );
+            };
+            match pool.filter(|_| kv >= 2 && pos + 1 >= 64) {
+                Some(pool) => {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        att[..h * hd]
+                            .par_chunks_mut(group * hd)
+                            .zip(probs[..h * ctx].par_chunks_mut(group * ctx))
+                            .enumerate()
+                            .for_each(|(g, (os, gp))| run_group(g, os, gp));
+                    });
+                }
+                None => {
+                    for (g, (os, gp)) in
+                        att[..h * hd].chunks_mut(group * hd).zip(probs[..h * ctx].chunks_mut(group * ctx)).enumerate()
+                    {
+                        run_group(g, os, gp);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct Qwen3 {
@@ -81,6 +197,7 @@ pub struct Qwen3 {
     pub vocab: usize,
     pub eos: Vec<i64>,
     pub state_bytes: u64,
+    kv_dtype: KvDtype,
     layers: Vec<Layer>,
     final_norm: Vec<f32>,
     inv: Vec<f32>,
@@ -129,6 +246,12 @@ impl Qwen3 {
                 g_ffn: proj.fused_ffn(i),
                 k: prefault(cache, 0.0),
                 v: prefault(cache, 0.0),
+                k_bf16: Vec::new(),
+                v_bf16: Vec::new(),
+                k_i8: Vec::new(),
+                v_i8: Vec::new(),
+                ks: Vec::new(),
+                vs: Vec::new(),
             });
         }
         let (final_norm, inv) = (c.take(dm)?, c.take(hd / 2)?);
@@ -148,6 +271,7 @@ impl Qwen3 {
             vocab,
             eos,
             state_bytes,
+            kv_dtype: KvDtype::Fp32,
             layers,
             final_norm,
             inv,
@@ -165,6 +289,46 @@ impl Qwen3 {
         })
     }
 
+    pub fn set_kv_dtype(&mut self, dtype: KvDtype) {
+        if self.kv_dtype == dtype {
+            return;
+        }
+        self.kv_dtype = dtype;
+        let cache = self.context * self.kv * self.hd;
+        let scales = self.context * self.kv;
+        let mut bytes = 0u64;
+        for y in &mut self.layers {
+            y.k = Vec::new();
+            y.v = Vec::new();
+            y.k_bf16 = Vec::new();
+            y.v_bf16 = Vec::new();
+            y.k_i8 = Vec::new();
+            y.v_i8 = Vec::new();
+            y.ks = Vec::new();
+            y.vs = Vec::new();
+            match dtype {
+                KvDtype::Fp32 => {
+                    y.k = prefault(cache, 0.0);
+                    y.v = prefault(cache, 0.0);
+                    bytes += 2 * cache as u64 * 4;
+                }
+                KvDtype::Bf16 => {
+                    y.k_bf16 = prefault(cache, 0);
+                    y.v_bf16 = prefault(cache, 0);
+                    bytes += 2 * cache as u64 * 2;
+                }
+                KvDtype::Int8 => {
+                    y.k_i8 = prefault(cache, 0);
+                    y.v_i8 = prefault(cache, 0);
+                    y.ks = prefault(scales, 0.0);
+                    y.vs = prefault(scales, 0.0);
+                    bytes += 2 * cache as u64 + 2 * scales as u64 * 4;
+                }
+            }
+        }
+        self.state_bytes = bytes;
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_hidden(
         &mut self,
@@ -180,7 +344,7 @@ impl Qwen3 {
         for (l, y) in self.layers.iter_mut().enumerate() {
             rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
             proj.run(y.g_qkv, &self.x, &mut self.qkv, t)?;
-            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, fast, pool);
+            attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, fast, self.kv_dtype, pool);
             proj.run(y.g_o, &self.att, &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
                 *h += o;
@@ -314,9 +478,20 @@ impl Qwen3 {
                 let qkv = &mut p.input[..n * qkv_w];
                 let mixed = &mut p.mixed[..n * att_w];
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, qkv, pool, t)?;
-                if options.reference {
+                if options.reference || self.kv_dtype != KvDtype::Fp32 {
                     for (r, (q, out)) in qkv.chunks_exact_mut(qkv_w).zip(mixed.chunks_exact_mut(att_w)).enumerate() {
-                        attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, fast, pool);
+                        attention(
+                            s,
+                            y,
+                            q,
+                            p0 + r,
+                            out,
+                            &p.ropes[r],
+                            &mut self.probs,
+                            fast,
+                            self.kv_dtype,
+                            pool,
+                        );
                     }
                 } else {
                     Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: false, fast }

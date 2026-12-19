@@ -813,6 +813,7 @@ mod tests {
             prefill_size: None,
             outliers: false,
             fused_ffn: false,
+            async_reap: false,
         }
     }
     fn open(f: &Fixture, threads: usize) -> Result<Vlm> {

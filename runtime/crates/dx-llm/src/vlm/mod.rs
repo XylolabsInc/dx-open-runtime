@@ -42,7 +42,7 @@ mod qwen35;
 
 use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16};
-use crate::{Error, Numerics, Result, RowSink, Timing, ms};
+use crate::{Error, KvDtype, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{Residency, Session, SessionMemory, SessionPlan, Submission};
 use math::nth_element;
 use std::cell::Cell;
@@ -285,6 +285,8 @@ pub struct ProjectorOptions {
     pub outliers: bool,
     /// Use the fused feed-forward graphs `ffn.txt` lists (when the pack has one).
     pub fused_ffn: bool,
+    /// Opt-in async submit+reap on dxm1-open 3.2+ (`false` = synchronous `EXEC_SYNC`).
+    pub async_reap: bool,
 }
 
 impl Projector {
@@ -306,11 +308,12 @@ impl Projector {
             return Ok(p);
         }
         let plan = p.plan_device(&paths, strict, o.submission)?.with_weight_verification(verify_shared_weights);
-        let session = if let Some(range) = p.pinned_graphs() {
+        let mut session = if let Some(range) = p.pinned_graphs() {
             plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
         } else {
             plan.load(o.submission, o.spin_us)?
         };
+        session.set_async_reap(o.async_reap);
         p.apply_live_residency(session.residency().device_bytes)?;
         p.session = Some(session);
         if std::env::var_os("ZOO_ZERO").is_some() {
@@ -335,6 +338,13 @@ impl Projector {
     /// Enable or disable fast SIMD math on the host BF16 verification path.
     pub fn set_fast(&mut self, fast: bool) {
         self.fast = fast;
+    }
+
+    /// Enable or disable opt-in async submit+reap on the active device session.
+    pub fn set_async_reap(&mut self, enabled: bool) {
+        if let Some(session) = self.session.as_mut() {
+            session.set_async_reap(enabled);
+        }
     }
 
     fn plan_device(&mut self, paths: &[PathBuf], strict: bool, submission: Submission) -> Result<SessionPlan> {
@@ -1760,7 +1770,7 @@ impl Vlm {
                 (Kind::Qwen35(Box::new(m)), e, v, w, s)
             }
             "gemma4" => {
-                let m = gemma4::Gemma4::open(pack, &mut proj, context)?;
+                let m = gemma4::Gemma4::open(pack, &mut proj, context, threads.max(1))?;
                 let (e, v, w, s) = (m.eos.clone(), m.vocab, m.d, m.state_bytes);
                 (Kind::Gemma4(Box::new(m)), e, v, w, s)
             }
@@ -1819,6 +1829,29 @@ impl Vlm {
     pub fn set_numerics(&mut self, numerics: Numerics) {
         self.fast = numerics == Numerics::Fast;
         self.proj.set_fast(self.fast);
+    }
+
+    /// Select the host KV-cache storage precision (`Fp32`, `Bf16`, or `Int8`).
+    pub fn set_kv_dtype(&mut self, dtype: KvDtype) -> Result<()> {
+        match &mut self.model {
+            Kind::Gemma4(m) => {
+                m.set_kv_dtype(dtype);
+                self.state_bytes = m.state_bytes;
+                Ok(())
+            }
+            Kind::Qwen3(m) => {
+                m.set_kv_dtype(dtype);
+                self.state_bytes = m.state_bytes;
+                Ok(())
+            }
+            Kind::Qwen35(_) | Kind::NemotronH(_) => {
+                if dtype == KvDtype::Fp32 {
+                    Ok(())
+                } else {
+                    Err(Error::invalid(format!("--kv-dtype {dtype:?} is not supported for {} packs", self.kind)))
+                }
+            }
+        }
     }
 
     /// Use the token-by-token Qwen prompt mixers with the selected prefill graphs.

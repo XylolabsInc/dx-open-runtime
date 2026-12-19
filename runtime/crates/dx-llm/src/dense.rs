@@ -245,6 +245,9 @@ struct LayerGraphs {
     first: usize,
     shortconv: bool,
     fused_ffn: bool,
+    /// Optional standalone `l{i+1}_qkv.dxnn` graph when `l{i}_mega` ends at `h2` (`--no-final-norm`),
+    /// allowing host-side DeepStack residual injection between layers `i` and `i + 1`.
+    next_qkv: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -308,7 +311,7 @@ impl DecodePlan {
                 }
             }
             for _ in 0..d.layers {
-                layers.push(LayerGraphs { first: 0, shortconv: false, fused_ffn: false });
+                layers.push(LayerGraphs { first: 0, shortconv: false, fused_ffn: false, next_qkv: None });
             }
             let head_offset = paths.len();
             if !fused_head {
@@ -344,7 +347,8 @@ impl DecodePlan {
             } else {
                 None
             };
-            layers.push(LayerGraphs { first: paths.len(), shortconv, fused_ffn: ffn_kind.is_some() });
+            let first = paths.len();
+            let mut next_qkv = None;
             if hybrid_mega {
                 paths.push(file(if conv { "conv_mega" } else { "mega" }));
             } else if split_mega {
@@ -355,6 +359,13 @@ impl DecodePlan {
                     paths.push(fused_mega_path.clone());
                 } else {
                     paths.push(file("mega"));
+                    if i + 1 < d.layers {
+                        let next_qkv_path = folder.join(format!("l{:02}_qkv.dxnn", i + 1));
+                        if next_qkv_path.is_file() {
+                            next_qkv = Some(paths.len());
+                            paths.push(next_qkv_path);
+                        }
+                    }
                 }
             } else {
                 if shortconv {
@@ -368,6 +379,7 @@ impl DecodePlan {
                     paths.extend([file("mlp_in"), file("mlp_out")]);
                 }
             }
+            layers.push(LayerGraphs { first, shortconv, fused_ffn: ffn_kind.is_some(), next_qkv });
         }
         let ffn2 = d.layers > 0 && layers.iter().all(|l| l.fused_ffn);
         let head_offset = paths.len();
@@ -415,8 +427,9 @@ fn balanced_scales(pack: &Path, d: &Dimensions, decode: &DecodePlan, pf: &Prefil
     let file = pack.join("balanced.f32");
     let bytes = file.metadata().map_err(|_| invalid(&file))?.len();
     let qkv = d.width + d.qkv_width();
-    if decode.mega && pf.paths.is_empty() && bytes == 4 * qkv as u64 {
-        return Ok((positive(&file, qkv)?, false));
+    let standalone_qkvs = 1 + decode.layers.iter().filter(|l| l.next_qkv.is_some()).count();
+    if decode.mega && pf.paths.is_empty() && bytes == 4 * (standalone_qkvs * qkv) as u64 {
+        return Ok((positive(&file, standalone_qkvs * qkv)?, false));
     }
     let compact = (decode.ffn2 || (decode.mega && pf.ffn2))
         && (pf.paths.is_empty() || pf.ffn2)
@@ -1175,7 +1188,7 @@ impl Decoder {
                         continue;
                     }
                     if self.decode.mega {
-                        let next = if i + 1 == d.layers { 0 } else { d.qkv_width() };
+                        let next = if i + 1 == d.layers || layer.next_qkv.is_some() { 0 } else { d.qkv_width() };
                         if self.decode.split_mega {
                             self.check_fused(graph, d.query_width() + d.width, d.ffn + d.width)?;
                             self.check_fused(graph + 1, d.ffn + d.width, next + d.width)?;
@@ -1186,6 +1199,9 @@ impl Decoder {
                                 next + d.width
                             };
                             self.check_fused(graph, d.query_width() + d.width, expected_out)?;
+                            if let Some(q_idx) = layer.next_qkv {
+                                self.check_io(q_idx, d.width, d.qkv_width())?;
+                            }
                         }
                         continue;
                     }
@@ -1497,7 +1513,14 @@ impl Decoder {
         conv.short_conv(position, &self.qkv, &mut self.attention[..self.dims.width]);
     }
 
-    fn forward_mega(&mut self, position: usize, time: &mut Timing, head_mode: HeadMode) -> Result<Option<usize>> {
+    fn forward_mega(
+        &mut self,
+        position: usize,
+        plan: Option<&PromptPlan>,
+        vision_idx: Option<usize>,
+        time: &mut Timing,
+        head_mode: HeadMode,
+    ) -> Result<Option<usize>> {
         let (w, q, n) = (self.dims.width, self.dims.query_width(), self.dims.qkv_width());
         let (hd, qw, kw) = (self.dims.head_dim, self.dims.query_width(), self.dims.kv_width());
         rms_mode(self.fast, &self.hidden, &self.norms[..w], &mut self.normalized, self.dims.epsilon);
@@ -1511,8 +1534,10 @@ impl Decoder {
         for i in 0..self.dims.layers {
             let last = i + 1 == self.dims.layers;
             let g_idx = self.decode.layers[i].first;
+            let next_qkv = self.decode.layers[i].next_qkv;
+            let from_mega = i != 0 && self.decode.layers[i - 1].next_qkv.is_none();
             // Fast path: zero-copy handoff directly from previous layer's DMA output to current layer's DMA input!
-            if zero_copy {
+            if zero_copy && next_qkv.is_none() && (from_mega || self.qkv_scales.is_empty()) {
                 let o_scale =
                     if self.mega_o_scales.is_empty() { &[][..] } else { &self.mega_o_scales[i * q..(i + 1) * q] };
                 let row = &self.rotary[position * hd..(position + 1) * hd];
@@ -1606,7 +1631,7 @@ impl Decoder {
                 self.qkv[..n].copy_from_slice(&y[..n]);
                 self.hidden.copy_from_slice(&y[n..n + w]);
             }
-            self.attention_layer(i, position, i != 0);
+            self.attention_layer(i, position, from_mega);
             let o_scale = if self.mega_o_scales.is_empty() { &[][..] } else { &self.mega_o_scales[i * q..(i + 1) * q] };
             let start = Instant::now();
             let dev_us = if self.decode.split_mega {
@@ -1699,6 +1724,8 @@ impl Decoder {
                             } else {
                                 self.normalized.copy_from_slice(&y[..w]);
                             }
+                        } else if next_qkv.is_some() {
+                            self.normalized.copy_from_slice(&y[..w]);
                         } else {
                             self.qkv[..n].copy_from_slice(&y[..n]);
                             self.normalized.copy_from_slice(&y[n..n + w]);
@@ -1731,6 +1758,18 @@ impl Decoder {
             let _ = dev_us;
             if !last {
                 std::mem::swap(&mut self.hidden, &mut self.normalized);
+                if let Some(q_idx) = next_qkv {
+                    self.apply_layer_deepstack(i, plan, position, vision_idx);
+                    let next_norm = self.layers[i + 1].norm;
+                    rms_mode(
+                        self.fast,
+                        &self.hidden,
+                        &self.norms[next_norm..next_norm + w],
+                        &mut self.normalized,
+                        self.dims.epsilon,
+                    );
+                    self.linear(q_idx, In::Normalized, Out::Qkv(n), &mut scale, time)?;
+                }
             }
         }
         Ok(None)
@@ -1923,7 +1962,7 @@ impl Decoder {
 
     fn forward_layer(&mut self, index: usize, position: usize, timing: &mut Timing) -> Result<()> {
         let (w, eps) = (self.dims.width, self.dims.epsilon);
-        let LayerGraphs { first, shortconv, fused_ffn } = self.decode.layers[index];
+        let LayerGraphs { first, shortconv, fused_ffn, next_qkv: _ } = self.decode.layers[index];
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
         {
             let _g = Profiler::scope_host(
@@ -2599,6 +2638,30 @@ impl Decoder {
         self.deepstack.iter().any(|ds| (vi + 1) * w <= ds.len())
     }
 
+    fn mega_supports_deepstack(&self, plan: Option<&PromptPlan>, position: usize, vision_idx: Option<usize>) -> bool {
+        if self.decode.split_mega {
+            return false;
+        }
+        if let Some(plan) = plan {
+            for layer in 0..self.dims.layers {
+                if plan.deepstack(position, layer).is_some()
+                    && self.decode.layers.get(layer).and_then(|l| l.next_qkv).is_none()
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(vi) = vision_idx {
+            let w = self.dims.width;
+            for (layer, ds) in self.deepstack.iter().enumerate() {
+                if (vi + 1) * w <= ds.len() && self.decode.layers.get(layer).and_then(|l| l.next_qkv).is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn apply_layer_deepstack(
         &mut self,
         layer: usize,
@@ -2664,13 +2727,13 @@ impl Decoder {
                 self.predict_next(timing)?;
             }
         } else if self.decode.mega {
-            if has_ds {
+            if has_ds && !self.mega_supports_deepstack(plan, position, vision_idx) {
                 return Err(Error::invalid(
                     "deepstack residuals require an active --prefill path when mega decode graphs are used",
                 ));
             }
             let mode = if predict { HeadMode::Logits } else { HeadMode::None };
-            self.forward_mega(position, timing, mode)?;
+            self.forward_mega(position, plan, vision_idx, timing, mode)?;
             if predict && !self.decode.fused_head {
                 self.predict_next(timing)?;
             }
@@ -3128,12 +3191,12 @@ impl Engine for Decoder {
                 self.predict_argmax(timing)
             }
         } else if self.decode.mega {
-            if has_ds {
+            if has_ds && !self.mega_supports_deepstack(None, position, vision_idx) {
                 return Err(Error::invalid(
                     "deepstack residuals require an active --prefill path when mega decode graphs are used",
                 ));
             }
-            if let Some(best) = self.forward_mega(position, timing, HeadMode::Argmax)? {
+            if let Some(best) = self.forward_mega(position, None, vision_idx, timing, HeadMode::Argmax)? {
                 Ok(best)
             } else {
                 self.predict_argmax(timing)
@@ -3825,7 +3888,7 @@ mod tests {
                 dims: d.clone(),
                 decode: DecodePlan {
                     paths: Vec::new(),
-                    layers: vec![LayerGraphs { first: 0, shortconv: false, fused_ffn: false }; d.layers],
+                    layers: vec![LayerGraphs { first: 0, shortconv: false, fused_ffn: false, next_qkv: None }; d.layers],
                     head_offset: 0,
                     ffn2: false,
                     mega,
@@ -3921,5 +3984,62 @@ mod tests {
             dec.apply_layer_deepstack(layer, None, 1, vi);
         }
         assert_eq!(dec.hidden, vec![5.0, 6.0, 7.0, 8.0]);
+
+        // 3. Split-mega DeepStack admission: layers with `next_qkv` allow DeepStack; missing boundary rejects.
+        let mut split_dec = make_decoder(true, false);
+        split_dec.decode.layers[0].next_qkv = Some(2);
+        split_dec.decode.layers[1].next_qkv = Some(4);
+        split_dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
+        split_dec.set_deepstack(vec![vec![0.5; 4], vec![0.25; 4]]).unwrap();
+        assert!(split_dec.mega_supports_deepstack(None, 1, Some(0)));
+        // Adding a 3rd DeepStack tensor targeting layer 2 (which has next_qkv=None) must be rejected.
+        split_dec.set_deepstack(vec![vec![0.5; 4], vec![0.25; 4], vec![0.1; 4]]).unwrap();
+        assert!(!split_dec.mega_supports_deepstack(None, 1, Some(0)));
+        let err_split = split_dec.forward_greedy(5, 1, &mut Timing::default()).unwrap_err();
+        assert!(err_split.to_string().contains("deepstack residuals require an active --prefill path"));
+    }
+
+    #[test]
+    fn decode_plan_and_balanced_scales_support_split_mega_deepstack_boundaries() {
+        let (p, mut d) = tiny_pack("split-mega-plan");
+        d.layers = 5;
+        d.width = 4;
+        d.heads = 2;
+        d.kv_heads = 1;
+        d.head_dim = 2;
+        d.vocab = 8;
+        d.shard = 4;
+        d.convolution = vec![false; 5];
+        for name in [
+            "l00_qkv.dxnn",
+            "l00_mega.dxnn",
+            "l01_qkv.dxnn",
+            "l01_mega.dxnn",
+            "l02_qkv.dxnn",
+            "l02_mega.dxnn",
+            "l03_qkv.dxnn",
+            "l03_mega.dxnn",
+            "l04_mega.dxnn",
+            "head00.dxnn",
+            "head01.dxnn",
+        ] {
+            p.write(name, vec![0u8; 4]);
+        }
+        let plan = DecodePlan::build(&p.0, &d, true, true);
+        assert!(plan.mega && !plan.split_mega && !plan.hybrid_mega);
+        assert_eq!(plan.layers[0].next_qkv, Some(2));
+        assert_eq!(plan.layers[1].next_qkv, Some(4));
+        assert_eq!(plan.layers[2].next_qkv, Some(6));
+        assert_eq!(plan.layers[3].next_qkv, None);
+        assert_eq!(plan.layers[4].next_qkv, None);
+        assert_eq!(plan.head_offset, 9);
+        assert_eq!(plan.paths.len(), 11);
+
+        let qkv = d.width + d.qkv_width();
+        let bytes: Vec<u8> = vec![1.0f32; 4 * qkv].into_iter().flat_map(f32::to_le_bytes).collect();
+        p.write("balanced.f32", bytes);
+        let (scales, compact) = balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).unwrap();
+        assert!(!compact);
+        assert_eq!(scales.len(), 4 * qkv);
     }
 }
