@@ -5,24 +5,25 @@
 
 Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
 
-## Build
+## Build and install
 
-Requires Rust 1.100+:
+For Linux x86-64 hosts, install prebuilt binaries or build from source into `~/.local/bin` via `./scripts/install.sh` (from the repository root):
+
+```sh
+./scripts/install.sh --prebuilt           # Linux x86-64 release tarball, no Rust toolchain required
+./scripts/install.sh                      # build from source (Rust 1.100+), install to ~/.local/bin
+./scripts/install.sh --with-capi          # also install libdx_open.{so,a} and dx_open.h
+./scripts/install.sh --with-python        # also build and pip-install the dx_open Python wheel
+```
+
+Manual Cargo build and tests (defaults to `x86-64-v3` in [`.cargo/config.toml`](../.cargo/config.toml); pass `RUSTFLAGS="-C target-cpu=native"` for the local ISA):
 
 ```sh
 cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 ```
 
-Outputs in `/tmp/dx-build/release/`: CLI binaries above, `libdx_open.so`, and `libdx_open.a`. C ABI header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). Default x86-64 builds target `x86-64-v3` ([`.cargo/config.toml`](../.cargo/config.toml)); pass `RUSTFLAGS="-C target-cpu=native"` for the local ISA. Native Raspberry Pi 5 builds use the same command and output directory; cross-compiling with `--target aarch64-unknown-linux-gnu` writes binaries to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/` instead (use that directory for `PATH` and `sudo --recover`).
-
-Python wheel (3.11+):
-
-```sh
-pip install maturin
-maturin build --profile release-unwind -m runtime/crates/dx-python/Cargo.toml -o /tmp/dx-build/wheels
-pip install /tmp/dx-build/wheels/dx_open-*.whl
-```
+C ABI header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). Native Raspberry Pi 5 builds use the same command; cross-compiling with `--target aarch64-unknown-linux-gnu` writes binaries to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`.
 
 | Crate | Purpose |
 | --- | --- |
@@ -37,7 +38,7 @@ pip install /tmp/dx-build/wheels/dx_open-*.whl
 
 ## Device
 
-Commands below assume `export PATH="/tmp/dx-build/release:$PATH"` (for cross-compiled `--target <triple>` builds, use `/tmp/dx-build/<triple>/release` here and in `sudo --recover` below):
+With `~/.local/bin` on `PATH` (installed by `./scripts/install.sh`):
 
 ```sh
 dx_open_rt --info
@@ -45,7 +46,7 @@ dx_open_rt --caps
 dx_open_rt --dma-test
 ```
 
-On device-wide `EIO` after a timeout, close all clients and run `sudo /tmp/dx-build/release/dx_open_rt --recover [DEVICE]` (default `/dev/dxrt0`; `--force` for stale holders; do not reload `dxrt_driver`). See [troubleshooting.md](../docs/troubleshooting.md#recover-a-fenced-device).
+On device-wide `EIO` after a timeout, close all clients and run `sudo "$(command -v dx_open_rt)" --recover [DEVICE]` (default `/dev/dxrt0`; `--force` for stale holders; do not reload `dxrt_driver`). See [troubleshooting.md](../docs/troubleshooting.md#recover-a-fenced-device).
 
 ## Vision and openpilot
 
@@ -68,10 +69,13 @@ python3 examples/openpilot.py decode driving outputs/outputs_0.bin
 
 ## LLM decoding
 
-Projections and LM-head shards stay resident in DX-M1 LPDDR5; embeddings, norms, RoPE, FP32 KV attention, ShortConv, SwiGLU, and sampling run on host CPU.
+Projections and LM-head shards stay resident in DX-M1 LPDDR5; embeddings, norms, RoPE, FP32 KV attention, ShortConv, SwiGLU, and sampling run on host CPU. Use `./scripts/run-llm.sh` for one-command Hugging Face download, tokenization, and decoding, or invoke `dx_open_llm` directly:
 
 ```sh
-# LFM3-1.7B (Xylolabs/LFM3-1.7B-DEEPX)
+# One-command HF download, tokenize, run, and decode
+./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Hello" --max-new 64
+
+# Direct dx_open_llm CLI (LFM3-1.7B)
 dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
   --ids prompt.ids --max-new 64 --ctx 1280 --prefill --spin-us 2000 --output results
 

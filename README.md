@@ -17,7 +17,13 @@
   <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run DXNN v9 and `.dxpack` models on DEEPX DX-M1 with this Rust runtime (`dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`). Build, install, verify the card, and run a published LLM in three commands:
+Run DXNN v9 and `.dxpack` models on DEEPX DX-M1 with this Rust runtime (`dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`). Install the prebuilt Linux `x86_64` binaries in one command (no Rust toolchain needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+```
+
+Or build from source and run a published LLM:
 
 ```sh
 git clone https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runtime
@@ -31,9 +37,10 @@ Packed W6 LFM3-1.7B decoded at [40.09 ms per token](https://github.com/XylolabsI
 
 ## Install and start
 
-Requires Rust 1.100+ and [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, installed via `sudo ./install.sh`).
+Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.100+. Hardware runs require [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, installed via `sudo ./install.sh`).
 
 ```sh
+./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
 ./scripts/install.sh                 # builds release binaries to /tmp/dx-build and installs to ~/.local/bin
 ./scripts/install.sh --with-python   # also builds and installs the dx_open Python wheel (requires maturin)
 
