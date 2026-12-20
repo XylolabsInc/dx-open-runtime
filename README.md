@@ -31,7 +31,7 @@ git clone https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runti
 ./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Hello" --max-new 64
 ```
 
-Packed W6 LFM3-1.7B decoded at [40.09 ms per token](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) on DX-M1 with driver 3.2.2, a 128-token prompt and four host threads.
+Packed W6 LFM3-1.7B decoded at [24.9 tokens/s](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) (40.09 ms per token) on DX-M1 with driver 3.2.2, a 128-token prompt and four host threads.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
 
