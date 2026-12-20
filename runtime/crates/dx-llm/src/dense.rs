@@ -219,16 +219,40 @@ fn body_kinds(ffn2: bool) -> &'static [&'static str] {
     if ffn2 { &["qkv", "o", "ffn2"] } else { &["qkv", "o", "mlp_in", "mlp_out"] }
 }
 
-/// Whether `folder` holds fused feed-forward graphs (`l00_ffn2.dxnn` or `l00_ffn.dxnn`).
-pub fn fused_ffn_graphs(folder: &Path) -> bool {
+/// Contiguous sharded graph files `l{layer:02}_{kind}_s{0..K}.dxnn` when `s0` and `s1` exist.
+fn sharded_files(folder: &Path, layer: usize, kind: &str) -> Vec<PathBuf> {
+    let s0 = folder.join(format!("l{layer:02}_{kind}_s0.dxnn"));
+    let s1 = folder.join(format!("l{layer:02}_{kind}_s1.dxnn"));
+    if !s0.is_file() || !s1.is_file() {
+        return Vec::new();
+    }
+    let mut out = vec![s0, s1];
+    for s in 2..dx_uapi::MAX_OPS {
+        let p = folder.join(format!("l{layer:02}_{kind}_s{s}.dxnn"));
+        if p.is_file() {
+            out.push(p);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn has_ffn2_graphs(folder: &Path) -> bool {
     folder.join("l00_ffn2.dxnn").is_file()
+        || (folder.join("l00_ffn2_s0.dxnn").is_file() && folder.join("l00_ffn2_s1.dxnn").is_file())
+}
+
+/// Whether `folder` holds fused feed-forward graphs (`l00_ffn2.dxnn`, `l00_ffn2_s*.dxnn`, or `l00_ffn.dxnn`).
+pub fn fused_ffn_graphs(folder: &Path) -> bool {
+    has_ffn2_graphs(folder)
         || (folder.join("l00_ffn.dxnn").is_file() && std::env::var_os("DENSE_NO_FUSED").is_none())
 }
 
-/// Per layer, whether its feed-forward block runs as one fused graph: `l00_ffn2.dxnn` is
+/// Per layer, whether its feed-forward block runs as one fused graph: `l00_ffn2[_s0].dxnn` is
 /// present, or `lXX_ffn.dxnn` is in `folder` and `DENSE_NO_FUSED` is not set.
 pub fn fused_layers(folder: &Path, d: &Dimensions) -> Vec<bool> {
-    if folder.join("l00_ffn2.dxnn").is_file() {
+    if has_ffn2_graphs(folder) {
         return vec![true; d.layers];
     }
     let enabled = std::env::var_os("DENSE_NO_FUSED").is_none();
@@ -257,6 +281,9 @@ struct LayerGraphs {
     first: usize,
     shortconv: bool,
     fused_ffn: bool,
+    qkv_shards: usize,
+    o_shards: usize,
+    ffn_shards: usize,
     /// Optional standalone `l{i+1}_qkv.dxnn` graph when `l{i}_mega` ends at `h2` (`--no-final-norm`),
     /// allowing host-side DeepStack residual injection between layers `i` and `i + 1`.
     next_qkv: Option<usize>,
@@ -266,6 +293,7 @@ struct LayerGraphs {
 struct DecodePlan {
     paths: Vec<PathBuf>,
     layers: Vec<LayerGraphs>,
+    groups: Vec<(usize, usize)>,
     chains: Vec<ChainSpec>,
     head_paths: Vec<PathBuf>,
     head_offset: usize,
@@ -306,12 +334,13 @@ impl DecodePlan {
             && folder.join("l00_mega_b.dxnn").is_file();
         let mega =
             split_mega || (allow_mega && !d.convolution.iter().any(|&c| c) && folder.join("l00_mega.dxnn").is_file());
-        let all_ffn2 = !mega && !hybrid_mega && folder.join("l00_ffn2.dxnn").is_file();
+        let all_ffn2 = !mega && !hybrid_mega && has_ffn2_graphs(folder);
         let allow_fused_ffn = !mega && !hybrid_mega && !all_ffn2 && std::env::var_os("DENSE_NO_FUSED").is_none();
         let head_paths: Vec<PathBuf> = (0..d.head_shards()).map(|s| folder.join(format!("head{s:02}.dxnn"))).collect();
         let allow_fused_head = !flag("DX_NO_FUSED_HEAD");
         let mut paths = Vec::new();
         let mut layers = Vec::with_capacity(d.layers);
+        let mut groups = Vec::new();
         if !chains.is_empty() {
             let fused_path = folder.join(format!("chain{:02}_head.dxnn", chains.len() - 1));
             let fused_head = allow_fused_head && fused_path.is_file();
@@ -323,7 +352,15 @@ impl DecodePlan {
                 }
             }
             for _ in 0..d.layers {
-                layers.push(LayerGraphs { first: 0, shortconv: false, fused_ffn: false, next_qkv: None });
+                layers.push(LayerGraphs {
+                    first: 0,
+                    shortconv: false,
+                    fused_ffn: false,
+                    qkv_shards: 1,
+                    o_shards: 1,
+                    ffn_shards: 1,
+                    next_qkv: None,
+                });
             }
             let head_offset = paths.len();
             if !fused_head {
@@ -332,6 +369,7 @@ impl DecodePlan {
             return Self {
                 paths,
                 layers,
+                groups,
                 chains,
                 head_paths,
                 head_offset,
@@ -361,6 +399,9 @@ impl DecodePlan {
             };
             let first = paths.len();
             let mut next_qkv = None;
+            let mut qkv_shards = 1usize;
+            let mut o_shards = 1usize;
+            let mut ffn_shards = 1usize;
             if hybrid_mega {
                 paths.push(file(if conv { "conv_mega" } else { "mega" }));
             } else if split_mega {
@@ -384,22 +425,52 @@ impl DecodePlan {
                 if shortconv {
                     paths.push(file("shortconv"));
                 } else {
-                    paths.extend([file("qkv"), file("o")]);
+                    let qkv_s = sharded_files(folder, i, "qkv");
+                    if !qkv_s.is_empty() {
+                        qkv_shards = qkv_s.len();
+                        groups.push((paths.len(), qkv_shards));
+                        paths.extend(qkv_s);
+                    } else {
+                        paths.push(file("qkv"));
+                    }
+                    let o_s = sharded_files(folder, i, "o");
+                    if !o_s.is_empty() {
+                        o_shards = o_s.len();
+                        groups.push((paths.len(), o_shards));
+                        paths.extend(o_s);
+                    } else {
+                        paths.push(file("o"));
+                    }
                 }
                 if let Some(kind) = ffn_kind {
-                    paths.push(file(kind));
+                    let ffn_s = if kind == "ffn2" { sharded_files(folder, i, "ffn2") } else { Vec::new() };
+                    if !ffn_s.is_empty() {
+                        ffn_shards = ffn_s.len();
+                        groups.push((paths.len(), ffn_shards));
+                        paths.extend(ffn_s);
+                    } else {
+                        paths.push(file(kind));
+                    }
                 } else {
                     paths.extend([file("mlp_in"), file("mlp_out")]);
                 }
             }
-            layers.push(LayerGraphs { first, shortconv, fused_ffn: ffn_kind.is_some(), next_qkv });
+            layers.push(LayerGraphs {
+                first,
+                shortconv,
+                fused_ffn: ffn_kind.is_some(),
+                qkv_shards,
+                o_shards,
+                ffn_shards,
+                next_qkv,
+            });
         }
         let ffn2 = d.layers > 0 && layers.iter().all(|l| l.fused_ffn);
         let head_offset = paths.len();
         if !fused_head {
             paths.extend(head_paths.iter().cloned());
         }
-        Self { paths, layers, chains, head_paths, head_offset, fused_head, mega, split_mega, hybrid_mega, ffn2 }
+        Self { paths, layers, groups, chains, head_paths, head_offset, fused_head, mega, split_mega, hybrid_mega, ffn2 }
     }
 
     fn prefill_bank(&self, mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -454,6 +525,21 @@ fn balanced_scales(pack: &Path, d: &Dimensions, decode: &DecodePlan, pf: &Prefil
         && (pf.paths.is_empty() || pf.ffn2)
         && bytes == 4 * d.scale_count(true) as u64;
     Ok((positive(&file, d.scale_count(compact))?, compact))
+}
+
+fn sum_group_bytes(session: &Session, first: usize, count: usize) -> (u64, u64, u64) {
+    let (mut wb, mut rb, mut ib, mut ob) = (0u64, 0u64, 0u64, 0u64);
+    for j in 0..count {
+        if let Ok(m) = session.model(first + j) {
+            wb = wb.saturating_add(u64::from(m.weight.size));
+            rb = rb.saturating_add(u64::from(m.rmap.size));
+            if j == 0 {
+                ib = u64::from(m.input_bytes);
+            }
+            ob = ob.saturating_add(u64::from(m.output_bytes));
+        }
+    }
+    (wb, rb, ib.saturating_add(ob))
 }
 
 fn mega_input(dst: &mut [f32], attention: &[f32], scale: &[f32], hidden: &[f32]) {
@@ -926,13 +1012,18 @@ impl Decoder {
         let mut pf_first = 0;
         let mut pf_rows = 0;
         let mut pf_paths = Vec::new();
-        let load = |plan: SessionPlan| {
-            plan.with_weight_verification(device.verify_shared_weights).load(device.submission, device.spin_us)
+        let load = |plan: SessionPlan, groups: &[(usize, usize)]| {
+            let plan = plan.with_weight_verification(device.verify_shared_weights);
+            if groups.is_empty() {
+                plan.load(device.submission, device.spin_us)
+            } else {
+                plan.load_with_groups(device.submission, device.spin_us, groups)
+            }
         };
         let session = if pf.paths.is_empty() {
             let plan = SessionPlan::open(&decode.paths)?;
-            plan.memory_for(device.submission, &[], None)?;
-            load(plan)?
+            plan.memory_for(device.submission, &decode.groups, None)?;
+            load(plan, &decode.groups)?
         } else {
             let mut combined = decode.paths.clone();
             combined.extend_from_slice(&pf.paths);
@@ -940,9 +1031,11 @@ impl Decoder {
                 combined.extend_from_slice(&decode.head_paths);
             }
             let mut co_plan = None;
-            if device.submission != Submission::Fast || combined.len() <= dx_uapi::FAST_MAX_PLANS as usize {
+            let plan_slots =
+                combined.len() + if decode.groups.is_empty() { 0 } else { decode.groups.len() + 2 };
+            if device.submission != Submission::Fast || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
                 let plan = SessionPlan::open(&combined)?;
-                if co_resident(plan.memory_for(device.submission, &[], None)?) {
+                if co_resident(plan.memory_for(device.submission, &decode.groups, None)?) {
                     co_plan = Some(plan);
                 }
             }
@@ -956,9 +1049,9 @@ impl Decoder {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
                 pf_paths = pf.paths;
-                load(plan)?
+                load(plan, &decode.groups)?
             } else {
-                SessionPlan::open(&decode.paths)?.memory_for(device.submission, &[], None)?;
+                SessionPlan::open(&decode.paths)?.memory_for(device.submission, &decode.groups, None)?;
                 head_offset = pf.paths.len();
                 prefill_bank = decode.prefill_bank(pf.paths);
                 let plan = SessionPlan::open(&prefill_bank)?;
@@ -967,7 +1060,7 @@ impl Decoder {
                 if pf_rows <= 1 {
                     return Err(Error::runtime("prefill graph has rows <= 1"));
                 }
-                load(plan)?
+                load(plan, &[])?
             }
         };
 
@@ -1074,6 +1167,123 @@ impl Decoder {
         let m = self.session()?.model(graph)?;
         if m.inputs.len() != 1 || m.outputs[0].elements() != output {
             return Err(Error::runtime(format!("unexpected fused graph layout at {graph}")));
+        }
+        Ok(())
+    }
+
+    fn check_sharded_io(&self, first: usize, shards: usize, input: usize, total_output: usize) -> Result<()> {
+        let mut sum = 0usize;
+        for s in 0..shards {
+            let graph = first + s;
+            let m = self.session()?.model(graph)?;
+            let in_elems: usize = m.inputs.iter().map(|t| t.elements()).sum();
+            if m.inputs.len() != 1
+                || m.inputs[0].dtype != DType::F32
+                || in_elems != input
+                || m.outputs.len() != 1
+                || m.outputs[0].dtype != DType::F32
+                || m.outputs[0].rows != 1
+                || m.outputs[0].elements() == 0
+            {
+                return Err(Error::runtime(format!("sharded projection tensor mismatch for graph {graph}")));
+            }
+            if sum >= total_output {
+                return Err(Error::runtime(format!("extra sharded output graph at {graph}")));
+            }
+            sum += m.outputs[0].elements();
+        }
+        if sum < total_output {
+            return Err(Error::runtime(format!(
+                "sharded projection starting at {first} outputs {sum} < {total_output}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn rebuild_spin_kv(&mut self) -> Result<()> {
+        let kv = self.dims.context * self.dims.kv_width();
+        let d = &self.dims;
+        let has_attn = d.layers > d.conv_layers();
+        match self.kv_dtype {
+            KvDtype::Fp32 => {
+                let use_spin = self.threads >= 2
+                    && self.prefill.rows == 0
+                    && has_attn
+                    && d.head_dim.is_multiple_of(4);
+                self.spin_kv = if use_spin {
+                    let qk_norms = self.gather_qk_norms();
+                    let o_scales = self.gather_mega_o_scales();
+                    SpinKvPool::new_fp32_with_scales(
+                        &d.convolution,
+                        d.context,
+                        d.kv_heads,
+                        d.heads,
+                        d.head_dim,
+                        self.threads,
+                        qk_norms,
+                        d.epsilon,
+                        o_scales,
+                        self.fast,
+                    )
+                } else {
+                    None
+                };
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 {
+                        if self.spin_kv.is_some() {
+                            layer.keys = Vec::new();
+                            layer.values = Vec::new();
+                        } else if layer.keys.is_empty() {
+                            layer.keys.resize(kv, 0.0);
+                            layer.values.resize(kv, 0.0);
+                        }
+                    }
+                    layer.keys_bf16 = Vec::new();
+                    layer.values_bf16 = Vec::new();
+                }
+            }
+            KvDtype::Bf16 => {
+                self.spin_kv = None;
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 {
+                        layer.keys = Vec::new();
+                        layer.values = Vec::new();
+                        if layer.keys_bf16.is_empty() {
+                            layer.keys_bf16.resize(kv, 0);
+                            layer.values_bf16.resize(kv, 0);
+                        }
+                    }
+                }
+            }
+            KvDtype::Int8 => {
+                let qk_norms = self.gather_qk_norms();
+                let o_scales = self.gather_mega_o_scales();
+                let pool = SpinKvPool::new_with_scales(
+                    &d.convolution,
+                    d.context,
+                    d.kv_heads,
+                    d.heads,
+                    d.head_dim,
+                    self.threads,
+                    qk_norms,
+                    d.epsilon,
+                    o_scales,
+                );
+                if pool.is_none() && has_attn {
+                    return Err(Error::invalid(
+                        "--kv-dtype int8 requires attention head_dim to be a positive multiple of 4",
+                    ));
+                }
+                self.spin_kv = pool;
+                for layer in &mut self.layers {
+                    if layer.conv.is_none() && kv > 0 {
+                        layer.keys = Vec::new();
+                        layer.values = Vec::new();
+                        layer.keys_bf16 = Vec::new();
+                        layer.values_bf16 = Vec::new();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1228,12 +1438,29 @@ impl Decoder {
                         self.check_fused(graph, 2 * d.width, 2 * d.width)?;
                         graph + 1
                     } else {
-                        self.check_io(graph, d.width, d.operator_in(i))?;
-                        self.check_io(graph + 1, d.operator_out(i), d.width)?;
-                        graph + 2
+                        let o_graph = if layer.qkv_shards > 1 {
+                            self.check_sharded_io(graph, layer.qkv_shards, d.width, d.operator_in(i))?;
+                            graph + layer.qkv_shards
+                        } else {
+                            self.check_io(graph, d.width, d.operator_in(i))?;
+                            graph + 1
+                        };
+                        if layer.o_shards > 1 {
+                            self.check_sharded_io(o_graph, layer.o_shards, d.operator_out(i), d.width)?;
+                            o_graph + layer.o_shards
+                        } else {
+                            self.check_io(o_graph, d.operator_out(i), d.width)?;
+                            o_graph + 1
+                        }
                     };
                     if layer.fused_ffn {
-                        self.check_fused(ffn, d.width, d.width)?;
+                        if layer.ffn_shards > 1 {
+                            for s in 0..layer.ffn_shards {
+                                self.check_fused(ffn + s, d.width, d.width)?;
+                            }
+                        } else {
+                            self.check_fused(ffn, d.width, d.width)?;
+                        }
                     } else {
                         self.check_io(ffn, d.width, 2 * d.ffn)?;
                         self.check_io(ffn + 1, d.ffn, d.width)?;
@@ -1278,11 +1505,15 @@ impl Decoder {
             session.close_and_verify_shared_weights()?.check("exit")?;
         }
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
+        let groups: &[(usize, usize)] = if decode { &self.decode.groups } else { &[] };
         let plan = SessionPlan::open(paths)?;
-        plan.memory_for(self.device.submission, &[], None)?;
-        let mut session = plan
-            .with_weight_verification(self.device.verify_shared_weights)
-            .load(self.device.submission, self.device.spin_us)?;
+        plan.memory_for(self.device.submission, groups, None)?;
+        let plan = plan.with_weight_verification(self.device.verify_shared_weights);
+        let mut session = if groups.is_empty() {
+            plan.load(self.device.submission, self.device.spin_us)?
+        } else {
+            plan.load_with_groups(self.device.submission, self.device.spin_us, groups)?
+        };
         if self.device.verify_shared_weights {
             session.post_load_weight_report()?.check("post_load")?;
         }
@@ -1370,6 +1601,203 @@ impl Decoder {
         Ok(())
     }
 
+    /// Run a row-sharded projection concurrently across NPU cores via its pre-installed batch group,
+    /// sharing one normalized input transfer and concatenating scaled shard outputs into `output`.
+    fn linear_sharded(
+        &mut self,
+        first: usize,
+        shards: usize,
+        input: In,
+        output: Out,
+        scale: &mut usize,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        let (n, m_out) = (
+            match input {
+                In::Normalized => self.normalized.len(),
+                In::Attention(len) => len,
+                In::Product => self.product.len(),
+                In::Scaled(len) => len,
+            },
+            match output {
+                Out::Qkv(len) => len,
+                Out::Projected => self.projected.len(),
+                Out::GateUp => self.gate_up.len(),
+            },
+        );
+        let (in_scale, out_scale) = self.scales[*scale..*scale + n + m_out].split_at(n);
+        let mut fallback_scaled = Vec::new();
+        let (x, gain): (&[f32], f32) = match input {
+            In::Normalized => {
+                let g = normalize(&self.normalized, in_scale, &mut self.scaled[..n]);
+                (&self.scaled[..n], g)
+            }
+            In::Attention(len) => {
+                let g = normalize(&self.attention[..len], in_scale, &mut self.scaled[..len]);
+                (&self.scaled[..len], g)
+            }
+            In::Product => {
+                let g = normalize(&self.product, in_scale, &mut self.scaled[..n]);
+                (&self.scaled[..n], g)
+            }
+            In::Scaled(len) => {
+                fallback_scaled.resize(len, 0.0);
+                let g = normalize(&self.scaled[..len], in_scale, &mut fallback_scaled);
+                (&fallback_scaled, g)
+            }
+        };
+        let out: &mut [f32] = match output {
+            Out::Qkv(len) => &mut self.qkv[..len],
+            Out::Projected => &mut self.projected,
+            Out::GateUp => &mut self.gate_up,
+        };
+        let start = Instant::now();
+        let session = active(&mut self.session)?;
+        let fw_us = if let Some(id) = session.group_of(first) {
+            let (us, ()) = session.run_group_with(
+                id,
+                |m, buf| {
+                    let t = m.inputs.first().ok_or_else(|| Error::runtime("missing sharded input tensor"))?;
+                    t.pack_f32(x, buf).map_err(Error::from)
+                },
+                |models, buf, offsets| {
+                    let mut pos = 0usize;
+                    for (m, &base) in models.iter().zip(offsets) {
+                        let o = m.outputs.first().ok_or_else(|| Error::runtime("missing sharded output tensor"))?;
+                        let take = o.elements().min(m_out.saturating_sub(pos));
+                        let at = base + o.offset as usize;
+                        let bytes = buf
+                            .get(at..at + take * 4)
+                            .ok_or_else(|| Error::runtime("sharded output out of bounds"))?;
+                        let y: &[f32] = bytemuck::try_cast_slice(bytes)
+                            .map_err(|_| Error::runtime("unaligned sharded output"))?;
+                        for ((dst, &p), &s) in out[pos..pos + take].iter_mut().zip(y).zip(&out_scale[pos..pos + take]) {
+                            *dst = p * (s * gain);
+                        }
+                        pos += take;
+                    }
+                    if pos != m_out {
+                        return Err(Error::runtime("sharded projection output shorter than expected"));
+                    }
+                    Ok(())
+                },
+            )?;
+            us as f64
+        } else {
+            let mut pos = 0usize;
+            let mut us = 0.0f64;
+            for s in 0..shards {
+                let take = session.model(first + s)?.outputs[0].elements().min(m_out.saturating_sub(pos));
+                let (r, ()) = session.run_f32_with(
+                    first + s,
+                    |dst| dst[..n].copy_from_slice(x),
+                    |y| {
+                        for ((dst, &p), &sc) in out[pos..pos + take].iter_mut().zip(&y[..take]).zip(&out_scale[pos..pos + take]) {
+                            *dst = p * (sc * gain);
+                        }
+                    },
+                )?;
+                us += f64::from(r.inf_time);
+                pos += take;
+            }
+            if pos != m_out {
+                return Err(Error::runtime("sharded projection output shorter than expected"));
+            }
+            us
+        };
+        let wall_ms = ms(start);
+        timing.runtime += wall_ms;
+        timing.device += fw_us / 1000.0;
+        if let Some(p) = self.profiler.as_deref() {
+            let bytes = self.session.as_ref().map(|s| sum_group_bytes(s, first, shards));
+            let name = self.graph_names.get(first).map_or("linear_sharded", String::as_str);
+            crate::record_exec_timing(
+                p,
+                self.session.as_ref().and_then(Session::last_exec),
+                name,
+                bytes,
+                &self.graph_names,
+                "linear_sharded",
+                wall_ms * 1000.0,
+                fw_us,
+                self.cur_pos,
+            );
+        }
+        *scale += n + m_out;
+        Ok(())
+    }
+
+    /// Run a column-sharded fused FFN concurrently across NPU cores and sum the partial outputs in shard order.
+    fn run_fused_ffn_sharded(&mut self, first: usize, shards: usize, scale: usize, timing: &mut Timing) -> Result<()> {
+        let w = self.dims.width;
+        scaled_input(&mut self.scaled[..w], &self.normalized[..w], &self.scales[scale..scale + w]);
+        let x = &self.scaled[..w];
+        let out = &mut self.projected[..w];
+        let start = Instant::now();
+        let session = active(&mut self.session)?;
+        let fw_us = if let Some(id) = session.group_of(first) {
+            let (us, ()) = session.run_group_with(
+                id,
+                |m, buf| {
+                    let t = m.inputs.first().ok_or_else(|| Error::runtime("missing sharded ffn input tensor"))?;
+                    t.pack_f32(x, buf).map_err(Error::from)
+                },
+                |models, buf, offsets| {
+                    out.fill(0.0);
+                    for (m, &base) in models.iter().zip(offsets) {
+                        let o = m.outputs.first().ok_or_else(|| Error::runtime("missing sharded ffn output tensor"))?;
+                        let at = base + o.offset as usize;
+                        let bytes = buf
+                            .get(at..at + w * 4)
+                            .ok_or_else(|| Error::runtime("sharded ffn output out of bounds"))?;
+                        let y: &[f32] = bytemuck::try_cast_slice(bytes)
+                            .map_err(|_| Error::runtime("unaligned sharded ffn output"))?;
+                        for (dst, &v) in out.iter_mut().zip(y) {
+                            *dst += v;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            us as f64
+        } else {
+            out.fill(0.0);
+            let mut us = 0.0f64;
+            for s in 0..shards {
+                let (r, ()) = session.run_f32_with(
+                    first + s,
+                    |dst| dst[..w].copy_from_slice(x),
+                    |y| {
+                        for (dst, &v) in out.iter_mut().zip(&y[..w]) {
+                            *dst += v;
+                        }
+                    },
+                )?;
+                us += f64::from(r.inf_time);
+            }
+            us
+        };
+        let wall_ms = ms(start);
+        timing.runtime += wall_ms;
+        timing.device += fw_us / 1000.0;
+        if let Some(p) = self.profiler.as_deref() {
+            let bytes = self.session.as_ref().map(|s| sum_group_bytes(s, first, shards));
+            let name = self.graph_names.get(first).map_or("ffn2_sharded", String::as_str);
+            crate::record_exec_timing(
+                p,
+                self.session.as_ref().and_then(Session::last_exec),
+                name,
+                bytes,
+                &self.graph_names,
+                "ffn2_sharded",
+                wall_ms * 1000.0,
+                fw_us,
+                self.cur_pos,
+            );
+        }
+        Ok(())
+    }
+
     fn attention_layer(&mut self, index: usize, position: usize, from_mega: bool) {
         let d = &self.dims;
         let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
@@ -1399,13 +1827,14 @@ impl Decoder {
         let (cos, sin) = row.split_at(hd / 2);
         let (queries, rest) = qkv.split_at_mut(qw);
         let (keys, values) = rest.split_at_mut(kw);
-        if self.kv_dtype == KvDtype::Int8
+        if matches!(self.kv_dtype, KvDtype::Int8 | KvDtype::Fp32)
             && let Some(skv) = self.spin_kv.as_mut()
         {
+            let label = if self.kv_dtype == KvDtype::Int8 { "attention_int8" } else { "attention_fp32" };
             let _attn = Profiler::scope_host(
                 self.profiler.as_deref(),
                 HostOpKind::Attention,
-                "attention_int8",
+                label,
                 Some(index as u32),
                 Some(position as u32),
             );
@@ -1545,7 +1974,7 @@ impl Decoder {
         rms_mode(self.fast, &self.hidden, &self.norms[..w], &mut self.normalized, self.dims.epsilon);
         let mut scale = 0;
         self.linear(0, In::Normalized, Out::Qkv(n), &mut scale, time)?;
-        let zero_copy = self.kv_dtype == KvDtype::Int8
+        let zero_copy = matches!(self.kv_dtype, KvDtype::Int8 | KvDtype::Fp32)
             && !self.decode.split_mega
             && (!self.mega_host_bias || self.qkv_bias.is_empty())
             && self.spin_kv.is_some();
@@ -1981,7 +2410,8 @@ impl Decoder {
 
     fn forward_layer(&mut self, index: usize, position: usize, timing: &mut Timing) -> Result<()> {
         let (w, eps) = (self.dims.width, self.dims.epsilon);
-        let LayerGraphs { first, shortconv, fused_ffn, next_qkv: _ } = self.decode.layers[index];
+        let LayerGraphs { first, shortconv, fused_ffn, qkv_shards, o_shards, ffn_shards, next_qkv: _ } =
+            self.decode.layers[index];
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
         {
             let _g = Profiler::scope_host(
@@ -2014,15 +2444,24 @@ impl Decoder {
             scale += w + op_in + op_out + w;
             first + 1
         } else {
-            self.linear(first, In::Normalized, Out::Qkv(op_in), &mut scale, timing)?;
+            if qkv_shards > 1 {
+                self.linear_sharded(first, qkv_shards, In::Normalized, Out::Qkv(op_in), &mut scale, timing)?;
+            } else {
+                self.linear(first, In::Normalized, Out::Qkv(op_in), &mut scale, timing)?;
+            }
             if self.dims.convolution[index] {
                 self.short_conv(index, position);
             } else {
                 self.attention_layer(index, position, false);
             }
-            self.linear(first + 1, In::Attention(op_out), Out::Projected, &mut scale, timing)?;
+            let o_graph = first + qkv_shards;
+            if o_shards > 1 {
+                self.linear_sharded(o_graph, o_shards, In::Attention(op_out), Out::Projected, &mut scale, timing)?;
+            } else {
+                self.linear(o_graph, In::Attention(op_out), Out::Projected, &mut scale, timing)?;
+            }
             add_residual(&mut self.hidden, &self.projected);
-            first + 2
+            o_graph + o_shards
         };
         {
             let _g = Profiler::scope_host(
@@ -2035,6 +2474,9 @@ impl Decoder {
             rms_mode(self.fast, &self.hidden, &self.norms[norm + w..norm + 2 * w], &mut self.normalized, eps);
         }
         if fused_ffn {
+            if ffn_shards > 1 {
+                self.run_fused_ffn_sharded(ffn, ffn_shards, scale, timing)?;
+            } else {
             let before_rt = timing.runtime;
             let before_dev = timing.device;
             run_fused_ffn(
@@ -2056,6 +2498,7 @@ impl Decoder {
                     (timing.device - before_dev) * 1000.0,
                     self.cur_pos,
                 );
+            }
             }
         } else {
             self.linear(ffn, In::Normalized, Out::GateUp, &mut scale, timing)?;
@@ -2846,68 +3289,14 @@ impl Engine for Decoder {
 
     fn set_fast_math(&mut self, on: bool) {
         self.fast = on;
+        if let Some(skv) = self.spin_kv.as_mut() {
+            skv.set_fast(on);
+        }
     }
 
     fn set_kv_dtype(&mut self, dtype: KvDtype) -> Result<()> {
         self.kv_dtype = dtype;
-        let kv = self.dims.context * self.dims.kv_width();
-        match dtype {
-            KvDtype::Fp32 => {
-                self.spin_kv = None;
-                for layer in &mut self.layers {
-                    if layer.conv.is_none() && kv > 0 && layer.keys.is_empty() {
-                        layer.keys.resize(kv, 0.0);
-                        layer.values.resize(kv, 0.0);
-                    }
-                    layer.keys_bf16 = Vec::new();
-                    layer.values_bf16 = Vec::new();
-                }
-            }
-            KvDtype::Bf16 => {
-                self.spin_kv = None;
-                for layer in &mut self.layers {
-                    if layer.conv.is_none() && kv > 0 {
-                        layer.keys = Vec::new();
-                        layer.values = Vec::new();
-                        if layer.keys_bf16.is_empty() {
-                            layer.keys_bf16.resize(kv, 0);
-                            layer.values_bf16.resize(kv, 0);
-                        }
-                    }
-                }
-            }
-            KvDtype::Int8 => {
-                let qk_norms = self.gather_qk_norms();
-                let o_scales = self.gather_mega_o_scales();
-                let d = &self.dims;
-                let pool = SpinKvPool::new_with_scales(
-                    &d.convolution,
-                    d.context,
-                    d.kv_heads,
-                    d.heads,
-                    d.head_dim,
-                    self.threads,
-                    qk_norms,
-                    d.epsilon,
-                    o_scales,
-                );
-                if pool.is_none() && d.layers > d.conv_layers() {
-                    return Err(Error::invalid(
-                        "--kv-dtype int8 requires attention head_dim to be a positive multiple of 4",
-                    ));
-                }
-                self.spin_kv = pool;
-                for layer in &mut self.layers {
-                    if layer.conv.is_none() && kv > 0 {
-                        layer.keys = Vec::new();
-                        layer.values = Vec::new();
-                        layer.keys_bf16 = Vec::new();
-                        layer.values_bf16 = Vec::new();
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.rebuild_spin_kv()
     }
 
     fn kv_dtype(&self) -> KvDtype {
@@ -2924,23 +3313,7 @@ impl Engine for Decoder {
     fn set_threads(&mut self, threads: usize) -> Result<()> {
         self.threads = threads.max(1);
         self.pool = crate::pool(threads)?;
-        if self.kv_dtype == KvDtype::Int8 {
-            let qk_norms = self.gather_qk_norms();
-            let o_scales = self.gather_mega_o_scales();
-            let d = &self.dims;
-            self.spin_kv = SpinKvPool::new_with_scales(
-                &d.convolution,
-                d.context,
-                d.kv_heads,
-                d.heads,
-                d.head_dim,
-                self.threads,
-                qk_norms,
-                d.epsilon,
-                o_scales,
-            );
-        }
-        Ok(())
+        self.rebuild_spin_kv()
     }
 
     fn prefill_rows(&self) -> usize {
@@ -3129,7 +3502,11 @@ impl Engine for Decoder {
             vis_tok,
             grid,
             section,
-        )
+        )?;
+        if let Some(skv) = self.spin_kv.as_mut() {
+            skv.invalidate_rotary();
+        }
+        Ok(())
     }
 
     fn forward(&mut self, token: i64, position: i64, predict: bool, timing: &mut Timing) -> Result<()> {
@@ -3382,6 +3759,34 @@ mod tests {
         p.write("l00_mega.dxnn", []);
         let d = Dimensions::load(&p.0, 16).unwrap();
         (p, d)
+    }
+
+    #[test]
+    fn decode_plan_detects_sharded_qkv_o_and_ffn2_groups() {
+        let p = TestPack::new("sharded-plan");
+        p.write("dims.txt", "2 64 384 2 1 64 151936 50688 16 1 1e-6 1 42");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        for i in 0..2 {
+            for s in 0..3 {
+                p.write(&format!("l{i:02}_qkv_s{s}.dxnn"), []);
+                p.write(&format!("l{i:02}_o_s{s}.dxnn"), []);
+                p.write(&format!("l{i:02}_ffn2_s{s}.dxnn"), []);
+            }
+        }
+        assert!(fused_ffn_graphs(&p.0));
+        assert_eq!(fused_layers(&p.0, &d), vec![true, true]);
+        let plan = DecodePlan::build(&p.0, &d, true, true);
+        assert!(plan.ffn2);
+        assert!(!plan.mega);
+        assert_eq!(plan.layers.len(), 2);
+        assert_eq!(plan.layers[0].first, 0);
+        assert_eq!((plan.layers[0].qkv_shards, plan.layers[0].o_shards, plan.layers[0].ffn_shards), (3, 3, 3));
+        assert_eq!(plan.layers[1].first, 9);
+        assert_eq!((plan.layers[1].qkv_shards, plan.layers[1].o_shards, plan.layers[1].ffn_shards), (3, 3, 3));
+        assert_eq!(plan.groups, vec![(0, 3), (3, 3), (6, 3), (9, 3), (12, 3), (15, 3)]);
+        assert_eq!(plan.head_offset, 18);
+        assert_eq!(plan.paths.len(), 18 + d.head_shards());
     }
 
     #[test]
@@ -3907,7 +4312,19 @@ mod tests {
                 dims: d.clone(),
                 decode: DecodePlan {
                     paths: Vec::new(),
-                    layers: vec![LayerGraphs { first: 0, shortconv: false, fused_ffn: false, next_qkv: None }; d.layers],
+                    layers: vec![
+                        LayerGraphs {
+                            first: 0,
+                            shortconv: false,
+                            fused_ffn: false,
+                            qkv_shards: 1,
+                            o_shards: 1,
+                            ffn_shards: 1,
+                            next_qkv: None,
+                        };
+                        d.layers
+                    ],
+                    groups: Vec::new(),
                     head_offset: 0,
                     ffn2: false,
                     mega,

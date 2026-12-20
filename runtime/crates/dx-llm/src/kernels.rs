@@ -332,7 +332,7 @@ pub fn attend_on(
 /// GQA-grouped fast attention: reads each 4-row cached K and V tile once across all `group` Q
 /// heads, cutting KV memory traffic by `group`x (2x-8x) with bit-identical SIMD math to
 /// [`attend_head`].
-fn attend_group_fast(
+pub(crate) fn attend_group_fast(
     qs: &[f32],
     k: &[f32],
     v: &[f32],
@@ -1492,7 +1492,7 @@ fn head_kv<'a>(
     (&keys[g..g + positions * head_dim], &values[g..g + positions * head_dim])
 }
 
-fn attend_head(query: &[f32], k: &[f32], v: &[f32], probs: &mut [f32], result: &mut [f32], fast: bool) {
+pub(crate) fn attend_head(query: &[f32], k: &[f32], v: &[f32], probs: &mut [f32], result: &mut [f32], fast: bool) {
     let head_dim = query.len();
     if head_dim == 0 || probs.is_empty() {
         result.fill(0.0);
