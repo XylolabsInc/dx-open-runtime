@@ -10,11 +10,16 @@
 
 <h1 align="center">dx-open-runtime</h1>
 
-<p align="center"><b>Rust runtime for DEEPX DX-M1 over <code>/dev/dxrt0</code> with no <code>libdxrt.so</code></b></p>
+Run DXNN models on DEEPX DX-M1 with this Rust runtime. [Set up the driver and runtime](#quick-start), then run an LFM3 pack with tokenized input.
 
-<p align="center"><a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md">Docs</a> · <a href="runtime/README.md">CLI &amp; API</a> · <a href="https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md">Benchmarks</a> · <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5">DEEPX NPU weights</a></p>
+```sh
+/tmp/dx-build/release/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
+  --ids prompt.ids --max-new 64 --ctx 1280 --output results
+```
 
-Runs DXNN v9 packs from [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler) or DX-COM on [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, packaged together in [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite)): LLMs up to Qwen3-4B, VLMs, SmolVLA, speech, embeddings, vision, and openpilot.
+Packed W6 LFM3-1.7B decoded at [40.09 ms per token](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) on DX-M1 with driver 3.2.2, a 128-token prompt and four host threads.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
 
 ## vs stock DX-RT
 
