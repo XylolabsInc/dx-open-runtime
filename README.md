@@ -17,16 +17,36 @@
   <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run DXNN models on DEEPX DX-M1 with this Rust runtime. [Set up the driver and runtime](#quick-start), then run an LFM3 pack with tokenized input.
+Run DXNN v9 and `.dxpack` models on DEEPX DX-M1 with this Rust runtime (`dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`). Build, install, verify the card, and run a published LLM in three commands:
 
 ```sh
-/tmp/dx-build/release/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
-  --ids prompt.ids --max-new 64 --ctx 1280 --output results
+git clone https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runtime
+./scripts/install.sh
+./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Hello" --max-new 64
 ```
 
 Packed W6 LFM3-1.7B decoded at [40.09 ms per token](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) on DX-M1 with driver 3.2.2, a 128-token prompt and four host threads.
 
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
+
+## Install and start
+
+Requires Rust 1.100+ and [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, installed via `sudo ./install.sh`).
+
+```sh
+./scripts/install.sh                 # builds release binaries to /tmp/dx-build and installs to ~/.local/bin
+./scripts/install.sh --with-python   # also builds and installs the dx_open Python wheel (requires maturin)
+
+dx_open_rt --info                    # check /dev/dxrt0 firmware, driver, and memory
+dx_open_rt --caps                    # inspect ABI 3/4 capabilities
+dx_open_rt --dma-test                # verify host-to-NPU DMA
+
+# Download, tokenize, run, and decode a published LLM (auto-detects --lfm3)
+./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Explain DMA briefly." --max-new 64
+./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "Hello" --max-new 64
+```
+
+`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 bandwidth reporting run via `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, and `tools/dx_profile_report.py`. See [runtime/README.md](runtime/README.md) and [docs/README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md) for full CLI and C/Python API details.
 
 ## vs stock DX-RT
 
@@ -67,24 +87,32 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 | [Nanbeige4.3-3B](https://huggingface.co/Xylolabs/Nanbeige4.3-3B-DEEPX) | `3.0.0` C++20 | 3.42 GiB | - | 4.28 |
 | [kanana-2-o-1.3b](https://huggingface.co/Xylolabs/kanana-2-o-1.3b-DEEPX) (Omni) | `2.7.0` C++20 | 2.27 GiB | 840.7 | 19.12 |
 | [LFM3-VL-2B](https://huggingface.co/Xylolabs/LFM3-VL-2B-DEEPX) (VLM) | `3.1.0` Rust | 1.62 GiB | - | 17.12 |
-| [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-DEEPX) (VLM) | `3.1.0` C++20 | 2.93 GiB | 882.0 | 16.49 |
+| [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Instruct-DEEPX) (VLM) | `3.1.0` C++20 | 2.93 GiB | 882.0 | 16.49 |
 | [Gemma-4-E2B-it](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX) (VLM) | `3.1.0` C++20 | 2.68 GiB | 483.2 | 12.02 |
 
-## Quick start
+## Quickstart for Agents
+
+Non-interactive build, hardware-free verification, and live device checks (see [AGENTS.md](AGENTS.md)):
 
 ```sh
-# 1. Install driver (dxm1-open 3.2.2)
-git clone https://github.com/XylolabsInc/dx-open-driver.git
-sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash dx-open-driver/driver/install.sh
+# 1. Build, install to ~/.local/bin, and run hardware-free tests
+./scripts/install.sh
+cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
+cargo clippy --workspace --all-targets --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 
-# 2. Build runtime and run LFM3-1.7B
-huggingface-cli download Xylolabs/LFM3-1.7B-DEEPX --local-dir lfm3-dxm1
-cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
-/tmp/dx-build/release/dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
-  --ids prompt.ids --max-new 64 --ctx 1280 --output results
+# 2. Hardware-free bundle check and mock dry-run
+dx_open_pack verify model.dxpack
+dx_open_pack dry-run model.dxpack --loops 4
+
+# 3. Live device check (only when fuser /dev/dxrt0 is empty)
+dx_open_rt --info
+dx_open_rt --caps
+dx_open_rt --dma-test
 ```
 
-`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx-pack` and `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 bandwidth reporting run via `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, and `tools/dx_profile_report.py`. See [runtime/README.md](runtime/README.md) and [docs/README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md) for CLI and C/Python API details.
+- Only one process may use `/dev/dxrt0` at a time; check `fuser /dev/dxrt0` before opening the card.
+- If a run hits `EIO` after a timeout, stop all clients and run `sudo dx_open_rt --recover` instead of reloading `dxrt_driver`.
+- Use `--plan` on `dx_open_llm` (`dx_open_llm --lfm3 --pack ... --graphs ... --plan`) to verify LPDDR5 budget (`<= 3.92 GiB`) before opening the device.
 
 ## License
 
