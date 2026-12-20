@@ -46,8 +46,10 @@ done
 if [[ -z $DX_OPEN_LLM ]]; then
     if command -v dx_open_llm >/dev/null 2>&1; then
         DX_OPEN_LLM=$(command -v dx_open_llm)
-    elif [[ -x "${DX_TARGET_DIR:-/tmp/dx-build}/release/dx_open_llm" ]]; then
-        DX_OPEN_LLM="${DX_TARGET_DIR:-/tmp/dx-build}/release/dx_open_llm"
+    elif [[ -x "${PREFIX:-$HOME/.local}/bin/dx_open_llm" ]]; then
+        DX_OPEN_LLM="${PREFIX:-$HOME/.local}/bin/dx_open_llm"
+    elif [[ -x "${DX_TARGET_DIR:-${CARGO_TARGET_DIR:-/tmp/dx-build}}/release/dx_open_llm" ]]; then
+        DX_OPEN_LLM="${DX_TARGET_DIR:-${CARGO_TARGET_DIR:-/tmp/dx-build}}/release/dx_open_llm"
     elif [[ -x "$HERE/runtime/target/release/dx_open_llm" ]]; then
         DX_OPEN_LLM="$HERE/runtime/target/release/dx_open_llm"
     else
@@ -81,7 +83,7 @@ test -d "$PACK_DIR" && test -d "$GRAPHS_DIR" || {
     exit 1
 }
 
-WORK=$(mktemp -d /tmp/dx-run-llm.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/dx-run-llm.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 if [[ -n $IDS_FILE ]]; then

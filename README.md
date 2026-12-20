@@ -17,55 +17,66 @@
   <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Run DXNN v9 and `.dxpack` models on DEEPX DX-M1 with this Rust runtime (`dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`). Install the prebuilt Linux `x86_64` binaries in one command (no Rust toolchain needed):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
-```
-
-Or build from source and run a published LLM:
-
-```sh
-git clone https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runtime
-./scripts/install.sh
-./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Hello" --max-new 64
-```
-
-Packed W6 LFM3-1.7B decoded at [24.9 tokens/s](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) (40.09 ms per token) on DX-M1 with driver 3.2.2, a 128-token prompt and four host threads.
-
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
+The DEEPX DX-M1 runtime loads DXNN v9 graphs and `.dxpack` bundles.
+Its offline profiler can generate a synthetic decode trace on a machine without a card.
 
 ## Install and start
 
-Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.100+. Hardware runs require [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) (`dxm1-open 3.2.2`, installed via `sudo ./install.sh`).
+For the Linux x86-64-v3 release (AVX2 and FMA), use Git, Bash, curl, tar
+and `sha256sum` or `shasum`. The installer checks the archive and installs
+the seven CLI tools in `~/.local/bin` by default.
 
 ```sh
-./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
-./scripts/install.sh                 # builds release binaries to /tmp/dx-build and installs to ~/.local/bin
-./scripts/install.sh --with-python   # also builds and installs the dx_open Python wheel (requires maturin)
+git clone --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runtime &&
+./scripts/install.sh --prebuilt &&
+"${PREFIX:-$HOME/.local}/bin/dx_open_prof" demo
+```
 
-dx_open_rt --info                    # check /dev/dxrt0 firmware, driver, and memory
-dx_open_rt --caps                    # inspect ABI 3/4 capabilities
-dx_open_rt --dma-test                # verify host-to-NPU DMA
+For the CLI examples below, run `export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"`.
+See the [build instructions](runtime/README.md#build-and-install) for C and Python bindings.
 
-# Download, tokenize, run, and decode a published LLM (auto-detects --lfm3)
+## Quickstart for agents
+
+From the checkout root, use Bash, Rust 1.100+ (Cargo) and a C compiler.
+Build the tools and save the synthetic profile as JSON.
+
+```sh
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-runtime.XXXXXX") &&
+./scripts/install.sh --prefix "$prefix" --target-dir "${CARGO_TARGET_DIR:-$prefix/target}" &&
+"$prefix/bin/dx_open_prof" demo --json "$prefix/report.json"
+```
+
+Exit 0 writes `$prefix/report.json`. Stop on any nonzero exit. The profiler
+prints `dx-m1-synthetic-decode` for the demo. To detect the Linux device node,
+use `test -c /dev/dxrt0` (0 present, 1 absent). The demo always runs offline.
+To test bundle loading and mock execution with in-memory fixtures, run
+`cargo test --manifest-path runtime/Cargo.toml -p dx-pack --test integration`.
+With a local bundle, use
+`"$prefix/bin/dx_open_pack" verify model.dxpack` followed by
+`"$prefix/bin/dx_open_pack" dry-run model.dxpack --loops 4`.
+See [AGENTS.md](AGENTS.md) for workspace tests.
+
+## Run a model
+
+Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) on Linux.
+Check `fuser /dev/dxrt0` (psmisc) before opening the card. When idle, use
+`dx_open_rt --info` and `dx_open_rt --caps` to inspect the driver and firmware.
+For a DMA check, run `dx_open_rt --dma-test`.
+
+The [model collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5)
+includes LFM3 and Qwen exports. In a Python virtual environment with pip, install the
+`hf` CLI and tokenizer, then run a prompt.
+
+```sh
+python3 -m pip install huggingface-hub tokenizers
 ./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Explain DMA briefly." --max-new 64
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "Hello" --max-new 64
 ```
 
-`.dxpack` (`DXPK` v1) bundles and `.dxnn` v9 `xylo_ext` sections run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Built-in Perfetto tracing and LPDDR5 bandwidth reporting run via `dx_open_llm --profile <trace.json> --profile-summary`, `dx_open_prof`, and `tools/dx_profile_report.py`. See [runtime/README.md](runtime/README.md) and [docs/README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md) for full CLI and C/Python API details.
-
-## vs stock DX-RT
-
-The hosts use an AMD Ryzen 5 9600X (6C/12T), AMD B850, a 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), and Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). The vision host has 64 GB DDR5-5200. The LLM and speech timing host has used 32 GB DDR5-5200 since 2026-12-15. Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
-
-| Workload | Metric | Stock DX-RT | Open runtime | Speedup |
-| --- | --- | ---: | ---: | ---: |
-| [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) | Decode (tokens/s) | 12.45 | 17.77 (`3.0.0`, INT8) | 1.43x |
-| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55x (`3.0.0`) / 1.80x (`3.2.2`) |
-| Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14x |
-| ResNet-50 / MobileNetV2 / YOLO11n | FPS (1 stream) | 415.7 / 987.0 / 73.7 | 464.0 / 1,234.3 / 96.0 | 1.12 to 1.30x |
-| openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24x |
+The helper also accepts a local directory with `pack/` and `graphs/`.
+For an LFM3 export, `dx_open_llm --lfm3 --pack pack --graphs graphs --plan`
+reports graph count and device bytes offline. For a fenced device after
+a timeout, follow [the recovery instructions](docs/troubleshooting.md#recover-a-fenced-device).
 
 ## LLM and VLM benchmarks
 
@@ -96,29 +107,7 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 | [Qwen3.5-4B](https://huggingface.co/Xylolabs/Qwen3.5-4B-DEEPX) (VLM, W6) | `3.2.2` Rust | 2.96 GiB | - | 10.84 |
 | [Gemma-4-E4B-it](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX) (VLM, W6) | `3.2.2` Rust | 3.27 GiB | 11,894 (no prefill graph) | 9.42 |
 
-## Quickstart for Agents
-
-Non-interactive build, hardware-free verification, and live device checks (see [AGENTS.md](AGENTS.md)):
-
-```sh
-# 1. Build, install to ~/.local/bin, and run hardware-free tests
-./scripts/install.sh
-cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
-cargo clippy --workspace --all-targets --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
-
-# 2. Hardware-free bundle check and mock dry-run
-dx_open_pack verify model.dxpack
-dx_open_pack dry-run model.dxpack --loops 4
-
-# 3. Live device check (only when fuser /dev/dxrt0 is empty)
-dx_open_rt --info
-dx_open_rt --caps
-dx_open_rt --dma-test
-```
-
-- Only one process may use `/dev/dxrt0` at a time; check `fuser /dev/dxrt0` before opening the card.
-- If a run hits `EIO` after a timeout, stop all clients and run `sudo dx_open_rt --recover` instead of reloading `dxrt_driver`.
-- Use `--plan` on `dx_open_llm` (`dx_open_llm --lfm3 --pack ... --graphs ... --plan`) to verify LPDDR5 budget (`<= 3.92 GiB`) before opening the device.
+[Runtime comparisons](BENCHMARKS.md) · [Measurement conditions](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md)
 
 ## License
 
