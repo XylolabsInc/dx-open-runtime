@@ -10,6 +10,13 @@
 
 <h1 align="center">dx-open-runtime</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
+  <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 Run DXNN models on DEEPX DX-M1 with this Rust runtime. [Set up the driver and runtime](#quick-start), then run an LFM3 pack with tokenized input.
 
 ```sh
@@ -23,7 +30,7 @@ Packed W6 LFM3-1.7B decoded at [40.09 ms per token](https://github.com/XylolabsI
 
 ## vs stock DX-RT
 
-Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
+The hosts use an AMD Ryzen 5 9600X (6C/12T), AMD B850, a 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), and Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). The vision host has 64 GB DDR5-5200. The LLM and speech timing host has used 32 GB DDR5-5200 since 2026-12-15. Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
 
 | Workload | Metric | Stock DX-RT | Open runtime | Speedup |
 | --- | --- | ---: | ---: | ---: |
