@@ -478,15 +478,15 @@ impl Gemma4 {
                 self.c.lookup(tok, dst, self.embed_scale)?;
             }
         }
-        proj.run_batch(proj.id(&format!("ple_proj{sfx}"))?, &hs, n, &mut pc, t)?;
+        proj.run_batch_on(proj.id(&format!("ple_proj{sfx}"))?, &hs, n, &mut pc, pool, t)?;
         for (r, &tok) in tokens.iter().enumerate() {
             let ple_tok = if plan.and_then(|pl| pl.embed(p0 + r)).is_some() { 0 } else { tok };
             self.ple_combine(Some(ple_tok), &mut pc[r * lp..(r + 1) * lp], &mut pi[r * lp..(r + 1) * lp], fast);
         }
         for l in 0..split {
             let b = format!("l{l:02}");
-            let (gq, gg) = (proj.id(&format!("{b}_qkv{sfx}"))?, proj.id(&format!("{b}_gate_up{sfx}"))?);
-            let (qw, ff) = (proj.graphs[gq].output, proj.graphs[gg].output / 2);
+            let gq = proj.id(&format!("{b}_qkv{sfx}"))?;
+            let qw = proj.graphs[gq].output;
             let aw = h * self.layers[l].hd;
             for r in 0..n {
                 rms_mode(
@@ -497,7 +497,7 @@ impl Gemma4 {
                     eps,
                 );
             }
-            proj.run_batch(gq, &xs, n, &mut q, t)?;
+            proj.run_batch_on(gq, &xs, n, &mut q[..n * qw], pool, t)?;
             for pos in 0..n {
                 self.set_ropes(p0 + pos);
                 let row = &mut q[pos * qw..(pos + 1) * qw];
@@ -520,7 +520,7 @@ impl Gemma4 {
                 );
             }
             let y = &self.layers[l];
-            proj.run_batch(proj.id(&format!("{b}_o{sfx}"))?, &a, n, &mut o, t)?;
+            proj.run_batch_on(proj.id(&format!("{b}_o{sfx}"))?, &a[..n * aw], n, &mut o, pool, t)?;
             for r in 0..n {
                 let o_r = &mut o[r * d..(r + 1) * d];
                 rms_in_place_mode(fast, o_r, Some(&y.post_attn), eps);
@@ -529,21 +529,32 @@ impl Gemma4 {
                 }
                 rms_mode(fast, &hs[r * d..(r + 1) * d], Some(&y.pre_ffn), &mut xs[r * d..(r + 1) * d], eps);
             }
-            proj.run_batch(gg, &xs, n, &mut gu, t)?;
-            for r in 0..n {
-                if fast {
-                    crate::host_simd::geglu_fast(
-                        &gu[r * 2 * ff..r * 2 * ff + ff],
-                        &gu[r * 2 * ff + ff..(r + 1) * 2 * ff],
-                        &mut pr[r * ff..(r + 1) * ff],
-                    );
-                } else {
-                    for i in 0..ff {
-                        pr[r * ff + i] = gelu_tanh(gu[r * 2 * ff + i]) * gu[r * 2 * ff + ff + i];
+            if y.g_ffn.is_some()
+                && let Ok(gf) = proj.id(&format!("{b}_ffn{sfx}"))
+            {
+                if !proj.graphs[gf].fused || proj.graphs[gf].input != d || proj.graphs[gf].output != d {
+                    return Err(Error::runtime(format!("prefill FFN shape at layer {l}")));
+                }
+                proj.run_batch_on(gf, &xs, n, &mut o, pool, t)?;
+            } else {
+                let gg = proj.id(&format!("{b}_gate_up{sfx}"))?;
+                let ff = proj.graphs[gg].output / 2;
+                proj.run_batch_on(gg, &xs, n, &mut gu[..n * 2 * ff], pool, t)?;
+                for r in 0..n {
+                    if fast {
+                        crate::host_simd::geglu_fast(
+                            &gu[r * 2 * ff..r * 2 * ff + ff],
+                            &gu[r * 2 * ff + ff..(r + 1) * 2 * ff],
+                            &mut pr[r * ff..(r + 1) * ff],
+                        );
+                    } else {
+                        for i in 0..ff {
+                            pr[r * ff + i] = gelu_tanh(gu[r * 2 * ff + i]) * gu[r * 2 * ff + ff + i];
+                        }
                     }
                 }
+                proj.run_batch_on(proj.id(&format!("{b}_down{sfx}"))?, &pr[..n * ff], n, &mut o, pool, t)?;
             }
-            proj.run_batch(proj.id(&format!("{b}_down{sfx}"))?, &pr, n, &mut o, t)?;
             for r in 0..n {
                 let o_r = &mut o[r * d..(r + 1) * d];
                 rms_in_place_mode(fast, o_r, Some(&y.post_ffn), eps);
@@ -551,7 +562,7 @@ impl Gemma4 {
                     *v += x;
                 }
             }
-            proj.run_batch(proj.id(&format!("{b}_ple_gate{sfx}"))?, &hs, n, &mut pg, t)?;
+            proj.run_batch_on(proj.id(&format!("{b}_ple_gate{sfx}"))?, &hs, n, &mut pg, pool, t)?;
             for r in 0..n {
                 let pin = &pi[r * lp + l * p..r * lp + (l + 1) * p];
                 if fast {
@@ -562,7 +573,7 @@ impl Gemma4 {
                     }
                 }
             }
-            proj.run_batch(proj.id(&format!("{b}_ple_up{sfx}"))?, &pg, n, &mut pu, t)?;
+            proj.run_batch_on(proj.id(&format!("{b}_ple_up{sfx}"))?, &pg, n, &mut pu, pool, t)?;
             for r in 0..n {
                 let pu_r = &mut pu[r * d..(r + 1) * d];
                 rms_in_place_mode(fast, pu_r, Some(&y.post_ple), eps);

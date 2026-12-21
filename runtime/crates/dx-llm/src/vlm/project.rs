@@ -152,6 +152,9 @@ impl RowScratch {
         for (g, layout) in proj.row_io.iter().enumerate() {
             if matches!(layout, Some(Input::Float | Input::Fixed)) {
                 let graph = &proj.graphs[g];
+                if graph.fused && matches!(layout, Some(Input::Float)) {
+                    continue;
+                }
                 if proj.outlier_k[g] != 0 || matches!(layout, Some(Input::Fixed)) {
                     scaled = scaled.max(graph.seq * graph.input);
                 }
@@ -356,7 +359,11 @@ impl Projector {
         let sg = self.sid[g].ok_or_else(|| Error::runtime(format!("graph left out of the session: {}", graph.name)))?;
         let offset = self.scale_off[g];
         let is_fused = graph.fused;
-        let (in_s, out_s) = self.scales[offset..offset + iw + if is_fused { 0 } else { ow }].split_at(iw);
+        let (in_s, out_s): (&[f32], &[f32]) = if is_fused && matches!(layout, Input::Float) {
+            (&[], &[])
+        } else {
+            self.scales[offset..offset + iw + if is_fused { 0 } else { ow }].split_at(iw)
+        };
         let shift = self.shift.get(g).copied().unwrap_or(0.0);
         let zero = self.zero.get(g).map(Vec::as_slice).unwrap_or_default();
         let k = self.outlier_k[g];

@@ -939,3 +939,277 @@ fn gemma4_multimodal_splice_greedy_and_fast_math() {
     assert_eq!(argmax(&logits_bf16), argmax(&logits_f32));
     assert_eq!(argmax(&logits_i8), argmax(&logits_f32));
 }
+
+fn write_legacy_fused_ffn_fixture(tag: &str, prefill_txt: &str, prefill_scales: &[f32]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("dx_llm_fused_ffn_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (d, f, vocab) = (64usize, 128usize, 16usize);
+    let dims = format!(
+        "kind qwen35\nlayers 1\nwidth {d}\nffn {f}\nheads 2\nkv_heads 1\nhead_dim 32\n\
+         vocab {vocab}\neps 1e-6\nlin_k_heads 1\nlin_v_heads 2\nlin_k_dim 32\nlin_v_dim 32\n\
+         conv_kernel 4\nfull_interval 4\nrotary_dim 16\nlayer_types F\nn_full 1\neos 1 2\n\
+         graphs 5\nhost_floats 192\n"
+    );
+    fs::write(dir.join("dims.txt"), dims).unwrap();
+    fs::write(
+        dir.join("graphs.txt"),
+        format!("l00_in {d} 192\nl00_out 64 {d}\nl00_gate_up {d} 256\nl00_down {f} {d}\nhead_00 {d} {vocab}\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("ffn.txt"), format!("l00_ffn {d} {f}\n")).unwrap();
+    fs::write(dir.join("prefill.txt"), prefill_txt).unwrap();
+    let write_f32 = |name: &str, v: &[f32]| {
+        fs::write(dir.join(name), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    };
+    write_f32("host.f32", &vec![1.0; 192]);
+    // Base scales: in(64+192) + out(64+64) + gate_up(64+256) + down(128+64) + head(64+16) = 976.
+    write_f32("scales.f32", &vec![1.0; 976]);
+    write_f32("scales_prefill.f32", prefill_scales);
+    dir
+}
+
+fn mock_f32_model(g: &Graph, transpose: bool) -> Model {
+    let s = g.seq;
+    let in_stride = g.input.div_ceil(16) * 64;
+    let out_stride = g.output.div_ceil(16) * 64;
+    Model {
+        inputs: vec![Tensor {
+            name: String::new(),
+            shape: vec![1, g.input as u32, 1, s as u32],
+            offset: 0,
+            bytes: (s * in_stride) as u32,
+            batch: 1,
+            rows: s,
+            channels: g.input,
+            stride: in_stride,
+            dtype: DType::F32,
+            transpose,
+            blocked: false,
+        }],
+        outputs: vec![Tensor {
+            name: String::new(),
+            shape: vec![1, g.output as u32, 1, s as u32],
+            offset: 0,
+            bytes: (s * out_stride) as u32,
+            batch: 1,
+            rows: s,
+            channels: g.output,
+            stride: out_stride,
+            dtype: DType::F32,
+            transpose,
+            blocked: false,
+        }],
+        input_bytes: (s * in_stride) as u32,
+        output_bytes: (s * out_stride) as u32,
+        output_arena: (s * out_stride) as u32,
+        ..Model::default()
+    }
+}
+
+#[test]
+fn legacy_prefill_fused_ffn_float_uses_zero_scales_and_direct_rows() {
+    let (d, f, seq, vocab) = (64usize, 128usize, 4usize, 16usize);
+    let dir = write_legacy_fused_ffn_fixture(
+        "direct",
+        &format!("l00_in_p{seq} {d} 192 {seq}\nl00_out_p{seq} 64 {d} {seq}\nl00_ffn_p{seq} {d} {d} {seq}\n"),
+        // Prefill scales cover only linear graphs: in(64+192) + out(64+64) = 384; zero floats for l00_ffn_p4.
+        &vec![1.0; 384],
+    );
+    let opts = ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: true,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: true,
+        async_reap: false,
+    };
+    let mut models = Vec::new();
+    let (mut proj, _) = Projector::plan(&dir, vocab, d, &opts, false, |_, g| {
+        let model = mock_f32_model(g, g.seq > 1);
+        models.push(model.clone());
+        Ok(model)
+    })
+    .unwrap();
+
+    let gf = proj.id(&format!("l00_ffn_p{seq}")).unwrap();
+    assert!(proj.graphs[gf].fused, "l00_ffn_p{seq} must be marked fused");
+    assert!(matches!(proj.row_io[gf], Some(project::Input::Float)), "expected Input::Float row_io");
+    let sets = super::prefill::PrefillSets::open(
+        &proj,
+        std::iter::once((proj.id("l00_in").unwrap(), proj.id("l00_out").unwrap())),
+        d,
+        f,
+        16,
+        64,
+        1,
+    )
+    .unwrap();
+    assert_eq!(sets.max_rows(), seq);
+
+    proj.mock = Some(MockDevice { models, calls: vec![] });
+    let n = 3usize;
+    let x: Vec<f32> = (0..n * d).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+    let mut y = vec![0.0f32; n * d];
+    proj.run_batch_on(gf, &x, n, &mut y, None, &mut Timing::default()).unwrap();
+    assert!(y.iter().all(|v| v.is_finite()), "fused FFN batch output must be finite");
+    assert_eq!(proj.mock.as_ref().unwrap().calls, vec![(proj.sid[gf].unwrap(), n)]);
+    // Fused rows return raw device rows with no input scale, gain, or output scale.
+    for r in 0..n {
+        for c in 0..d {
+            let want = 0.1 * x[r * d + (c * 17 + 7) % d] - 0.05 * x[r * d + c % d];
+            assert_eq!(y[r * d + c].to_bits(), want.to_bits(), "fused r={r} c={c}");
+        }
+    }
+    // Non-fused Float graph keeps input/output scale and gain normalization.
+    let go = proj.id(&format!("l00_out_p{seq}")).unwrap();
+    assert!(matches!(proj.row_io[go], Some(project::Input::Float)));
+    let xo: Vec<f32> = (0..n * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.5 + 0.125).collect();
+    let mut yo = vec![0.0f32; n * d];
+    proj.run_batch_on(go, &xo, n, &mut yo, None, &mut Timing::default()).unwrap();
+    for r in 0..n {
+        let row = &xo[r * 64..(r + 1) * 64];
+        let gain = row.iter().fold(1e-8f32, |m, v| m.max(v.abs()));
+        let inv = 1.0 / gain;
+        let dev: Vec<f32> = row.iter().map(|&v| ((v * 1.0) * inv).mul_add(1.0, 0.0)).collect();
+        for c in 0..d {
+            let out = 0.1 * dev[(c * 17 + 7) % 64] - 0.05 * dev[c % 64];
+            let want = (1.0 * (out - 0.0)) * (1.0 * gain);
+            assert_eq!(yo[r * d + c].to_bits(), want.to_bits(), "non-fused r={r} c={c}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_prefill_fused_ffn_disabled_skips_graph_and_keeps_scale_offsets() {
+    let (d, seq, vocab) = (64usize, 4usize, 16usize);
+    let mut scales = vec![1.0f32; 384];
+    // Distinct out_proj prefill scales verify skipping an earlier fused entry leaves scale offsets intact.
+    for (i, s) in scales[256..320].iter_mut().enumerate() {
+        *s = 0.5 + (i % 4) as f32 * 0.25;
+    }
+    for (i, s) in scales[320..384].iter_mut().enumerate() {
+        *s = 1.25 + (i % 3) as f32 * 0.5;
+    }
+    let dir = write_legacy_fused_ffn_fixture(
+        "disabled",
+        &format!("l00_in_p{seq} {d} 192 {seq}\nl00_ffn_p{seq} {d} {d} {seq}\nl00_out_p{seq} 64 {d} {seq}\n"),
+        &scales,
+    );
+    let opts = ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: true,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: false,
+        async_reap: false,
+    };
+    let mut models = Vec::new();
+    let (mut proj, _) = Projector::plan(&dir, vocab, d, &opts, false, |_, g| {
+        let model = mock_f32_model(g, g.seq > 1);
+        models.push(model.clone());
+        Ok(model)
+    })
+    .unwrap();
+
+    assert!(!proj.has(&format!("l00_ffn_p{seq}")), "fused prefill FFN must be skipped when fused_ffn=false");
+    let go = proj.id(&format!("l00_out_p{seq}")).unwrap();
+    proj.mock = Some(MockDevice { models, calls: vec![] });
+    let n = 2usize;
+    let xo: Vec<f32> = (0..n * 64).map(|i| ((i % 9) as f32 - 4.0) * 0.375).collect();
+    let mut yo = vec![0.0f32; n * d];
+    proj.run_batch_on(go, &xo, n, &mut yo, None, &mut Timing::default()).unwrap();
+    for r in 0..n {
+        let row = &xo[r * 64..(r + 1) * 64];
+        let in_s = &scales[256..320];
+        let out_s = &scales[320..384];
+        let gain = row.iter().zip(in_s).fold(1e-8f32, |m, (&v, &s)| m.max((v * s).abs()));
+        let inv = 1.0 / gain;
+        let dev: Vec<f32> = row.iter().zip(in_s).map(|(&v, &s)| ((v * s) * inv).mul_add(1.0, 0.0)).collect();
+        for c in 0..d {
+            let out = 0.1 * dev[(c * 17 + 7) % 64] - 0.05 * dev[c % 64];
+            let want = (1.0 * (out - 0.0)) * (out_s[c] * gain);
+            assert_eq!(yo[r * d + c].to_bits(), want.to_bits(), "disabled fused r={r} c={c}");
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_prefill_fused_ffn_rejects_mismatched_dimensions() {
+    let (d, seq, vocab) = (64usize, 4usize, 16usize);
+    let dir = write_legacy_fused_ffn_fixture(
+        "bad_dims",
+        &format!("l00_in_p{seq} {d} 192 {seq}\nl00_out_p{seq} 64 {d} {seq}\nl00_ffn_p{seq} {d} 128 {seq}\n"),
+        &vec![1.0; 384],
+    );
+    let opts = ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: true,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: true,
+        async_reap: false,
+    };
+    let err = Projector::plan(&dir, vocab, d, &opts, false, |_, g| Ok(mock_f32_model(g, g.seq > 1))).err();
+    assert!(err.is_some(), "fused prefill FFN with input != output must be rejected");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_prefill_fused_ffn_rejects_non_float_or_untransposed_io() {
+    let (d, seq, vocab) = (64usize, 4usize, 16usize);
+    let dir = write_legacy_fused_ffn_fixture(
+        "bad_io",
+        &format!("l00_in_p{seq} {d} 192 {seq}\nl00_out_p{seq} 64 {d} {seq}\nl00_ffn_p{seq} {d} {d} {seq}\n"),
+        &vec![1.0; 384],
+    );
+    let opts = ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: true,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: true,
+        async_reap: false,
+    };
+    // Untransposed FP32 (row_io == None) would fall back to run_legacy_batch without scales.
+    let err_untransposed =
+        Projector::plan(&dir, vocab, d, &opts, false, |_, g| Ok(mock_f32_model(g, g.seq > 1 && !g.fused))).err();
+    assert!(err_untransposed.is_some(), "untransposed fused prefill FFN must be rejected at plan time");
+
+    // Blocked I8 (Input::Fixed) expects input scales that fused prefill FFN omits.
+    let err_fixed = Projector::plan(&dir, vocab, d, &opts, false, |_, g| {
+        let mut m = mock_f32_model(g, g.seq > 1);
+        if g.fused && g.seq > 1 {
+            m.inputs[0].dtype = DType::I8;
+            m.inputs[0].blocked = true;
+            m.inputs[0].bytes = (g.seq * g.input) as u32;
+            m.input_bytes = m.inputs[0].bytes;
+        }
+        Ok(m)
+    })
+    .err();
+    assert!(err_fixed.is_some(), "I8 blocked fused prefill FFN must be rejected at plan time");
+    let _ = fs::remove_dir_all(&dir);
+}

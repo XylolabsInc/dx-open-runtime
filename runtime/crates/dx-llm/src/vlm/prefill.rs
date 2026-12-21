@@ -74,7 +74,11 @@ impl PrefillSets {
         workers: usize,
     ) -> Result<Self> {
         let open = |rows, fused| Prefill::open(proj, body.clone(), d, f, rot, context, workers, rows, fused);
-        let legacy = open(proj.legacy_prefill_rows(), false)?;
+        let legacy_rows = proj.legacy_prefill_rows();
+        let legacy_fused = legacy_rows > 0
+            && proj.fused_ffn(0).is_some()
+            && proj.id(&format!("l00_ffn_p{legacy_rows}")).is_ok_and(|id| proj.graphs[id].fused);
+        let legacy = open(legacy_rows, legacy_fused)?;
         let packed = if proj.pack128.is_some() { open(project::ROWS, true)? } else { None };
         Ok(Self { legacy, packed })
     }

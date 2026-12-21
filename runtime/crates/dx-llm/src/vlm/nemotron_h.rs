@@ -1424,7 +1424,7 @@ mod tests {
         }
         std::fs::write(f.path.join("prefill.txt"), rows).unwrap();
         floats(&f.path.join("scales_prefill.f32"), &scales);
-        p.load_prefill(&f.path, true, Some(128)).unwrap();
+        p.load_prefill(&f.path, true, Some(128), false).unwrap();
         assert!(!p.has("l00_in_p16"));
         let selected = p.id("l00_in_p128").unwrap();
         assert_eq!(p.graphs[selected].seq, 128);

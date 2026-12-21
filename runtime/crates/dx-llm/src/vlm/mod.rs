@@ -527,7 +527,7 @@ impl Projector {
             o.graphs.as_deref().ok_or_else(|| Error::invalid("--graphs, --fp32 or --host-fp32 required"))?;
         p.load_decode_scales(pack, strict)?;
         if o.prefill && pack.join("prefill.txt").exists() {
-            p.load_prefill(pack, strict, o.prefill_size)?;
+            p.load_prefill(pack, strict, o.prefill_size, o.fused_ffn)?;
         } else if o.prefill_size.is_some() {
             return Err(Error::runtime("--prefill-seq requires prefill.txt"));
         }
@@ -639,7 +639,11 @@ impl Projector {
                 && m.outputs[0].elements() >= g.output * s
                 && m.outputs[0].elements() <= (g.output + 128) * s
                 && m.outputs[0].elements() % s == 0;
-            let ok = row_io.is_some() || (!rows128 && legacy);
+            let ok = if g.fused && !rows128 && s > 1 {
+                matches!(row_io, Some(project::Input::Float))
+            } else {
+                row_io.is_some() || (!rows128 && legacy)
+            };
             if !ok {
                 return Err(Error::runtime(format!("unexpected DXNN I/O in {}", path.display())));
             }
@@ -703,7 +707,7 @@ impl Projector {
     fn load_fp32_prefill(&mut self, pack: &Path, outliers: bool, selected: Option<usize>) -> Result<()> {
         let decode = self.graphs.len();
         if outliers && pack.join("prefill.txt").exists() {
-            self.load_prefill(pack, true, selected)?;
+            self.load_prefill(pack, true, selected, false)?;
         } else {
             self.scale_off.resize(decode, 0);
             for seq in [16, 128].into_iter().filter(|&seq| selected.is_none_or(|selected| selected == seq)) {
@@ -777,7 +781,7 @@ impl Projector {
         Ok(())
     }
 
-    fn load_prefill(&mut self, pack: &Path, strict: bool, selected: Option<usize>) -> Result<()> {
+    fn load_prefill(&mut self, pack: &Path, strict: bool, selected: Option<usize>, fused_ffn: bool) -> Result<()> {
         let base_count = self.graphs.len();
         let rows =
             if strict { strict_records(&pack.join("prefill.txt"), 4)? } else { records(&pack.join("prefill.txt"), 4)? };
@@ -808,16 +812,22 @@ impl Projector {
                     return Err(Error::runtime(format!("prefill graph shape mismatch {}", r[0])));
                 }
             }
+            let is_fused = !strict && r[0].ends_with(&format!("_ffn_p{seq}"));
+            if is_fused && (input == 0 || input != output || seq <= 1) {
+                return Err(Error::runtime(format!("invalid fused prefill FFN shape {}", r[0])));
+            }
             let offset = so;
-            so = so
-                .checked_add(input)
-                .and_then(|v| v.checked_add(output))
-                .ok_or_else(|| Error::runtime("prefill scale size overflow"))?;
-            if selected.is_some_and(|want| want != seq) {
+            if !is_fused {
+                so = so
+                    .checked_add(input)
+                    .and_then(|v| v.checked_add(output))
+                    .ok_or_else(|| Error::runtime("prefill scale size overflow"))?;
+            }
+            if (is_fused && !fused_ffn) || selected.is_some_and(|want| want != seq) {
                 continue;
             }
             self.index.insert(r[0].clone(), self.graphs.len());
-            let padded = align(output as u64, 64) as usize;
+            let padded = if is_fused { output } else { align(output as u64, 64) as usize };
             self.graphs.push(Graph {
                 name: r[0].clone(),
                 input,
@@ -825,7 +835,7 @@ impl Projector {
                 padded,
                 head: false,
                 seq,
-                fused: false,
+                fused: is_fused,
                 skip: false,
                 raw: false,
             });
@@ -993,7 +1003,7 @@ impl Projector {
         self.run_batch_on(g, x, n, y, None, t)
     }
 
-    fn run_batch_on(
+    pub(super) fn run_batch_on(
         &mut self,
         g: usize,
         x: &[f32],
@@ -1013,8 +1023,14 @@ impl Projector {
             }
             return Ok(());
         }
-        if self.pack128.as_ref().is_some_and(|p| p.graphs.contains(&g))
-            || matches!(self.row_io.get(g), Some(Some(project::Input::Fixed)))
+        #[cfg(test)]
+        let has_nemotron_mock = self.nemotron_mock.is_some();
+        #[cfg(not(test))]
+        let has_nemotron_mock = false;
+        if self.dense.is_none()
+            && !has_nemotron_mock
+            && (self.pack128.as_ref().is_some_and(|p| p.graphs.contains(&g))
+                || matches!(self.row_io.get(g), Some(Some(project::Input::Float | project::Input::Fixed))))
         {
             return self.run_qwen_batch(g, x, n, y, pool, t);
         }
