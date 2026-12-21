@@ -652,19 +652,9 @@ mod tests {
         assert!(opt.async_reap);
         assert_eq!(opt.kv_dtype, KvDtype::Int8);
 
-        let bf16 = parse_cli(&[
-            "--pack",
-            "p",
-            "--graphs",
-            "g",
-            "--output",
-            "o",
-            "--ids",
-            "i.txt",
-            "--kv-dtype",
-            "bf16",
-        ])
-        .unwrap();
+        let bf16 =
+            parse_cli(&["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt", "--kv-dtype", "bf16"])
+                .unwrap();
         assert_eq!(bf16.kv_dtype, KvDtype::Bf16);
     }
 }

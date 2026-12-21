@@ -482,18 +482,7 @@ impl Qwen3 {
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, qkv, pool, t)?;
                 if options.reference || self.kv_dtype != KvDtype::Fp32 {
                     for (r, (q, out)) in qkv.chunks_exact_mut(qkv_w).zip(mixed.chunks_exact_mut(att_w)).enumerate() {
-                        attention(
-                            s,
-                            y,
-                            q,
-                            p0 + r,
-                            out,
-                            &p.ropes[r],
-                            &mut self.probs,
-                            fast,
-                            self.kv_dtype,
-                            pool,
-                        );
+                        attention(s, y, q, p0 + r, out, &p.ropes[r], &mut self.probs, fast, self.kv_dtype, pool);
                     }
                 } else {
                     Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: false, fast }

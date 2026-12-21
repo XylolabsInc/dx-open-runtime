@@ -201,7 +201,19 @@ impl SpinKvPool {
         qk_eps: f32,
         o_scales: Vec<f32>,
     ) -> Option<Self> {
-        Self::new_inner(convolution, context, kv_heads, q_heads, head_dim, threads, qk_norms, qk_eps, o_scales, false, true)
+        Self::new_inner(
+            convolution,
+            context,
+            kv_heads,
+            q_heads,
+            head_dim,
+            threads,
+            qk_norms,
+            qk_eps,
+            o_scales,
+            false,
+            true,
+        )
     }
 
     /// Build an FP32-KV pool with optional per-attention-layer Q/K RMSNorm weights and mega `o_proj` input scales.
@@ -219,7 +231,19 @@ impl SpinKvPool {
         o_scales: Vec<f32>,
         fast: bool,
     ) -> Option<Self> {
-        Self::new_inner(convolution, context, kv_heads, q_heads, head_dim, threads, qk_norms, qk_eps, o_scales, true, fast)
+        Self::new_inner(
+            convolution,
+            context,
+            kv_heads,
+            q_heads,
+            head_dim,
+            threads,
+            qk_norms,
+            qk_eps,
+            o_scales,
+            true,
+            fast,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -913,8 +937,7 @@ fn worker_loop(
                 );
             } else {
                 if do_rope {
-                    for (pair, slot) in
-                        k_loc.as_chunks_mut::<2>().0.iter_mut().zip(&s.k_buf[koff / 2..(koff + hd) / 2])
+                    for (pair, slot) in k_loc.as_chunks_mut::<2>().0.iter_mut().zip(&s.k_buf[koff / 2..(koff + hd) / 2])
                     {
                         let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
                         pair[0] = a;
@@ -1565,15 +1588,7 @@ impl Gemma4SpinPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn attend(
-        &mut self,
-        kv_idx: usize,
-        dtype: KvDtype,
-        q: &[f32],
-        pos: usize,
-        window: usize,
-        out: &mut [f32],
-    ) {
+    pub fn attend(&mut self, kv_idx: usize, dtype: KvDtype, q: &[f32], pos: usize, window: usize, out: &mut [f32]) {
         let s = &self.shared;
         if s.panicked.load(Ordering::Acquire) {
             panic!("dx-g4spin: worker thread panicked in a previous step");
@@ -1646,7 +1661,9 @@ impl Gemma4SpinPool {
         // layers cannot skew a worker's epoch counter or let it read torn parameters on the next call.
         let target = self.workers.len() as u32;
         wait_workers_done(&s.done.0, &s.panicked, target, WORKER_WAIT_TIMEOUT, "dx-g4spin");
-        for (pair, slot) in out[q0_end..q_total].as_chunks_mut::<2>().0.iter_mut().zip(&s.o_buf[q0_end / 2..q_total / 2]) {
+        for (pair, slot) in
+            out[q0_end..q_total].as_chunks_mut::<2>().0.iter_mut().zip(&s.o_buf[q0_end / 2..q_total / 2])
+        {
             let (a, b) = unpack_f32x2(slot.load(Ordering::Relaxed));
             pair[0] = a;
             pair[1] = b;
@@ -1990,9 +2007,12 @@ mod tests {
                 let cos: Vec<f32> = (0..hd / 2).map(|j| ((pos as f32 + 1.0) * (j as f32 + 0.5) * 0.07).cos()).collect();
                 let sin: Vec<f32> = (0..hd / 2).map(|j| ((pos as f32 + 1.0) * (j as f32 + 0.5) * 0.07).sin()).collect();
                 for (al, &layer_idx) in [0usize, 2usize].iter().enumerate() {
-                    let q: Vec<f32> = (0..q_h * hd).map(|i| (((i * 7 + pos * 3 + al * 5) % 29) as f32 - 14.0) * 0.06).collect();
-                    let k: Vec<f32> = (0..kv_h * hd).map(|i| (((i * 11 + pos * 5 + al * 3) % 31) as f32 - 15.0) * 0.05).collect();
-                    let v: Vec<f32> = (0..kv_h * hd).map(|i| (((i * 13 + pos * 2 + al * 7) % 27) as f32 - 13.0) * 0.05).collect();
+                    let q: Vec<f32> =
+                        (0..q_h * hd).map(|i| (((i * 7 + pos * 3 + al * 5) % 29) as f32 - 14.0) * 0.06).collect();
+                    let k: Vec<f32> =
+                        (0..kv_h * hd).map(|i| (((i * 11 + pos * 5 + al * 3) % 31) as f32 - 15.0) * 0.05).collect();
+                    let v: Vec<f32> =
+                        (0..kv_h * hd).map(|i| (((i * 13 + pos * 2 + al * 7) % 27) as f32 - 13.0) * 0.05).collect();
                     let mut q_ref = q.clone();
                     let mut k_ref = k.clone();
                     let qn = &qk_norms[al * 2 * hd..(al + 1) * 2 * hd];
@@ -2122,7 +2142,18 @@ mod tests {
                 let q: Vec<f32> = (0..heads * hd).map(|i| (((i * 5 + step * 3) % 29) as f32 - 14.0) * 0.07).collect();
                 pool.attend(kv_idx, dtype, &q, pos, slots, &mut out_pool);
                 let guard = store[kv_idx].read().unwrap();
-                gemma4_attend_kv_range(&guard, dtype, heads, 0, guard.kvh, &q, pos, slots, &mut probs_ref, &mut out_ref);
+                gemma4_attend_kv_range(
+                    &guard,
+                    dtype,
+                    heads,
+                    0,
+                    guard.kvh,
+                    &q,
+                    pos,
+                    slots,
+                    &mut probs_ref,
+                    &mut out_ref,
+                );
                 for (i, (&got, &want)) in out_pool.iter().zip(&out_ref).enumerate() {
                     assert_eq!(
                         got.to_bits(),

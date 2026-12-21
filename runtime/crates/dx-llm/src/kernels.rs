@@ -2312,12 +2312,34 @@ mod tests {
             let mut out_bf16 = vec![0.0f32; group * hd];
             let mut p_bf16 = vec![0.0f32; group * count];
             attend_bf16_ring_scaled(
-                &q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, true, &mut p_bf16, &mut out_bf16,
+                &q,
+                &k_bf16,
+                &v_bf16,
+                slots,
+                pos,
+                window,
+                hd,
+                scale,
+                true,
+                &mut p_bf16,
+                &mut out_bf16,
             );
             let mut out_i8 = vec![0.0f32; group * hd];
             let mut p_i8 = vec![0.0f32; group * count];
             attend_q8_ring_scaled(
-                &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, true, &mut p_i8, &mut out_i8,
+                &q,
+                &k_i8,
+                &ks,
+                &v_i8,
+                &vs,
+                slots,
+                pos,
+                window,
+                hd,
+                scale,
+                true,
+                &mut p_i8,
+                &mut out_i8,
             );
             let max_bf16 = out_ref.iter().zip(&out_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             let max_i8 = out_ref.iter().zip(&out_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -2400,7 +2422,19 @@ mod tests {
         let mut probs = vec![0.0f32; group * count];
         attend_bf16_ring_scaled(&q, &k_bf16, &v_bf16, slots, pos, window, hd, scale, false, &mut probs, &mut out_bf16);
         attend_q8_ring_scaled(
-            &q, &k_i8, &ks, &v_i8, &vs, slots, pos, window, hd, scale, false, &mut probs, &mut out_i8,
+            &q,
+            &k_i8,
+            &ks,
+            &v_i8,
+            &vs,
+            slots,
+            pos,
+            window,
+            hd,
+            scale,
+            false,
+            &mut probs,
+            &mut out_i8,
         );
         let max_bf16 = out_ref.iter().zip(&out_bf16).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         let max_i8 = out_ref.iter().zip(&out_i8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);

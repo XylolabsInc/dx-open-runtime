@@ -267,8 +267,7 @@ fn has_ffn2_graphs(folder: &Path) -> bool {
 
 /// Whether `folder` holds fused feed-forward graphs (`l00_ffn2.dxnn`, `l00_ffn2_s*.dxnn`, or `l00_ffn.dxnn`).
 pub fn fused_ffn_graphs(folder: &Path) -> bool {
-    has_ffn2_graphs(folder)
-        || (folder.join("l00_ffn.dxnn").is_file() && std::env::var_os("DENSE_NO_FUSED").is_none())
+    has_ffn2_graphs(folder) || (folder.join("l00_ffn.dxnn").is_file() && std::env::var_os("DENSE_NO_FUSED").is_none())
 }
 
 /// Per layer, whether its feed-forward block runs as one fused graph: `l00_ffn2[_s0].dxnn` is
@@ -1130,8 +1129,7 @@ impl Decoder {
                 combined.extend_from_slice(&decode.head_paths);
             }
             let mut co_plan = None;
-            let plan_slots =
-                combined.len() + if decode.groups.is_empty() { 0 } else { decode.groups.len() + 2 };
+            let plan_slots = combined.len() + if decode.groups.is_empty() { 0 } else { decode.groups.len() + 2 };
             if device.submission != Submission::Fast || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
                 let plan = SessionPlan::open(&combined)?;
                 if co_resident(plan.memory_for(device.submission, &decode.groups, None)?) {
@@ -1307,10 +1305,7 @@ impl Decoder {
         let has_attn = d.layers > d.conv_layers();
         match self.kv_dtype {
             KvDtype::Fp32 => {
-                let use_spin = self.threads >= 2
-                    && self.prefill.rows == 0
-                    && has_attn
-                    && d.head_dim.is_multiple_of(4);
+                let use_spin = self.threads >= 2 && self.prefill.rows == 0 && has_attn && d.head_dim.is_multiple_of(4);
                 self.spin_kv = if use_spin {
                     let qk_norms = self.gather_qk_norms();
                     let o_scales = self.gather_mega_o_scales();
@@ -1767,11 +1762,10 @@ impl Decoder {
                         let o = m.outputs.first().ok_or_else(|| Error::runtime("missing sharded output tensor"))?;
                         let take = o.elements().min(m_out.saturating_sub(pos));
                         let at = base + o.offset as usize;
-                        let bytes = buf
-                            .get(at..at + take * 4)
-                            .ok_or_else(|| Error::runtime("sharded output out of bounds"))?;
-                        let y: &[f32] = bytemuck::try_cast_slice(bytes)
-                            .map_err(|_| Error::runtime("unaligned sharded output"))?;
+                        let bytes =
+                            buf.get(at..at + take * 4).ok_or_else(|| Error::runtime("sharded output out of bounds"))?;
+                        let y: &[f32] =
+                            bytemuck::try_cast_slice(bytes).map_err(|_| Error::runtime("unaligned sharded output"))?;
                         for ((dst, &p), &s) in out[pos..pos + take].iter_mut().zip(y).zip(&out_scale[pos..pos + take]) {
                             *dst = p * (s * gain);
                         }
@@ -1793,7 +1787,9 @@ impl Decoder {
                     first + s,
                     |dst| dst[..n].copy_from_slice(x),
                     |y| {
-                        for ((dst, &p), &sc) in out[pos..pos + take].iter_mut().zip(&y[..take]).zip(&out_scale[pos..pos + take]) {
+                        for ((dst, &p), &sc) in
+                            out[pos..pos + take].iter_mut().zip(&y[..take]).zip(&out_scale[pos..pos + take])
+                        {
                             *dst = p * (sc * gain);
                         }
                     },
@@ -2131,7 +2127,10 @@ impl Decoder {
             let next_qkv = self.decode.layers[i].next_qkv;
             let from_mega = i != 0 && self.decode.layers[i - 1].next_qkv.is_none();
             // Fast path: zero-copy handoff directly from previous layer's DMA output to current layer's DMA input!
-            if zero_copy && next_qkv.is_none() && (from_mega || (self.qkv_scales.is_empty() && self.qkv_bias.is_empty())) {
+            if zero_copy
+                && next_qkv.is_none()
+                && (from_mega || (self.qkv_scales.is_empty() && self.qkv_bias.is_empty()))
+            {
                 let o_scale =
                     if self.mega_o_scales.is_empty() { &[][..] } else { &self.mega_o_scales[i * q..(i + 1) * q] };
                 let row = &self.rotary[position * hd..(position + 1) * hd];

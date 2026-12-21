@@ -636,7 +636,10 @@ mod quant_fixture_tests {
         other.write("quant.json", text);
         let err = check_quant(&other.0, &[&graphs], &files).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Model);
-        assert!(err.message.contains("l00_o.dxnn: command") && err.message.ends_with("quant.json declares W4"), "{err}");
+        assert!(
+            err.message.contains("l00_o.dxnn: command") && err.message.ends_with("quant.json declares W4"),
+            "{err}"
+        );
     }
 }
 

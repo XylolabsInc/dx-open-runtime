@@ -330,7 +330,8 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
             engine.forward_greedy(token, position as i64, &mut t)? as i64
         } else if predict && ids_trace {
             engine.forward_argmax(token, position as i64, &mut t)? as i64
-        } else if predict && !options.trace
+        } else if predict
+            && !options.trace
             && let Some(result) = engine.forward_sampled(token, position as i64, options.temperature, &mut t)
         {
             result? as i64

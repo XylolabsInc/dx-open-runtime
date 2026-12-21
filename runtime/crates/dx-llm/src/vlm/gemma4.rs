@@ -720,7 +720,8 @@ fn attention(
     let (hd, kvh) = (y.hd, y.kvh);
     let window = if y.full { context } else { window };
     let count = (pos + 1).min(window);
-    if fast && count >= 16
+    if fast
+        && count >= 16
         && let Some(spin) = spin
     {
         spin.attend(y.kv_idx, kv_dtype, q, pos, window, out);
