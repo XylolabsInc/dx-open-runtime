@@ -20,6 +20,7 @@ use crate::kernels::{
     rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
 };
 use crate::multimodal::PromptPlan;
+use crate::npu_attn::{Companion, NpuAttention};
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
@@ -35,6 +36,27 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Offline footprint of host-light decode with NPU attention.
+#[derive(Clone, Copy, Debug)]
+pub struct NpuAttnPlan {
+    pub graphs: usize,
+    pub projection_graphs: usize,
+    /// Arena calls per token for attention, KV writes and staging.
+    pub attention_calls: usize,
+    pub group: usize,
+    pub capacity: usize,
+    pub arena_bytes: u64,
+    pub kv_bytes: u64,
+    pub device_bytes: u64,
+}
+
+fn npu_companion(d: &Dimensions, decode: &DecodePlan, pack: &Path, aux: &Path, grouped: bool) -> Result<Companion> {
+    if decode.mega || decode.hybrid_mega || !decode.chains.is_empty() || decode.fused_head || d.conv_layers() != 0 {
+        return Err(Error::invalid("NPU attention needs per-layer QKV, O and MLP graphs"));
+    }
+    Companion::open(aux, pack, d, grouped)
+}
 
 /// Contents of `dims.txt` (and `zoo.txt`).
 #[derive(Clone, Debug, PartialEq)]
@@ -756,6 +778,8 @@ struct PrefillBufs {
 /// Dense decoder over one resident [`Session`] (or 2-phase bank swap when decode + prefill > 3.82 GiB).
 #[derive(Debug)]
 pub struct Decoder {
+    /// Attention over device-resident KV (host-light decode), if selected.
+    npu_attn: Option<NpuAttention>,
     dims: Dimensions,
     decode: DecodePlan,
     mega_o_scales: Vec<f32>,
@@ -970,8 +994,65 @@ impl Decoder {
         batch: bool,
         device: DeviceOptions,
     ) -> Result<Self> {
+        Self::build(pack, graphs, prefill_dir, context, batch, device, None)
+    }
+
+    /// Host-light decode with NPU attention: the hybrid decoder's host ops
+    /// and projections, with attention over device-resident FP32 KV run by
+    /// the `dxcc npu-attn` graphs in `aux` (per KV head with `grouped`).
+    /// Plain per-layer QKV, O and MLP graphs only; no prefill graphs.
+    pub fn with_npu_attention(
+        pack: &Path,
+        graphs: &Path,
+        aux: &Path,
+        context: usize,
+        device: DeviceOptions,
+        grouped: bool,
+    ) -> Result<Self> {
+        Self::build(pack, graphs, None, context, false, device, Some((aux, grouped)))
+    }
+
+    /// Check the NPU attention companion and its arena without a device.
+    pub fn plan_npu_attention(
+        pack: &Path,
+        graphs: &Path,
+        aux: &Path,
+        context: usize,
+        grouped: bool,
+    ) -> Result<NpuAttnPlan> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
+        let c = npu_companion(&d, &decode, pack, aux, grouped)?;
+        let mut paths = decode.paths.clone();
+        paths.extend(c.paths.iter().cloned());
+        let memory = SessionPlan::open(&paths)?.memory_for(Submission::Fast, &decode.groups, None)?;
+        Ok(NpuAttnPlan {
+            graphs: paths.len(),
+            projection_graphs: decode.paths.len(),
+            attention_calls: c.calls_per_token(),
+            group: c.group,
+            capacity: c.capacity,
+            arena_bytes: c.arena_bytes(),
+            kv_bytes: c.kv_bytes(),
+            device_bytes: memory.device_bytes() + c.arena_bytes(),
+        })
+    }
+
+    fn build(
+        pack: &Path,
+        graphs: &Path,
+        prefill_dir: Option<&Path>,
+        context: usize,
+        batch: bool,
+        device: DeviceOptions,
+        npu: Option<(&Path, bool)>,
+    ) -> Result<Self> {
+        let d = Dimensions::load(pack, context)?;
+        let decode = DecodePlan::detect(graphs, &d);
+        let companion = match npu {
+            Some((aux, grouped)) => Some(npu_companion(&d, &decode, pack, aux, grouped)?),
+            None => None,
+        };
         let pf = match prefill_dir {
             Some(dir) => {
                 let detected = PrefillPlan::detect(dir, &d);
@@ -1031,8 +1112,16 @@ impl Decoder {
             }
         };
         let session = if pf.paths.is_empty() {
-            let plan = SessionPlan::open(&decode.paths)?;
+            let mut paths = decode.paths.clone();
+            if let Some(c) = &companion {
+                paths.extend(c.paths.iter().cloned());
+            }
+            let plan = SessionPlan::open(&paths)?;
             plan.memory_for(device.submission, &decode.groups, None)?;
+            let plan = match &companion {
+                Some(c) => plan.with_arena(c.arena()),
+                None => plan,
+            };
             load(plan, &decode.groups)?
         } else {
             let mut combined = decode.paths.clone();
@@ -1099,7 +1188,9 @@ impl Decoder {
             PrefillBufs::default()
         };
 
+        let npu_attn = companion.map(|c| NpuAttention::new(c, decode.paths.len())).transpose()?;
         let mut decoder = Self {
+            npu_attn,
             embedding,
             norms,
             qkv_scales,
@@ -1808,10 +1899,10 @@ impl Decoder {
         Ok(())
     }
 
-    fn attention_layer(&mut self, index: usize, position: usize, from_mega: bool) {
+    /// The pack's Q/K/V undo factors and bias, as every attention path applies them.
+    fn qkv_fixups(&mut self, index: usize, from_mega: bool) {
         let d = &self.dims;
-        let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
-        let layer = &mut self.layers[index];
+        let (qw, kw) = (d.query_width(), d.kv_width());
         let qkv = &mut self.qkv[..d.qkv_width()];
         // Only standalone QKV projections use the pack's Q/K/V undo factors.
         if !from_mega && !self.qkv_scales.is_empty() {
@@ -1832,14 +1923,81 @@ impl Decoder {
                 *x += b;
             }
         }
-        let norms = &self.norms[layer.norm + 2 * d.width..];
+    }
+
+    /// Q/K RMSNorm and RoPE in place on the host.
+    fn qk_norm_rope(&mut self, index: usize, position: usize) {
+        let d = &self.dims;
+        let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
+        let norms = &self.norms[self.layers[index].norm + 2 * d.width..];
         let row = &self.rotary[position * hd..(position + 1) * hd];
         let (cos, sin) = row.split_at(hd / 2);
-        let (queries, rest) = qkv.split_at_mut(qw);
-        let (keys, values) = rest.split_at_mut(kw);
+        let (queries, rest) = self.qkv[..d.qkv_width()].split_at_mut(qw);
+        let keys = &mut rest[..kw];
+        let _rope = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::Rope,
+            "qk_norm_rope",
+            Some(index as u32),
+            Some(position as u32),
+        );
+        for q in queries.chunks_exact_mut(hd) {
+            if d.qk_norm {
+                if self.fast {
+                    rms_in_place_fast(q, &norms[..hd], d.epsilon)
+                } else {
+                    rms_in_place(q, &norms[..hd], d.epsilon)
+                }
+            }
+            rotate(q, cos, sin);
+        }
+        for k in keys.chunks_exact_mut(hd) {
+            if d.qk_norm {
+                if self.fast {
+                    rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
+                } else {
+                    rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
+                }
+            }
+            rotate(k, cos, sin);
+        }
+    }
+
+    /// The host prepares Q, K and V as the hybrid path does; the NPU
+    /// writes K and V into its cache and returns the attention rows.
+    fn npu_attention_layer(&mut self, index: usize, position: usize, timing: &mut Timing) -> Result<()> {
+        self.qkv_fixups(index, false);
+        self.qk_norm_rope(index, position);
+        let (qw, kw) = (self.dims.query_width(), self.dims.kv_width());
+        let npu = self.npu_attn.as_mut().expect("NPU attention");
+        let session = self.session.as_mut().ok_or_else(|| Error::runtime("no device session"))?;
+        let (q, rest) = self.qkv.split_at(qw);
+        let (k, v) = rest.split_at(kw);
+        let _attn = Profiler::scope_host(
+            self.profiler.as_deref(),
+            HostOpKind::Attention,
+            "npu_attention",
+            Some(index as u32),
+            Some(position as u32),
+        );
+        let start = Instant::now();
+        let us = npu.attend(session, index, position, q, k, &v[..kw], &mut self.attention[..qw])?;
+        timing.device += us as f64 / 1000.;
+        timing.runtime += ms(start);
+        Ok(())
+    }
+
+    fn attention_layer(&mut self, index: usize, position: usize, from_mega: bool) {
+        self.qkv_fixups(index, from_mega);
         if matches!(self.kv_dtype, KvDtype::Int8 | KvDtype::Fp32)
             && let Some(skv) = self.spin_kv.as_mut()
         {
+            let d = &self.dims;
+            let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
+            let row = &self.rotary[position * hd..(position + 1) * hd];
+            let (cos, sin) = row.split_at(hd / 2);
+            let (queries, rest) = self.qkv[..d.qkv_width()].split_at_mut(qw);
+            let (keys, values) = rest.split_at_mut(kw);
             let label = if self.kv_dtype == KvDtype::Int8 { "attention_int8" } else { "attention_fp32" };
             let _attn = Profiler::scope_host(
                 self.profiler.as_deref(),
@@ -1851,35 +2009,13 @@ impl Decoder {
             skv.step_attend_rope(index, position, queries, keys, &values[..kw], cos, sin, &mut self.attention[..qw]);
             return;
         }
-        {
-            let _rope = Profiler::scope_host(
-                self.profiler.as_deref(),
-                HostOpKind::Rope,
-                "qk_norm_rope",
-                Some(index as u32),
-                Some(position as u32),
-            );
-            for q in queries.chunks_exact_mut(hd) {
-                if d.qk_norm {
-                    if self.fast {
-                        rms_in_place_fast(q, &norms[..hd], d.epsilon)
-                    } else {
-                        rms_in_place(q, &norms[..hd], d.epsilon)
-                    }
-                }
-                rotate(q, cos, sin);
-            }
-            for k in keys.chunks_exact_mut(hd) {
-                if d.qk_norm {
-                    if self.fast {
-                        rms_in_place_fast(k, &norms[hd..2 * hd], d.epsilon)
-                    } else {
-                        rms_in_place(k, &norms[hd..2 * hd], d.epsilon)
-                    }
-                }
-                rotate(k, cos, sin);
-            }
-        }
+        self.qk_norm_rope(index, position);
+        let d = &self.dims;
+        let (hd, qw, kw) = (d.head_dim, d.query_width(), d.kv_width());
+        let layer = &mut self.layers[index];
+        let qkv = &mut self.qkv[..d.qkv_width()];
+        let (queries, rest) = qkv.split_at_mut(qw);
+        let (keys, values) = rest.split_at_mut(kw);
         let _attn = Profiler::scope_host(
             self.profiler.as_deref(),
             HostOpKind::Attention,
@@ -2461,6 +2597,8 @@ impl Decoder {
             }
             if self.dims.convolution[index] {
                 self.short_conv(index, position);
+            } else if self.npu_attn.is_some() {
+                self.npu_attention_layer(index, position, timing)?;
             } else {
                 self.attention_layer(index, position, false);
             }
@@ -3275,6 +3413,9 @@ impl Engine for Decoder {
     }
 
     fn kv_bytes(&self) -> u64 {
+        if let Some(n) = &self.npu_attn {
+            return n.kv_bytes();
+        }
         let d = &self.dims;
         let elems = (d.layers - d.conv_layers()) * d.context * d.kv_width() * 2;
         let elem_bytes = match self.kv_dtype {
@@ -4341,6 +4482,7 @@ mod tests {
         p.write("emb.f16", vec![0u8; d.vocab * d.width * 2]);
         let make_decoder = |mega: bool, hybrid_mega: bool| -> Decoder {
             Decoder {
+                npu_attn: None,
                 dims: d.clone(),
                 decode: DecodePlan {
                     paths: Vec::new(),

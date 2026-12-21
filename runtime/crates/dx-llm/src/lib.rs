@@ -11,6 +11,7 @@ pub mod host_simd;
 pub mod kernels;
 pub mod lfm3;
 pub mod multimodal;
+pub mod npu_attn;
 mod pack;
 mod prefill;
 mod quant;
