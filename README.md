@@ -53,7 +53,9 @@ submission path. `--with-python` below also needs Python 3.11+ and
 
 Clone `main` (the `v0.1.1` tag has no `scripts/`) and build with the
 committed `Cargo.lock`. Run Cargo from the repository root so it reads
-`.cargo/config.toml`:
+`.cargo/config.toml`. On a shared host, run `export CARGO_HOME="$(mktemp -d)"`
+first so parallel jobs never unpack the same crate at once
+(`File exists (os error 17)`).
 
 ```sh
 git clone https://github.com/XylolabsInc/dx-open-runtime.git
@@ -114,7 +116,7 @@ Common failures:
 
 Outputs:
 
-- Cargo writes the tools, `libdx_open.so` and `libdx_open.a` to `$CARGO_TARGET_DIR/release/` (default `/tmp/dx-build/release/`).
+- Cargo writes the tools, `libdx_open.so` and `libdx_open.a` to `$CARGO_TARGET_DIR/release/` (`/tmp/dx-build/release/` with the export above). Without `--target-dir`, `DX_TARGET_DIR` or `CARGO_TARGET_DIR`, `install.sh` builds in a new `${TMPDIR:-/tmp}/dx-open-runtime-build.*` directory and deletes it when it exits.
 - `install.sh` copies the tools to `$PREFIX/bin` (default `~/.local/bin`). `--with-capi` adds `$PREFIX/lib/libdx_open.*` and `$PREFIX/include/dx_open.h`; `--with-python` builds the wheel in `$CARGO_TARGET_DIR/wheels/` and installs it with `pip`.
 - `dx_open_prof demo --json FILE` writes the summary as JSON (`"model": "dx-m1-synthetic-decode"`), and `--out FILE` writes the Perfetto trace.
 - `run-llm.sh` downloads models to `~/.cache/dx-open/` (`--cache-dir` changes it), runs in a temporary directory that it deletes on exit and prints the decoded text.
@@ -127,7 +129,7 @@ built on them. Running anything on the card needs dx-open-driver; the profiler
 and the bundle checks work without one.
 
 1. `./scripts/install.sh --prebuilt` downloads the latest Linux x86-64 release binaries to `~/.local/bin` and checks their SHA-256 sums. It needs Bash, Git, curl, tar and `sha256sum` or `shasum`, but no Rust.
-2. Or `./scripts/install.sh` builds from source with Rust 1.100 or newer in `/tmp/dx-build`. `--with-capi` adds the C library and `--with-python` the Python module; `--help` lists every option.
+2. Or `./scripts/install.sh` builds from source with Rust 1.100 or newer in a temporary directory that it deletes afterwards. `--with-capi` adds the C library and `--with-python` the Python module; `--help` lists every option.
 3. `export PATH="$HOME/.local/bin:$PATH"`, then `dx_open_prof demo` prints a profile summary of a synthetic decode trace.
 4. With the card and driver in place, `dx_open_rt --info` reads the firmware version, and [Run an LLM on the DX-M1](#run-an-llm-on-the-dx-m1) runs a first model.
 

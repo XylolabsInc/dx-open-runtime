@@ -18,7 +18,7 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
 INC_DIR="$PREFIX/include"
-TARGET_DIR="${DX_TARGET_DIR:-${CARGO_TARGET_DIR:-/tmp/dx-build}}"
+TARGET_DIR="${DX_TARGET_DIR:-${CARGO_TARGET_DIR:-}}"
 PREBUILT=0
 VERSION=""
 WITH_CAPI=0
@@ -32,7 +32,8 @@ Options:
   --prebuilt        Download prebuilt Linux x86_64 release tarball (no Rust toolchain needed)
   --version TAG     Release tag to download with --prebuilt (default: latest)
   --prefix DIR      Install prefix (default: \$HOME/.local)
-  --target-dir DIR  Cargo target directory for source build (default: /tmp/dx-build)
+  --target-dir DIR  Cargo target directory for source build (default: \$DX_TARGET_DIR or \$CARGO_TARGET_DIR,
+                    else a new directory under \${TMPDIR:-/tmp}, removed after the install)
   --with-capi       Also install libdx_open.{so,a} and dx_open.h (source build)
   --with-python     Also build and pip-install the dx_open Python wheel (source build, requires maturin)
   -h, --help        Show this help
@@ -91,7 +92,7 @@ if [[ $PREBUILT -eq 1 ]]; then
     else
         BASE_URL="https://github.com/$REPO_SLUG/releases/latest/download"
     fi
-    TMP_DL=$(mktemp -d /tmp/dx-rt-install.XXXXXX)
+    TMP_DL=$(mktemp -d "${TMPDIR:-/tmp}/dx-rt-install.XXXXXX")
     trap 'rm -rf "$TMP_DL"' EXIT
     echo "Downloading $BASE_URL/$ARCHIVE..."
     curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMP_DL/$ARCHIVE"
@@ -110,11 +111,18 @@ else
     fi
     command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
+    # Without an explicit target directory, build in a private one so parallel runs on a
+    # shared host never share (or clobber) /tmp/dx-build.
+    if [[ -z "$TARGET_DIR" ]]; then
+        TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-runtime-build.XXXXXX")
+        trap 'rm -rf "$TARGET_DIR"' EXIT
+    fi
+
     # Cargo reads .cargo/config.toml (target-cpu=x86-64-v3) only from the working directory up,
     # so build from the repository root even when another directory (dx-open-suite) calls this.
     mkdir -p "$TARGET_DIR"
     TARGET_DIR=$(cd -- "$TARGET_DIR" && pwd)
-    (cd -- "$HERE" && cargo build --release --manifest-path "$HERE/runtime/Cargo.toml" --target-dir "$TARGET_DIR")
+    (cd -- "$HERE" && cargo build --release --locked --manifest-path "$HERE/runtime/Cargo.toml" --target-dir "$TARGET_DIR")
 
     mkdir -p "$BIN_DIR"
     for b in "${BINS[@]}"; do
@@ -133,7 +141,7 @@ else
 
     if [[ $WITH_PYTHON -eq 1 ]]; then
         command -v maturin >/dev/null 2>&1 || { echo "Install maturin (pip install maturin) for --with-python." >&2; exit 1; }
-        (cd -- "$HERE" && maturin build --profile release-unwind -m "$HERE/runtime/crates/dx-python/Cargo.toml" -o "$TARGET_DIR/wheels")
+        (cd -- "$HERE" && maturin build --locked --profile release-unwind -m "$HERE/runtime/crates/dx-python/Cargo.toml" -o "$TARGET_DIR/wheels")
         python3 -m pip install --force-reinstall "$TARGET_DIR"/wheels/dx_open-*.whl
     fi
 fi

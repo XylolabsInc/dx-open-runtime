@@ -10,8 +10,8 @@ Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2
 [`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#quickstart-for-agents)). To build with Cargo directly:
 
 ```sh
-cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
-cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
+cargo build --release --locked --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
+cargo test --locked --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 ```
 
 Run these from the repository root so Cargo picks up [`.cargo/config.toml`](../.cargo/config.toml), which targets `x86-64-v3` (AVX2 and FMA) on x86-64 Linux. Pass `RUSTFLAGS="-C target-cpu=native"` to build for the local CPU. A Raspberry Pi 5 builds natively with the same commands; a cross build with `--target aarch64-unknown-linux-gnu` writes to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`. The C header is [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h).
