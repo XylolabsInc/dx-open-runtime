@@ -110,7 +110,11 @@ else
     fi
     command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
-    cargo build --release --manifest-path "$HERE/runtime/Cargo.toml" --target-dir "$TARGET_DIR"
+    # Cargo reads .cargo/config.toml (target-cpu=x86-64-v3) only from the working directory up,
+    # so build from the repository root even when another directory (dx-open-suite) calls this.
+    mkdir -p "$TARGET_DIR"
+    TARGET_DIR=$(cd -- "$TARGET_DIR" && pwd)
+    (cd -- "$HERE" && cargo build --release --manifest-path "$HERE/runtime/Cargo.toml" --target-dir "$TARGET_DIR")
 
     mkdir -p "$BIN_DIR"
     for b in "${BINS[@]}"; do
@@ -129,7 +133,7 @@ else
 
     if [[ $WITH_PYTHON -eq 1 ]]; then
         command -v maturin >/dev/null 2>&1 || { echo "Install maturin (pip install maturin) for --with-python." >&2; exit 1; }
-        maturin build --profile release-unwind -m "$HERE/runtime/crates/dx-python/Cargo.toml" -o "$TARGET_DIR/wheels"
+        (cd -- "$HERE" && maturin build --profile release-unwind -m "$HERE/runtime/crates/dx-python/Cargo.toml" -o "$TARGET_DIR/wheels")
         python3 -m pip install --force-reinstall "$TARGET_DIR"/wheels/dx_open-*.whl
     fi
 fi
