@@ -8,7 +8,7 @@ use dx_llm::multimodal::{
     parse_splice_arg,
 };
 use dx_llm::sample::Mt19937_64;
-use dx_llm::{DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3};
+use dx_llm::{DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3, resident};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
-            [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]
+            [--resident-dir DIR | --hybrid] [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
@@ -41,6 +41,9 @@ struct Options {
     temperature: f32,
     seed: u64,
     lfm3: bool,
+    hybrid: bool,
+    resident_dir: Option<PathBuf>,
+    explicit_context: bool,
     plan: bool,
     trace: bool,
     continuation_only: bool,
@@ -82,6 +85,9 @@ fn parse(args: &[String]) -> Result<Options> {
         temperature: 0.0,
         seed: 0,
         lfm3: false,
+        hybrid: false,
+        resident_dir: None,
+        explicit_context: false,
         plan: false,
         trace: false,
         continuation_only: false,
@@ -123,6 +129,7 @@ fn parse(args: &[String]) -> Result<Options> {
     while i < args.len() {
         let option = args[i].as_str();
         match option {
+            "--hybrid" => o.hybrid = true,
             "--lfm3" => o.lfm3 = true,
             "--plan" => o.plan = true,
             "--trace" => o.trace = true,
@@ -143,6 +150,7 @@ fn parse(args: &[String]) -> Result<Options> {
                 let value = args.get(i).ok_or_else(|| Error::invalid(format!("missing value for {option}")))?;
                 match option {
                     "--pack" => o.pack = Some(value.into()),
+                    "--resident-dir" => o.resident_dir = Some(value.into()),
                     "--graphs" => o.graphs = Some(value.into()),
                     "--prefill-dir" => {
                         o.prefill_dir = Some(value.into());
@@ -152,7 +160,10 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--output" => o.output = Some(value.into()),
                     "--ids" => o.ids.push(value.into()),
                     "--ref-topk" => o.reference = Some(value.into()),
-                    "--ctx" => o.context = i64::from(number::<i32>(value)?),
+                    "--ctx" => {
+                        o.context = i64::from(number::<i32>(value)?);
+                        o.explicit_context = true;
+                    }
                     "--max-new" => o.max_new = i64::from(number::<i32>(value)?),
                     "--temperature" => o.temperature = number::<f32>(value)?,
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
@@ -236,8 +247,11 @@ fn parse(args: &[String]) -> Result<Options> {
     if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
         o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
+    if (o.hybrid && (o.resident_dir.is_some() || o.plan || o.lfm3)) || (o.lfm3 && o.resident_dir.is_some()) {
+        return Err(Error::invalid("incompatible decoder selection"));
+    }
     if o.plan {
-        if !o.lfm3 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() {
+        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
@@ -401,6 +415,70 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
     Ok(())
 }
 
+fn text_only(o: &Options) -> bool {
+    o.media.is_empty()
+        && o.image_embeds.is_none()
+        && o.vis4.is_none()
+        && o.deepstack.is_none()
+        && o.mrope_grid.is_none()
+}
+
+fn resident_options(o: &Options) -> Result<()> {
+    if !text_only(o)
+        || !o.temperature.is_finite()
+        || o.temperature < 0.
+        || o.max_new < 1
+        || o.trace
+        || o.reference.is_some()
+        || o.prefill
+        || o.numerics != Numerics::Default
+        || o.kv_dtype != KvDtype::Fp32
+        || o.async_reap
+        || matches!(o.submission, Submission::Combined | Submission::Split)
+        || o.profile_trace.is_some()
+        || o.profile_summary
+        || o.profile_json.is_some()
+        || o.verify_shared_weights
+    {
+        return Err(Error::invalid(
+            "resident decode requires serial text, FP32 KV and synchronous ABI 3 without logit reads or profiling. Use --hybrid for comparison",
+        ));
+    }
+    Ok(())
+}
+
+fn run_resident(o: &Options, start: Instant) -> Result<()> {
+    resident_options(o)?;
+    let graphs = o.graphs.as_ref().expect("validated");
+    let aux = o.resident_dir.clone().unwrap_or_else(|| graphs.join("resident"));
+    if !aux.join("resident.txt").is_file() {
+        return Err(Error::invalid(
+            "missing resident graphs. Run dxcc resident --pack PACK --context 256 -o GRAPHS/resident or select --hybrid for comparison",
+        ));
+    }
+    let context = if o.explicit_context { o.context as usize } else { resident::capacity(&aux)? };
+    let sampling = (o.temperature > 0.).then(|| resident::Sampling {
+        temperature: o.temperature,
+        seed: o.seed,
+        draws: (o.max_new as usize).saturating_mul(o.ids.len().max(1)),
+    });
+    let plan = resident::Plan::with_sampling(o.pack.as_ref().expect("validated"), graphs, &aux, context, sampling)?;
+    if let Some(s) = sampling {
+        println!("sampler=gumbel-max draws={} seed={} temperature={}", s.draws, s.seed, s.temperature);
+    }
+    println!(
+        "resident=1 ctx={context} calls={} commands={} device_bytes={} fp32_kv_bytes={} activation_h2d=0 result_d2h=4",
+        plan.calls, plan.commands, plan.device_bytes, plan.kv_bytes
+    );
+    if o.plan {
+        return Ok(());
+    }
+    let output = o.output.as_ref().expect("validated");
+    std::fs::create_dir_all(output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
+    let mut engine = plan.load(o.spin_us)?;
+    run_all(&mut engine, o, &[], start)
+}
+
 fn run(args: &[String]) -> Result<()> {
     if args.len() == 2 && args[1] == "--help" {
         print!("{USAGE}");
@@ -408,6 +486,21 @@ fn run(args: &[String]) -> Result<()> {
     }
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
+    let start = Instant::now();
+    if !o.lfm3 && !o.hybrid {
+        if o.plan || o.resident_dir.is_some() {
+            return run_resident(&o, start);
+        }
+        if text_only(&o) {
+            let d = dense::Dimensions::load(&pack, 1)?;
+            if matches!(
+                (d.layers, d.width, d.ffn, d.heads, d.kv_heads, d.head_dim, d.vocab, d.qk_norm),
+                (28, 2048, 6144, 16, 8, 128, 151936, true) | (36, 2560, 9728, 32, 8, 128, 151936, true)
+            ) {
+                return run_resident(&o, start);
+            }
+        }
+    }
     if o.plan {
         let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill, o.submission)?;
         println!("graphs={graphs} device_bytes={bytes}");
@@ -415,7 +508,6 @@ fn run(args: &[String]) -> Result<()> {
     }
     let output = o.output.clone().expect("validated");
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
-    let start = Instant::now();
     let context = o.context as usize;
     // Resolve precomputed embeddings and run any standalone vision/audio encoder before opening
     // the resident decoder session so encoder DRAM is freed first.
@@ -467,6 +559,17 @@ mod tests {
                 .collect();
         v.extend(xs.iter().map(|s| (*s).to_owned()));
         v
+    }
+
+    #[test]
+    fn resident_decode_never_falls_back_for_sampling_or_logits() {
+        assert!(resident_options(&parse(&args(&[])).unwrap()).is_ok());
+        for extra in [&["--trace"][..], &["--prefill"], &["--kv-dtype", "bf16"], &["--split"]] {
+            assert!(resident_options(&parse(&args(extra)).unwrap()).is_err());
+        }
+        assert!(parse(&args(&["--hybrid", "--resident-dir", "aux"])).is_err());
+        assert!(parse(&args(&["--hybrid", "--plan"])).is_err());
+        assert!(parse(&args(&["--plan"])).is_ok());
     }
 
     #[test]

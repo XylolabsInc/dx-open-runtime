@@ -309,6 +309,10 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
             return Err(Error::invalid("deepstack residuals require an active --prefill path"));
         } else if predict && greedy_direct {
             engine.forward_greedy(token, position as i64, &mut t)? as i64
+        } else if predict && !options.trace
+            && let Some(result) = engine.forward_sampled(token, position as i64, options.temperature, &mut t)
+        {
+            result? as i64
         } else {
             engine.forward(token, position as i64, predict, &mut t)?;
             let temperature = if options.trace { 0.0 } else { options.temperature };
