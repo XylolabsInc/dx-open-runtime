@@ -39,7 +39,7 @@ pub struct ArenaBinding {
     /// rewrite it, for example as part of that call's input upload.
     pub cmds: Option<u64>,
     /// Length of the rebound WEIGHT span when the commands read past the
-    /// graph's own WEIGHT size. Needs `row`.
+    /// graph's own WEIGHT size: at least that size. Needs `row`.
     pub weight_bytes: Option<u64>,
 }
 
@@ -101,8 +101,12 @@ impl ArenaCall {
         }
         let size = match b.weight_bytes {
             None => u64::from(m.weight.size),
-            Some(n) if self.row.is_some() && n > 0 && n <= u64::from(u32::MAX) => n,
-            Some(_) => return Err(Error::invalid("a WEIGHT span needs a rebound row and must fit 32 bits")),
+            Some(n) if self.row.is_some() && n >= u64::from(m.weight.size) && n <= u64::from(u32::MAX) => n,
+            Some(_) => {
+                return Err(Error::invalid(
+                    "a WEIGHT span needs a rebound row, at least the graph's own WEIGHT size, and must fit 32 bits",
+                ));
+            }
         };
         if let Some(row) = self.row {
             span(row, size, bytes)?;
@@ -161,7 +165,10 @@ impl Session {
     /// Run one graph inside the arena and return firmware microseconds.
     /// `upload` replaces the graph's input and `read` receives its output;
     /// without them the input stays as stored and the output stays on the
-    /// device. A failed call poisons later arena calls.
+    /// device. Before a call that reads its output, the window's output
+    /// bytes are set to all ones (NaN), so a call that returns without
+    /// writing them never hands back an earlier call's output. A failed
+    /// call poisons later arena calls.
     pub fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
         self.arena_call_bound(call, ArenaBinding::default(), upload, read)
     }
@@ -197,6 +204,9 @@ impl Session {
         let plan = call.plan(m, &g.request, state, self.spin, (upload.is_some(), read.is_some()), binding)?;
         if let Some(u) = upload {
             host_mut(&mut self.device.os, Host::Window(PAGE as usize), input).copy_from_slice(u);
+        }
+        if read.is_some() {
+            host_mut(&mut self.device.os, Host::Window(PAGE as usize + input), output).fill(0xFF);
         }
         let slot = plan.slot;
         self.arena.as_mut().unwrap().failed = true;
@@ -280,6 +290,7 @@ mod tests {
             ArenaBinding { cmds: Some(15488), ..b },
             ArenaBinding { weight_bytes: Some(12289), ..b },
             ArenaBinding { weight_bytes: Some(0), ..b },
+            ArenaBinding { weight_bytes: Some(448), ..b },
         ] {
             assert!(call.validate_bound(&m, 16384, bad).is_err(), "{bad:?}");
         }

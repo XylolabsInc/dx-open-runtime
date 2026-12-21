@@ -669,6 +669,8 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     let call = ArenaCall { graph: 0, input: 256, row: Some(1024) };
     let mut out = [0u8; 128];
     assert_eq!(s.arena_call(call, Some(&[9; 64]), Some(&mut out)).unwrap(), 5);
+    // The mock card writes no output, so the read returns the poisoned window bytes, not stale data.
+    assert!(out.iter().all(|&b| b == 0xFF));
     assert_eq!(*card.lock().unwrap().executed_slots.last().unwrap(), slot);
     assert_eq!(s.arena_call(call, None, None).unwrap(), 5);
     // Size or range errors leave the arena usable; nothing reaches the device.
