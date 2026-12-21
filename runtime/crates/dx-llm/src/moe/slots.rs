@@ -311,7 +311,7 @@ pub fn run(
             } else {
                 let arena = Arena { bytes, tables: vec![(CMDS, lists[0].clone())] };
                 let mut s = plan.with_arena(arena).load(Submission::Fast, spin_us)?;
-                let bound = ArenaBinding { cmds: Some(CMDS), weight_bytes: None };
+                let bound = ArenaBinding { cmds: Some(CMDS), ..ArenaBinding::default() };
                 let step = |which: usize, first_call: bool, out: &mut [u8]| {
                     s.arena_call(ArenaCall { graph: 0, input: a_in, row: None }, Some(&payload[which]), None)?;
                     let call = ArenaCall { graph: b, input: IO, row: None };
@@ -345,7 +345,7 @@ pub fn run(
                     tables.push((TABLE + id * stride, sections[s..s + stride as usize].to_vec()));
                 }
                 let mut s = plan.with_arena(Arena { bytes, tables }).load(Submission::Fast, spin_us)?;
-                let bound = ArenaBinding { cmds: Some(CMDS), weight_bytes: Some(span) };
+                let bound = ArenaBinding { cmds: Some(CMDS), weight_bytes: Some(span), ..ArenaBinding::default() };
                 let step = |first_call: bool, out: &mut [u8]| {
                     let call = ArenaCall { graph: 0, input: IO, row: Some(TABLE) };
                     s.arena_call_bound(call, bound, first_call.then_some(&x[..]), Some(out))

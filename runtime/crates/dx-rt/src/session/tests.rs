@@ -680,4 +680,17 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     assert!(s.arena_call(ArenaCall { input: 2 * PAGE - 64, ..call }, None, None).is_err());
     assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
     assert!(s.arena_call(call, None, None).is_ok());
+    // A call carrying 64 bytes past the graph's input uploads all 128; its output, poisoned
+    // here, follows them in the window and leaves the carried bytes alone.
+    let carry = ArenaBinding { input_bytes: Some(128), ..ArenaBinding::default() };
+    let carried: Vec<u8> = (0..128).collect();
+    let mut out = [0u8; 128];
+    assert_eq!(s.arena_call_bound(call, carry, Some(&carried), Some(&mut out)).unwrap(), 5);
+    assert!(out.iter().all(|&b| b == 0xFF));
+    assert_eq!(host(&s.device.os, Host::Window(PAGE as usize), 128), &carried[..]);
+    // The upload must fill all of the input bytes, and those must be a multiple of 64.
+    let execs = card.lock().unwrap().executed_slots.len();
+    assert!(s.arena_call_bound(call, carry, Some(&[9; 64]), None).is_err());
+    assert!(s.arena_call_bound(call, ArenaBinding { input_bytes: Some(96), ..carry }, Some(&[9; 96]), None).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
 }

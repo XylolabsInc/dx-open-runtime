@@ -458,9 +458,9 @@ impl Device for SessionDevice {
         let o = self.io_bytes(graph)?.1;
         self.output.resize(o, 0);
         let input_bytes = u32::try_from(upload.len()).map_err(|_| Error::invalid("carried upload too large"))?;
-        let run =
-            dx_rt::ArenaRun { call: dx_rt::ArenaCall { graph, input: at, row: Some(row) }, cmd: None, input_bytes };
-        self.session.arena_run(run, Some(upload), Some(&mut self.output))?;
+        let call = dx_rt::ArenaCall { graph, input: at, row: Some(row) };
+        let carried = dx_rt::ArenaBinding { input_bytes: Some(input_bytes), ..Default::default() };
+        self.session.arena_call_bound(call, carried, Some(upload), Some(&mut self.output))?;
         for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
             *v = f32::from_le_bytes(*b);
         }
@@ -476,8 +476,8 @@ impl Device for SessionDevice {
             *d = v.to_le_bytes();
         }
         let call = dx_rt::ArenaCall { graph, input: at, row: Some(row) };
-        let run = dx_rt::ArenaRun { call, cmd: Some(cmd), input_bytes: i as u32 };
-        self.session.arena_run(run, Some(&self.input), Some(&mut self.output))?;
+        let listed = dx_rt::ArenaBinding { cmds: Some(cmd), ..Default::default() };
+        self.session.arena_call_bound(call, listed, Some(&self.input), Some(&mut self.output))?;
         for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
             *v = f32::from_le_bytes(*b);
         }

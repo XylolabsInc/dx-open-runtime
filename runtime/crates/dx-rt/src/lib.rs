@@ -34,7 +34,7 @@ pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
 pub use runtime::Runtime;
 pub use session::{
-    Arena, ArenaBinding, ArenaCall, ArenaRun, COMMAND_BYTES, ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan,
+    Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan,
     ExecTiming, Residency, ResidentCall, ResidentSession, Session, SharedWeightReport, SingleExec, Submission,
 };
 pub use session_plan::{SessionMemory, SessionPlan};

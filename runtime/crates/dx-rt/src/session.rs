@@ -38,7 +38,7 @@ mod tests;
 #[path = "session/verify.rs"]
 mod verify;
 use arena::ArenaState;
-pub use arena::{Arena, ArenaBinding, ArenaCall, ArenaRun, COMMAND_BYTES};
+pub use arena::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES};
 pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
 use verify::SharedWeights;
