@@ -5,25 +5,16 @@
 
 Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
 
-## Build and install
+## Build
 
-For Linux x86-64 hosts, install prebuilt binaries or build from source into `~/.local/bin` via `./scripts/install.sh` (from the repository root):
-
-```sh
-./scripts/install.sh --prebuilt           # Linux x86-64 release tarball, no Rust toolchain required
-./scripts/install.sh                      # build from source (Rust 1.100+), install to ~/.local/bin
-./scripts/install.sh --with-capi          # also install libdx_open.{so,a} and dx_open.h
-./scripts/install.sh --with-python        # also build and pip-install the dx_open Python wheel
-```
-
-Manual Cargo build and tests (defaults to `x86-64-v3` in [`.cargo/config.toml`](../.cargo/config.toml); pass `RUSTFLAGS="-C target-cpu=native"` for the local ISA):
+[`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#install)). To build with Cargo directly:
 
 ```sh
 cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 ```
 
-C ABI header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h). Native Raspberry Pi 5 builds use the same command; cross-compiling with `--target aarch64-unknown-linux-gnu` writes binaries to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`.
+Run these from the repository root so Cargo picks up [`.cargo/config.toml`](../.cargo/config.toml), which targets `x86-64-v3` (AVX2 and FMA) on x86-64 Linux. Pass `RUSTFLAGS="-C target-cpu=native"` to build for the local CPU. A Raspberry Pi 5 builds natively with the same commands; a cross build with `--target aarch64-unknown-linux-gnu` writes to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`. The C header is [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h).
 
 | Crate | Purpose |
 | --- | --- |
@@ -38,7 +29,7 @@ C ABI header: [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_ope
 
 ## Device
 
-With `~/.local/bin` on `PATH` (installed by `./scripts/install.sh`):
+With `~/.local/bin` on `PATH`:
 
 ```sh
 dx_open_rt --info
@@ -83,7 +74,8 @@ dx_open_llm --lfm3 --pack lfm3-dxm1/pack --graphs lfm3-dxm1/graphs \
 dx_open_llm --pack model/pack --graphs model/graphs --prefill --prefill-dir model/prefill_s16 \
   --ids prompt.ids --ctx 512 --max-new 128 --fast --fast-math --threads 6 --output results
 
-python3 examples/generate.py model/runtime model/build/baseline --prompt 'The capital of France is'
+# Python binding (install with ./scripts/install.sh --with-python)
+python3 examples/generate.py model/pack model/graphs --prompt 'The capital of France is'
 ```
 
 `--ids` reads prompt IDs from line 1 (line 2 = reference continuation for `--trace`), writing `<stem>.tokens` and `<stem>.csv` (`wall_ms`, `npu_ms`, `runtime_ms`, `head_ms`, `host_cpu_ms`). With `--trace`, it writes `<stem>.logits.f32`, unless `--ref-topk DIR` is given (which scores against `DIR/<stem>.lp16` + `.arg` and writes `<stem>.stats` instead).

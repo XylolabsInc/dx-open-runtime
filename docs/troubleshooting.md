@@ -25,7 +25,7 @@ done
 | Symptom | Check and action |
 | --- | --- |
 | Device missing, or `ENODEV` after removal | Confirm PCI enumeration, driver binding, and `/dev/dxrt0`; wait for ready and reopen ([thunderbolt-linux](https://github.com/XylolabsInc/dx-open-driver/tree/main/thunderbolt-linux)) |
-| Opening or mapping fails with `EACCES` or `EBUSY` | Check permissions (`dxnpu` udev rule) and competing holders; fast `mmap` is exclusive ([`device.rs`](../runtime/crates/dx-rt/src/device.rs), [install](https://github.com/XylolabsInc/dx-open-driver/blob/main/driver/README.md#install-dkms)) |
+| Opening or mapping fails with `EACCES` or `EBUSY` | Check permissions (`dxnpu` udev rule) and competing holders; fast `mmap` is exclusive ([`device.rs`](../runtime/crates/dx-rt/src/device.rs), [device permissions](https://github.com/XylolabsInc/dx-open-driver#device-permissions)) |
 | `v3 driver required` or empty base capabilities | Confirm driver version and 4 KiB host pages; `Automatic` falls back to legacy combined ([`device.rs`](../runtime/crates/dx-rt/src/device.rs)) |
 | `registered prefill buffers unavailable`, or mapping `ENOMEM` | Check `ulimit -l`, registered I/O extent, and memory pressure; 128-row VLM needs registered buffers; ABI 4 4 MiB can `ENOMEM` while ABI 3 succeeds ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [DMA storage](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/dma-and-memory.md#choosing-storage)) |
 | `resident graphs exceed device memory` | Compare page-rounded weights/commands + arena against `--info`; use `--prefill-dir` bank swapping on dense packs ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [prompt sets](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)) |
@@ -36,10 +36,10 @@ done
 
 ## Recover a fenced device
 
-Stop all clients first. `--recover` issues `DXRT_CMD_RECOVERY` without initial `IDENTIFY` (resetting DMA and rebooting firmware), retries `IDENTIFY` for up to 5 s, and checks visible open holders (run as root with the full binary path, replacing `/tmp/dx-build/release` with `/tmp/dx-build/<triple>/release` for cross-compiled builds; avoid `--force` normally; [`device.rs`](../runtime/crates/dx-rt/src/device.rs)):
+Stop all clients first. `--recover` sends `DXRT_CMD_RECOVERY` without an initial `IDENTIFY` (this resets DMA and reboots the firmware), retries `IDENTIFY` for up to 5 s, and refuses to run while it can see another open holder. `sudo` usually drops `~/.local/bin` from `PATH`, so pass the full path. `--force` skips the holder check; use it only for a stale holder ([`device.rs`](../runtime/crates/dx-rt/src/device.rs)).
 
 ```sh
-sudo /tmp/dx-build/release/dx_open_rt --recover /dev/dxrt0
+sudo "$(command -v dx_open_rt)" --recover /dev/dxrt0
 dx_open_rt --info
 dx_open_rt --caps
 ```

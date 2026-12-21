@@ -17,66 +17,117 @@
   <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-The DEEPX DX-M1 runtime loads DXNN v9 graphs and `.dxpack` bundles.
-Its offline profiler can generate a synthetic decode trace on a machine without a card.
+Rust runtime for the DEEPX DX-M1. It loads DXNN v9 graphs and `.dxpack`
+bundles and runs them through the
+[dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) kernel driver.
+It comes as command-line tools, a C library and a Python module.
 
-## Install and start
+| Tool | Use |
+| --- | --- |
+| `dx_open_rt` | Device checks (`--info`, `--caps`, `--dma-test`, `--recover`), graph inspection and single-graph inference |
+| `dx_open_llm` | Text LLM decoding (Qwen, Llama, MiniCPM, LFM2.5, LFM3 packs) |
+| `dx_open_vlm` | VLM and hybrid decoders (Qwen3-VL, Qwen3.5, Gemma 4, Nemotron-H) |
+| `dx_open_vla` | SmolVLA and Pi05 action chunks |
+| `dx_open_tts` | Qwen3-TTS codec frames |
+| `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
+| `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
-For the Linux x86-64-v3 release (AVX2 and FMA), use Git, Bash, curl, tar
-and `sha256sum` or `shasum`. The installer checks the archive and installs
-the seven CLI tools in `~/.local/bin` by default.
+## Requirements
+
+- To run models: Linux, a DX-M1 card, and
+  [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) 3.2.2.
+  DEEPX's stock driver also works, but only through the slower legacy
+  submission path. We test on x86-64 with firmware 2.7.6. Only one process
+  can use a card at a time.
+- Release binaries: Linux x86-64 with AVX2 and FMA, plus Bash, Git, curl, tar
+  and `sha256sum` or `shasum`.
+- Source builds: Rust 1.100 or newer and a C toolchain for linking.
+  `--with-python` also needs Python 3.11+ and `maturin`.
+
+`dx_open_prof demo` and the `dx_open_pack` checks run without a card,
+including on macOS.
+
+## Install
+
+Release binaries go to `~/.local/bin`:
 
 ```sh
-git clone --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git && cd dx-open-runtime &&
-./scripts/install.sh --prebuilt &&
-"${PREFIX:-$HOME/.local}/bin/dx_open_prof" demo
+git clone --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+cd dx-open-runtime
+./scripts/install.sh --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+dx_open_prof demo
 ```
 
-For the CLI examples below, run `export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"`.
-See the [build instructions](runtime/README.md#build-and-install) for C and Python bindings.
+`dx_open_prof demo` prints a profile summary of a synthetic decode trace.
+To build from source instead, run `./scripts/install.sh`. It builds in
+`/tmp/dx-build` and installs to `~/.local/bin`; change these with
+`--target-dir` and `--prefix`. Add `--with-capi` for `libdx_open` and
+`dx_open.h`, or `--with-python` for the `dx_open` wheel.
+`./scripts/install.sh --help` lists every option.
+
+## Run an LLM on the DX-M1
+
+Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#install)
+first, with its [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions)
+if you run as a normal user. Then check the card, set up a Python environment
+for the download and tokenizer (on Debian and Ubuntu, install `python3-venv`
+first), and run a model from the
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5):
+
+```sh
+dx_open_rt --info
+dx_open_rt --caps
+python3 -m venv ~/.venvs/dx
+. ~/.venvs/dx/bin/activate
+pip install huggingface-hub tokenizers
+./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
+```
+
+`run-llm.sh` downloads the repository into `~/.cache/dx-open/`, tokenizes the
+prompt as plain text (no chat template), runs `dx_open_llm` and prints the
+decoded output. It adds `--lfm3` for LFM3 packs such as
+`Xylolabs/LFM3-1.7B-DEEPX`. `--model` also takes a local directory with
+`pack/` and `graphs/`, and arguments after `--` go to `dx_open_llm`.
+
+## Run a single graph
+
+`--inspect` reads a `.dxnn` without opening the card and lists its input and
+output tensors with their byte sizes:
+
+```sh
+dx_open_rt --inspect model.dxnn
+dx_open_rt --model model.dxnn --inputs inputs --outputs outputs --frames 4
+```
+
+Each input is a raw file named `<tensor>_<frame>.bin`, starting at frame 0,
+and outputs are written the same way. Add `--bench 100` to time 100 runs after
+10 warmups. [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler)
+can generate a test model with matching input files.
+
+If a call times out and every later call fails with `EIO`, stop all clients and
+run `sudo "$(command -v dx_open_rt)" --recover`
+([troubleshooting](docs/troubleshooting.md#recover-a-fenced-device)).
 
 ## Quickstart for agents
 
-From the checkout root, use Bash, Rust 1.100+ (Cargo) and a C compiler.
-Build the tools and save the synthetic profile as JSON.
+From the checkout, with Rust 1.100 or newer, build into a fresh prefix and
+save the synthetic profile as JSON. No card is needed, and this also works on
+macOS.
 
 ```sh
-prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-runtime.XXXXXX") &&
-./scripts/install.sh --prefix "$prefix" --target-dir "${CARGO_TARGET_DIR:-$prefix/target}" &&
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-runtime.XXXXXX")
+./scripts/install.sh --prefix "$prefix" --target-dir "${CARGO_TARGET_DIR:-$prefix/target}"
 "$prefix/bin/dx_open_prof" demo --json "$prefix/report.json"
+cargo test --manifest-path runtime/Cargo.toml -p dx-pack --test integration
 ```
 
-Exit 0 writes `$prefix/report.json`. Stop on any nonzero exit. The profiler
-prints `dx-m1-synthetic-decode` for the demo. To detect the Linux device node,
-use `test -c /dev/dxrt0` (0 present, 1 absent). The demo always runs offline.
-To test bundle loading and mock execution with in-memory fixtures, run
-`cargo test --manifest-path runtime/Cargo.toml -p dx-pack --test integration`.
-With a local bundle, use
-`"$prefix/bin/dx_open_pack" verify model.dxpack` followed by
-`"$prefix/bin/dx_open_pack" dry-run model.dxpack --loops 4`.
-See [AGENTS.md](AGENTS.md) for workspace tests.
-
-## Run a model
-
-Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) on Linux.
-Check `fuser /dev/dxrt0` (psmisc) before opening the card. When idle, use
-`dx_open_rt --info` and `dx_open_rt --caps` to inspect the driver and firmware.
-For a DMA check, run `dx_open_rt --dma-test`.
-
-The [model collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5)
-includes LFM3 and Qwen exports. In a Python virtual environment with pip, install the
-`hf` CLI and tokenizer, then run a prompt.
-
-```sh
-python3 -m pip install huggingface-hub tokenizers
-./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Explain DMA briefly." --max-new 64
-./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "Hello" --max-new 64
-```
-
-The helper also accepts a local directory with `pack/` and `graphs/`.
-For an LFM3 export, `dx_open_llm --lfm3 --pack pack --graphs graphs --plan`
-reports graph count and device bytes offline. For a fenced device after
-a timeout, follow [the recovery instructions](docs/troubleshooting.md#recover-a-fenced-device).
+Each command exits 0 on success; stop at the first nonzero exit. The JSON
+report has `"model": "dx-m1-synthetic-decode"`. The last command runs bundle
+loading and mock execution on in-memory fixtures. `test -c /dev/dxrt0` tells
+whether a card's device node exists. Before any run on the card, check that
+`sudo fuser /dev/dxrt0` prints nothing. [AGENTS.md](AGENTS.md) lists the workspace
+test and lint commands.
 
 ## LLM and VLM benchmarks
 
@@ -108,6 +159,13 @@ Linear layers and LM-head shards run on DX-M1; embeddings, norms, RoPE, attentio
 | [Gemma-4-E4B-it](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX) (VLM, W6) | `3.2.2` Rust | 3.27 GiB | 11,894 (no prefill graph) | 9.42 |
 
 [Runtime comparisons](BENCHMARKS.md) · [Measurement conditions](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md)
+
+## Documentation
+
+- [runtime/README.md](runtime/README.md): manual build, crates, and the flags of every tool
+- [docs/README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md): device interface, DXNN format, LLM and VLM decoding, quantization, performance
+- [docs/troubleshooting.md](docs/troubleshooting.md): checks and the error table
+- [tools/README.md](tools/README.md): export scripts and driver probes
 
 ## License
 
