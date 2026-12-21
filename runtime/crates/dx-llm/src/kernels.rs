@@ -1743,6 +1743,8 @@ pub(crate) fn attend_lfm3_group_local(
     start: usize,
     count: usize,
 ) {
+    // The caller tracks absolute positions. Both K and V need the oldest physical slot.
+    let start = if start < slots { start } else { start % slots };
     if out.len() == LFM3_GROUP * LFM3_HD {
         attend_group_local::<LFM3_GROUP>(qs, keys, values, gates, probs, out, slots, start, count);
     } else {
@@ -2050,6 +2052,37 @@ mod tests {
         attend_lfm3_f32(&q, &k, &v, &gates, &mut p1, &mut a, kv, slots, start);
         attend_lfm3_f32_on(&pool, &q, &k, &v, &gates, live, &mut p2, &mut b, kv, slots, start);
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    #[test]
+    fn lfm3_attention_keeps_chronological_order_after_multiple_wraps() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (kv, slots, hd) = (2, 9, LFM3_HD);
+        let (k, v) = (data(21, kv * slots * hd), data(22, kv * slots * hd));
+        for group in [3, 4] {
+            let heads = group * kv;
+            let (q, gates) = (data(23, heads * hd), data(24, heads));
+            for start in [slots, slots + 1, 5 * slots + 7] {
+                let ordered = |src: &[f32]| {
+                    let mut rows = src.to_vec();
+                    for head in rows.chunks_exact_mut(slots * hd) {
+                        head.rotate_left((start % slots) * hd);
+                    }
+                    rows
+                };
+                let mut scores = vec![0.0; heads * slots];
+                let mut expected = vec![0.0; q.len()];
+                let mut actual = vec![0.0; q.len()];
+                let p = &mut scores[..group * slots];
+                attend_lfm3_f32(&q, &ordered(&k), &ordered(&v), &gates, p, &mut expected, kv, slots, 0);
+                attend_lfm3_f32(&q, &k, &v, &gates, p, &mut actual, kv, slots, start);
+                let same = |out: &[f32]| expected.iter().zip(out).all(|(x, y)| x.to_bits() == y.to_bits());
+                assert!(same(&actual), "serial group={group} start={start}");
+                actual.fill(f32::NAN);
+                attend_lfm3_f32_on(&pool, &q, &k, &v, &gates, slots, &mut scores, &mut actual, kv, slots, start);
+                assert!(same(&actual), "parallel group={group} start={start}");
+            }
+        }
     }
 
     #[test]

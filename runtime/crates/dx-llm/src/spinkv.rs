@@ -1852,7 +1852,7 @@ mod tests {
         let mut probs = vec![0.0f32; q_heads * 24];
         let mut out_ref = vec![0.0f32; q_heads * hd];
         let mut out_pool = vec![0.0f32; q_heads * hd];
-        for pos in 0..15 {
+        for pos in 0..24 {
             for &li in &[1usize, 2usize] {
                 let slots = slots_per_layer[li];
                 let qs: Vec<f32> =
