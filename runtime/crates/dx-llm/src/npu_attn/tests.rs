@@ -30,6 +30,7 @@ fn fakes(dir: &TestPack) {
     let kv = CAP + 2 * CAP * HD;
     fake("attention", HD + kv, HD, 64);
     fake("attention-g2", 2 * HD + kv, 2 * HD, 64);
+    fake("attention-layer", 1024 + HD + CAP + 2 * 2 * CAP * HD, 4 * HD, 64);
 }
 
 /// Run one layer's schedule on a byte arena. Moves and the staging upload
@@ -139,20 +140,24 @@ fn schedule_places_rows_and_masks_stale_positions() {
     let aux = TestPack::new("na-aux");
     let d = pack(&p);
     fakes(&aux);
-    for grouped in [false, true] {
-        let c = Companion::open(&aux.0, &p.0, &d, grouped).unwrap();
-        assert_eq!(c.group, if grouped { 2 } else { 1 });
-        // Per layer: one upload; per KV head a mask row, a K row, a V row,
-        // then one Q move and attention per call.
-        assert_eq!(c.calls_per_token(), 2 * if grouped { 1 + 2 * 5 } else { 1 + 2 * 7 });
+    for (mode, group, calls) in
+        [(Attn::Head, 1, 1 + 2 * 7), (Attn::Group, 2, 1 + 2 * 5), (Attn::Layer, 4, 1 + 1 + 4 + 1)]
+    {
+        let c = Companion::open(&aux.0, &p.0, &d, mode).unwrap();
+        assert_eq!(c.group, group);
+        // Per layer: one upload. Per KV head a mask row, a K row, a V row, then
+        // Q moves and attention; per layer one mask row, K and V rows and one call.
+        assert_eq!(c.calls_per_token(), 2 * calls);
         let attend = |op: &Op, input: &[u8]| {
             // A host stand-in for the attention graph over the slab layout.
             let x = floats(input);
             let (g, kv) = (c.group, CAP * HD);
-            let (mask, k, v) = (&x[g * HD..g * HD + CAP], &x[g * HD + CAP..g * HD + CAP + kv], &x[g * HD + CAP + kv..]);
+            let at = if mode == Attn::Layer { 1024 + HD } else { g * HD };
             assert_eq!(op.call.graph, c.g_attention);
             let mut y = vec![];
-            for q in x[..g * HD].chunks(HD) {
+            for (h, q) in x[..g * HD].chunks(HD).enumerate() {
+                let slab = at + CAP + if mode == Attn::Layer { h / 2 * 2 * kv } else { 0 };
+                let (mask, k, v) = (&x[at..at + CAP], &x[slab..slab + kv], &x[slab + kv..slab + 2 * kv]);
                 let s: Vec<f64> = (0..CAP)
                     .map(|j| {
                         let dot: f64 = (0..HD).map(|d| f64::from(q[d]) * f64::from(k[j * HD + d])).sum();
@@ -171,13 +176,13 @@ fn schedule_places_rows_and_masks_stale_positions() {
         assert!(replay(&c, attend) < 1e-5);
     }
     // Capacity below the context, a dims mismatch, or a missing graph fail before any device.
-    assert!(Companion::open(&aux.0, &p.0, &Dimensions::load(&p.0, CAP + 1).unwrap(), false).is_err());
+    assert!(Companion::open(&aux.0, &p.0, &Dimensions::load(&p.0, CAP + 1).unwrap(), Attn::Head).is_err());
     aux.write("npu-attn.txt", format!("QWEN3-A1 {CAP} 3 128"));
-    assert!(Companion::open(&aux.0, &p.0, &d, false).is_err());
+    assert!(Companion::open(&aux.0, &p.0, &d, Attn::Head).is_err());
     aux.write("npu-attn.txt", format!("QWEN3-A1 {CAP} {DIMS}"));
     std::fs::remove_file(aux.0.join("attention-g2.dxnn")).unwrap();
-    assert!(Companion::open(&aux.0, &p.0, &d, true).is_err());
-    assert!(Companion::open(&aux.0, &p.0, &d, false).is_ok());
+    assert!(Companion::open(&aux.0, &p.0, &d, Attn::Group).is_err());
+    assert!(Companion::open(&aux.0, &p.0, &d, Attn::Head).is_ok());
 }
 
 // Optional cross-repository test. DXCC_BIN is an absolute directory with
@@ -208,8 +213,8 @@ fn replay_in_dxcc_sim() {
         assert!(cmd.status().unwrap().success(), "{}", graph.display());
         fs::read(dir.join("out")).unwrap()
     };
-    for grouped in [false, true] {
-        let c = Companion::open(&dir.join("aux"), dir, &d, grouped).unwrap();
+    for mode in [Attn::Head, Attn::Group, Attn::Layer] {
+        let c = Companion::open(&dir.join("aux"), dir, &d, mode).unwrap();
         // Row moves and the staging graph through the simulator as well.
         let mut mem = vec![0u8; c.arena_bytes() as usize];
         for (at, data) in c.arena().tables {
@@ -230,18 +235,25 @@ fn replay_in_dxcc_sim() {
             }
             mem[end..end + y.len()].copy_from_slice(&y);
         }
-        let (q, mask, k) = c.slab(1, 1);
         let (qw, kw) = (c.heads * HD, c.kv_heads * HD);
+        let (q, mask, k) = if mode == Attn::Layer {
+            let (at, mask, k) = c.layer_slab(1);
+            (at, mask, k + 2 * CAP * HD)
+        } else {
+            c.slab(1, 1)
+        };
         assert_eq!(floats(&mem[4 * (k + 5 * HD)..4 * (k + 6 * HD)]), staging[qw + HD..qw + 2 * HD]);
         assert_eq!(
             floats(&mem[4 * (k + (CAP + 5) * HD)..4 * (k + (CAP + 6) * HD)]),
             staging[qw + kw + HD..qw + kw + 2 * HD]
         );
         assert_eq!(&mem[4 * mask..4 * (mask + CAP)], &causal()[4 * 5 * CAP..4 * 6 * CAP]);
-        // KV head 1 serves query heads 2 and 3; the last Q written is head 3, or both.
-        assert_eq!(floats(&mem[4 * q..4 * (q + c.group * HD)]), staging[(4 - c.group) * HD..4 * HD]);
+        // KV head 1 serves query heads 2 and 3; the last Q written is head 3, or both,
+        // or the layer slab holds every head.
+        let first = if mode == Attn::Layer { 0 } else { 4 - c.group };
+        assert_eq!(floats(&mem[4 * q..4 * (q + c.group * HD)]), staging[first * HD..(first + c.group) * HD]);
         let worst = replay(&c, |op, input| sim(&c.paths[op.call.graph], input, None));
-        eprintln!("npu-attn replay grouped={grouped} calls/token={} max_abs={worst:.3e}", c.calls_per_token());
+        eprintln!("npu-attn replay {mode:?} calls/token={} max_abs={worst:.3e}", c.calls_per_token());
     }
 }
 
@@ -249,7 +261,7 @@ fn replay_in_dxcc_sim() {
 // the recorded layer steps through the same schedule (row moves as byte
 // copies, attention in dxcc-sim) and compares the device's attention rows.
 // DX_NPU_ATTN_REPLAY=dump file, DX_NPU_ATTN_AUX=companion, DX_NPU_ATTN_PACK=pack,
-// DX_NPU_ATTN_CTX=context, DX_NPU_ATTN_GROUP=1 for the grouped graph, DXCC_BIN.
+// DX_NPU_ATTN_CTX=context, DX_NPU_ATTN_MODE=head|group|layer, DXCC_BIN.
 #[test]
 #[ignore = "requires a DX_NPU_ATTN_DUMP file and dxcc-sim"]
 fn replay_device_dump() {
@@ -258,9 +270,13 @@ fn replay_device_dump() {
     let (dump, aux, pack_dir, bin) =
         (var("DX_NPU_ATTN_REPLAY"), var("DX_NPU_ATTN_AUX"), var("DX_NPU_ATTN_PACK"), var("DXCC_BIN"));
     let ctx: usize = std::env::var("DX_NPU_ATTN_CTX").map_or(256, |v| v.parse().unwrap());
-    let grouped = std::env::var("DX_NPU_ATTN_GROUP").as_deref() == Ok("1");
+    let mode = match std::env::var("DX_NPU_ATTN_MODE").as_deref() {
+        Ok("group") => Attn::Group,
+        Ok("layer") => Attn::Layer,
+        _ => Attn::Head,
+    };
     let d = Dimensions::load(&pack_dir, ctx).unwrap();
-    let c = Companion::open(&aux, &pack_dir, &d, grouped).unwrap();
+    let c = Companion::open(&aux, &pack_dir, &d, mode).unwrap();
     let work = TestPack::new("na-dump");
     let mut mem = vec![0u8; c.arena_bytes() as usize];
     for (at, data) in c.arena().tables {

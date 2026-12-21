@@ -52,6 +52,18 @@ pub(crate) enum Io {
     Read(usize),
 }
 
+/// Attention graph per call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attn {
+    /// `attention`: one query head over one KV slab.
+    Head,
+    /// `attention-g{G}`: every query head of one KV head.
+    Group,
+    /// `attention-layer`: every head of a layer; the staging call writes
+    /// Q, K and V straight into the layer's slab.
+    Layer,
+}
+
 /// One arena call; `call.graph` indexes the companion graphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Op {
@@ -66,8 +78,9 @@ pub struct Companion {
     pub(crate) models: Vec<Model>,
     pub(crate) capacity: usize,
     pub(crate) context: usize,
-    /// Query heads per attention call: 1, or all heads of one KV head.
+    /// Query heads per attention call: 1, all heads of one KV head, or all heads.
     pub(crate) group: usize,
+    pub(crate) mode: Attn,
     layers: usize,
     heads: usize,
     kv_heads: usize,
@@ -86,8 +99,7 @@ pub struct Companion {
 
 impl Companion {
     /// `dir` is a `dxcc npu-attn` folder for the pack's dimensions.
-    /// `grouped` selects the per-KV-head attention graph.
-    pub fn open(dir: &Path, pack_dir: &Path, d: &Dimensions, grouped: bool) -> Result<Self> {
+    pub fn open(dir: &Path, pack_dir: &Path, d: &Dimensions, mode: Attn) -> Result<Self> {
         let read = |f: &str| fs::read_to_string(dir.join(f)).map_err(|_| pack::invalid(&dir.join(f)));
         let meta = read("npu-attn.txt")?;
         let mut words = meta.split_whitespace();
@@ -112,10 +124,18 @@ impl Companion {
             "NPU attention expects Qwen3 GQA attention with head_dim 128",
         )?;
         let per_kv = d.heads / d.kv_heads;
-        let group = if grouped { per_kv } else { 1 };
-        check(group == 1 || per_kv > 1, "grouped NPU attention needs more query than KV heads")?;
+        let group = match mode {
+            Attn::Head => 1,
+            Attn::Group => per_kv,
+            Attn::Layer => d.heads,
+        };
+        check(mode != Attn::Group || per_kv > 1, "grouped NPU attention needs more query than KV heads")?;
         let n = (d.heads + 2 * d.kv_heads) * HD;
-        let attention = if group > 1 { format!("attention-g{group}") } else { "attention".into() };
+        let attention = match mode {
+            Attn::Head => "attention".into(),
+            Attn::Group => format!("attention-g{group}"),
+            Attn::Layer => "attention-layer".into(),
+        };
         // A Q group moves as one 256-word row when it has that width.
         let query = if group * HD == 256 { 256 } else { HD };
         let mut names = vec![format!("stage-{n}"), "move-128".into(), format!("move-{cap}")];
@@ -144,6 +164,8 @@ impl Companion {
                 (GUARD, w)
             } else if name.starts_with("stage-") {
                 (n, HD)
+            } else if mode == Attn::Layer {
+                (n + HD + cap + d.kv_heads * 2 * cap * HD, group * HD)
             } else {
                 (group * HD + cap + 2 * cap * HD, group * HD)
             };
@@ -160,7 +182,8 @@ impl Companion {
         let stage = causal + cap * cap + GUARD;
         let slots = stage + words_of(g_stage) + GUARD;
         let stride = words_of(g_attention) + GUARD;
-        let total = (slots + d.layers * d.kv_heads * stride).next_multiple_of(PAGE / 4);
+        let calls = if mode == Attn::Layer { d.layers } else { d.layers * d.kv_heads };
+        let total = (slots + calls * stride).next_multiple_of(PAGE / 4);
         check(bytes(total) <= u64::from(u32::MAX) / 2, "NPU attention arena exceeds DX-M1 memory")?;
         let mask = fs::read(dir.join("causal.f32")).map_err(|_| pack::invalid(&dir.join("causal.f32")))?;
         check(mask.len() as u64 == bytes(cap * cap), "invalid causal mask table")?;
@@ -170,6 +193,7 @@ impl Companion {
             capacity: cap,
             context: d.context,
             group,
+            mode,
             layers: d.layers,
             heads: d.heads,
             kv_heads: d.kv_heads,
@@ -229,7 +253,33 @@ impl Companion {
         Op { call: ArenaCall { graph, input: bytes(dst - GUARD), row: Some(bytes(src)) }, io: Io::None }
     }
 
+    /// Per-layer slab: [Q, new K and V rows, one unused row, mask, then K
+    /// and V of each KV head]. Returns its start, mask and first K row.
+    pub(crate) fn layer_slab(&self, layer: usize) -> (usize, usize, usize) {
+        let at = self.slots + layer * self.stride;
+        let mask = at + (self.heads + 2 * self.kv_heads) * HD + HD;
+        (at, mask, mask + self.capacity)
+    }
+
+    fn layer_ops(&self, layer: usize, pos: usize) -> Vec<Op> {
+        let (qw, kw, cap) = (self.heads * HD, self.kv_heads * HD, self.capacity);
+        let (at, mask, k) = self.layer_slab(layer);
+        // The staging upload lands in place; its placeholder row is unused.
+        let mut ops = vec![Op { call: ArenaCall { graph: self.g_stage, input: bytes(at), row: None }, io: Io::Upload }];
+        ops.push(self.row(self.g_mask, mask, self.causal + pos * cap));
+        for j in 0..self.kv_heads {
+            let slab = k + j * 2 * cap * HD;
+            ops.push(self.row(self.g_row, slab + pos * HD, at + qw + j * HD));
+            ops.push(self.row(self.g_row, slab + (cap + pos) * HD, at + qw + kw + j * HD));
+        }
+        ops.push(Op { call: ArenaCall { graph: self.g_attention, input: bytes(at), row: None }, io: Io::Read(0) });
+        ops
+    }
+
     pub(crate) fn ops(&self, layer: usize, pos: usize) -> Vec<Op> {
+        if self.mode == Attn::Layer {
+            return self.layer_ops(layer, pos);
+        }
         let (qw, kw, cap) = (self.heads * HD, self.kv_heads * HD, self.capacity);
         let per_kv = self.heads / self.kv_heads;
         let mut ops =

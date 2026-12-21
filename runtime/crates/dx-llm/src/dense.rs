@@ -20,7 +20,7 @@ use crate::kernels::{
     rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
 };
 use crate::multimodal::PromptPlan;
-use crate::npu_attn::{Companion, NpuAttention};
+use crate::npu_attn::{Attn, Companion, NpuAttention};
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
@@ -51,11 +51,11 @@ pub struct NpuAttnPlan {
     pub device_bytes: u64,
 }
 
-fn npu_companion(d: &Dimensions, decode: &DecodePlan, pack: &Path, aux: &Path, grouped: bool) -> Result<Companion> {
+fn npu_companion(d: &Dimensions, decode: &DecodePlan, pack: &Path, aux: &Path, mode: Attn) -> Result<Companion> {
     if decode.mega || decode.hybrid_mega || !decode.chains.is_empty() || decode.fused_head || d.conv_layers() != 0 {
         return Err(Error::invalid("NPU attention needs per-layer QKV, O and MLP graphs"));
     }
-    Companion::open(aux, pack, d, grouped)
+    Companion::open(aux, pack, d, mode)
 }
 
 /// Contents of `dims.txt` (and `zoo.txt`).
@@ -999,7 +999,7 @@ impl Decoder {
 
     /// Host-light decode with NPU attention: the hybrid decoder's host ops
     /// and projections, with attention over device-resident FP32 KV run by
-    /// the `dxcc npu-attn` graphs in `aux` (per KV head with `grouped`).
+    /// the `dxcc npu-attn` graphs in `aux` (per head, KV head or layer).
     /// Plain per-layer QKV, O and MLP graphs only; no prefill graphs.
     pub fn with_npu_attention(
         pack: &Path,
@@ -1007,9 +1007,9 @@ impl Decoder {
         aux: &Path,
         context: usize,
         device: DeviceOptions,
-        grouped: bool,
+        mode: Attn,
     ) -> Result<Self> {
-        Self::build(pack, graphs, None, context, false, device, Some((aux, grouped)))
+        Self::build(pack, graphs, None, context, false, device, Some((aux, mode)))
     }
 
     /// Check the NPU attention companion and its arena without a device.
@@ -1018,11 +1018,11 @@ impl Decoder {
         graphs: &Path,
         aux: &Path,
         context: usize,
-        grouped: bool,
+        mode: Attn,
     ) -> Result<NpuAttnPlan> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
-        let c = npu_companion(&d, &decode, pack, aux, grouped)?;
+        let c = npu_companion(&d, &decode, pack, aux, mode)?;
         let mut paths = decode.paths.clone();
         paths.extend(c.paths.iter().cloned());
         let memory = SessionPlan::open(&paths)?.memory_for(Submission::Fast, &decode.groups, None)?;
@@ -1045,12 +1045,12 @@ impl Decoder {
         context: usize,
         batch: bool,
         device: DeviceOptions,
-        npu: Option<(&Path, bool)>,
+        npu: Option<(&Path, Attn)>,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
         let companion = match npu {
-            Some((aux, grouped)) => Some(npu_companion(&d, &decode, pack, aux, grouped)?),
+            Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
         };
         let pf = match prefill_dir {

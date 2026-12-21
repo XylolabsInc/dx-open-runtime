@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
-            [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group]] [--lfm3] [--fp32 FILE]
+            [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
+            [--lfm3] [--fp32 FILE]
             [--plan] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
@@ -48,6 +49,7 @@ struct Options {
     resident_dir: Option<PathBuf>,
     npu_attn: Option<PathBuf>,
     npu_attn_group: bool,
+    npu_attn_layer: bool,
     explicit_context: bool,
     plan: bool,
     trace: bool,
@@ -94,6 +96,7 @@ fn parse(args: &[String]) -> Result<Options> {
         resident_dir: None,
         npu_attn: None,
         npu_attn_group: false,
+        npu_attn_layer: false,
         explicit_context: false,
         plan: false,
         trace: false,
@@ -138,6 +141,7 @@ fn parse(args: &[String]) -> Result<Options> {
         match option {
             "--hybrid" => o.hybrid = true,
             "--npu-attn-group" => o.npu_attn_group = true,
+            "--npu-attn-layer" => o.npu_attn_layer = true,
             "--lfm3" => o.lfm3 = true,
             "--plan" => o.plan = true,
             "--trace" => o.trace = true,
@@ -259,7 +263,8 @@ fn parse(args: &[String]) -> Result<Options> {
     if (o.hybrid && (o.resident_dir.is_some() || o.plan || o.lfm3))
         || (o.lfm3 && o.resident_dir.is_some())
         || (o.npu_attn.is_some() && (o.hybrid || o.lfm3 || o.resident_dir.is_some()))
-        || (o.npu_attn_group && o.npu_attn.is_none())
+        || ((o.npu_attn_group || o.npu_attn_layer) && o.npu_attn.is_none())
+        || (o.npu_attn_group && o.npu_attn_layer)
     {
         return Err(Error::invalid("incompatible decoder selection"));
     }
@@ -530,7 +535,12 @@ fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     let (pack, graphs) = (o.pack.as_ref().expect("validated"), o.graphs.as_ref().expect("validated"));
     let aux = o.npu_attn.as_ref().expect("selected");
     let context = if o.explicit_context { o.context as usize } else { npu_attn::capacity(aux)? };
-    let plan = dense::Decoder::plan_npu_attention(pack, graphs, aux, context, o.npu_attn_group)?;
+    let mode = match (o.npu_attn_group, o.npu_attn_layer) {
+        (true, _) => npu_attn::Attn::Group,
+        (_, true) => npu_attn::Attn::Layer,
+        _ => npu_attn::Attn::Head,
+    };
+    let plan = dense::Decoder::plan_npu_attention(pack, graphs, aux, context, mode)?;
     println!(
         "npu_attn=1 ctx={context} capacity={} group={} graphs={} projection_graphs={} attention_calls={} arena_bytes={} fp32_kv_bytes={} device_bytes={}",
         plan.capacity,
@@ -549,7 +559,7 @@ fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     std::fs::create_dir_all(output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
     let device =
         DeviceOptions { submission: o.submission, spin_us: o.spin_us, verify_shared_weights: o.verify_shared_weights };
-    let mut engine = dense::Decoder::with_npu_attention(pack, graphs, aux, context, device, o.npu_attn_group)?;
+    let mut engine = dense::Decoder::with_npu_attention(pack, graphs, aux, context, device, mode)?;
     run_all(&mut engine, o, &[], start)
 }
 
@@ -646,7 +656,14 @@ mod tests {
         assert!(!o.npu_attn_group && !o.hybrid);
         assert!(npu_attn_options(&o).is_ok());
         assert!(parse(&args(&["--npu-attn", "aux", "--npu-attn-group", "--plan"])).is_ok());
-        for bad in [&["--npu-attn", "aux", "--hybrid"][..], &["--npu-attn", "aux", "--lfm3"], &["--npu-attn-group"]] {
+        assert!(parse(&args(&["--npu-attn", "aux", "--npu-attn-layer"])).unwrap().npu_attn_layer);
+        for bad in [
+            &["--npu-attn", "aux", "--hybrid"][..],
+            &["--npu-attn", "aux", "--lfm3"],
+            &["--npu-attn-group"],
+            &["--npu-attn-layer"],
+            &["--npu-attn", "aux", "--npu-attn-group", "--npu-attn-layer"],
+        ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         for extra in [&["--prefill"][..], &["--kv-dtype", "int8"], &["--split"], &["--v2"], &["--async-reap"]] {
