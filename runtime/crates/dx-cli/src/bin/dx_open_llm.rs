@@ -614,6 +614,9 @@ fn run(args: &[String]) -> Result<()> {
         }
         return Ok(());
     }
+    if args.len() >= 3 && args[1] == "--ling3-host" {
+        return run_ling3_host(&args[2..]);
+    }
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     let start = Instant::now();
@@ -652,6 +655,64 @@ fn run(args: &[String]) -> Result<()> {
         let mut engine = dense::Decoder::with_prefill_options(&pack, &graphs, prefill, context, o.batch, device)?;
         run_all(&mut engine, &o, &splices, start)
     }
+}
+
+const LING3_HOST_USAGE: &str =
+    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N]";
+
+/// Ling-3.0 on the host CPU from a safetensors checkpoint: greedy tokens and timing per prompt.
+fn run_ling3_host(args: &[String]) -> Result<()> {
+    let ckpt = std::path::PathBuf::from(&args[0]);
+    let (mut ids, mut max_new, mut threads, mut context) = (Vec::new(), 16usize, 1usize, 2048usize);
+    let mut rest = args[1..].iter();
+    while let Some(flag) = rest.next() {
+        let value = rest.next().ok_or_else(|| Error::invalid(LING3_HOST_USAGE))?;
+        match flag.as_str() {
+            "--ids" => ids.push(std::path::PathBuf::from(value)),
+            "--max-new" => max_new = number::<usize>(value)?,
+            "--threads" => threads = number::<usize>(value)?,
+            "--ctx" => context = number::<usize>(value)?,
+            _ => return Err(Error::invalid(LING3_HOST_USAGE)),
+        }
+    }
+    if ids.is_empty() {
+        return Err(Error::invalid(LING3_HOST_USAGE));
+    }
+    let start = Instant::now();
+    let (cfg, weights, mut npu) = dx_llm::ling3::host::load(&ckpt, threads)?;
+    let eos = cfg.eos_token_id;
+    let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, context, threads)?;
+    eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
+    for path in &ids {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+        let prompt: Vec<u32> = dx_llm::driver::token_ids(text.lines().next().unwrap_or(""))?
+            .into_iter()
+            .map(|t| u32::try_from(t).map_err(|_| Error::invalid(format!("token {t}"))))
+            .collect::<Result<_>>()?;
+        if prompt.len() + max_new > context {
+            return Err(Error::invalid(format!("{}: prompt and --max-new exceed --ctx {context}", path.display())));
+        }
+        runner.reset();
+        let (mut ms, mut npu_ms) = (0.0, 0.0);
+        let t = Instant::now();
+        let out = runner.generate(&mut npu, &prompt, max_new, eos, |_, s| {
+            ms += s.total;
+            npu_ms += s.npu;
+        })?;
+        let wall = t.elapsed().as_secs_f64() * 1000.0;
+        let n = out.len().max(1) as f64;
+        let line: Vec<String> = out.iter().map(u32::to_string).collect();
+        println!("{}: {}", path.display(), line.join(" "));
+        eprintln!(
+            "ling3-host: {} prompt tokens, {} generated, {:.1} ms/token decode ({:.1} in the stand-in NPU), {:.0} ms wall",
+            prompt.len(),
+            out.len(),
+            ms / n,
+            npu_ms / n,
+            wall
+        );
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -726,7 +787,8 @@ mod tests {
         let (pack, graphs) = (dir.join("pack"), dir.join("graphs"));
         std::fs::create_dir_all(graphs.join("resident")).unwrap();
         std::fs::create_dir_all(&pack).unwrap();
-        std::fs::write(pack.join("dims.txt"), "28 2048 6144 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n").unwrap();
+        std::fs::write(pack.join("dims.txt"), "28 2048 6144 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n")
+            .unwrap();
         std::fs::write(pack.join("zoo.txt"), "0 ".repeat(29)).unwrap();
         let options = |extra: &[&str]| {
             let mut a = args(extra);
@@ -737,7 +799,8 @@ mod tests {
         assert!(!default_resident(&options(&[])).unwrap());
         std::fs::write(graphs.join("resident").join("resident.txt"), "QWEN3-R1 256").unwrap();
         assert!(default_resident(&options(&[])).unwrap());
-        std::fs::write(pack.join("dims.txt"), "28 1024 3072 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n").unwrap();
+        std::fs::write(pack.join("dims.txt"), "28 1024 3072 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n")
+            .unwrap();
         assert!(!default_resident(&options(&[])).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }

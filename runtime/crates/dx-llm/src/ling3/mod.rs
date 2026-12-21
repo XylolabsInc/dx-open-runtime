@@ -10,6 +10,7 @@
 //! partial group), otherwise with KDA. Layers below `first_k_dense_replace` use a dense
 //! SwiGLU; the rest use the routed MoE with one shared expert.
 
+pub mod host;
 pub mod kda;
 pub mod mla;
 pub mod route;
@@ -55,6 +56,7 @@ pub struct Config {
     pub moe_intermediate_size: usize,
     pub moe_shared_expert_intermediate_size: usize,
     pub rms_norm_eps: f32,
+    pub eos_token_id: Option<u32>,
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
@@ -132,6 +134,10 @@ impl Config {
             moe_intermediate_size: uint(&v, "moe_intermediate_size")?,
             moe_shared_expert_intermediate_size: uint(&v, "moe_shared_expert_intermediate_size")?,
             rms_norm_eps: float(&v, "rms_norm_eps")? as f32,
+            eos_token_id: match v.get("eos_token_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(u32::try_from(uint(&v, "eos_token_id")?).map_err(|_| Error::invalid("eos_token_id"))?),
+            },
         };
         require(c.layer_group_size > 0, "layer_group_size 0")?;
         require(c.short_conv_kernel_size > 0, "short_conv_kernel_size 0")?;
