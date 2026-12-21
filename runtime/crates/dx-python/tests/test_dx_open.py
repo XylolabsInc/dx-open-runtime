@@ -110,6 +110,19 @@ def test_llm_matches_cli():
     assert llm.generate(prompt, max_new=len(expected)) == expected
 
 
+def test_contradicting_quant_metadata_is_refused():
+    # A packed W4/W6 graph whose xylo_ext quant section declares W8; refused before any device open.
+    fixture = Path(__file__).resolve().parents[2] / "dx-pack" / "tests" / "data" / "ffn.packed.w8-ext.dxnn"
+    want = f"{fixture}: command 2 PE0 fetches W4 weights; default_bits declares W8"
+    for open_graph in (lambda: dx_open.Session([str(fixture)]), lambda: dx_open.Runtime(str(fixture))):
+        try:
+            open_graph()
+        except RuntimeError as e:
+            assert str(e) == want, str(e)
+        else:
+            raise AssertionError("a graph with contradicting quant metadata opened")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -135,7 +135,11 @@ impl Session {
     #[pyo3(signature = (graphs, submission = "auto", spin_us = dx_rt::DEFAULT_SPIN_US))]
     fn new(py: Python<'_>, graphs: Vec<PathBuf>, submission: &str, spin_us: u32) -> PyResult<Self> {
         let mode = self::submission(submission)?;
-        let inner = py.detach(|| catch_panic(|| dx_rt::Session::new(&graphs, mode, spin_us))).map_err(py_err)?;
+        let open = || {
+            dx_llm::check_graphs(&graphs)?;
+            dx_rt::Session::new(&graphs, mode, spin_us)
+        };
+        let inner = py.detach(|| catch_panic(open)).map_err(py_err)?;
         Ok(Self { inner })
     }
 
@@ -201,7 +205,11 @@ impl Runtime {
     #[pyo3(signature = (model, submission = "auto", spin_us = dx_rt::DEFAULT_SPIN_US))]
     fn new(py: Python<'_>, model: PathBuf, submission: &str, spin_us: u32) -> PyResult<Self> {
         let mode = self::submission(submission)?;
-        let inner = py.detach(|| catch_panic(|| dx_rt::Runtime::new(&model, mode, spin_us))).map_err(py_err)?;
+        let open = || {
+            dx_llm::check_graphs([&model])?;
+            dx_rt::Runtime::new(&model, mode, spin_us)
+        };
+        let inner = py.detach(|| catch_panic(open)).map_err(py_err)?;
         Ok(Self { inner })
     }
 

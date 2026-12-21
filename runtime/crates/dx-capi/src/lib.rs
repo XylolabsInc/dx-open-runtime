@@ -331,7 +331,9 @@ pub unsafe extern "C" fn dx_session_open(
             let list = unsafe { slice(graphs, count) }?;
             // SAFETY: each entry is a NUL-terminated string per the contract.
             let paths = list.iter().map(|&p| unsafe { path(p) }).collect::<dx_rt::Result<Vec<_>>>()?;
-            Session::new(&paths, submission(mode)?, spin_us)
+            let mode = submission(mode)?;
+            dx_llm::check_graphs(&paths)?;
+            Session::new(&paths, mode, spin_us)
         })();
         match r {
             Ok(s) => Box::into_raw(Box::new(DxSession(s))),
@@ -478,7 +480,11 @@ pub unsafe extern "C" fn dx_session_run_shared_f32(
 pub unsafe extern "C" fn dx_runtime_open(model: *const c_char, mode: i32, spin_us: u32) -> *mut DxRuntime {
     guard(|| {
         // SAFETY: per the function contract.
-        let r = unsafe { path(model) }.and_then(|p| Runtime::new(&p, submission(mode)?, spin_us));
+        let r = unsafe { path(model) }.and_then(|p| {
+            let mode = submission(mode)?;
+            dx_llm::check_graphs([&p])?;
+            Runtime::new(&p, mode, spin_us)
+        });
         match r {
             Ok(rt) => Box::into_raw(Box::new(DxRuntime(rt))),
             Err(e) => {

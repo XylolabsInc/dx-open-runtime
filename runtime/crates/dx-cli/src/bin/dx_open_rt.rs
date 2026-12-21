@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+/// Open one model, first refusing a graph whose weight widths contradict its `xylo_ext` quant section.
+fn open_runtime(model: &Path, submission: Submission, spin_us: u32) -> Result<Runtime> {
+    dx_llm::check_graphs([model])?;
+    Runtime::new(model, submission, spin_us)
+}
+
 const USAGE: &str =
     "dx_open_rt --model MODEL --inputs DIR [--outputs DIR] [--frames N] [--bench N] [--split|--v2|--fast] [--spin-us N]
            --inspect MODEL | --info | --caps | --dma-test | --recover [DEVICE] [--force]
@@ -121,7 +127,7 @@ fn model_command(args: &[String]) -> Result<()> {
     if loops == 0 && outputs.is_none() {
         return Err(Error::invalid("--model requires --inputs and either --outputs or --bench"));
     }
-    let mut rt = Runtime::new(&model, submission, spin_us)?;
+    let mut rt = open_runtime(&model, submission, spin_us)?;
     let r = rt.residency();
     println!(
         "device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={}",
@@ -189,12 +195,12 @@ fn run(args: &[String]) -> Result<bool> {
         }
         ("--run", 6) => {
             let frames = count(&args[5])?;
-            let mut rt = Runtime::new(Path::new(&args[2]), Submission::Automatic, DEFAULT_SPIN_US)?;
+            let mut rt = open_runtime(Path::new(&args[2]), Submission::Automatic, DEFAULT_SPIN_US)?;
             run_frames(&mut rt, Path::new(&args[3]), Path::new(&args[4]), frames)?;
         }
         ("--bench", 4 | 5) => {
             let loops = count(&args[3])?;
-            let mut rt = Runtime::new(Path::new(&args[2]), Submission::Automatic, DEFAULT_SPIN_US)?;
+            let mut rt = open_runtime(Path::new(&args[2]), Submission::Automatic, DEFAULT_SPIN_US)?;
             if args.len() == 5 {
                 load(&mut rt, Path::new(&args[4]), 0)?;
             }
@@ -217,5 +223,21 @@ fn main() -> ExitCode {
             eprintln!("dx_open_rt: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contradicting_quant_metadata_is_refused_before_the_device_opens() {
+        let fixture = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../dx-pack/tests/data/ffn.packed.w8-ext.dxnn"));
+        let err = open_runtime(fixture, Submission::Automatic, DEFAULT_SPIN_US).unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("{}: command 2 PE0 fetches W4 weights; default_bits declares W8", fixture.display())
+        );
+        assert!(run(&["dx_open_rt".into(), "--bench".into(), fixture.display().to_string(), "1".into()]).is_err());
     }
 }

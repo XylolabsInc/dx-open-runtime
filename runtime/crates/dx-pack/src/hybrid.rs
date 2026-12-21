@@ -112,6 +112,7 @@ impl DxRtBackend {
         spin_us: u32,
     ) -> Result<Self> {
         let paths: Vec<&std::path::Path> = named_graphs.iter().map(|(_, p)| p.as_ref()).collect();
+        crate::quant::verify_graphs(&paths)?;
         let session = dx_rt::Session::new(&paths, submission, spin_us).map_err(|e| Error::runtime(e.to_string()))?;
         let mut graph_indices = BTreeMap::new();
         for (idx, (name, _)) in named_graphs.iter().enumerate() {

@@ -2,9 +2,10 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Weight widths of a real packed graph: `tests/data/ffn.packed.dxnn` is dx-open-compiler's
 //! `tests/fixtures/pack/ffn.packed.dxnn`, a two-plane feed-forward graph from `dxcc ffn2` whose
-//! tiles `dxcc pack --bits auto` stored at 4 and 6 bits.
+//! tiles `dxcc pack --bits auto` stored at 4 and 6 bits. `ffn.packed.w8-ext.dxnn` is the same graph
+//! with an `xylo_ext` quant section that declares W8 (`default_bits`), which every load path refuses.
 
-use dx_pack::{GraphQuant, QuantBlock, QuantExt, WeightBits, WeightFetch, fetch_widths, verify_quant};
+use dx_pack::{GraphQuant, QuantBlock, QuantExt, WeightBits, WeightFetch, fetch_widths, verify_graphs, verify_quant};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -53,4 +54,18 @@ fn packed_ffn_fixture_widths() {
         verify_quant(&ext, &g.fetches).unwrap_err().message,
         "command 22 PE0 fetches W6 weights; default_bits declares W4"
     );
+}
+
+#[test]
+fn packed_ffn_with_contradicting_xylo_ext() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/ffn.packed.w8-ext.dxnn");
+    let g = GraphQuant::open(&path).unwrap();
+    assert_eq!(g.fetches, GraphQuant::open(&fixture()).unwrap().fetches);
+    let q = g.quant.as_ref().unwrap();
+    assert_eq!((q.default_bits, q.method.as_deref()), (Some(WeightBits::W8), Some("plus")));
+    let msg = format!("{}: command 2 PE0 fetches W4 weights; default_bits declares W8", path.display());
+    assert_eq!(g.verify().unwrap_err().message, msg);
+    assert_eq!(verify_graphs([&path]).unwrap_err().message, msg);
+    // stock dxnn::inspect still reads it
+    assert_eq!(dxnn::inspect(&path).unwrap().commands, 28);
 }

@@ -67,3 +67,24 @@ fn unknown_submission_mode_is_rejected() {
     assert!(rt.is_null());
     assert_eq!(last_error(), "unknown submission mode");
 }
+
+#[test]
+fn contradicting_quant_metadata_is_refused_before_the_device_opens() {
+    // A packed W4/W6 graph whose xylo_ext quant section declares W8.
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../dx-pack/tests/data/ffn.packed.w8-ext.dxnn");
+    let model = CString::new(fixture).unwrap();
+    let graphs = [model.as_ptr()];
+    let want = format!("{fixture}: command 2 PE0 fetches W4 weights; default_bits declares W8");
+    // SAFETY: graphs holds one valid C string.
+    let s = unsafe { dx_session_open(graphs.as_ptr(), 1, DxSubmission::Automatic as i32, 250) };
+    assert!(s.is_null());
+    assert_eq!(last_error(), want);
+    // SAFETY: a valid C string.
+    let rt = unsafe { dx_runtime_open(model.as_ptr(), DxSubmission::Automatic as i32, 250) };
+    assert!(rt.is_null());
+    assert_eq!(last_error(), want);
+    // Argument errors still come first.
+    // SAFETY: a valid C string.
+    assert!(unsafe { dx_runtime_open(model.as_ptr(), 7, 0) }.is_null());
+    assert_eq!(last_error(), "unknown submission mode");
+}
