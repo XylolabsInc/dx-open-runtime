@@ -263,6 +263,11 @@ pub trait Engine {
     }
     /// Host arithmetic; see [`Numerics`].
     fn set_numerics(&mut self, _numerics: Numerics) {}
+    /// The engine returns predicted token IDs only; no logits reach the host. A teacher-forced
+    /// trace then records the device argmax per position instead of logits.
+    fn ids_only(&self) -> bool {
+        false
+    }
     /// Run one token at `position` and return the greedy argmax token ID directly.
     fn forward_argmax(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
         self.forward(token, position, true, timing)?;
