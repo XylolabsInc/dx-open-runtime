@@ -160,6 +160,14 @@ fn host(g: &Graph, x: &[f32], weight: &[u8]) -> Result<Vec<f32>> {
                 }
             }
         }
+        "depthwise" => {
+            y.copy_from_slice(&x[2 * t * n..]);
+            for tap in 0..t {
+                for i in 0..n {
+                    y[i] += x[tap * n + i] * x[(t + tap) * n + i];
+                }
+            }
+        }
         "mean" => {
             for row in x.chunks_exact(n) {
                 for i in 0..n {
