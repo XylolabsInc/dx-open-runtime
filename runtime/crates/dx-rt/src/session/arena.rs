@@ -27,6 +27,26 @@ pub struct ArenaCall {
     pub row: Option<u64>,
 }
 
+/// Bytes of one command record.
+pub const COMMAND_BYTES: u64 = 960;
+
+/// Optional parts of an arena call that a command list stored in the
+/// arena needs. Offsets are arena-relative bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaBinding {
+    /// Run the command list stored here (as many records as the graph
+    /// has) instead of the graph's own commands. An earlier call can
+    /// rewrite it, for example as part of that call's input upload.
+    pub cmds: Option<u64>,
+    /// Length of the rebound WEIGHT span when the commands read past the
+    /// graph's own WEIGHT size. Needs `row`.
+    pub weight_bytes: Option<u64>,
+}
+
+fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a < b + b_len && b < a + a_len
+}
+
 #[derive(Debug)]
 pub(crate) struct ArenaState {
     pub(crate) base: u64,
@@ -63,6 +83,11 @@ impl Arena {
 
 impl ArenaCall {
     pub fn validate(&self, m: &Model, bytes: u64) -> Result<()> {
+        self.validate_bound(m, bytes, ArenaBinding::default())
+    }
+
+    /// [`ArenaCall::validate`] with a stored command list or a wider WEIGHT span.
+    pub fn validate_bound(&self, m: &Model, bytes: u64, b: ArenaBinding) -> Result<()> {
         let extent = u64::from(m.input_bytes) + u64::from(m.output_arena);
         span(self.input, extent, bytes)?;
         if m.input_bytes == 0
@@ -74,11 +99,22 @@ impl ArenaCall {
         {
             return Err(Error::invalid("invalid arena graph memory layout"));
         }
+        let size = match b.weight_bytes {
+            None => u64::from(m.weight.size),
+            Some(n) if self.row.is_some() && n > 0 && n <= u64::from(u32::MAX) => n,
+            Some(_) => return Err(Error::invalid("a WEIGHT span needs a rebound row and must fit 32 bits")),
+        };
         if let Some(row) = self.row {
-            let size = u64::from(m.weight.size);
             span(row, size, bytes)?;
-            if row < self.input + extent && self.input < row + size {
+            if overlaps(row, size, self.input, extent) {
                 return Err(Error::invalid("arena row overlaps graph I/O"));
+            }
+        }
+        if let Some(cmds) = b.cmds {
+            let len = COMMAND_BYTES * u64::from(m.commands);
+            span(cmds, len, bytes)?;
+            if overlaps(cmds, len, self.input, extent) {
+                return Err(Error::invalid("arena command list overlaps graph I/O"));
             }
         }
         Ok(())
@@ -91,8 +127,9 @@ impl ArenaCall {
         state: &ArenaState,
         spin_us: u32,
         io: (bool, bool),
+        b: ArenaBinding,
     ) -> Result<Plan> {
-        self.validate(m, state.bytes)?;
+        self.validate_bound(m, state.bytes, b)?;
         let (upload, read) = io;
         let mut plan = Plan {
             slot: state.slot,
@@ -104,10 +141,10 @@ impl ArenaCall {
             ..Plan::default()
         };
         plan.graph[0] = FastGraph {
-            cmd_offset: request.cmd_offset,
+            cmd_offset: b.cmds.map_or(request.cmd_offset, |at| (state.base + at) as u32),
             commands: m.commands,
             weight_offset: self.row.map_or(request.weight_offset, |at| (state.base + at) as u32),
-            weight_bytes: m.weight.size,
+            weight_bytes: b.weight_bytes.map_or(m.weight.size, |n| n as u32),
             output_bytes: m.output_bytes,
             output_arena: m.output_arena,
         };
@@ -126,6 +163,18 @@ impl Session {
     /// without them the input stays as stored and the output stays on the
     /// device. A failed call poisons later arena calls.
     pub fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
+        self.arena_call_bound(call, ArenaBinding::default(), upload, read)
+    }
+
+    /// [`Session::arena_call`] with a command list stored in the arena or a
+    /// wider rebound WEIGHT span.
+    pub fn arena_call_bound(
+        &mut self,
+        call: ArenaCall,
+        binding: ArenaBinding,
+        upload: Option<&[u8]>,
+        read: Option<&mut [u8]>,
+    ) -> Result<u32> {
         if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
@@ -145,7 +194,7 @@ impl Session {
         if need > self.device.os.window_len() {
             return Err(Error::runtime("arena call I/O exceeds the execution window"));
         }
-        let plan = call.plan(m, &g.request, state, self.spin, (upload.is_some(), read.is_some()))?;
+        let plan = call.plan(m, &g.request, state, self.spin, (upload.is_some(), read.is_some()), binding)?;
         if let Some(u) = upload {
             host_mut(&mut self.device.os, Host::Window(PAGE as usize), input).copy_from_slice(u);
         }
@@ -183,17 +232,22 @@ mod tests {
         let request = Request { cmd_offset: 1 << 20, weight_offset: 2 << 20, ..Request::default() };
         let state = ArenaState { base: 1 << 16, bytes: 8192, slot: 1023, failed: false };
         let call = ArenaCall { graph: 0, input: 1024, row: Some(4096) };
-        let p = call.plan(&m, &request, &state, 7, (false, false)).unwrap();
+        let p = call.plan(&m, &request, &state, 7, (false, false), ArenaBinding::default()).unwrap();
         assert_eq!((p.slot, p.count, p.spin_us), (1023, 1, 7));
         assert_eq!(p.flags, SKIP_IN | SKIP_OUT);
         assert_eq!((p.input_offset, p.input_bytes), ((1 << 16) + 1024, 256));
         assert_eq!(p.graph[0].weight_offset, (1 << 16) + 4096);
         assert_eq!(p.graph[0].cmd_offset, 1 << 20);
-        let p = ArenaCall { row: None, ..call }.plan(&m, &request, &state, 0, (true, true)).unwrap();
+        let p = ArenaCall { row: None, ..call }
+            .plan(&m, &request, &state, 0, (true, true), ArenaBinding::default())
+            .unwrap();
         assert_eq!(p.flags, 0);
         assert_eq!(p.graph[0].weight_offset, 2 << 20);
         assert_eq!(
-            ArenaCall { row: None, ..call }.plan(&m, &request, &state, 0, (true, false)).unwrap().flags,
+            ArenaCall { row: None, ..call }
+                .plan(&m, &request, &state, 0, (true, false), ArenaBinding::default())
+                .unwrap()
+                .flags,
             SKIP_OUT
         );
         // I/O extent 768 bytes from 1024; the row must stay outside [1024, 1792).
@@ -205,6 +259,35 @@ mod tests {
         }
         assert!(ArenaCall { row: Some(1792), ..call }.validate(&m, 8192).is_ok());
         assert!(ArenaCall { row: Some(512), ..call }.validate(&m, 8192).is_ok());
+    }
+
+    #[test]
+    fn stored_command_lists_and_wide_weight_spans_bind_and_stay_in_range() {
+        let m = model();
+        let request = Request { cmd_offset: 1 << 20, weight_offset: 2 << 20, ..Request::default() };
+        let state = ArenaState { base: 1 << 16, bytes: 16384, slot: 1023, failed: false };
+        let call = ArenaCall { graph: 0, input: 1024, row: Some(4096) };
+        let b = ArenaBinding { cmds: Some(8192), weight_bytes: Some(4096) };
+        let p = call.plan(&m, &request, &state, 0, (true, true), b).unwrap();
+        assert_eq!(p.graph[0].cmd_offset, (1 << 16) + 8192);
+        assert_eq!((p.graph[0].weight_offset, p.graph[0].weight_bytes), ((1 << 16) + 4096, 4096));
+        assert_eq!(p.graph[0].commands, 2);
+        // Two 960-byte records from 8192 end at 10112; I/O covers [1024, 1792).
+        assert!(call.validate_bound(&m, 10112, ArenaBinding { cmds: Some(8192), ..b }).is_ok());
+        for bad in [
+            ArenaBinding { cmds: Some(1088), ..b },
+            ArenaBinding { cmds: Some(8200), ..b },
+            ArenaBinding { cmds: Some(15488), ..b },
+            ArenaBinding { weight_bytes: Some(12289), ..b },
+            ArenaBinding { weight_bytes: Some(0), ..b },
+        ] {
+            assert!(call.validate_bound(&m, 16384, bad).is_err(), "{bad:?}");
+        }
+        let unbound = ArenaCall { row: None, ..call };
+        assert!(unbound.validate_bound(&m, 16384, ArenaBinding { cmds: None, weight_bytes: Some(512) }).is_err());
+        assert!(unbound.validate_bound(&m, 16384, ArenaBinding { cmds: Some(8192), weight_bytes: None }).is_ok());
+        let p = unbound.plan(&m, &request, &state, 0, (false, true), ArenaBinding::default()).unwrap();
+        assert_eq!((p.graph[0].cmd_offset, p.graph[0].weight_bytes), (1 << 20, 512));
     }
 
     #[test]
