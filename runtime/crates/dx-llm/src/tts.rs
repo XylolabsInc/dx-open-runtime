@@ -828,6 +828,7 @@ impl<S: TtsSession> TtsDecoder<S> {
         let mega = validate_manifest(&cfg, &manifest)?;
 
         let paths: Vec<PathBuf> = manifest.iter().map(|g| graphs_dir.join(format!("{}.dxnn", g.name))).collect();
+        crate::check_quant(pack_dir, &[graphs_dir], &paths)?;
         let sp = SessionPlan::open(&paths)?;
         validate_compiled_models(&manifest, sp.models())?;
         let mem = sp.memory_for(submission, &[], None)?;
@@ -2226,6 +2227,32 @@ mod tests {
         let err_t16 = Table16::open(&short, 1usize << 33, 1usize << 31).unwrap_err();
         assert_eq!(err_t16.kind, ErrorKind::InvalidArgument);
         assert!(err_t16.message.contains("embedding table byte size overflow"), "{err_t16}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quant_metadata_mismatch_is_refused_before_the_device_opens() {
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        card.lock().unwrap().async_features = dx_uapi::FEATURE_ASYNC;
+        let dir = temp_dir("quant");
+        let (_, entries) = build_synthetic_pack(&dir, 32, 16, true, 1, 960);
+        let quant = format!(r#"{{"version": 1, "method": "plus", "bits": {{"{}": 6}}}}"#, entries[0].name);
+        std::fs::write(dir.join("pack/quant.json"), quant).unwrap();
+        let opts = TtsOptions {
+            max_ctx: 64,
+            submission: Submission::Fast,
+            spin_us: dx_rt::DEFAULT_SPIN_US,
+            fast_math: false,
+            async_reap: false,
+        };
+        let err = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Model);
+        let graph = dir.join("graphs").join(format!("{}.dxnn", entries[0].name));
+        assert!(
+            err.message.ends_with(&format!("{}: fetches no weights; quant.json declares W6", graph.display())),
+            "{err}"
+        );
+        assert!(card.lock().unwrap().calls.is_empty(), "a refused pack must not open the device");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -364,6 +364,7 @@ pub(super) struct DeviceProjections<D = Session> {
 impl DeviceProjections {
     pub fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
         let plan = Manifest::open(pack, dir, layout)?;
+        crate::check_quant(pack, &[dir], plan.graphs.iter().flat_map(|g| g.tiles.iter().map(|t| &t.path)))?;
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
         let small = Matrices::open(&pack.join("small.f32"), layout, |id, _| plan.small[id])?;
         let (device, graphs) = plan.load(layout)?;
@@ -1199,6 +1200,29 @@ mod tests {
             let error = Manifest::open(&pack.0, dir, &layout).unwrap_err().to_string();
             assert!(error.starts_with("twoplane.txt line 2") && error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn device_projections_refuse_a_quant_mismatch_before_loading() {
+        let layout = Layout::new(&Config::parse(TINY).unwrap());
+        let ops: Vec<&Op> = layout.ops.iter().filter(|op| !op.fused && !op.host_allowed).collect();
+        let mut linear = String::new();
+        for op in &ops {
+            writeln!(linear, "{} {} {} {} {} {}", op.name, op.name, op.rows, op.input, op.output, op.output).unwrap();
+        }
+        let (pack, graphs) = (TestDir::new(), TestDir::new());
+        std::fs::write(pack.0.join("prefill.txt"), &linear).unwrap();
+        let graph = graphs.0.join(format!("{}.dxnn", ops[0].name));
+        crate::test_dxnn::write_dxnn(&graph, ops[0].rows, ops[0].input, ops[0].output, b"w", 960);
+        let quant = format!(r#"{{"version": 1, "bits": {{"{}": 8}}}}"#, ops[0].name);
+        std::fs::write(pack.0.join("quant.json"), quant).unwrap();
+        // Refused before scales_prefill.f32 (absent here) is read or a session opens.
+        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::Model);
+        assert!(err.message.ends_with(&format!("{}: fetches no weights; quant.json declares W8", graph.display())), "{err}");
+        std::fs::remove_file(pack.0.join("quant.json")).unwrap();
+        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
+        assert!(err.message.contains("scales_prefill.f32"), "{err}");
     }
 
     #[test]
