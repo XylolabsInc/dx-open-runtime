@@ -10,6 +10,7 @@
 //! partial group), otherwise with KDA. Layers below `first_k_dense_replace` use a dense
 //! SwiGLU; the rest use the routed MoE with one shared expert.
 
+pub mod device;
 pub mod host;
 pub mod kda;
 pub mod mla;
