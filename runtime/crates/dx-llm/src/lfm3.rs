@@ -714,6 +714,47 @@ struct Prefill {
     gain: Vec<f32>,
 }
 
+impl Prefill {
+    fn short_conv_rows(&mut self, pool: &rayon::ThreadPool, conv: &mut ShortConv, first: usize, count: usize) {
+        // B*x of every row first; a row's sum reads the batch's own rows and, for positions
+        // before `first`, the ring, which this batch only updates afterwards.
+        // The input projection has consumed n. The next RMSNorm overwrites it.
+        let (a, b, bx) = (&self.a, &mut self.b, &mut self.n[..count * WIDTH]);
+        pool.install(|| {
+            bx.par_chunks_mut(WIDTH).enumerate().for_each(|(r, d)| {
+                let row = &a[r * 3 * WIDTH..r * 3 * WIDTH + 3 * WIDTH];
+                for ((d, &b), &x) in d.iter_mut().zip(&row[..WIDTH]).zip(&row[2 * WIDTH..]) {
+                    *d = b * x;
+                }
+            });
+            let (ring, kernel) = (conv.history(), conv.kernel_t());
+            b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
+                let position = first + r;
+                out.fill(0.0);
+                for t in (position + 1).saturating_sub(FILTER)..=position {
+                    let state = if t >= first {
+                        &bx[(t - first) * WIDTH..(t - first + 1) * WIDTH]
+                    } else {
+                        &ring[t % FILTER * WIDTH..(t % FILTER + 1) * WIDTH]
+                    };
+                    let tap = t + FILTER - 1 - position;
+                    for ((s, &x), &k) in out.iter_mut().zip(state).zip(&kernel[tap * WIDTH..(tap + 1) * WIDTH]) {
+                        *s += x * k;
+                    }
+                }
+                let gate = &a[r * 3 * WIDTH + WIDTH..r * 3 * WIDTH + 2 * WIDTH];
+                for (o, &g) in out.iter_mut().zip(gate) {
+                    *o *= g;
+                }
+            });
+        });
+        // Only the last FILTER rows survive in the history ring.
+        for (r, row) in bx.as_chunks::<WIDTH>().0.iter().enumerate().skip(count.saturating_sub(FILTER)) {
+            conv.push_slot(first + r, row);
+        }
+    }
+}
+
 /// LFM3 RMSNorm: f64 accumulation, or with fast math f32 fused lanes.
 fn rms3(fast: bool, input: &[f32], weight: &[f32], out: &mut [f32]) {
     if fast { rms_fast(input, weight, out, EPSILON) } else { rms_f64(input, weight, out, EPSILON) }
@@ -1620,49 +1661,14 @@ impl Lfm3 {
         let Some(pool) = self.pool.as_ref() else { return false };
         let (fast, double) = (self.fast, self.double_attention);
         let layer = &mut self.layers[i];
-        let (a, b) = (&mut self.prefill.a, &mut self.prefill.b);
         match layer.kind {
             Kind::Convolution => {
-                // B*x of every row first; a row's sum reads the batch's own rows and, for positions
-                // before `first`, the ring, which this batch only updates afterwards.
-                let mut bx = vec![0.0f32; count * WIDTH];
-                pool.install(|| {
-                    bx.par_chunks_mut(WIDTH).enumerate().for_each(|(r, d)| {
-                        let row = &a[r * 3 * WIDTH..r * 3 * WIDTH + 3 * WIDTH];
-                        for ((d, &b), &x) in d.iter_mut().zip(&row[..WIDTH]).zip(&row[2 * WIDTH..]) {
-                            *d = b * x;
-                        }
-                    });
-                    let conv = layer.conv.as_mut().expect("convolution layer");
-                    let (ring, kernel) = (conv.history(), conv.kernel_t());
-                    b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
-                        let position = first + r;
-                        let mut sum = vec![0.0f32; WIDTH];
-                        for t in (position + 1).saturating_sub(FILTER)..=position {
-                            let state = if t >= first {
-                                &bx[(t - first) * WIDTH..(t - first + 1) * WIDTH]
-                            } else {
-                                &ring[t % FILTER * WIDTH..(t % FILTER + 1) * WIDTH]
-                            };
-                            let tap = t + FILTER - 1 - position;
-                            for ((s, &x), &k) in sum.iter_mut().zip(state).zip(&kernel[tap * WIDTH..(tap + 1) * WIDTH])
-                            {
-                                *s += x * k;
-                            }
-                        }
-                        let gate = &a[r * 3 * WIDTH + WIDTH..r * 3 * WIDTH + 2 * WIDTH];
-                        for ((o, &g), &s) in out.iter_mut().zip(gate).zip(&sum) {
-                            *o = g * s;
-                        }
-                    });
-                });
                 let conv = layer.conv.as_mut().expect("convolution layer");
-                for (r, row) in bx.as_chunks::<WIDTH>().0.iter().enumerate() {
-                    conv.push_slot(first + r, row);
-                }
+                self.prefill.short_conv_rows(pool, conv, first, count);
                 true
             }
             kind => {
+                let (a, b) = (&mut self.prefill.a, &mut self.prefill.b);
                 if self.spin_kv.is_some() || first + count > layer.slots {
                     return false;
                 }
@@ -2885,6 +2891,36 @@ mod tests {
         );
         assert!(!paths.iter().any(|p| matches!(*p, "l00_downA.dxnn" | "p00_down.dxnn" | "p00_gate_up.dxnn")));
         assert_eq!(both.groups().len(), 2 * LAYERS + 1);
+    }
+
+    #[test]
+    fn short_conv_rows_reuses_scratch_across_partial_chunks_and_wraps() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let kernel: Vec<_> = (0..FILTER * WIDTH).map(|i| (i % 31) as f32 / 17.0 - 1.0).collect();
+        let mut serial = ShortConv::new(&kernel, WIDTH, FILTER);
+        let mut threaded = ShortConv::new(&kernel, WIDTH, FILTER);
+        let rows = FILTER * 2 + 3;
+        let mut p = Prefill {
+            n: vec![f32::NAN; rows * WIDTH],
+            a: vec![0.0; rows * 3 * WIDTH],
+            b: vec![f32::NAN; rows * WIDTH],
+            ..Prefill::default()
+        };
+        let mut first = 0;
+        for count in [2, FILTER, rows, 1, FILTER - 1] {
+            for (i, x) in p.a.iter_mut().enumerate() {
+                *x = ((i + first * 41) % 193) as f32 / 83.0 - 1.0;
+            }
+            let mut expected = vec![0.0; count * WIDTH];
+            serial.prefill(first, count, &p.a, 3 * WIDTH, &mut expected, WIDTH);
+            p.n.fill(f32::NAN);
+            p.b.fill(f32::NAN);
+            p.short_conv_rows(&pool, &mut threaded, first, count);
+            assert!(expected.iter().zip(&p.b).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert!(p.b[count * WIDTH..].iter().chain(&p.n[count * WIDTH..]).all(|x| x.is_nan()));
+            assert!(serial.history().iter().zip(threaded.history()).all(|(x, y)| x.to_bits() == y.to_bits()));
+            first += count;
+        }
     }
 
     #[test]
