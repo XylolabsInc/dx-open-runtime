@@ -617,6 +617,9 @@ fn run(args: &[String]) -> Result<()> {
     if args.len() >= 3 && args[1] == "--ling3-host" {
         return run_ling3_host(&args[2..]);
     }
+    if args.len() >= 3 && args[1] == "--ling3-sim" {
+        return run_ling3_sim(&args[2..]);
+    }
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     let start = Instant::now();
@@ -657,45 +660,73 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 
-const LING3_HOST_USAGE: &str =
-    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N]";
+const LING3_USAGE: &str =
+    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N]
+dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--trace DIR] [--ctx N]";
 
-/// Ling-3.0 on the host CPU from a safetensors checkpoint: greedy tokens and timing per prompt.
-fn run_ling3_host(args: &[String]) -> Result<()> {
-    let ckpt = std::path::PathBuf::from(&args[0]);
-    let (mut ids, mut max_new, mut threads, mut context) = (Vec::new(), 16usize, 1usize, 2048usize);
-    let mut rest = args[1..].iter();
+/// Options of `--ling3-host` and `--ling3-sim`.
+struct Ling3Options {
+    ids: Vec<PathBuf>,
+    max_new: usize,
+    threads: usize,
+    context: usize,
+    sim: PathBuf,
+    trace: Option<PathBuf>,
+}
+
+fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
+    let mut o = Ling3Options {
+        ids: Vec::new(),
+        max_new: 16,
+        threads: 1,
+        context: 2048,
+        sim: std::env::var_os("DXCC_SIM").map_or_else(|| "dxcc-sim".into(), PathBuf::from),
+        trace: None,
+    };
+    let mut rest = args.iter();
     while let Some(flag) = rest.next() {
-        let value = rest.next().ok_or_else(|| Error::invalid(LING3_HOST_USAGE))?;
-        match flag.as_str() {
-            "--ids" => ids.push(std::path::PathBuf::from(value)),
-            "--max-new" => max_new = number::<usize>(value)?,
-            "--threads" => threads = number::<usize>(value)?,
-            "--ctx" => context = number::<usize>(value)?,
-            _ => return Err(Error::invalid(LING3_HOST_USAGE)),
+        let value = rest.next().ok_or_else(|| Error::invalid(LING3_USAGE))?;
+        match (flag.as_str(), sim) {
+            ("--ids", _) => o.ids.push(PathBuf::from(value)),
+            ("--max-new", false) | ("--steps", true) => o.max_new = number::<usize>(value)?,
+            ("--threads", _) => o.threads = number::<usize>(value)?,
+            ("--ctx", _) => o.context = number::<usize>(value)?,
+            ("--sim", true) => o.sim = PathBuf::from(value),
+            ("--trace", true) => o.trace = Some(PathBuf::from(value)),
+            _ => return Err(Error::invalid(LING3_USAGE)),
         }
     }
-    if ids.is_empty() {
-        return Err(Error::invalid(LING3_HOST_USAGE));
+    if o.ids.is_empty() {
+        return Err(Error::invalid(LING3_USAGE));
     }
-    let start = Instant::now();
-    let (cfg, weights, mut npu) = dx_llm::ling3::host::load(&ckpt, threads)?;
-    let eos = cfg.eos_token_id;
-    let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, context, threads)?;
-    eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
-    for path in &ids {
+    Ok(o)
+}
+
+/// Greedy tokens and timing for each prompt file.
+fn ling3_prompts(
+    tag: &str,
+    runner: &mut dx_llm::ling3::runner::Runner,
+    npu: &mut dyn dx_llm::ling3::runner::Ling3Npu,
+    o: &Ling3Options,
+) -> Result<()> {
+    let eos = runner.config().eos_token_id;
+    for path in &o.ids {
         let text = std::fs::read_to_string(path).map_err(|e| Error::system(&path.display().to_string(), &e))?;
         let prompt: Vec<u32> = dx_llm::driver::token_ids(text.lines().next().unwrap_or(""))?
             .into_iter()
             .map(|t| u32::try_from(t).map_err(|_| Error::invalid(format!("token {t}"))))
             .collect::<Result<_>>()?;
-        if prompt.len() + max_new > context {
-            return Err(Error::invalid(format!("{}: prompt and --max-new exceed --ctx {context}", path.display())));
+        if prompt.len() + o.max_new > o.context {
+            return Err(Error::invalid(format!(
+                "{}: prompt and new tokens exceed --ctx {}",
+                path.display(),
+                o.context
+            )));
         }
         runner.reset();
         let (mut ms, mut npu_ms) = (0.0, 0.0);
         let t = Instant::now();
-        let out = runner.generate(&mut npu, &prompt, max_new, eos, |_, s| {
+        let out = runner.generate(npu, &prompt, o.max_new, eos, |_, s| {
             ms += s.total;
             npu_ms += s.npu;
         })?;
@@ -704,7 +735,7 @@ fn run_ling3_host(args: &[String]) -> Result<()> {
         let line: Vec<String> = out.iter().map(u32::to_string).collect();
         println!("{}: {}", path.display(), line.join(" "));
         eprintln!(
-            "ling3-host: {} prompt tokens, {} generated, {:.1} ms/token decode ({:.1} in the stand-in NPU), {:.0} ms wall",
+            "{tag}: {} prompt tokens, {} generated, {:.1} ms/token decode ({:.1} in NPU calls), {:.0} ms wall",
             prompt.len(),
             out.len(),
             ms / n,
@@ -713,6 +744,33 @@ fn run_ling3_host(args: &[String]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Ling-3.0 on the host CPU from a safetensors checkpoint.
+fn run_ling3_host(args: &[String]) -> Result<()> {
+    let ckpt = PathBuf::from(&args[0]);
+    let o = ling3_options(&args[1..], false)?;
+    let start = Instant::now();
+    let (cfg, weights, mut npu) = dx_llm::ling3::host::load(&ckpt, o.threads)?;
+    let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
+    eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
+    ling3_prompts("ling3-host", &mut runner, &mut npu, &o)
+}
+
+/// Ling-3.0 from a pack, every NPU call run in `dxcc-sim`.
+fn run_ling3_sim(args: &[String]) -> Result<()> {
+    let pack = PathBuf::from(&args[0]);
+    let o = ling3_options(&args[1..], true)?;
+    let work = std::env::temp_dir().join(format!("dx-ling3-sim-{}", std::process::id()));
+    let start = Instant::now();
+    let (cfg, weights, mut npu) = dx_llm::ling3::sim::open_sim(&pack, &o.sim, &work, o.trace.as_deref())?;
+    let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
+    eprintln!("ling3-sim: opened {} in {:.1} s", pack.display(), start.elapsed().as_secs_f64());
+    let r = ling3_prompts("ling3-sim", &mut runner, &mut npu, &o);
+    let dev = npu.device();
+    eprintln!("ling3-sim: {} dxcc-sim calls, {:.0} ms in the simulator", dev.calls, dev.ms);
+    let _ = std::fs::remove_dir_all(&work);
+    r
 }
 
 fn main() -> ExitCode {

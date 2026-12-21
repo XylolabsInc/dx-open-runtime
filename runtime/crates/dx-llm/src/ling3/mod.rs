@@ -16,6 +16,7 @@ pub mod kda;
 pub mod mla;
 pub mod route;
 pub mod runner;
+pub mod sim;
 
 use crate::{Error, Result};
 use serde_json::Value;
