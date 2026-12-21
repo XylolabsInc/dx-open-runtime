@@ -9,7 +9,7 @@ use dx_llm::multimodal::{
 };
 use dx_llm::sample::Mt19937_64;
 use dx_llm::{
-    DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3, npu_attn, resident,
+    DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3, moe, npu_attn, resident,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -580,6 +580,31 @@ fn run(args: &[String]) -> Result<()> {
             println!("{line}");
         }
         println!("{}", if report.pass { "PROBE_PASS" } else { "PROBE_DIFF" });
+        return Ok(());
+    }
+    // dx_open_llm --expert-probe DIR [--spin-us N] [--dump FILE] [--replay FILE]: rebound expert calls, then exit.
+    if args.len() >= 3 && args[1] == "--expert-probe" {
+        const EXPERT_USAGE: &str = "dx_open_llm --expert-probe DIR [--spin-us N] [--dump FILE] [--replay FILE]";
+        let (mut spin, mut dump, mut replay) = (dx_rt_default_spin(), None, None);
+        let mut rest = args[3..].iter();
+        while let Some(flag) = rest.next() {
+            let value = rest.next().ok_or_else(|| Error::invalid(EXPERT_USAGE))?;
+            match flag.as_str() {
+                "--spin-us" => spin = number::<u32>(value)?,
+                "--dump" => dump = Some(PathBuf::from(value)),
+                "--replay" => replay = Some(PathBuf::from(value)),
+                _ => return Err(Error::invalid(EXPERT_USAGE)),
+            }
+        }
+        let report =
+            moe::probe::run(std::path::Path::new(&args[2]), spin, dump.as_deref(), replay.as_deref(), &mut |line| {
+                println!("{line}")
+            })?;
+        if report.pass {
+            println!("EXPERT_PROBE_PASS calls={}", report.calls);
+        } else {
+            println!("EXPERT_PROBE_DIFF calls={} diff={}", report.calls, report.diffs);
+        }
         return Ok(());
     }
     let o = parse(args)?;

@@ -10,6 +10,7 @@ pub mod driver;
 pub mod host_simd;
 pub mod kernels;
 pub mod lfm3;
+pub mod moe;
 pub mod multimodal;
 pub mod npu_attn;
 mod pack;
