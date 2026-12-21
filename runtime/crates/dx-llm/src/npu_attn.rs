@@ -315,6 +315,8 @@ pub struct NpuAttention {
     pub(crate) companion: Companion,
     first: usize,
     staging: Vec<f32>,
+    /// Per layer, the K rows of the prompt's first position (see `stage_rows`).
+    centers: Vec<f32>,
     /// `DX_NPU_ATTN_DUMP`: host file for offline replay of each layer step.
     dump: Option<fs::File>,
 }
@@ -326,7 +328,26 @@ impl NpuAttention {
             Some(path) => Some(fs::File::create(&path).map_err(|e| Error::system(&path.to_string_lossy(), &e))?),
             None => None,
         };
-        Ok(Self { companion, first, staging: vec![0.; n], dump })
+        let centers = vec![0.; companion.layers * companion.kv_heads * HD];
+        Ok(Self { companion, first, staging: vec![0.; n], centers, dump })
+    }
+
+    /// Fill the staging rows. K is uploaded relative to the K rows of the
+    /// prompt's first position: every score of a query then shifts by the
+    /// same q.k0, which softmax cancels, while FP24 products and sums see
+    /// much smaller terms. Masked stale rows of an earlier prompt keep their
+    /// old offset and stay masked.
+    pub(crate) fn stage_rows(&mut self, layer: usize, pos: usize, q: &[f32], k: &[f32], v: &[f32]) {
+        let (qw, kw) = (q.len(), k.len());
+        let center = &mut self.centers[layer * kw..(layer + 1) * kw];
+        if pos == 0 {
+            center.copy_from_slice(k);
+        }
+        self.staging[..qw].copy_from_slice(q);
+        for ((dst, &x), &c) in self.staging[qw..qw + kw].iter_mut().zip(k).zip(center.iter()) {
+            *dst = x - c;
+        }
+        self.staging[qw + kw..].copy_from_slice(v);
     }
 
     pub fn calls_per_token(&self) -> usize {
@@ -356,10 +377,9 @@ impl NpuAttention {
             layer < c.layers && pos < c.context && q.len() == qw && k.len() == kw && v.len() == kw && out.len() == qw,
             "invalid NPU attention step",
         )?;
-        self.staging[..qw].copy_from_slice(q);
-        self.staging[qw..qw + kw].copy_from_slice(k);
-        self.staging[qw + kw..].copy_from_slice(v);
         let width = c.group * HD;
+        self.stage_rows(layer, pos, q, k, v);
+        let c = &self.companion;
         let mut us = 0u64;
         for op in c.ops(layer, pos) {
             let call = ArenaCall { graph: self.first + op.call.graph, ..op.call };

@@ -185,6 +185,29 @@ fn schedule_places_rows_and_masks_stale_positions() {
     assert!(Companion::open(&aux.0, &p.0, &d, Attn::Head).is_ok());
 }
 
+#[test]
+fn keys_upload_relative_to_the_prompt_start() {
+    let p = TestPack::new("na-center");
+    let aux = TestPack::new("na-center-aux");
+    let d = pack(&p);
+    fakes(&aux);
+    let mut n = NpuAttention::new(Companion::open(&aux.0, &p.0, &d, Attn::Head).unwrap(), 0).unwrap();
+    let (qw, kw) = (4 * HD, 2 * HD);
+    let q = vec![1.; qw];
+    let row = |x: f32| -> Vec<f32> { (0..kw).map(|i| x + i as f32).collect() };
+    n.stage_rows(1, 0, &q, &row(10.), &row(5.));
+    assert!(n.staging[qw..qw + kw].iter().all(|&x| x == 0.));
+    assert_eq!(n.staging[qw + kw..], row(5.)[..]);
+    n.stage_rows(1, 1, &q, &row(12.5), &row(6.));
+    assert!(n.staging[qw..qw + kw].iter().all(|&x| x == 2.5));
+    // Other layers keep their own reference; a new prompt resets it.
+    n.stage_rows(0, 0, &q, &row(-3.), &row(0.));
+    n.stage_rows(1, 2, &q, &row(11.), &row(6.));
+    assert!(n.staging[qw..qw + kw].iter().all(|&x| x == 1.));
+    n.stage_rows(1, 0, &q, &row(11.), &row(6.));
+    assert!(n.staging[qw..qw + kw].iter().all(|&x| x == 0.));
+}
+
 // Optional cross-repository test. DXCC_BIN is an absolute directory with
 // dxcc and dxcc-sim. Every call of the schedule, moves and staging included,
 // runs in dxcc-sim against one byte arena; no device session is opened.
@@ -286,7 +309,7 @@ fn replay_device_dump() {
     let bytes = fs::read(&dump).unwrap();
     let size = 12 + 4 * (n + qw);
     assert!(!bytes.is_empty() && bytes.len().is_multiple_of(size), "dump size");
-    let (mut exact, mut total, mut worst) = (0usize, 0usize, 0f32);
+    let (mut exact, mut total, mut worst, mut rel) = (0usize, 0usize, 0f32, 0f32);
     for rec in bytes.chunks(size) {
         assert_eq!(&rec[..4], DUMP_TAG);
         let layer = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
@@ -306,12 +329,90 @@ fn replay_device_dump() {
             assert!(ok);
             fs::read(work.0.join("out")).unwrap()
         });
-        for (a, b) in device.iter().zip(&out) {
-            exact += usize::from(a.to_bits() == b.to_bits());
-            worst = worst.max((a - b).abs());
-            total += 1;
+        for (d, o) in device.chunks(HD).zip(out.chunks(HD)) {
+            let peak = o.iter().fold(1f32, |m, x| m.max(x.abs()));
+            for (a, b) in d.iter().zip(o) {
+                exact += usize::from(a.to_bits() == b.to_bits());
+                worst = worst.max((a - b).abs());
+                rel = rel.max((a - b).abs() / peak);
+                total += 1;
+            }
         }
     }
-    eprintln!("npu-attn dump replay: steps={} values={total} exact={exact} max_abs={worst:.3e}", bytes.len() / size);
-    assert!(worst <= 5e-4, "device attention differs from dxcc-sim beyond 5e-4");
+    eprintln!(
+        "npu-attn dump replay: steps={} values={total} exact={exact} max_abs={worst:.3e} max_rel={rel:.3e}",
+        bytes.len() / size
+    );
+    // FP24 reduction order is not modelled; allow 1e-3 of the row's largest value.
+    assert!(rel <= 1e-3, "device attention differs from dxcc-sim beyond 1e-3 of the row maximum");
+}
+
+// Optional: on a DX_NPU_ATTN_DUMP of uncentred keys, replay the steps in dxcc-sim with keys as
+// recorded and relative to each prompt's first row, and compare both with FP64 attention.
+// Same variables as replay_device_dump.
+#[test]
+#[ignore = "requires a DX_NPU_ATTN_DUMP file and dxcc-sim"]
+fn centred_keys_on_a_device_dump() {
+    use std::process::Command;
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| panic!("{k}"));
+    let (dump, aux, pack_dir, bin) =
+        (var("DX_NPU_ATTN_REPLAY"), var("DX_NPU_ATTN_AUX"), var("DX_NPU_ATTN_PACK"), var("DXCC_BIN"));
+    let ctx: usize = std::env::var("DX_NPU_ATTN_CTX").map_or(256, |v| v.parse().unwrap());
+    let d = Dimensions::load(&pack_dir, ctx).unwrap();
+    let work = TestPack::new("na-centre");
+    let bytes = fs::read(&dump).unwrap();
+    let mut worst = [0f32; 2];
+    for (case, centred) in [false, true].into_iter().enumerate() {
+        let c = Companion::open(&aux, &pack_dir, &d, Attn::Head).unwrap();
+        let (qw, kw, n) = (c.heads * HD, c.kv_heads * HD, (c.heads + 2 * c.kv_heads) * HD);
+        let size = 12 + 4 * (n + qw);
+        let mut mem = vec![0u8; c.arena_bytes() as usize];
+        for (at, data) in c.arena().tables {
+            mem[at as usize..at as usize + data.len()].copy_from_slice(&data);
+        }
+        let mut na = NpuAttention::new(Companion::open(&aux, &pack_dir, &d, Attn::Head).unwrap(), 0).unwrap();
+        let mut history: Vec<History> = (0..c.layers).map(|_| History { keys: vec![], values: vec![] }).collect();
+        for rec in bytes.chunks(size) {
+            let layer = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+            let pos = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+            let raw = floats(&rec[12..12 + 4 * n]);
+            let h = &mut history[layer];
+            if pos == 0 {
+                h.keys.clear();
+                h.values.clear();
+            }
+            h.keys.push(raw[qw..qw + kw].to_vec());
+            h.values.push(raw[qw + kw..].to_vec());
+            let staging = if centred {
+                na.stage_rows(layer, pos, &raw[..qw], &raw[qw..qw + kw], &raw[qw + kw..]);
+                na.staging.clone()
+            } else {
+                raw.clone()
+            };
+            let out = run(&c, &mut mem, layer, pos, &staging, |op, input| {
+                work.write("in", input);
+                let ok = Command::new(bin.join("dxcc-sim"))
+                    .current_dir(&work.0)
+                    .arg("run")
+                    .arg(&c.paths[op.call.graph])
+                    .args(["in", "out"])
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+                fs::read(work.0.join("out")).unwrap()
+            });
+            for head in 0..c.heads {
+                let want = reference(&raw[head * HD..(head + 1) * HD], h, head / (c.heads / c.kv_heads));
+                for (a, b) in out[head * HD..(head + 1) * HD].iter().zip(&want) {
+                    worst[case] = worst[case].max((a - b).abs());
+                }
+            }
+        }
+    }
+    eprintln!(
+        "dxcc-sim vs FP64 on the dump: keys as recorded max_abs={:.3e}, centred max_abs={:.3e}",
+        worst[0], worst[1]
+    );
+    assert!(worst[1] < worst[0]);
 }
