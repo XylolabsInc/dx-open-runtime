@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">dx-open-runtime</h1>
+<h1 align="center">dx-open-runtime: Rust runtime for the DEEPX DX-M1 NPU</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
