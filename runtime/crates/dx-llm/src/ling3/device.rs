@@ -31,7 +31,8 @@
 //!   folded in (`256 -> 16 x (512 + 64)`, per head the 512 latent rows then the 64 rope rows),
 //!   `out` is `o_proj` or `dense`. KDA layers have `kda_in`, MLA layers `mla_a` and `mla_q`, every
 //!   layer `out`. Dense layers have `dense`; MoE layers have `experts`.
-//! - `head`: the LM head's row shards, outputs in vocabulary order. Any projection may likewise
+//! - `head`: the LM head's row shards, outputs in vocabulary order. A truncated pack may leave it
+//!   empty; the runner then sees zero logits, so only its NPU calls are meaningful. Any projection may likewise
 //!   be an array of row shards (each a `P`), for graphs that cap their output width.
 //! - `P`, a projection built by `dxcc compile --plus`: `{"graph": "l00_kda_in.dxnn", "scales":
 //!   "l00_kda_in.json", "bits": 6}`. The host multiplies the input by the scales file's
@@ -219,8 +220,8 @@ impl Manifest {
         if self.layers.len() != cfg.num_hidden_layers {
             return Err(bad(format!("{} layers, want {}", self.layers.len(), cfg.num_hidden_layers)));
         }
-        if self.head.is_empty() {
-            return Err(bad("no head shards"));
+        if self.head.is_empty() && self.layers.len() >= cfg.schedule_layers {
+            return Err(bad("no head shards (only a truncated pack may leave them out)"));
         }
         for (i, l) in self.layers.iter().enumerate() {
             let has = |p: Proj| l.proj.iter().any(|(q, _)| *q == p);
@@ -647,7 +648,8 @@ impl<D: Device> DeviceNpu<D> {
                 }
             });
         }
-        let head = shards(&dev, next, &m.head, (h, cfg.vocab_size), "head")?;
+        let head =
+            if m.head.is_empty() { Vec::new() } else { shards(&dev, next, &m.head, (h, cfg.vocab_size), "head")? };
         Ok(Self {
             dev,
             proj,
@@ -663,6 +665,11 @@ impl<D: Device> DeviceNpu<D> {
 
     pub fn device(&self) -> &D {
         &self.dev
+    }
+
+    /// Whether the pack has a head (a truncated pack may not).
+    pub fn has_head(&self) -> bool {
+        !self.head.is_empty()
     }
 
     /// Slot calls per MoE layer: `ceil(top_k / slots)`, or `None` without slot graphs.
@@ -816,6 +823,8 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
     }
 
     fn head(&mut self, x: &[f32], logits: &mut [f32]) -> Result<()> {
+        // A truncated pack without a head: zero logits (its tokens mean nothing).
+        logits.fill(0.0);
         let mut at = 0;
         for (b, n) in self.head.clone() {
             self.call(b, None, x, &mut logits[at..at + n])?;
@@ -1286,6 +1295,13 @@ mod tests {
         // A missing table base.
         assert!(DeviceNpu::new(&m, &cfg, fake, &[None; 4]).is_err());
         assert!(Manifest::parse(r#"{"version": 2}"#, &dir).is_err());
+        // No head: refused for the whole model, allowed for its first layers.
+        let mut headless = m.clone();
+        headless.head.clear();
+        assert!(headless.check(&cfg).is_err());
+        let mut first = headless.clone();
+        first.layers.truncate(2);
+        assert!(first.check(&cfg.truncated(2).unwrap()).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

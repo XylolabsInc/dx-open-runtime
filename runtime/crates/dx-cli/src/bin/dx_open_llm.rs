@@ -766,6 +766,9 @@ fn run_ling3_sim(args: &[String]) -> Result<()> {
     let (cfg, weights, mut npu) = dx_llm::ling3::sim::open_sim(&pack, &o.sim, &work, o.trace.as_deref())?;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3-sim: opened {} in {:.1} s", pack.display(), start.elapsed().as_secs_f64());
+    if !npu.has_head() {
+        eprintln!("ling3-sim: the pack has no head; logits are zero and the tokens mean nothing");
+    }
     let r = ling3_prompts("ling3-sim", &mut runner, &mut npu, &o);
     let dev = npu.device();
     eprintln!("ling3-sim: {} dxcc-sim calls, {:.0} ms in the simulator", dev.calls, dev.ms);
