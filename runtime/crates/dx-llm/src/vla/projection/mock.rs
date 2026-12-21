@@ -53,7 +53,7 @@ pub(in crate::vla) fn mock_projections(layout: &Layout) -> Result<Box<dyn Projec
             graph
         })
         .collect();
-    let small = Matrices::open(Path::new(""), layout, |_, _| false)?;
+    let small = Matrices::open(Path::new(""), &layout.ops, |_, _| false)?;
     Ok(Box::new(DeviceProjections {
         device: MockDevice { weights, inputs },
         graphs,

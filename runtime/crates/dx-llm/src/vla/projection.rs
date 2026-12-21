@@ -42,10 +42,9 @@ pub(super) struct Matrices {
 }
 
 impl Matrices {
-    pub fn open(path: &Path, layout: &Layout, load: impl Fn(OpId, &Op) -> bool) -> Result<Self> {
+    pub fn open(path: &Path, ops: &[Op], load: impl Fn(OpId, &Op) -> bool) -> Result<Self> {
         let mut expected = Vec::new();
-        let index = layout
-            .ops
+        let index = ops
             .iter()
             .enumerate()
             .map(|(id, op)| {
@@ -366,7 +365,7 @@ impl DeviceProjections {
         let plan = Manifest::open(pack, dir, layout)?;
         crate::check_quant(pack, &[dir], plan.graphs.iter().flat_map(|g| g.tiles.iter().map(|t| &t.path)))?;
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
-        let small = Matrices::open(&pack.join("small.f32"), layout, |id, _| plan.small[id])?;
+        let small = Matrices::open(&pack.join("small.f32"), &layout.ops, |id, _| plan.small[id])?;
         let (device, graphs) = plan.load(layout)?;
         Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
     }
@@ -975,7 +974,7 @@ mod tests {
             device: QuantizedRows { conversions: vec![grid], calls: Vec::new() },
             graphs,
             scales: scales.to_vec(),
-            small: Matrices::open(&dir.0.join("small.f32"), &layout, |_, _| false).unwrap(),
+            small: Matrices::open(&dir.0.join("small.f32"), &layout.ops, |_, _| false).unwrap(),
             scratch: RowScratch::default(),
         };
         let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];

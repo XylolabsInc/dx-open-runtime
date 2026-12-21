@@ -109,7 +109,7 @@ impl Vla {
         }
         let projections: Box<dyn Projections> = match weights {
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
-            Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout, |_, op| !op.fused)?),
+            Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout.ops, |_, op| !op.fused)?),
         };
         Ok(Self { config, layout, host, token_embed, projections, exact_host_math: false })
     }
