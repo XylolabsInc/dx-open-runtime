@@ -2062,12 +2062,13 @@ mod tests {
             let _guard = PanicGuard(&p);
             panic!("simulated worker panic");
         });
-        let t0 = Instant::now();
+        // The timeout is only a backstop: the panic flag, not the clock, must end the wait.
         let res = std::panic::catch_unwind(|| {
-            wait_workers_done(&done, &panicked, 1, Duration::from_secs(5), "dx-spinkv");
+            wait_workers_done(&done, &panicked, 1, WORKER_WAIT_TIMEOUT, "dx-spinkv");
         });
-        assert!(res.is_err(), "coordinator must fail cleanly when a worker panics");
-        assert!(t0.elapsed() < Duration::from_secs(1), "panic detection took {:?}", t0.elapsed());
+        let err = res.expect_err("coordinator must fail cleanly when a worker panics");
+        let msg = panic_text(&*err);
+        assert!(msg.contains("worker thread panicked"), "wait ended on the wrong path: {msg}");
         assert!(h.join().is_err());
     }
 
@@ -2075,12 +2076,23 @@ mod tests {
     fn worker_wait_times_out_when_worker_stalls() {
         let done = AtomicU32::new(0);
         let panicked = AtomicBool::new(false);
+        let timeout = Duration::from_millis(25);
         let t0 = Instant::now();
         let res = std::panic::catch_unwind(|| {
-            wait_workers_done(&done, &panicked, 1, Duration::from_millis(25), "dx-lfm3spin");
+            wait_workers_done(&done, &panicked, 1, timeout, "dx-lfm3spin");
         });
-        assert!(res.is_err(), "stalled completion loop must time out instead of hanging");
-        assert!(t0.elapsed() < Duration::from_secs(1), "timeout detection took {:?}", t0.elapsed());
+        let elapsed = t0.elapsed();
+        let err = res.expect_err("stalled completion loop must time out instead of hanging");
+        let msg = panic_text(&*err);
+        assert!(msg.contains("timed out"), "wait ended on the wrong path: {msg}");
+        // A loaded host can deschedule the waiter, so keep the upper bound generous.
+        assert!(elapsed >= timeout, "returned after {elapsed:?}, before the {timeout:?} timeout");
+        assert!(elapsed < Duration::from_secs(30), "timeout detection took {elapsed:?}");
+    }
+
+    /// Message of a caught panic, to tell the timeout path from the worker-panic path.
+    fn panic_text(err: &(dyn std::any::Any + Send)) -> &str {
+        err.downcast_ref::<String>().map(String::as_str).or_else(|| err.downcast_ref::<&str>().copied()).unwrap_or("")
     }
 
     #[test]
