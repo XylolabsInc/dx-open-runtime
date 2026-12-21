@@ -20,7 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
-            [--plan] [--continuation-only]
+            [--plan] [--embed] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
@@ -52,6 +52,7 @@ struct Options {
     npu_attn_layer: bool,
     explicit_context: bool,
     plan: bool,
+    embed: bool,
     trace: bool,
     continuation_only: bool,
     fixed_length: bool,
@@ -99,6 +100,7 @@ fn parse(args: &[String]) -> Result<Options> {
         npu_attn_layer: false,
         explicit_context: false,
         plan: false,
+        embed: false,
         trace: false,
         continuation_only: false,
         fixed_length: false,
@@ -144,6 +146,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--npu-attn-layer" => o.npu_attn_layer = true,
             "--lfm3" => o.lfm3 = true,
             "--plan" => o.plan = true,
+            "--embed" => o.embed = true,
             "--trace" => o.trace = true,
             "--fixed-length" | "--ignore-eos" => o.fixed_length = true,
             "--prefill" => o.prefill = true,
@@ -269,10 +272,29 @@ fn parse(args: &[String]) -> Result<Options> {
         return Err(Error::invalid("incompatible decoder selection"));
     }
     if o.plan {
-        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() {
+        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() || o.embed {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
+    }
+    if o.embed
+        && (o.lfm3
+            || o.hybrid
+            || o.resident_dir.is_some()
+            || o.npu_attn.is_some()
+            || o.fp32.is_some()
+            || o.trace
+            || o.reference.is_some()
+            || o.prefill_dir.is_some()
+            || o.image_embeds.is_some()
+            || o.vis4.is_some()
+            || o.deepstack.is_some()
+            || o.mrope_grid.is_some()
+            || !o.media.embeds.is_empty()
+            || o.media.vision.is_some()
+            || o.media.audio.is_some())
+    {
+        return Err(Error::invalid("--embed is only supported for dense batched-prefill graph packs"));
     }
     let has_model = o.graphs.is_some() != o.fp32.is_some();
     if (!o.lfm3 && o.fp32.is_some())
@@ -563,6 +585,85 @@ fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     run_all(&mut engine, o, &[], start)
 }
 
+fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result<()> {
+    use dx_llm::Timing;
+    engine.set_async_reap(o.async_reap);
+    engine.set_numerics(o.numerics);
+    engine.set_threads(o.threads)?;
+    engine.set_kv_dtype(o.kv_dtype)?;
+    let profiling = o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some();
+    let profiler = if profiling {
+        let model_label = resolve_profile_label(o);
+        let p = Arc::new(Profiler::new(model_label));
+        p.set_peak_bw_gbs(o.peak_bw_gbs);
+        engine.set_profiler(Some(Arc::clone(&p)));
+        Some(p)
+    } else {
+        engine.set_profiler(None);
+        None
+    };
+    let r = engine.residency();
+    println!(
+        "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} prefill_rows={} ctx={} embed_dim={}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        r.graphs,
+        r.device_bytes,
+        r.pinned_buffers,
+        r.dma_buffers,
+        r.mapped_bytes,
+        r.spin_us,
+        engine.prefill_rows(),
+        engine.context(),
+        engine.width()
+    );
+    if o.verify_shared_weights {
+        engine.post_load_weight_report()?.check("post_load")?;
+    }
+    let output = o.output.clone().expect("validated");
+    for ids in &o.ids {
+        let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&ids.display().to_string(), &e))?;
+        let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let tokens = dx_llm::driver::token_ids(first_line)?;
+        let t0 = Instant::now();
+        let mut timing = Timing::default();
+        let vec = engine.embed(&tokens, &mut timing)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if o.verify_shared_weights && engine.residency().mapped_bytes == 0 {
+            engine.verify_shared_weights()?.check("post_run")?;
+        }
+        let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let emb_path = output.join(format!("{stem}.embed.f32"));
+        let bytes: Vec<u8> = vec.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&emb_path, &bytes).map_err(|e| Error::system(&emb_path.display().to_string(), &e))?;
+        let tok_per_s = if wall_ms > 0.0 { tokens.len() as f64 / (wall_ms / 1000.0) } else { 0.0 };
+        let host_ms = (wall_ms - timing.runtime).max(0.0);
+        let csv_path = output.join(format!("{stem}.csv"));
+        let csv = format!(
+            "prompt,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms,tok_per_s\n{stem},{},{wall_ms:.3},{:.3},{:.3},{host_ms:.3},{tok_per_s:.2}\n",
+            tokens.len(),
+            timing.device,
+            timing.runtime,
+        );
+        std::fs::write(&csv_path, csv).map_err(|e| Error::system(&csv_path.display().to_string(), &e))?;
+        println!("done={stem} prompt_tokens={} wall_ms={wall_ms:.3} tok_per_s={tok_per_s:.2}", tokens.len());
+    }
+    if let Some(p) = profiler {
+        if let Some(path) = &o.profile_trace {
+            p.write_perfetto_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if let Some(path) = &o.profile_json {
+            p.write_summary_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if o.profile_summary {
+            print!("{}", p.analyze().format_table());
+        }
+    }
+    if o.verify_shared_weights {
+        engine.close_and_verify_shared_weights()?.check("exit")?;
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     if args.len() == 2 && args[1] == "--help" {
         print!("{USAGE}");
@@ -648,6 +749,10 @@ fn run(args: &[String]) -> Result<()> {
         let mut engine =
             lfm3::Lfm3::with_options(&pack, &graphs, o.fp32.as_deref(), context, o.batch, o.prefill, device)?;
         run_all(&mut engine, &o, &splices, start)
+    } else if o.embed {
+        let graphs = o.graphs.clone().expect("validated");
+        let mut engine = dense::Decoder::open_embed(&pack, &graphs, context, device)?;
+        run_embed(&mut engine, &o, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
         // --prefill-dir names the pXX folder; plain --prefill uses pXX graphs beside the decode ones.
@@ -1063,5 +1168,17 @@ mod tests {
         assert!(parse(&args(&["--profile-label", "node.invalid"])).is_err());
         assert!(parse(&args(&["--profile-label", "a/b"])).is_err());
         assert!(parse(&args(&["--profile-label", ""])).is_err());
+    }
+
+    #[test]
+    fn parses_embed_flag_and_rejects_incompatible_modes() {
+        let emb = parse(&args(&["--embed", "--fast", "--threads", "4"])).unwrap();
+        assert!(emb.embed);
+        assert_eq!(emb.threads, 4);
+        assert!(parse(&args(&["--embed", "--lfm3"])).is_err());
+        assert!(parse(&args(&["--embed", "--trace"])).is_err());
+        assert!(parse(&args(&["--embed", "--ref-topk", "r"])).is_err());
+        assert!(parse(&args(&["--embed", "--plan"])).is_err());
+        assert!(parse(&args(&["--embed", "--prefill-dir", "p"])).is_err());
     }
 }
