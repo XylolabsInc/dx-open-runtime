@@ -18,7 +18,7 @@
 use crate::down_rotation::DownRot;
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
-    rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
+    rms_in_place_fast, rotate, scaled_absmax, swiglu, swiglu_lfm3,
 };
 use crate::multimodal::PromptPlan;
 use crate::npu_attn::{Attn, Companion, NpuAttention};
@@ -758,6 +758,49 @@ fn split_outliers(
     }
 }
 
+/// The part of each projection input row that the graph's INT8 input conversion drops. Row `r`
+/// of `x` (stride `xs`, `k` inputs) is scaled by `in_s` and its gain `max |x * s|`, as the
+/// projection packs it, and rounded to 127 levels; `e` (stride `k`) gets `x` minus that value.
+fn rounding_residual(x: &[f32], xs: usize, k: usize, in_s: &[f32], count: usize, e: &mut [f32]) {
+    for r in 0..count {
+        let row = &x[r * xs..r * xs + k];
+        let g = scaled_absmax(row, in_s);
+        let inv = 1.0 / g;
+        for ((d, &v), &s) in e[r * k..(r + 1) * k].iter_mut().zip(row).zip(in_s) {
+            let u = (v * s) * inv * 127.0;
+            *d = if s == 0.0 { 0.0 } else { (u - u.round_ties_even()) * (g / (127.0 * s)) };
+        }
+    }
+}
+
+/// Second INT8 activation plane of one batched projection: the same graph on the rounding
+/// residual of `x`, added to `y`. Together the two planes carry about 15 bits of each input.
+#[allow(clippy::too_many_arguments)]
+fn second_plane(
+    session: &mut Session,
+    pool: Option<&rayon::ThreadPool>,
+    graph: usize,
+    scales: &[f32],
+    gain: &mut [f32],
+    (x, xs, k): (&[f32], usize, usize),
+    (y, ys, n): (&mut [f32], usize, usize),
+    (e, ey): (&mut [f32], &mut [f32]),
+    count: usize,
+    timing: &mut Timing,
+) -> Result<()> {
+    let rows = gain.len();
+    rounding_residual(x, xs, k, &scales[..k], count, e);
+    let io = Rows { x: &e[..rows * k], xs: k, k, y: &mut ey[..rows * n], ys: n, n };
+    prefill_project(session, pool, graph, None, None, None, scales, gain, io, count, timing)?;
+    let ey = &*ey;
+    each_row(pool, y, ys, count, |r, dst| {
+        for (d, &v) in dst[..n].iter_mut().zip(&ey[r * n..(r + 1) * n]) {
+            *d += v;
+        }
+        Ok(())
+    })
+}
+
 #[derive(Debug)]
 struct Layer {
     keys: Vec<f32>,
@@ -786,6 +829,11 @@ struct PrefillBufs {
     gain: Vec<f32>,
     masked: Vec<f32>,
     extra: Vec<f32>,
+    /// INT8 activation planes per projection (1, or 2 to also run the rounding residual).
+    planes: u8,
+    /// Second-plane input and output rows (empty with one plane).
+    res: Vec<f32>,
+    res_y: Vec<f32>,
 }
 
 /// Dense decoder over one resident [`Session`] (or 2-phase bank swap when decode + prefill > 3.82 GiB).
@@ -1243,6 +1291,9 @@ impl Decoder {
                 gain: vec![0.0; pf_rows],
                 masked: if outliers.is_some() { vec![0.0; pf_rows * d.ffn] } else { Vec::new() },
                 extra: if outliers.is_some() { vec![0.0; pf_rows * d.width] } else { Vec::new() },
+                planes: 1,
+                res: Vec::new(),
+                res_y: Vec::new(),
             }
         } else {
             PrefillBufs::default()
@@ -1360,6 +1411,9 @@ impl Decoder {
             gain: vec![0.0; pf_rows],
             masked: if outliers.is_some() { vec![0.0; pf_rows * d.ffn] } else { Vec::new() },
             extra: if outliers.is_some() { vec![0.0; pf_rows * d.width] } else { Vec::new() },
+            planes: 1,
+            res: Vec::new(),
+            res_y: Vec::new(),
         };
 
         let mut decoder = Self {
@@ -1455,6 +1509,29 @@ impl Decoder {
 
     /// Run causal batched prefill over `tokens`, apply the final RMSNorm to the last token's
     /// hidden state, and return the L2-normalized embedding vector of length `dims.width`.
+    /// INT8 activation planes for batched prefill projections: 1 (default) or 2. Two planes run
+    /// each projection graph a second time on the input's rounding residual, which doubles the
+    /// prefill NPU calls and leaves about 15 bits of activation precision.
+    pub fn set_activation_planes(&mut self, planes: u8) -> Result<()> {
+        if !(1..=2).contains(&planes) {
+            return Err(Error::range("activation planes must be 1 or 2"));
+        }
+        let (d, p) = (&self.dims, &mut self.prefill);
+        if planes == 2 {
+            if p.rows == 0 || p.ffn2 {
+                return Err(Error::runtime("two activation planes need the unfused batched prefill graphs"));
+            }
+            p.res = vec![0.0; p.rows * d.width.max(d.query_width()).max(d.ffn)];
+            let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
+            p.res_y = vec![0.0; p.rows * max_op.max(d.width).max(2 * d.ffn)];
+        } else {
+            p.res = Vec::new();
+            p.res_y = Vec::new();
+        }
+        p.planes = planes;
+        Ok(())
+    }
+
     pub fn embed(&mut self, tokens: &[i64], timing: &mut Timing) -> Result<Vec<f32>> {
         if tokens.is_empty() || tokens.len() > self.dims.context {
             return Err(Error::range("invalid embedding token count"));
@@ -2981,6 +3058,25 @@ impl Decoder {
                 false,
                 timing,
             )?;
+            if p.planes == 2 {
+                let h = &p.h;
+                each_row(pool, &mut p.n, w, count, |r, dst| {
+                    rms_mode(fast, &h[r * w..(r + 1) * w], nw, dst, eps);
+                    Ok(())
+                })?;
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph,
+                    &scales[scale..scale + w + op_in],
+                    &mut p.gain,
+                    (&p.n, w, w),
+                    (&mut p.op, max_op, op_in),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += w + op_in;
         }
         // 2. Host sequence mixer: ShortConv (zero-copy) or Attention (parallel QK-norm/RoPE + SpinKv).
@@ -3095,6 +3191,20 @@ impl Decoder {
                 true,
                 timing,
             )?;
+            if p.planes == 2 {
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph + 1,
+                    &scales[scale..scale + op_out + w],
+                    &mut p.gain,
+                    (&p.attn, max_out, op_out),
+                    (&mut p.h, w, w),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += op_out + w;
         }
         // 4. FFN: if fused prefill_ffn2, fuse post-norm RMS + in_scale into DMA input and residual into p.h!
@@ -3161,6 +3271,20 @@ impl Decoder {
                 count,
                 timing,
             )?;
+            if p.planes == 2 {
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph + 2,
+                    &scales[scale..scale + w + 2 * ffn],
+                    &mut p.gain,
+                    (&p.n, w, w),
+                    (&mut p.gu, 2 * ffn, 2 * ffn),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += w + 2 * ffn;
         }
         {
@@ -3246,6 +3370,24 @@ impl Decoder {
                 &scales[scale..scale + ffn + w],
                 &mut p.gain,
                 io,
+                count,
+                timing,
+            )?;
+        }
+        if self.prefill.planes == 2 {
+            let session = active(&mut self.session)?;
+            let p = &mut self.prefill;
+            let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let x = if self.outliers.is_some() { &p.masked } else { &p.pr };
+            second_plane(
+                session,
+                self.pool.as_ref(),
+                pf_graph + 3,
+                &scales[scale..scale + ffn + w],
+                &mut p.gain,
+                (x, ffn, ffn),
+                (&mut p.proj, w, w),
+                (&mut p.res, &mut p.res_y),
                 count,
                 timing,
             )?;
@@ -4944,6 +5086,31 @@ mod tests {
         let pf = PrefillPlan { paths: vec![p.0.join("l00_qkv.dxnn")], ffn2: false };
         assert!(balanced_scales(&p.0, &d, &plan, &pf).is_err());
         assert!(balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).is_err());
+    }
+
+    #[test]
+    fn rounding_residual_is_what_the_int8_input_drops() {
+        let (k, xs) = (5, 7);
+        let x = [0.3f32, -1.7, 0.02, 2.5, -0.9, 9.0, 9.0, 1.0, 0.0, -0.25, 0.125, 0.6, 9.0, 9.0];
+        let s = [1.0f32, 0.5, 2.0, 1.0, 0.0];
+        let mut e = vec![f32::NAN; 2 * k];
+        rounding_residual(&x, xs, k, &s, 2, &mut e);
+        for r in 0..2 {
+            let row = &x[r * xs..r * xs + k];
+            let g = scaled_absmax(row, &s);
+            for j in 0..k {
+                let (v, d) = (row[j], e[r * k + j]);
+                if s[j] == 0.0 {
+                    assert_eq!(d, 0.0);
+                    continue;
+                }
+                let kept = (v - d) * s[j] / g * 127.0;
+                assert!((kept - kept.round()).abs() < 1e-3, "row {r} input {j}: {kept}");
+                assert!((d * s[j]).abs() <= 0.5 * g / 127.0 * (1.0 + 1e-5));
+            }
+        }
+        // The largest input of each row is exactly representable, so it leaves nothing.
+        assert_eq!(e[3], 0.0);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
-            [--plan] [--embed] [--continuation-only]
+            [--plan] [--embed [--planes 1|2]] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
@@ -53,6 +53,7 @@ struct Options {
     explicit_context: bool,
     plan: bool,
     embed: bool,
+    planes: u8,
     trace: bool,
     continuation_only: bool,
     fixed_length: bool,
@@ -101,6 +102,7 @@ fn parse(args: &[String]) -> Result<Options> {
         explicit_context: false,
         plan: false,
         embed: false,
+        planes: 1,
         trace: false,
         continuation_only: false,
         fixed_length: false,
@@ -185,6 +187,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--planes" => o.planes = number::<u8>(value)?,
                     "--kv-dtype" => o.kv_dtype = KvDtype::parse(value)?,
                     "--image-embeds" => o.image_embeds = Some(value.into()),
                     "--vis4" => o.vis4 = Some(value.into()),
@@ -276,6 +279,9 @@ fn parse(args: &[String]) -> Result<Options> {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
+    }
+    if !(1..=2).contains(&o.planes) || (o.planes == 2 && !o.embed) {
+        return Err(Error::invalid("--planes takes 1 or 2, and 2 only with --embed"));
     }
     if o.embed
         && (o.lfm3
@@ -591,6 +597,7 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
     engine.set_numerics(o.numerics);
     engine.set_threads(o.threads)?;
     engine.set_kv_dtype(o.kv_dtype)?;
+    engine.set_activation_planes(o.planes)?;
     let profiling = o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some();
     let profiler = if profiling {
         let model_label = resolve_profile_label(o);
@@ -1180,5 +1187,9 @@ mod tests {
         assert!(parse(&args(&["--embed", "--ref-topk", "r"])).is_err());
         assert!(parse(&args(&["--embed", "--plan"])).is_err());
         assert!(parse(&args(&["--embed", "--prefill-dir", "p"])).is_err());
+        assert_eq!(emb.planes, 1);
+        assert_eq!(parse(&args(&["--embed", "--planes", "2"])).unwrap().planes, 2);
+        assert!(parse(&args(&["--embed", "--planes", "3"])).is_err());
+        assert!(parse(&args(&["--planes", "2"])).is_err());
     }
 }
