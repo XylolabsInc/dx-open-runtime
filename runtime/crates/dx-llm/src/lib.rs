@@ -172,14 +172,14 @@ pub struct DeviceOptions {
 }
 
 /// Refuse to load graphs whose weight widths disagree with their `xylo_ext` quantization section
-/// or with the pack's `quant.json` (group names resolve in `graph_dir`). Runs before the device
-/// opens and prints the `quant.json` summary to stderr; packs with neither load as before.
-pub(crate) fn check_quant<I>(pack: &Path, graph_dir: &Path, graphs: I) -> Result<()>
+/// or with the pack's `quant.json` (group names resolve in `graph_dirs`, in order). Runs before the
+/// device opens and prints the `quant.json` summary to stderr; packs with neither load as before.
+pub(crate) fn check_quant<I>(pack: &Path, graph_dirs: &[&Path], graphs: I) -> Result<()>
 where
     I: IntoIterator,
     I::Item: AsRef<Path>,
 {
-    match dx_pack::verify_load(pack, graph_dir, graphs) {
+    match dx_pack::verify_load(pack, graph_dirs, graphs) {
         Ok(Some(summary)) => {
             eprintln!("{summary}");
             Ok(())
@@ -189,9 +189,16 @@ where
     }
 }
 
-/// [`check_quant`] for a standalone graph, which has no pack and no `quant.json`.
-pub(crate) fn check_graph_quant(graph: &Path) -> Result<()> {
-    dx_pack::verify_graphs([graph]).map(drop).map_err(|e| Error::new(ErrorKind::Model, e.message))
+/// Refuse graphs whose weight widths disagree with their `xylo_ext` quantization section: the check
+/// that sessions without a pack (and so without `quant.json`) run before the device opens. Graphs
+/// without `xylo_ext` quant cost one header read; files that do not open are left to the session,
+/// which reports them as before.
+pub fn check_graphs<I>(graphs: I) -> Result<()>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    dx_pack::verify_graphs(graphs).map(drop).map_err(|e| Error::new(ErrorKind::Model, e.message))
 }
 
 pub trait Engine {
@@ -579,14 +586,14 @@ mod quant_tests {
         let graph = graphs.0.join("l00_qkv.dxnn");
         // One command without weight fetches.
         test_dxnn::write_dxnn(&graph, 1, 16, 16, &[0; 64], 960);
-        assert_eq!(check_quant(&pack.0, &graphs.0, [&graph]), Ok(()));
-        assert_eq!(check_graph_quant(&graph), Ok(()));
+        assert_eq!(check_quant(&pack.0, &[&graphs.0], [&graph]), Ok(()));
+        assert_eq!(check_graphs([&graph]), Ok(()));
         pack.write("quant.json", r#"{"version": 1, "method": "plus", "bits": {"l00_qkv": 8}}"#);
-        let err = check_quant(&pack.0, &graphs.0, [&graph]).unwrap_err();
+        let err = check_quant(&pack.0, &[&graphs.0], [&graph]).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Model);
         assert!(err.message.ends_with("l00_qkv.dxnn: fetches no weights; quant.json declares W8"), "{}", err.message);
         pack.write("quant.json", r#"{"version": 1, "bits": {"l00_o": 8}}"#);
-        let err = check_quant(&pack.0, &graphs.0, [&graph]).unwrap_err();
+        let err = check_quant(&pack.0, &[&graphs.0], [&graph]).unwrap_err();
         assert!(err.message.contains("neither l00_o.dxnn nor l00_o00.dxnn"), "{}", err.message);
     }
 }

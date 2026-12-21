@@ -982,7 +982,7 @@ impl Lfm3 {
             (DeviceGraphs::default(), Vec::new(), Vec::new(), Some(weights))
         } else {
             let mut selection = DeviceGraphs::select(pack, graph_dir, prefill_graphs)?;
-            crate::check_quant(pack, graph_dir, selection.plan.graphs.iter().map(|g| &g.path))?;
+            crate::check_quant(pack, &[graph_dir], selection.plan.graphs.iter().map(|g| &g.path))?;
             let count = selection.plan.scale_count();
             let file = pack.join("scales.f32");
             let scales = positive(&file, count).map_err(|_| bad_file(&file))?;

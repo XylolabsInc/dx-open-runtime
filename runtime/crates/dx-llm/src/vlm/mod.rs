@@ -308,7 +308,7 @@ impl Projector {
             return Ok(p);
         }
         if let Some(dir) = &o.graphs {
-            crate::check_quant(pack, dir, &paths)?;
+            crate::check_quant(pack, &[dir], &paths)?;
         }
         let plan = p.plan_device(&paths, strict, o.submission)?.with_weight_verification(verify_shared_weights);
         let mut session = if let Some(range) = p.pinned_graphs() {

@@ -256,19 +256,21 @@ where
 }
 
 /// The checks a loader runs before it opens the device: [`verify_graphs`] on `graphs`, then, when
-/// `pack` holds [`QUANT_FILE`], [`QuantFile::verify`] with group names resolved in `graph_dir`.
-/// Returns the `quant.json` summary when there is one.
-pub fn verify_load<I>(pack: &Path, graph_dir: &Path, graphs: I) -> Result<Option<QuantSummary>>
+/// `pack` holds [`QUANT_FILE`], [`QuantFile::verify`] with group names resolved in `graph_dirs`
+/// (the graph directory, then for example a separate prefill directory). Returns the `quant.json`
+/// summary when there is one.
+pub fn verify_load<I, P>(pack: &Path, graph_dirs: &[P], graphs: I) -> Result<Option<QuantSummary>>
 where
     I: IntoIterator,
     I::Item: AsRef<Path>,
+    P: AsRef<Path>,
 {
     verify_graphs(graphs)?;
     let file = pack.join(QUANT_FILE);
     if !file.is_file() {
         return Ok(None);
     }
-    QuantFile::read(&file)?.verify(graph_dir).map(Some)
+    QuantFile::read(&file)?.verify(graph_dirs).map(Some)
 }
 
 /// A pack's `quant.json`: the weight width of every projection group, as the compiler's
@@ -321,9 +323,10 @@ impl QuantFile {
         Ok(())
     }
 
-    /// Check every group: each of its graphs must exist and fetch only weights of the group's
-    /// width. Returns the summary over the groups and every problem found, in group order.
-    pub fn check(&self, graph_dir: &Path) -> (QuantSummary, Vec<Error>) {
+    /// Check every group: each of its graphs must exist in one of `graph_dirs` (see
+    /// [`group_graphs`]) and fetch only weights of the group's width. Returns the summary over the
+    /// groups and every problem found, in group order.
+    pub fn check<P: AsRef<Path>>(&self, graph_dirs: &[P]) -> (QuantSummary, Vec<Error>) {
         let mut s = QuantSummary {
             method: self.method.clone(),
             imatrix: self.imatrix.as_ref().map(|i| i.sha256.clone()),
@@ -333,7 +336,7 @@ impl QuantFile {
         for (name, &bits) in &self.bits {
             s.groups += 1;
             *s.groups_by_bits.entry(bits).or_default() += 1;
-            let paths = match group_graphs(graph_dir, name) {
+            let paths = match group_graphs(graph_dirs, name) {
                 Ok(paths) => paths,
                 Err(e) => {
                     errors.push(e);
@@ -372,8 +375,8 @@ impl QuantFile {
     }
 
     /// [`QuantFile::check`] that fails on the first problem (and counts the rest).
-    pub fn verify(&self, graph_dir: &Path) -> Result<QuantSummary> {
-        let (summary, errors) = self.check(graph_dir);
+    pub fn verify<P: AsRef<Path>>(&self, graph_dirs: &[P]) -> Result<QuantSummary> {
+        let (summary, errors) = self.check(graph_dirs);
         let mut errors = errors.into_iter();
         let Some(first) = errors.next() else { return Ok(summary) };
         let more = errors.count();
@@ -384,23 +387,27 @@ impl QuantFile {
     }
 }
 
-/// Graph files of one `quant.json` group in `graph_dir`: `<name>.dxnn`, or when that file does not
-/// exist the shards `<name>00.dxnn`, `<name>01.dxnn`, ... up to the first missing index (the LM
-/// head is `head00.dxnn` ... `head18.dxnn`). A group with neither is an error.
-pub fn group_graphs(graph_dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
-    let single = graph_dir.join(format!("{name}.dxnn"));
-    if single.is_file() {
-        return Ok(vec![single]);
+/// Graph files of one `quant.json` group: `<name>.dxnn`, or when that file does not exist the
+/// shards `<name>00.dxnn`, `<name>01.dxnn`, ... up to the first missing index (the LM head is
+/// `head00.dxnn` ... `head18.dxnn`), from the first of `graph_dirs` that holds either. A group no
+/// directory holds is an error.
+pub fn group_graphs<P: AsRef<Path>>(graph_dirs: &[P], name: &str) -> Result<Vec<PathBuf>> {
+    for dir in graph_dirs.iter().map(AsRef::as_ref) {
+        let single = dir.join(format!("{name}.dxnn"));
+        if single.is_file() {
+            return Ok(vec![single]);
+        }
+        let shards: Vec<PathBuf> =
+            (0usize..).map(|i| dir.join(format!("{name}{i:02}.dxnn"))).take_while(|p| p.is_file()).collect();
+        if !shards.is_empty() {
+            return Ok(shards);
+        }
     }
-    let shards: Vec<PathBuf> =
-        (0usize..).map(|i| graph_dir.join(format!("{name}{i:02}.dxnn"))).take_while(|p| p.is_file()).collect();
-    if shards.is_empty() {
-        return Err(Error::invalid(format!(
-            "{QUANT_FILE} group {name}: neither {name}.dxnn nor {name}00.dxnn is in {}",
-            graph_dir.display()
-        )));
-    }
-    Ok(shards)
+    let dirs: Vec<String> = graph_dirs.iter().map(|d| d.as_ref().display().to_string()).collect();
+    Err(Error::invalid(format!(
+        "{QUANT_FILE} group {name}: neither {name}.dxnn nor {name}00.dxnn is in {}",
+        if dirs.is_empty() { "any graph directory".to_owned() } else { dirs.join(" or ") }
+    )))
 }
 
 /// Totals of a [`QuantFile::check`], printed by loaders as one line.
@@ -812,8 +819,8 @@ mod tests {
         }
         // Not named in quant.json: not checked.
         write_graph(&dir.0.join("l01_qkv.dxnn"), &w8, None);
-        assert_eq!(group_graphs(&dir.0, "l00_qkv").unwrap(), vec![dir.0.join("l00_qkv.dxnn")]);
-        let head = group_graphs(&dir.0, "head").unwrap();
+        assert_eq!(group_graphs(&[&dir.0], "l00_qkv").unwrap(), vec![dir.0.join("l00_qkv.dxnn")]);
+        let head = group_graphs(&[&dir.0], "head").unwrap();
         assert_eq!(head.len(), 19);
         assert!(head[0].ends_with("head00.dxnn") && head[18].ends_with("head18.dxnn"));
 
@@ -822,7 +829,7 @@ mod tests {
             &format!(r#", "imatrix": {{"sha256": "{SHA}", "format": "dat"}}"#),
         ))
         .unwrap();
-        let s = q.verify(&dir.0).unwrap();
+        let s = q.verify(&[&dir.0]).unwrap();
         assert_eq!((s.groups, s.graphs), (3, 21));
         assert_eq!(s.groups_by_bits, BTreeMap::from([(6, 2), (8, 1)]));
         assert_eq!(s.weight_bytes, 21 * 64);
@@ -844,7 +851,7 @@ mod tests {
         write_graph(&dir.0.join("l00_norm.dxnn"), &stream(&[&[]]), None);
         let q =
             QuantFile::parse(&quant_json(r#""l00_qkv": 6, "head": 6, "l00_mlp_in": 4, "l00_norm": 8"#, "")).unwrap();
-        let (s, errors) = q.check(&dir.0);
+        let (s, errors) = q.check(&[&dir.0]);
         assert_eq!((s.groups, s.graphs), (4, 21));
         let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages.len(), 3, "{messages:?}");
@@ -863,8 +870,54 @@ mod tests {
             )
         );
         assert!(messages[2].ends_with("l00_norm.dxnn: fetches no weights; quant.json declares W8"), "{}", messages[2]);
-        let err = q.verify(&dir.0).unwrap_err();
+        let err = q.verify(&[&dir.0]).unwrap_err();
         assert_eq!(err.message, format!("{} (and 2 more)", messages[0]));
+    }
+
+    #[test]
+    fn quant_file_groups_resolve_in_the_first_directory_that_holds_them() {
+        let graphs = Dir::new("dirs_graphs");
+        let prefill = Dir::new("dirs_prefill");
+        let w6 = stream(&[&[(0, 3, 96)]]);
+        let w8 = stream(&[&[(0, 4, 96)]]);
+        write_graph(&graphs.0.join("l00_qkv.dxnn"), &w6, None);
+        write_graph(&graphs.0.join("head00.dxnn"), &w6, None);
+        // Prefill graphs live only in the second directory; its head shards are never reached.
+        write_graph(&prefill.0.join("p00_qkv.dxnn"), &w8, None);
+        write_graph(&prefill.0.join("head00.dxnn"), &w8, None);
+        write_graph(&prefill.0.join("head01.dxnn"), &w8, None);
+        let dirs = [&graphs.0, &prefill.0];
+        assert_eq!(group_graphs(&dirs, "p00_qkv").unwrap(), vec![prefill.0.join("p00_qkv.dxnn")]);
+        assert_eq!(group_graphs(&dirs, "head").unwrap(), vec![graphs.0.join("head00.dxnn")]);
+        let q = QuantFile::parse(&quant_json(r#""l00_qkv": 6, "p00_qkv": 8, "head": 6"#, "")).unwrap();
+        let s = q.verify(&dirs).unwrap();
+        assert_eq!((s.groups, s.graphs), (3, 3));
+        // With the graph directory alone, the prefill group is missing.
+        let err = q.verify(&dirs[..1]).unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("quant.json group p00_qkv: neither p00_qkv.dxnn nor p00_qkv00.dxnn is in {}", graphs.0.display())
+        );
+        let q = QuantFile::parse(&quant_json(r#""p00_o": 8"#, "")).unwrap();
+        assert_eq!(
+            q.verify(&dirs).unwrap_err().message,
+            format!(
+                "quant.json group p00_o: neither p00_o.dxnn nor p00_o00.dxnn is in {} or {}",
+                graphs.0.display(),
+                prefill.0.display()
+            )
+        );
+        let none: [&Path; 0] = [];
+        assert!(group_graphs(&none, "x").unwrap_err().message.ends_with("is in any graph directory"));
+        // verify_load passes the directories through.
+        let pack = Dir::new("dirs_pack");
+        std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""p00_qkv": 6"#, "")).unwrap();
+        let err = verify_load(&pack.0, &dirs, [graphs.0.join("l00_qkv.dxnn")]).unwrap_err();
+        assert!(
+            err.message.ends_with("p00_qkv.dxnn: command 0 PE0 fetches W8 weights; quant.json declares W6"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
@@ -875,23 +928,23 @@ mod tests {
         let w6 = stream(&[&[(0, 3, 96)]]);
         write_graph(&qkv, &w6, None);
         // No quant.json and no xylo_ext: nothing to report.
-        assert_eq!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap(), None);
+        assert_eq!(verify_load(&pack.0, &[&graphs.0], [&qkv]).unwrap(), None);
 
         std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""l00_qkv": 6"#, "")).unwrap();
-        let s = verify_load(&pack.0, &graphs.0, [&qkv]).unwrap().unwrap();
+        let s = verify_load(&pack.0, &[&graphs.0], [&qkv]).unwrap().unwrap();
         assert_eq!((s.groups, s.graphs, s.method.as_deref()), (1, 1, Some("plus")));
         assert_eq!(s.to_string(), "quant: plus, 1 group in 1 graph, W6 1, 6.00 bits/weight, 0.00 GiB weights");
 
         std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""l00_qkv": 4"#, "")).unwrap();
-        assert!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err().message.contains("quant.json declares W4"));
+        assert!(verify_load(&pack.0, &[&graphs.0], [&qkv]).unwrap_err().message.contains("quant.json declares W4"));
 
         // xylo_ext is checked first, on the graphs the loader names.
         write_graph(&qkv, &w6, Some(&ext(quant(Some(WeightBits::W2), vec![]))));
-        let err = verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err();
+        let err = verify_load(&pack.0, &[&graphs.0], [&qkv]).unwrap_err();
         assert!(err.message.ends_with("default_bits declares W2"), "{}", err.message);
 
         std::fs::write(pack.0.join(QUANT_FILE), "{").unwrap();
         write_graph(&qkv, &w6, None);
-        assert!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err().message.contains("quant.json"));
+        assert!(verify_load(&pack.0, &[&graphs.0], [&qkv]).unwrap_err().message.contains("quant.json"));
     }
 }

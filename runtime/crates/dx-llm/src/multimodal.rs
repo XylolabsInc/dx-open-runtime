@@ -657,7 +657,7 @@ pub fn encode_audio_graph(
 }
 
 fn run_single_graph_f32(graph: &Path, input: &[f32], submission: Submission, spin_us: u32) -> Result<Vec<Vec<f32>>> {
-    crate::check_graph_quant(graph)?;
+    crate::check_graphs([graph])?;
     let mut session = Session::new(&[graph], submission, spin_us)?;
     let model = session.model(0)?;
     if model.outputs.is_empty() || model.outputs.iter().any(|o| o.dtype != DType::F32) {

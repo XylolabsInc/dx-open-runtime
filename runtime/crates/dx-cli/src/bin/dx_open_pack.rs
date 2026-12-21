@@ -20,7 +20,7 @@ const USAGE: &str = "dx_open_pack inspect <MODEL.dxpack|MODEL.dxnn>
              dry-run <MODEL.dxpack> [--loops N]
              bench-mock <MODEL.dxpack> [--loops N]
              run     <MODEL.dxpack> [--graph NAME] [--inputs DIR] [--outputs DIR] [--spin-us N]
-             quant   [--graphs DIR] <MODEL.dxnn|DIR|quant.json>...
+             quant   [--graphs DIR]... <MODEL.dxnn|DIR|quant.json>...
              --bundle <MODEL.dxpack>
 ";
 
@@ -50,7 +50,7 @@ fn quant_fields(q: Option<&QuantExt>) -> String {
 /// quantization fields; each `quant.json` checked against its graphs; then totals and whether the
 /// weight and command sections fit the visible DX-M1 DRAM. Fails when any check fails.
 fn quant_report(args: &[String]) -> Result<()> {
-    let mut graph_dir = None::<PathBuf>;
+    let mut graph_dirs = Vec::<PathBuf>::new();
     let mut inputs = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -58,7 +58,7 @@ fn quant_report(args: &[String]) -> Result<()> {
             "--graphs" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| Error::invalid("missing --graphs value"))?;
-                graph_dir = Some(PathBuf::from(v));
+                graph_dirs.push(PathBuf::from(v));
             }
             other if other.starts_with("--") => return Err(Error::invalid(format!("unknown option '{other}'"))),
             other => inputs.push(PathBuf::from(other)),
@@ -69,8 +69,9 @@ fn quant_report(args: &[String]) -> Result<()> {
         return Err(Error::invalid("missing graph, directory or quant.json path"));
     }
 
-    // Graphs named directly or found in a directory; quant.json files with the directory their
-    // group names resolve in (--graphs, else the directory holding the file).
+    // Graphs named directly or found in a directory; quant.json files with the directories their
+    // group names resolve in (every --graphs in order, else the directory holding the file).
+    let dirs_or = |fallback: PathBuf| if graph_dirs.is_empty() { vec![fallback] } else { graph_dirs.clone() };
     let mut graphs = Vec::new();
     let mut quant_files = Vec::new();
     let has_ext = |p: &Path, ext: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext));
@@ -85,11 +86,11 @@ fn quant_report(args: &[String]) -> Result<()> {
             graphs.extend(found);
             let file = input.join(QUANT_FILE);
             if file.is_file() {
-                quant_files.push((file, graph_dir.clone().unwrap_or_else(|| input.clone())));
+                quant_files.push((file, dirs_or(input.clone())));
             }
         } else if has_ext(input, "json") {
             let parent = input.parent().map(Path::to_path_buf).unwrap_or_default();
-            quant_files.push((input.clone(), graph_dir.clone().unwrap_or(parent)));
+            quant_files.push((input.clone(), dirs_or(parent)));
         } else {
             graphs.push(input.clone());
         }
@@ -104,11 +105,11 @@ fn quant_report(args: &[String]) -> Result<()> {
         }
     };
     let mut checks = Vec::new();
-    for (file, dir) in quant_files {
+    for (file, dirs) in quant_files {
         match QuantFile::read(&file) {
             Ok(q) => {
-                graphs.extend(q.bits.keys().filter_map(|name| group_graphs(&dir, name).ok()).flatten());
-                checks.push((file, dir, q));
+                graphs.extend(q.bits.keys().filter_map(|name| group_graphs(&dirs, name).ok()).flatten());
+                checks.push((file, dirs, q));
             }
             Err(e) => fail(&e.message),
         }
@@ -144,9 +145,10 @@ fn quant_report(args: &[String]) -> Result<()> {
         fetched += g.fetches.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
         weights += g.fetches.iter().map(|f| f.weights()).sum::<u64>();
     }
-    for (file, dir, q) in &checks {
-        let (summary, errors) = q.check(dir);
-        println!("{} groups_in={} {summary}", file.display(), dir.display());
+    for (file, dirs, q) in &checks {
+        let (summary, errors) = q.check(dirs);
+        let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        println!("{} groups_in={} {summary}", file.display(), dirs.join(","));
         if let Some(c) = &q.calibration {
             println!("{} calibration={c:?}", file.display());
         }
@@ -681,6 +683,16 @@ mod tests {
         assert!(err.message.contains("1 quantization check(s) failed"), "{}", err.message);
         assert!(run(&[]).is_err());
         assert!(run(&["--bogus".to_owned()]).is_err());
+        // Groups resolve in every --graphs directory in order.
+        let prefill = dir.join("prefill");
+        std::fs::create_dir_all(&prefill).unwrap();
+        std::fs::write(prefill.join("p00_qkv.dxnn"), graph_with_fetch(6)).unwrap();
+        std::fs::write(pack.join("quant.json"), r#"{"version": 1, "bits": {"head": 4, "p00_qkv": 6}}"#).unwrap();
+        let both =
+            ["--graphs".to_owned(), arg(&dir), "--graphs".to_owned(), arg(&prefill), arg(&pack.join("quant.json"))];
+        assert!(run(&both).unwrap());
+        let err = run(&["--graphs".to_owned(), arg(&dir), arg(&pack.join("quant.json"))]).unwrap_err();
+        assert_eq!(err.message, "1 quantization check(s) failed");
         // A shard that does not open counts once.
         let shards = dir.join("shards");
         std::fs::create_dir_all(&shards).unwrap();

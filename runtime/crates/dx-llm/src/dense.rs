@@ -479,6 +479,13 @@ impl DecodePlan {
     }
 }
 
+/// Where `quant.json` group names resolve: the decode graph folder, then a separate prefill folder.
+fn quant_dirs<'a>(graphs: &'a Path, prefill_dir: Option<&'a Path>) -> Vec<&'a Path> {
+    let mut dirs = vec![graphs];
+    dirs.extend(prefill_dir.filter(|&dir| dir != graphs));
+    dirs
+}
+
 /// Decode graphs followed by the LM head, in session order.
 pub fn graph_paths(folder: &Path, d: &Dimensions) -> Vec<PathBuf> {
     DecodePlan::detect(folder, d).paths
@@ -977,7 +984,7 @@ impl Decoder {
         };
         // Prefill sessions also load the head shards when the decode graphs end in a fused head.
         let heads = if pf.paths.is_empty() { &[][..] } else { &decode.head_paths[..] };
-        crate::check_quant(pack, graphs, decode.paths.iter().chain(&pf.paths).chain(heads))?;
+        crate::check_quant(pack, &quant_dirs(graphs, prefill_dir), decode.paths.iter().chain(&pf.paths).chain(heads))?;
         let (scales, compact) = balanced_scales(pack, &d, &decode, &pf)?;
         let o_file = pack.join("mega_o_scales.f32");
         let mega_o_scales = if (decode.mega || decode.hybrid_mega) && o_file.exists() {
@@ -3967,6 +3974,27 @@ mod tests {
         q.write("dims.txt", "28 1024 3072 16 8 128 151936 8192 40960 1 1e-06 2 151645 151643");
         assert!(Dimensions::load(&q.0, 40960).is_ok());
         assert!(Dimensions::load(&q.0, 40961).is_err());
+    }
+
+    #[test]
+    fn quant_json_groups_resolve_in_the_prefill_directory() {
+        let pack = tiny_zoo_pack("dense-quant-pack");
+        let graphs = TestPack::new("dense-quant-graphs");
+        let prefill = TestPack::new("dense-quant-prefill");
+        let d = Dimensions::load(&pack.0, 16).unwrap();
+        // Prefill graphs without weight fetches, only in the prefill directory.
+        for path in prefill_paths(&prefill.0, &d) {
+            write_dxnn(&path, 2, 16, 16, &[0], 960);
+        }
+        pack.write("quant.json", r#"{"version": 1, "bits": {"p00_qkv": 4}}"#);
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let err = Decoder::with_prefill_options(&pack.0, &graphs.0, Some(&prefill.0), 16, false, device).unwrap_err();
+        let found = format!("{}: fetches no weights; quant.json declares W4", prefill.0.join("p00_qkv.dxnn").display());
+        assert!(err.message.ends_with(&found), "{err}");
+        let err = Decoder::with_prefill_options(&pack.0, &graphs.0, None, 16, false, device).unwrap_err();
+        assert!(err.message.ends_with(&format!("nor p00_qkv00.dxnn is in {}", graphs.0.display())), "{err}");
+        assert_eq!(quant_dirs(&graphs.0, Some(&prefill.0)), [graphs.0.as_path(), prefill.0.as_path()]);
+        assert_eq!(quant_dirs(&graphs.0, Some(&graphs.0)), [graphs.0.as_path()]);
     }
 
     #[test]
