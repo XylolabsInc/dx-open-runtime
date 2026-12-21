@@ -15,6 +15,7 @@
 //! LM head with decode, swapping banks when combined graphs exceed ~3.82 GiB or need more
 //! slots than execution ABI 3 allows in fast mode.
 
+use crate::down_rotation::DownRot;
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
     rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
@@ -793,6 +794,8 @@ pub struct Decoder {
     outliers: Option<Outliers>,
     /// The host part of a down projection with outliers.
     extra: Vec<f32>,
+    /// A version-3 pack's on-NPU `down` rotation.
+    down: Option<DownRot>,
     layers: Vec<Layer>,
     hidden: Vec<f32>,
     normalized: Vec<f32>,
@@ -1021,6 +1024,8 @@ impl Decoder {
     ) -> Result<NpuAttnPlan> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
+        // as at load, refuse a pack whose quant.json does not fit, a down rotation included
+        dx_pack::verify_load(pack, &[graphs], &decode.paths).map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
         let c = npu_companion(&d, &decode, pack, aux, mode)?;
         let mut paths = decode.paths.clone();
         paths.extend(c.paths.iter().cloned());
@@ -1047,7 +1052,7 @@ impl Decoder {
         npu: Option<(&Path, Attn)>,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
-        let decode = DecodePlan::detect(graphs, &d);
+        let mut decode = DecodePlan::detect(graphs, &d);
         let companion = match npu {
             Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
@@ -1064,7 +1069,36 @@ impl Decoder {
         };
         // Prefill sessions also load the head shards when the decode graphs end in a fused head.
         let heads = if pf.paths.is_empty() { &[][..] } else { &decode.head_paths[..] };
-        crate::check_quant(pack, &quant_dirs(graphs, prefill_dir), decode.paths.iter().chain(&pf.paths).chain(heads))?;
+        let quant = crate::check_quant_file(
+            pack,
+            &quant_dirs(graphs, prefill_dir),
+            decode.paths.iter().chain(&pf.paths).chain(heads),
+        )?;
+        let down = match quant.as_ref().and_then(|q| q.down_rotation.as_ref()) {
+            Some(rotation) => {
+                let per_group = !decode.mega
+                    && !decode.split_mega
+                    && !decode.hybrid_mega
+                    && decode.chains.is_empty()
+                    && pf.paths.is_empty()
+                    && companion.is_none()
+                    && decode.layers.iter().all(|l| !l.fused_ffn && !l.shortconv);
+                if !per_group {
+                    return Err(Error::invalid(
+                        "a pack with an on-NPU down rotation runs only on per-group decode graphs (mlp_in, mlp_out) \
+                         without prefill graphs or NPU attention",
+                    ));
+                }
+                // the rotation graphs go between the last layer's graphs and the LM head
+                let first = decode.head_offset;
+                let rot = DownRot::new(rotation, d.layers, d.ffn, first)?;
+                let files: Vec<PathBuf> = rot.names.iter().map(|n| graphs.join(format!("{n}.dxnn"))).collect();
+                decode.paths.splice(first..first, files);
+                decode.head_offset += rot.names.len();
+                Some(rot)
+            }
+            None => None,
+        };
         let (scales, compact) = balanced_scales(pack, &d, &decode, &pf)?;
         let o_file = pack.join("mega_o_scales.f32");
         let mega_o_scales = if (decode.mega || decode.hybrid_mega) && o_file.exists() {
@@ -1097,6 +1131,9 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
+        if down.is_some() && outliers.is_some() {
+            return Err(Error::invalid("a pack with an on-NPU down rotation cannot also carry host outliers"));
+        }
         let mut prefill_bank = Vec::new();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
@@ -1198,6 +1235,7 @@ impl Decoder {
             head_scale,
             extra: if outliers.is_some() { vec![0.0; d.width] } else { Vec::new() },
             outliers,
+            down,
             layers: Vec::with_capacity(d.layers),
             hidden: vec![0.0; d.width],
             normalized: vec![0.0; d.width],
@@ -1239,6 +1277,11 @@ impl Decoder {
         };
         decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_bank()?;
+        if let Some(rot) = &decoder.down {
+            for (slot, &width) in rot.widths.iter().enumerate() {
+                decoder.check_io(rot.first + slot, width, width)?;
+            }
+        }
         Ok(decoder)
     }
 
@@ -2659,6 +2702,9 @@ impl Decoder {
                 );
                 let (gate, up) = self.gate_up.split_at(self.dims.ffn);
                 if self.fast { swiglu_lfm3(gate, up, &mut self.product) } else { swiglu(gate, up, &mut self.product) }
+            }
+            if let Some(rot) = self.down.as_mut() {
+                rot.rotate(active(&mut self.session)?, index, &mut self.product, timing)?;
             }
             if let Some(o) = &self.outliers {
                 let ffn_w = self.dims.ffn;
@@ -4518,6 +4564,7 @@ mod tests {
                 head_scale: Vec::new(),
                 outliers: None,
                 extra: Vec::new(),
+                down: None,
                 layers: build_layers(&d, &[], false),
                 hidden: vec![0.0; d.width],
                 normalized: vec![0.0; d.width],

@@ -36,6 +36,9 @@ pub const COMMAND_BYTES: usize = COMMAND_WORDS * 4;
 pub const QUANT_FILE: &str = "quant.json";
 /// `quant.json` version this runtime reads.
 pub const QUANT_FILE_VERSION: u32 = 1;
+/// `quant.json` version of packs that rotate the `down` input on the NPU ([`DownRotation`]). Only
+/// loaders that run the rotation graphs accept it ([`verify_load_file`]); [`verify_load`] refuses it.
+pub const QUANT_FILE_VERSION_DOWN_ROTATION: u32 = 3;
 
 /// Descriptor class of a weight fetch (words 130 and 215).
 const FETCH: u32 = 0x4001;
@@ -297,12 +300,31 @@ where
     I::Item: AsRef<Path>,
     P: AsRef<Path>,
 {
+    match verify_load_file(pack, graph_dirs, graphs)? {
+        Some((_, q)) if q.down_rotation.is_some() => Err(Error::invalid(format!(
+            "{QUANT_FILE} version {QUANT_FILE_VERSION_DOWN_ROTATION}: the pack rotates the down input on the NPU, \
+             which this loader does not run"
+        ))),
+        loaded => Ok(loaded.map(|(summary, _)| summary)),
+    }
+}
+
+/// [`verify_load`] for loaders that run a [`DownRotation`]: also accepts a version-3 pack, and returns
+/// the parsed file with the summary.
+pub fn verify_load_file<I, P>(pack: &Path, graph_dirs: &[P], graphs: I) -> Result<Option<(QuantSummary, QuantFile)>>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+    P: AsRef<Path>,
+{
     verify_graphs(graphs)?;
     let file = pack.join(QUANT_FILE);
     if !file.is_file() {
         return Ok(None);
     }
-    QuantFile::read(&file)?.verify(graph_dirs).map(Some)
+    let q = QuantFile::read(&file)?;
+    let summary = q.verify(graph_dirs)?;
+    Ok(Some((summary, q)))
 }
 
 /// A pack's `quant.json`: the weight width of every projection group, as the compiler's
@@ -318,6 +340,83 @@ pub struct QuantFile {
     pub imatrix: Option<ImatrixRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<String>,
+    /// The on-NPU `down` rotation (version 3 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_rotation: Option<DownRotation>,
+}
+
+/// The on-NPU `down` rotation of a version-3 pack (dx-open-compiler `qwen3_plus.py build --rotate-down`).
+/// Per layer the host splits the SwiGLU product into two INT8 planes, `hi = rint(v)` and
+/// `lo = rint(plane_scale * (v - hi))` with `v = x * 127 / max|x|`, runs each plane through W2 graphs that
+/// hold Walsh-Hadamard blocks exactly, and feeds `mlp_out` the combined result. The signs of the
+/// rotation are folded into the `up` rows, so the host applies none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownRotation {
+    pub version: u32,
+    pub planes: u32,
+    pub plane_scale: f64,
+    /// The rotation graphs' input conversion (`q = rint(x * inv + off)`).
+    pub inv: f64,
+    pub off: f64,
+    /// Rotation graph file stem to its width (input and output channels).
+    pub graph_widths: BTreeMap<String, usize>,
+    /// One entry per decoder layer.
+    pub layers: Vec<DownRotationLayer>,
+}
+
+/// One layer of a [`DownRotation`]: the Hadamard block size and the graphs that cover the FFN
+/// channels in order (block 0 and no graphs: the layer is not rotated).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DownRotationLayer {
+    pub block: usize,
+    pub graphs: Vec<String>,
+}
+
+impl DownRotation {
+    /// Version 1, two planes at scale 256, a finite conversion, plain file stems declared as W2 groups,
+    /// power-of-two blocks dividing every graph of their layer.
+    pub fn validate(&self, bits: &BTreeMap<String, u8>) -> Result<()> {
+        let bad = |what: String| Err(Error::invalid(format!("{QUANT_FILE} down_rotation: {what}")));
+        if self.version != 1 || self.planes != 2 || self.plane_scale != 256.0 {
+            return bad(format!(
+                "version {}, {} planes at scale {} (this runtime runs version 1, 2 planes at scale 256)",
+                self.version, self.planes, self.plane_scale
+            ));
+        }
+        if !(self.inv.is_finite() && self.inv > 0.0 && self.off.is_finite()) {
+            return bad(format!("input conversion inv {} off {}", self.inv, self.off));
+        }
+        for (name, &width) in &self.graph_widths {
+            if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+                return bad(format!("graph name {name:?} is not a file stem"));
+            }
+            if width == 0 || bits.get(name) != Some(&2) {
+                return bad(format!("graph {name}: width {width}, declared {:?} bits (W2 expected)", bits.get(name)));
+            }
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
+            if (layer.block == 0) != layer.graphs.is_empty() || (layer.block != 0 && !layer.block.is_power_of_two()) {
+                return bad(format!("layer {i}: block {} with {} graphs", layer.block, layer.graphs.len()));
+            }
+            for g in &layer.graphs {
+                match self.graph_widths.get(g) {
+                    Some(&w) if w % layer.block == 0 => {}
+                    w => {
+                        return bad(format!(
+                            "layer {i}: graph {g} (width {w:?}) does not hold blocks of {}",
+                            layer.block
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Layers that rotate.
+    pub fn rotated_layers(&self) -> usize {
+        self.layers.iter().filter(|l| l.block != 0).count()
+    }
 }
 
 impl QuantFile {
@@ -335,11 +434,25 @@ impl QuantFile {
     /// The version is 1, group names are plain file stems, widths are 2, 4, 5, 6, 7 or 8 bits, and the
     /// importance matrix reference is valid.
     pub fn validate(&self) -> Result<()> {
-        if self.version != QUANT_FILE_VERSION {
-            return Err(Error::format(format!(
-                "{QUANT_FILE} version {} (this runtime reads {QUANT_FILE_VERSION})",
-                self.version
-            )));
+        match (self.version, &self.down_rotation) {
+            (QUANT_FILE_VERSION, None) => {}
+            (QUANT_FILE_VERSION_DOWN_ROTATION, Some(rotation)) => rotation.validate(&self.bits)?,
+            (QUANT_FILE_VERSION_DOWN_ROTATION, None) => {
+                return Err(Error::invalid(format!(
+                    "{QUANT_FILE} version {QUANT_FILE_VERSION_DOWN_ROTATION} without down_rotation"
+                )));
+            }
+            (QUANT_FILE_VERSION, Some(_)) => {
+                return Err(Error::invalid(format!(
+                    "{QUANT_FILE} down_rotation needs version {QUANT_FILE_VERSION_DOWN_ROTATION}"
+                )));
+            }
+            (version, _) => {
+                return Err(Error::format(format!(
+                    "{QUANT_FILE} version {version} (this runtime reads {QUANT_FILE_VERSION}, or \
+                     {QUANT_FILE_VERSION_DOWN_ROTATION} with a down rotation)"
+                )));
+            }
         }
         for (name, &bits) in &self.bits {
             if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
@@ -362,6 +475,7 @@ impl QuantFile {
         let mut s = QuantSummary {
             method: self.method.clone(),
             imatrix: self.imatrix.as_ref().map(|i| i.sha256.clone()),
+            down_rotation: self.down_rotation.as_ref().map(DownRotation::rotated_layers),
             ..QuantSummary::default()
         };
         let mut errors = Vec::new();
@@ -459,6 +573,8 @@ pub struct QuantSummary {
     pub weights: u64,
     /// SHA-256 of the importance matrix, when `quant.json` names one.
     pub imatrix: Option<String>,
+    /// Layers whose `down` input the NPU rotates (version 3).
+    pub down_rotation: Option<usize>,
 }
 
 impl QuantSummary {
@@ -488,6 +604,9 @@ impl fmt::Display for QuantSummary {
         write!(f, ", {:.2} GiB weights", self.weight_bytes as f64 / GIB)?;
         if let Some(sha) = &self.imatrix {
             write!(f, "; imatrix {}...", sha.get(..8).unwrap_or(sha))?;
+        }
+        if let Some(layers) = self.down_rotation {
+            write!(f, "; down rotation on the NPU in {} (two planes)", count(layers, "layer"))?;
         }
         Ok(())
     }
@@ -1069,6 +1188,51 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    fn down_json(version: u32, rotation: &str) -> String {
+        format!(
+            r#"{{"version": {version}, "method": "plus", "bits": {{"l00_mlp_out": 6, "rot2048_b0512": 2}}{rotation}}}"#
+        )
+    }
+
+    const ROTATION: &str = r#", "down_rotation": {"version": 1, "planes": 2, "plane_scale": 256, "plane_range": [[-127, 127], [-128, 127]], "inv": 127.498046875, "off": -0.5019378662109375, "graph_widths": {"rot2048_b0512": 2048}, "layers": [{"block": 512, "graphs": ["rot2048_b0512", "rot2048_b0512", "rot2048_b0512"]}, {"block": 0, "graphs": []}]}"#;
+
+    #[test]
+    fn down_rotation_needs_version_3_and_w2_graphs() {
+        let q = QuantFile::parse(&down_json(3, ROTATION)).unwrap();
+        let r = q.down_rotation.as_ref().unwrap();
+        assert_eq!((r.rotated_layers(), r.layers[0].graphs.len(), r.graph_widths["rot2048_b0512"]), (1, 3, 2048));
+        assert_eq!((r.inv, r.off), (127.498046875, -0.5019378662109375));
+        let bad = |text: &str| QuantFile::parse(text).unwrap_err().message;
+        assert!(bad(&down_json(1, ROTATION)).contains("down_rotation needs version 3"));
+        assert!(bad(&down_json(3, "")).contains("version 3 without down_rotation"));
+        assert!(bad(&down_json(2, ROTATION)).contains("version 2"));
+        assert!(bad(&down_json(3, &ROTATION.replace(r#""planes": 2"#, r#""planes": 1"#))).contains("1 planes"));
+        assert!(bad(&down_json(3, &ROTATION.replace(r#""block": 512"#, r#""block": 768"#))).contains("layer 0"));
+        assert!(bad(&down_json(3, &ROTATION.replace(r#""graphs": []"#, r#""graphs": ["x"]"#))).contains("layer 1"));
+        let w4 = down_json(3, ROTATION).replace(r#""rot2048_b0512": 2}"#, r#""rot2048_b0512": 4}"#);
+        assert!(bad(&w4).contains("W2 expected"), "{}", bad(&w4));
+    }
+
+    #[test]
+    fn only_verify_load_file_accepts_a_down_rotation() {
+        let pack = Dir::new("rot_pack");
+        let graphs = Dir::new("rot_graphs");
+        write_graph(&graphs.0.join("l00_mlp_out.dxnn"), &stream(&[&[(0, 3, 96)]]), None);
+        write_graph(&graphs.0.join("rot2048_b0512.dxnn"), &stream(&[&[(0, 1, 32)]]), None);
+        std::fs::write(pack.0.join(QUANT_FILE), down_json(3, ROTATION)).unwrap();
+        let files = [graphs.0.join("l00_mlp_out.dxnn")];
+        let err = verify_load(&pack.0, &[&graphs.0], &files).unwrap_err();
+        assert!(err.message.contains("rotates the down input on the NPU"), "{}", err.message);
+        let (s, q) = verify_load_file(&pack.0, &[&graphs.0], &files).unwrap().unwrap();
+        assert_eq!((s.groups, s.graphs, s.down_rotation), (2, 2, Some(1)));
+        assert!(s.to_string().ends_with("; down rotation on the NPU in 1 layer (two planes)"), "{s}");
+        assert!(q.down_rotation.is_some());
+        // A version-1 pack loads through both.
+        std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""l00_mlp_out": 6"#, "")).unwrap();
+        assert!(verify_load(&pack.0, &[&graphs.0], &files).unwrap().is_some());
+        assert!(verify_load_file(&pack.0, &[&graphs.0], &files).unwrap().unwrap().1.down_rotation.is_none());
     }
 
     #[test]
