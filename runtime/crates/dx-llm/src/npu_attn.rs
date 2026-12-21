@@ -384,5 +384,7 @@ impl NpuAttention {
     }
 }
 
+pub mod probe;
+
 #[cfg(test)]
 mod tests;

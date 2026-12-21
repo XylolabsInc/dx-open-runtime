@@ -568,6 +568,20 @@ fn run(args: &[String]) -> Result<()> {
         print!("{USAGE}");
         return Ok(());
     }
+    // dx_open_llm --arena-probe DIR [--spin-us N]: device probe of arena calls, then exit.
+    if args.len() >= 3 && args[1] == "--arena-probe" {
+        let spin = match &args[3..] {
+            [] => dx_rt_default_spin(),
+            [flag, n] if flag == "--spin-us" => number::<u32>(n)?,
+            _ => return Err(Error::invalid("dx_open_llm --arena-probe DIR [--spin-us N]")),
+        };
+        let report = npu_attn::probe::run(std::path::Path::new(&args[2]), spin)?;
+        for line in &report.lines {
+            println!("{line}");
+        }
+        println!("{}", if report.pass { "PROBE_PASS" } else { "PROBE_DIFF" });
+        return Ok(());
+    }
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     let start = Instant::now();
