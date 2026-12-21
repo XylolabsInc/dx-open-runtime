@@ -30,6 +30,16 @@ impl WeightBits {
             WeightBits::W8 => 8,
         }
     }
+
+    pub fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            2 => Some(WeightBits::W2),
+            4 => Some(WeightBits::W4),
+            6 => Some(WeightBits::W6),
+            8 => Some(WeightBits::W8),
+            _ => None,
+        }
+    }
 }
 
 /// Optional `xylo_ext` extension attached to a `.dxnn` v9 container.
@@ -79,6 +89,70 @@ pub struct QuantExt {
     pub outliers: Vec<OutlierChannelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_group: Option<GroupQuantSpec>,
+    /// Weight quantizer that produced the integer weights, such as `plus` or `gptq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Importance matrix the quantizer weighted its error with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imatrix: Option<ImatrixRef>,
+    /// Free text naming the calibration data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<String>,
+}
+
+impl QuantExt {
+    /// Check the fields that do not depend on a command stream: the importance matrix
+    /// reference and the order of each block's command range.
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(imatrix) = &self.imatrix {
+            imatrix.validate()?;
+        }
+        for block in &self.blocks {
+            if let Some([first, last]) = block.cmd_range
+                && first > last
+            {
+                return Err(crate::Error::invalid(format!(
+                    "quant block {}: cmd_range [{first}, {last}] ends before it starts",
+                    block.name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Importance matrix (llama.cpp `imatrix`, GGUF or legacy `.dat`) used by the weight quantizer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImatrixRef {
+    /// SHA-256 of the file bytes, 64 lowercase hex digits.
+    pub sha256: String,
+    /// `gguf` or `dat`.
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
+}
+
+impl ImatrixRef {
+    /// `sha256` must be 64 lowercase hex digits and `format` must be `gguf` or `dat`.
+    pub fn validate(&self) -> crate::Result<()> {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(hex) {
+            return Err(crate::Error::invalid(format!(
+                "imatrix sha256 {:?} is not 64 lowercase hex digits",
+                self.sha256
+            )));
+        }
+        if self.format != "gguf" && self.format != "dat" {
+            return Err(crate::Error::invalid(format!("imatrix format {:?} is not \"gguf\" or \"dat\"", self.format)));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -744,4 +818,131 @@ pub struct DxPackManifest {
 
 fn default_manifest_version() -> u32 {
     DXPACK_MANIFEST_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809";
+
+    fn imatrix() -> ImatrixRef {
+        ImatrixRef {
+            sha256: SHA.to_owned(),
+            format: "gguf".to_owned(),
+            datasets: vec!["wikitext-2-raw/wiki.train.raw".to_owned()],
+            chunk_count: Some(100),
+            chunk_size: Some(512),
+            entries: vec!["blk.0.attn_q.weight".to_owned(), "output.weight".to_owned()],
+        }
+    }
+
+    #[test]
+    fn imatrix_ref_round_trips_with_exact_field_names() {
+        let json = serde_json::to_string(&imatrix()).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"sha256":"{SHA}","format":"gguf","datasets":["wikitext-2-raw/wiki.train.raw"],"chunk_count":100,"chunk_size":512,"entries":["blk.0.attn_q.weight","output.weight"]}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<ImatrixRef>(&json).unwrap(), imatrix());
+
+        // Optional fields are left out when empty and default when absent.
+        let bare = ImatrixRef {
+            sha256: SHA.to_owned(),
+            format: "dat".to_owned(),
+            datasets: Vec::new(),
+            chunk_count: None,
+            chunk_size: None,
+            entries: Vec::new(),
+        };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert_eq!(json, format!(r#"{{"sha256":"{SHA}","format":"dat"}}"#));
+        assert_eq!(serde_json::from_str::<ImatrixRef>(&json).unwrap(), bare);
+    }
+
+    #[test]
+    fn quant_ext_writes_new_fields_after_the_existing_ones() {
+        let q = QuantExt {
+            default_bits: Some(WeightBits::W6),
+            method: Some("plus".to_owned()),
+            imatrix: Some(imatrix()),
+            calibration: Some("WikiText-2 train, 48 x 512 tokens".to_owned()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&q).unwrap();
+        let im = serde_json::to_string(&imatrix()).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"default_bits":"W6","two_plane_residual":false,"method":"plus","imatrix":{im},"calibration":"WikiText-2 train, 48 x 512 tokens"}}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<QuantExt>(&json).unwrap(), q);
+    }
+
+    #[test]
+    fn quant_ext_without_new_fields_is_unchanged_on_the_wire() {
+        // Written by a runtime or compiler from before `method`, `imatrix` and `calibration`.
+        let old = r#"{"default_bits":"W4","two_plane_residual":true,"blocks":[{"name":"l00_qkv","cmd_range":[0,9],"weight_bits":"W6","two_plane_residual":false}],"per_group":{"group_size":64,"symmetric":true}}"#;
+        let q: QuantExt = serde_json::from_str(old).unwrap();
+        assert_eq!((q.method.as_ref(), q.imatrix.as_ref(), q.calibration.as_ref()), (None, None, None));
+        assert_eq!(serde_json::to_string(&q).unwrap(), old);
+
+        // Unknown keys from a newer writer are ignored.
+        let newer = r#"{"default_bits":"W8","future_field":{"x":1}}"#;
+        let q: QuantExt = serde_json::from_str(newer).unwrap();
+        assert_eq!(q, QuantExt { default_bits: Some(WeightBits::W8), ..Default::default() });
+
+        let ext: XyloExt = serde_json::from_str(r#"{"version":1,"quant":{"default_bits":"W2"}}"#).unwrap();
+        assert_eq!(ext.version, XYLO_EXT_VERSION);
+        assert_eq!(XYLO_EXT_VERSION, 1);
+        assert_eq!(
+            serde_json::to_string(&ext).unwrap(),
+            r#"{"version":1,"quant":{"default_bits":"W2","two_plane_residual":false}}"#
+        );
+    }
+
+    #[test]
+    fn imatrix_and_block_validation() {
+        assert!(imatrix().validate().is_ok());
+        let bad = |f: &dyn Fn(&mut ImatrixRef)| {
+            let mut r = imatrix();
+            f(&mut r);
+            r.validate().unwrap_err().message
+        };
+        assert!(bad(&|r| r.sha256 = SHA.to_uppercase()).contains("64 lowercase hex"));
+        assert!(bad(&|r| r.sha256.truncate(63)).contains("64 lowercase hex"));
+        assert!(bad(&|r| r.sha256 = format!("{}g", &SHA[..63])).contains("64 lowercase hex"));
+        assert!(bad(&|r| r.format = "bin".to_owned()).contains("\"gguf\" or \"dat\""));
+        assert!(bad(&|r| r.format = "GGUF".to_owned()).contains("\"gguf\" or \"dat\""));
+
+        let mut q = QuantExt { imatrix: Some(imatrix()), ..Default::default() };
+        assert!(q.validate().is_ok());
+        q.imatrix.as_mut().unwrap().format = "npy".to_owned();
+        assert!(q.validate().is_err());
+        let block = QuantBlock {
+            name: "l00_o".to_owned(),
+            cmd_range: Some([9, 3]),
+            tile_indices: Vec::new(),
+            weight_bits: WeightBits::W8,
+            act_bits: None,
+            two_plane_residual: false,
+            group_size: None,
+            scales: Vec::new(),
+            zero_points: Vec::new(),
+        };
+        let q = QuantExt { blocks: vec![block], ..Default::default() };
+        assert!(q.validate().unwrap_err().message.contains("cmd_range [9, 3]"));
+    }
+
+    #[test]
+    fn weight_bits_from_bits() {
+        for b in [WeightBits::W2, WeightBits::W4, WeightBits::W6, WeightBits::W8] {
+            assert_eq!(WeightBits::from_bits(b.bits()), Some(b));
+        }
+        assert_eq!(WeightBits::from_bits(3), None);
+        assert_eq!(WeightBits::from_bits(0), None);
+    }
 }

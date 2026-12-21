@@ -40,8 +40,9 @@ pub use schema::{
     ActivationKind, ArchFamily, ArchSpec, AsyncPipelineSpec, AudioMelHint, BufferAlias, BundledGraphDesc, ChainStep,
     ClassificationHint, CoreSchedule, DXPACK_MANIFEST_VERSION, DagNode, DagOp, DagTensorSpec, DxPackManifest,
     EncoderLink, ExecChainSpec, GraphRole, GraphTensorDesc, GroupQuantSpec, HostDType, HostTensorEntry, HostTensorRole,
-    HybridDag, IoHints, LayerKind, LetterboxHint, NormKind, OutlierChannelSpec, QuantBlock, QuantExt, RgbNormalizeHint,
-    RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef, XYLO_EXT_VERSION, XyloExt, YoloHint,
+    HybridDag, ImatrixRef, IoHints, LayerKind, LetterboxHint, NormKind, OutlierChannelSpec, QuantBlock, QuantExt,
+    RgbNormalizeHint, RopeScaling, TensorLayout, WeightBits, WeightPoolDesc, WeightSliceRef, XYLO_EXT_VERSION, XyloExt,
+    YoloHint,
 };
 pub use xylo_ext::{read_xylo_ext, read_xylo_ext_path};
 
