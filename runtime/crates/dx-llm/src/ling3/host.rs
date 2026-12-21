@@ -379,7 +379,12 @@ pub fn load_host_layers(root: &Path, layers: Option<usize>) -> Result<(Config, H
 
 /// The config, the runner's host weights and a [`HostNpu`] using `threads` worker threads.
 pub fn load(root: &Path, threads: usize) -> Result<(Config, HostWeights, HostNpu)> {
-    let (cfg, w) = load_host(root)?;
+    load_layers(root, threads, None)
+}
+
+/// [`load`] for the model's first `layers` layers (and its head), on the model's schedule.
+pub fn load_layers(root: &Path, threads: usize, layers: Option<usize>) -> Result<(Config, HostWeights, HostNpu)> {
+    let (cfg, w) = load_host_layers(root, layers)?;
     let ck = Checkpoint::open(root)?;
     let layers = (0..cfg.num_hidden_layers).map(|i| npu_layer(&ck, &cfg, i)).collect::<Result<_>>()?;
     let npu = HostNpu {

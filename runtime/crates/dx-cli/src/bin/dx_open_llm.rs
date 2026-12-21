@@ -661,7 +661,7 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 const LING3_USAGE: &str =
-    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N]
+    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N]
 dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--trace DIR] [--ctx N]";
 
 /// Options of `--ling3-host` and `--ling3-sim`.
@@ -672,6 +672,8 @@ struct Ling3Options {
     context: usize,
     sim: PathBuf,
     trace: Option<PathBuf>,
+    /// Run only the model's first layers (`--ling3-host`).
+    layers: Option<usize>,
 }
 
 fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
@@ -682,6 +684,7 @@ fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
         context: 2048,
         sim: std::env::var_os("DXCC_SIM").map_or_else(|| "dxcc-sim".into(), PathBuf::from),
         trace: None,
+        layers: None,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -693,6 +696,7 @@ fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
             ("--ctx", _) => o.context = number::<usize>(value)?,
             ("--sim", true) => o.sim = PathBuf::from(value),
             ("--trace", true) => o.trace = Some(PathBuf::from(value)),
+            ("--layers", false) => o.layers = Some(number::<usize>(value)?),
             _ => return Err(Error::invalid(LING3_USAGE)),
         }
     }
@@ -751,7 +755,7 @@ fn run_ling3_host(args: &[String]) -> Result<()> {
     let ckpt = PathBuf::from(&args[0]);
     let o = ling3_options(&args[1..], false)?;
     let start = Instant::now();
-    let (cfg, weights, mut npu) = dx_llm::ling3::host::load(&ckpt, o.threads)?;
+    let (cfg, weights, mut npu) = dx_llm::ling3::host::load_layers(&ckpt, o.threads, o.layers)?;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
     ling3_prompts("ling3-host", &mut runner, &mut npu, &o)
