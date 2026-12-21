@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! `dx_open_pack`: inspect, verify, plan, dry-run/benchmark, and run `.dxpack` (`DXPK` v1)
-//! bundles and `.dxnn` v9 `xylo_ext` extensions.
+//! bundles and `.dxnn` v9 `xylo_ext` extensions, and report graph weight widths.
 
+use dx_pack::quant::format_widths;
 use dx_pack::{
-    DEFAULT_DXM1_LPDDR5_BYTES, DeclarativeModelConfig, DxPackArchive, Error, ExecChainScheduler, HybridGraphExecutor,
-    MockGraphBackend, Result, SharedWeightPlanner, TensorValue, read_xylo_ext_path,
+    DEFAULT_DXM1_LPDDR5_BYTES, DeclarativeModelConfig, DxPackArchive, Error, ExecChainScheduler, GraphQuant,
+    HybridGraphExecutor, MockGraphBackend, QUANT_FILE, QuantExt, QuantFile, Result, SharedWeightPlanner, TensorValue,
+    group_graphs, read_xylo_ext_path,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -18,8 +20,156 @@ const USAGE: &str = "dx_open_pack inspect <MODEL.dxpack|MODEL.dxnn>
              dry-run <MODEL.dxpack> [--loops N]
              bench-mock <MODEL.dxpack> [--loops N]
              run     <MODEL.dxpack> [--graph NAME] [--inputs DIR] [--outputs DIR] [--spin-us N]
+             quant   [--graphs DIR] <MODEL.dxnn|DIR|quant.json>...
              --bundle <MODEL.dxpack>
 ";
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// The `xylo_ext` quantization fields of one graph: `quant=W6 blocks=2 method=plus imatrix=1a2b3c4d
+/// calibration="..."`, or `quant=none`.
+fn quant_fields(q: Option<&QuantExt>) -> String {
+    let Some(q) = q else { return "quant=none".to_owned() };
+    let mut out = format!("quant={}", q.default_bits.map_or("-".to_owned(), |b| format!("W{}", b.bits())));
+    if !q.blocks.is_empty() {
+        out += &format!(" blocks={}", q.blocks.len());
+    }
+    if let Some(m) = &q.method {
+        out += &format!(" method={m}");
+    }
+    if let Some(im) = &q.imatrix {
+        out += &format!(" imatrix={}", im.sha256.get(..8).unwrap_or(&im.sha256));
+    }
+    if let Some(c) = &q.calibration {
+        out += &format!(" calibration={c:?}");
+    }
+    out
+}
+
+/// `dx_open_pack quant`: per graph, its weight fetches, widths, section sizes and `xylo_ext`
+/// quantization fields; each `quant.json` checked against its graphs; then totals and whether the
+/// weight and command sections fit the visible DX-M1 DRAM. Fails when any check fails.
+fn quant_report(args: &[String]) -> Result<()> {
+    let mut graph_dir = None::<PathBuf>;
+    let mut inputs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--graphs" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| Error::invalid("missing --graphs value"))?;
+                graph_dir = Some(PathBuf::from(v));
+            }
+            other if other.starts_with("--") => return Err(Error::invalid(format!("unknown option '{other}'"))),
+            other => inputs.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+    if inputs.is_empty() {
+        return Err(Error::invalid("missing graph, directory or quant.json path"));
+    }
+
+    // Graphs named directly or found in a directory; quant.json files with the directory their
+    // group names resolve in (--graphs, else the directory holding the file).
+    let mut graphs = Vec::new();
+    let mut quant_files = Vec::new();
+    let has_ext = |p: &Path, ext: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext));
+    for input in &inputs {
+        if input.is_dir() {
+            let entries = std::fs::read_dir(input).map_err(|e| Error::io(format!("{}: {e}", input.display())))?;
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| has_ext(p, "dxnn") && p.is_file())
+                .collect();
+            found.sort();
+            graphs.extend(found);
+            let file = input.join(QUANT_FILE);
+            if file.is_file() {
+                quant_files.push((file, graph_dir.clone().unwrap_or_else(|| input.clone())));
+            }
+        } else if has_ext(input, "json") {
+            let parent = input.parent().map(Path::to_path_buf).unwrap_or_default();
+            quant_files.push((input.clone(), graph_dir.clone().unwrap_or(parent)));
+        } else {
+            graphs.push(input.clone());
+        }
+    }
+
+    // A group's graph that does not open fails both the graph report and the quant.json check
+    // with the same message: count it once.
+    let mut failures = BTreeSet::new();
+    let mut fail = |message: &str| {
+        if failures.insert(message.to_owned()) {
+            eprintln!("quant FAIL: {message}");
+        }
+    };
+    let mut checks = Vec::new();
+    for (file, dir) in quant_files {
+        match QuantFile::read(&file) {
+            Ok(q) => {
+                graphs.extend(q.bits.keys().filter_map(|name| group_graphs(&dir, name).ok()).flatten());
+                checks.push((file, dir, q));
+            }
+            Err(e) => fail(&e.message),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    graphs.retain(|g| seen.insert(g.clone()));
+
+    let (mut weight, mut rmap, mut fetched, mut weights, mut fetches, mut read) = (0u64, 0u64, 0u64, 0u64, 0, 0);
+    for path in &graphs {
+        let g = match GraphQuant::open(path) {
+            Ok(g) => g,
+            Err(e) => {
+                fail(&e.message);
+                continue;
+            }
+        };
+        println!(
+            "graph {} fetches={} widths={} weight={} B rmap={} B {}",
+            path.display(),
+            g.fetches.len(),
+            format_widths(&g.widths()),
+            g.weight_bytes,
+            g.rmap_bytes,
+            quant_fields(g.quant.as_ref())
+        );
+        if let Err(e) = g.verify() {
+            fail(&e.message);
+        }
+        read += 1;
+        weight += u64::from(g.weight_bytes);
+        rmap += u64::from(g.rmap_bytes);
+        fetches += g.fetches.len();
+        fetched += g.fetches.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
+        weights += g.fetches.iter().map(|f| f.weights()).sum::<u64>();
+    }
+    for (file, dir, q) in &checks {
+        let (summary, errors) = q.check(dir);
+        println!("{} groups_in={} {summary}", file.display(), dir.display());
+        if let Some(c) = &q.calibration {
+            println!("{} calibration={c:?}", file.display());
+        }
+        for e in &errors {
+            fail(&e.message);
+        }
+    }
+
+    let resident = weight + rmap;
+    let bpw =
+        if weights > 0 { format!(" bits/weight={:.2}", fetched as f64 * 8.0 / weights as f64) } else { String::new() };
+    println!(
+        "total graphs={read} fetches={fetches}{bpw} weight={weight} B rmap={rmap} B weight+rmap={resident} B ({:.2} GiB) \
+         dram={DEFAULT_DXM1_LPDDR5_BYTES} B ({:.2} GiB) fits={}",
+        resident as f64 / GIB,
+        DEFAULT_DXM1_LPDDR5_BYTES as f64 / GIB,
+        if resident <= DEFAULT_DXM1_LPDDR5_BYTES { "yes" } else { "no" }
+    );
+    if !failures.is_empty() {
+        return Err(Error::invalid(format!("{} quantization check(s) failed", failures.len())));
+    }
+    Ok(())
+}
 
 fn inspect_file(path: &Path) -> Result<()> {
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -452,6 +602,10 @@ fn dispatch(args: &[String]) -> Result<bool> {
             run_live_bundle(Path::new(file), graph.as_deref(), inputs.as_deref(), outputs.as_deref(), spin_us)?;
             Ok(true)
         }
+        "quant" => {
+            quant_report(&args[2..])?;
+            Ok(true)
+        }
         other => {
             eprintln!("dx_open_pack: unknown command '{other}'");
             eprint!("{USAGE}");
@@ -481,6 +635,83 @@ mod tests {
         assert!(dispatch(&["dx_open_pack".into(), "--help".into()]).unwrap());
         assert!(!dispatch(&["dx_open_pack".into()]).unwrap());
         assert!(!dispatch(&["dx_open_pack".into(), "unknown".into()]).unwrap());
+    }
+
+    /// A one-command graph whose PE0 fetches 96 x 64 bytes of `bits`-bit weights.
+    fn graph_with_fetch(bits: u32) -> Vec<u8> {
+        let mut words = [0u32; 240];
+        words[0] = 0x2008;
+        words[125] = 0x01 | ((bits / 2) << 4);
+        words[130] = 0x4001;
+        words[131] = (96 << 16) | 96;
+        let rmap: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        build_standalone_dxnn(&standalone_meta(), &rmap, &[1u8; 64]).unwrap()
+    }
+
+    #[test]
+    fn quant_report_checks_quant_json() {
+        let dir = std::env::temp_dir().join(format!("dx_open_pack_quant_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("l00_qkv.dxnn"), graph_with_fetch(6)).unwrap();
+        for s in 0..3 {
+            std::fs::write(dir.join(format!("head{s:02}.dxnn")), graph_with_fetch(4)).unwrap();
+        }
+        let arg = |p: &Path| p.display().to_string();
+        let run = |extra: &[String]| {
+            let mut args = vec!["dx_open_pack".to_owned(), "quant".to_owned()];
+            args.extend_from_slice(extra);
+            dispatch(&args)
+        };
+        // Graphs only, then the directory with a matching quant.json.
+        assert!(run(&[arg(&dir.join("l00_qkv.dxnn"))]).unwrap());
+        std::fs::write(
+            dir.join("quant.json"),
+            r#"{"version": 1, "method": "plus", "bits": {"l00_qkv": 6, "head": 4}}"#,
+        )
+        .unwrap();
+        assert!(run(&[arg(&dir)]).unwrap());
+        // A quant.json passed as a file, with group names resolved in --graphs.
+        let pack = dir.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("quant.json"), r#"{"version": 1, "bits": {"head": 6}}"#).unwrap();
+        let err = run(&["--graphs".to_owned(), arg(&dir), arg(&pack.join("quant.json"))]).unwrap_err();
+        assert_eq!(err.message, "3 quantization check(s) failed");
+        let err = run(&[arg(&pack)]).unwrap_err();
+        assert!(err.message.contains("1 quantization check(s) failed"), "{}", err.message);
+        assert!(run(&[]).is_err());
+        assert!(run(&["--bogus".to_owned()]).is_err());
+        // A shard that does not open counts once.
+        let shards = dir.join("shards");
+        std::fs::create_dir_all(&shards).unwrap();
+        std::fs::write(shards.join("head00.dxnn"), graph_with_fetch(4)).unwrap();
+        std::fs::write(shards.join("head01.dxnn"), b"DXNN").unwrap();
+        std::fs::write(shards.join("quant.json"), r#"{"version": 1, "bits": {"head": 4}}"#).unwrap();
+        assert_eq!(run(&[arg(&shards)]).unwrap_err().message, "1 quantization check(s) failed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn standalone_meta() -> serde_json::Value {
+        serde_json::json!({
+            "target": "M1A_4K",
+            "npu_graph_name": "npu_0",
+            "hw_config": {"chip_version": "M1A", "mac": 4, "is_unsigned": false},
+            "graph_info": {"inputs": ["x"], "outputs": ["y"], "toposort_order": ["npu_0"], "graphs": [{"name": "npu_0", "device": "NPU"}]},
+            "rmap_info": {
+                "name": "npu_0",
+                "version": {"npu": "M1A_4K"},
+                "counts": {"cmd": 1},
+                "memory": [
+                    {"name": "RMAP", "type": "DRAM", "offset": 0, "size": 960},
+                    {"name": "WEIGHT", "type": "DRAM", "offset": 0, "size": 64},
+                    {"name": "INPUT", "type": "DRAM", "offset": 0, "size": 256},
+                    {"name": "OUTPUT", "type": "DRAM", "offset": 0, "size": 64},
+                    {"name": "TEMP", "type": "DRAM", "offset": 0, "size": 0}
+                ],
+                "inputs": [{"name": "x", "dtype": "FLOAT32", "dtype_encoded": "FLOAT32", "layout": "ALIGNED", "align_unit": 64, "scale": null, "bias": null, "transpose": null, "shape": [1, 16], "shape_encoded": [1, 16], "memory": {"name": "INPUT", "type": "DRAM", "offset": 0, "size": 256}}],
+                "outputs": [{"name": "y", "dtype": "FLOAT32", "dtype_encoded": "FLOAT32", "layout": "ALIGNED", "align_unit": 16, "scale": null, "bias": null, "transpose": null, "shape": [1, 16], "shape_encoded": [1, 16], "memory": {"name": "OUTPUT", "type": "DRAM", "offset": 0, "size": 64}}]
+            }
+        })
     }
 
     #[test]
