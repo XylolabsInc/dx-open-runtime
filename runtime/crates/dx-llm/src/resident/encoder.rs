@@ -147,6 +147,7 @@ fn check_embed_bank(g: &Graph, m: &Model) -> Result<()> {
             (2 * n, n)
         }
         "silu" | "sigmoid" | "relu" | "gelu" | "tanh" | "l2" | "softmax" => (n, n),
+        "depthwise" if matches!(t, 7 | 9) => ((2 * t + 1) * n, n),
         "mean" => (t * n, n),
         "attn" => (n + t + 2 * t * n, n),
         "relative" => (2 * n + t + 3 * t * n, n),
@@ -286,6 +287,11 @@ impl Plan {
                 )?;
             }
             steps.push(Step { call, selector, read: read as usize });
+        }
+        if meta.rnnt() {
+            for selector in [PREDICTED, FRAME] {
+                check(steps.iter().filter(|s| s.selector == selector).count() == 1, "missing or duplicate RNNT index")?;
+            }
         }
         let expected = if meta.vision() {
             meta.vision.len() * meta.frames
@@ -469,5 +475,44 @@ mod tests {
         assert!(open().is_err());
         pack.write("calls.bin", bytemuck::cast_slice::<u32, u8>(&[0, 0, TABLE + 64, 1, 0, 1, 64, NONE, 0, 64]));
         assert!(open().is_err());
+    }
+    #[test]
+    fn rnnt_blank_preserves_predictor_and_cap_advances_frame() {
+        let meta: Meta = serde_json::from_value(json!({
+            "family":"nemotron","version":1,"length":16,"vocab":96,"workspace":1024,
+            "input":0,"input_words":64,"output":1,"frames":3,"phase":[1,2],
+            "graphs":[{"kind":"move","width":64,"rows":1,"scale":1,"input":64,"output":64,
+                "arena_bytes":256,"weight_bytes":256}]
+        }))
+        .unwrap();
+        let steps = [0, PREDICTED, FRAME, 0].map(|selector| Step {
+            call: ResidentCall { graph: 0, input: 0, row: (selector != 0).then_some(0), return_word: false },
+            selector,
+            read: 0,
+        });
+        let mut steps = steps;
+        steps[3].read = 1;
+        let mut tokens = vec![];
+        let mut frames = vec![];
+        let mut count = 0;
+        let out = dispatch(&meta, &steps, &[], |call, n| {
+            if let Some(at) = call.row {
+                if count <= 10 && tokens.len() == count {
+                    tokens.push(at / 256);
+                } else {
+                    frames.push(at / 256);
+                }
+            }
+            if n == 0 {
+                return Ok(vec![]);
+            }
+            count += 1;
+            let winner = if count <= 10 { count as u32 } else { 95 };
+            Ok((0x40000000u32 - (winner << 8)).to_le_bytes().to_vec())
+        })
+        .unwrap();
+        assert_eq!(tokens, [95, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(frames, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(out.ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 95, 95]);
     }
 }
