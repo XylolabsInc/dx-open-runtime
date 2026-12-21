@@ -75,6 +75,7 @@ impl CtcDims {
             || ctc_shard == 0
             || !vocab.is_multiple_of(ctc_shard)
             || seq_len == 0
+            || max_pos + 1 < context_size
         {
             return Err(invalid(&path));
         }
@@ -572,6 +573,11 @@ pub fn encode_with_backend<B: LinearBackend>(
         return Err(Error::invalid("CTC feature float count must be a positive multiple of 320"));
     }
     let mut t = feats.len() / feat_d;
+    // Each subsampling layer halves the frames; every layer needs at least one.
+    let min_frames = 1usize << dims.subsample_layers.len().min(16);
+    if t < min_frames {
+        return Err(Error::invalid(format!("CTC input has {t} frames; at least {min_frames} are needed")));
+    }
     let d = dims.d_model;
     let f = dims.f_model;
     let h_cnt = dims.heads;
@@ -966,6 +972,8 @@ mod tests {
         assert_eq!(out_t, 3);
         assert_eq!(logits.len(), 3 * v);
         assert!(logits.iter().all(|x| x.is_finite()));
+        // One frame cannot survive a stride-2 subsampling layer.
+        assert!(encode_with_backend(&pack, &mut mock, &vec![0.5f32; 320]).is_err());
 
         // Also exercise CtcPack::load end-to-end from flat binary pack files.
         let dir = std::env::temp_dir().join(format!("dx_ctc_pack_test_{}", std::process::id()));
