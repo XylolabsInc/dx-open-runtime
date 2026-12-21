@@ -2487,28 +2487,28 @@ impl Decoder {
             if ffn_shards > 1 {
                 self.run_fused_ffn_sharded(ffn, ffn_shards, scale, timing)?;
             } else {
-            let before_rt = timing.runtime;
-            let before_dev = timing.device;
-            run_fused_ffn(
-                active(&mut self.session)?,
-                ffn,
-                &self.normalized,
-                &self.scales[scale..scale + w],
-                &mut self.projected,
-                timing,
-            )?;
-            if let Some(p) = self.profiler.as_deref() {
-                let name = self.graph_names.get(ffn).map_or("fused_ffn", String::as_str);
-                crate::record_single_exec(
-                    p,
-                    self.session.as_ref().and_then(Session::last_exec),
-                    name,
-                    None,
-                    (timing.runtime - before_rt) * 1000.0,
-                    (timing.device - before_dev) * 1000.0,
-                    self.cur_pos,
-                );
-            }
+                let before_rt = timing.runtime;
+                let before_dev = timing.device;
+                run_fused_ffn(
+                    active(&mut self.session)?,
+                    ffn,
+                    &self.normalized,
+                    &self.scales[scale..scale + w],
+                    &mut self.projected,
+                    timing,
+                )?;
+                if let Some(p) = self.profiler.as_deref() {
+                    let name = self.graph_names.get(ffn).map_or("fused_ffn", String::as_str);
+                    crate::record_single_exec(
+                        p,
+                        self.session.as_ref().and_then(Session::last_exec),
+                        name,
+                        None,
+                        (timing.runtime - before_rt) * 1000.0,
+                        (timing.device - before_dev) * 1000.0,
+                        self.cur_pos,
+                    );
+                }
             }
         } else {
             self.linear(ffn, In::Normalized, Out::GateUp, &mut scale, timing)?;

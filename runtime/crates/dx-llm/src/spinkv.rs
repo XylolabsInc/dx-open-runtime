@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Zero-futex spinning worker pool for short-context per-row symmetric INT8-KV attention in 100% safe Rust.
+//! Zero-futex spinning worker pool for short-context FP32, BF16, and per-row symmetric INT8 KV attention in 100% safe Rust.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -125,7 +125,7 @@ struct Shared {
     cv: Condvar,
 }
 
-/// Persistent per-row INT8-KV attention pool with sub-microsecond atomic wakeup and zero `unsafe`.
+/// Persistent KV attention pool (FP32, BF16, or per-row INT8) with sub-microsecond atomic wakeup and zero `unsafe`.
 #[derive(Debug)]
 pub struct SpinKvPool {
     shared: Arc<Shared>,
@@ -188,7 +188,7 @@ impl SpinKvPool {
         Self::new_with_scales(convolution, context, kv_heads, q_heads, head_dim, threads, qk_norms, qk_eps, Vec::new())
     }
 
-    /// Build an INT8-KV pool with optional per-attention-layer Q/K RMSNorm weights and mega `o_proj` input scales.
+    /// Build a KV attention pool with optional per-attention-layer Q/K RMSNorm weights and mega `o_proj` input scales.
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_scales(
         convolution: &[bool],
@@ -380,7 +380,7 @@ impl SpinKvPool {
     }
 
     /// Apply rotary `(cos, sin)` in parallel across main thread and workers, store `(keys, values)` at
-    /// `(layer_index, position)`, and compute causal INT8-KV attention.
+    /// `(layer_index, position)`, and compute causal attention with the configured KV dtype.
     #[allow(clippy::too_many_arguments)]
     pub fn step_attend_rope(
         &mut self,
