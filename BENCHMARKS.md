@@ -12,7 +12,7 @@ The hosts use an AMD Ryzen 5 9600X (6C/12T), AMD B850, a 2 TB NVMe SSD (PCIe 5.0
 | [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) | Decode (tokens/s) | 12.45 | 17.77 (`3.0.0`, INT8) | 1.43x |
 | [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) / 42.26 (`3.2.2`) | 1.55x (`3.0.0`) / 1.80x (`3.2.2`) |
 | Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14x |
-| ResNet-50 / MobileNetV2 / YOLO11n | FPS (1 stream) | 415.7 / 987.0 / 73.7 | 464.0 / 1,234.3 / 96.0 | 1.12 to 1.30x |
+| ResNet-50 / MobileNetV2 | FPS (1 stream) | 415.7 / 987.0 | 464.0 / 1,234.3 | 1.12 to 1.25x |
 | openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24x |
 
 See [performance measurements](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) for the test conditions.
