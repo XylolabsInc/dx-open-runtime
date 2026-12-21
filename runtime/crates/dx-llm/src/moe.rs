@@ -5,3 +5,4 @@
 //! expert's row of a table kept in the session arena.
 
 pub mod probe;
+pub mod slots;

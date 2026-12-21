@@ -582,24 +582,31 @@ fn run(args: &[String]) -> Result<()> {
         println!("{}", if report.pass { "PROBE_PASS" } else { "PROBE_DIFF" });
         return Ok(());
     }
-    // dx_open_llm --expert-probe DIR [--spin-us N] [--dump FILE] [--replay FILE]: rebound expert calls, then exit.
-    if args.len() >= 3 && args[1] == "--expert-probe" {
-        const EXPERT_USAGE: &str = "dx_open_llm --expert-probe DIR [--spin-us N] [--dump FILE] [--replay FILE]";
+    // dx_open_llm --expert-probe|--slot-probe DIR [--spin-us N] [--dump FILE] [--replay FILE]: rebound
+    // expert calls, or slot calls from a command list stored in the arena, then exit.
+    if args.len() >= 3 && (args[1] == "--expert-probe" || args[1] == "--slot-probe") {
+        let usage = format!("dx_open_llm {} DIR [--spin-us N] [--dump FILE] [--replay FILE]", args[1]);
         let (mut spin, mut dump, mut replay) = (dx_rt_default_spin(), None, None);
         let mut rest = args[3..].iter();
         while let Some(flag) = rest.next() {
-            let value = rest.next().ok_or_else(|| Error::invalid(EXPERT_USAGE))?;
+            let value = rest.next().ok_or_else(|| Error::invalid(usage.clone()))?;
             match flag.as_str() {
                 "--spin-us" => spin = number::<u32>(value)?,
                 "--dump" => dump = Some(PathBuf::from(value)),
                 "--replay" => replay = Some(PathBuf::from(value)),
-                _ => return Err(Error::invalid(EXPERT_USAGE)),
+                _ => return Err(Error::invalid(usage)),
             }
         }
-        let report =
-            moe::probe::run(std::path::Path::new(&args[2]), spin, dump.as_deref(), replay.as_deref(), &mut |line| {
-                println!("{line}")
-            })?;
+        let (dir, dump, replay) = (std::path::Path::new(&args[2]), dump.as_deref(), replay.as_deref());
+        let mut emit = |line: String| println!("{line}");
+        if args[1] == "--slot-probe" {
+            let (spec, r) = moe::slots::run(dir, spin, dump, replay, &mut emit)?;
+            let mode = if matches!(spec.mode, moe::slots::Mode::Stale { .. }) { "stale" } else { "wide" };
+            let verdict = if r.pass { "SLOT_PROBE_PASS" } else { "SLOT_PROBE_DIFF" };
+            println!("{verdict} mode={mode} calls={} diff={} stale={}", r.calls, r.diffs, r.stale);
+            return Ok(());
+        }
+        let report = moe::probe::run(dir, spin, dump, replay, &mut emit)?;
         if report.pass {
             println!("EXPERT_PROBE_PASS calls={}", report.calls);
         } else {
