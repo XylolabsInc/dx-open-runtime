@@ -126,6 +126,47 @@ fn with_one_tile_repacked(tag: &str, graph: &str, bits: u32) -> PathBuf {
 }
 
 #[test]
+fn a_width_field_altered_alone_is_refused() {
+    // Only the width field of one W6 tile of l00_o.dxnn changes (to W4); the length still holds W6
+    // weights, so the fetch is an inconsistent weight fetch and the graph is refused.
+    let out = std::env::temp_dir().join(format!("dx_pack_quant_pack_width_only_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    for sub in ["graphs", "pack"] {
+        std::fs::create_dir_all(out.join(sub)).unwrap();
+        for e in std::fs::read_dir(dir().join(sub)).unwrap() {
+            let p = e.unwrap().path();
+            std::fs::copy(&p, out.join(sub).join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let (pack, graphs) = (out.join("pack"), out.join("graphs"));
+    let path = graphs.join("l00_o.dxnn");
+    let model = dxnn::inspect(&path).unwrap();
+    let mut raw = std::fs::read(&path).unwrap();
+    let at = model.rmap.offset as usize;
+    let tile = *weight_fetches(&raw[at..at + model.rmap.size as usize]).unwrap().iter().find(|f| f.tile).unwrap();
+    assert_eq!(tile.bits, 6);
+    let w = at + tile.command * 960 + 4 * if tile.pe == 0 { 125 } else { 210 };
+    let ctrl = u32::from_le_bytes(raw[w..w + 4].try_into().unwrap());
+    raw[w..w + 4].copy_from_slice(&((ctrl & !0xF0) | (2 << 4)).to_le_bytes());
+    std::fs::write(&path, raw).unwrap();
+
+    let head = format!(
+        "{}: command {} PE{}: inconsistent weight fetch: W4 width field",
+        path.display(),
+        tile.command,
+        tile.pe
+    );
+    let err = GraphQuant::open(&path).unwrap_err();
+    assert!(err.message.starts_with(&head), "{}", err.message);
+    assert_eq!(verify_graphs([&path]).unwrap_err(), err);
+    let files: Vec<PathBuf> = std::fs::read_dir(&graphs).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(verify_load(&pack, &[&graphs], &files).unwrap_err(), err);
+    let (_, errors) = QuantFile::read(&pack.join("quant.json")).unwrap().check(&[&graphs]);
+    assert_eq!(errors, [err]);
+    std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[test]
 fn one_altered_tile_width_is_refused() {
     let out = with_one_tile_repacked("altered", "l00_o", 4);
     let (pack, graphs) = (out.join("pack"), out.join("graphs"));

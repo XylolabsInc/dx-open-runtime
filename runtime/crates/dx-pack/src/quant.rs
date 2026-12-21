@@ -13,7 +13,8 @@
 //! `Tile::ok`): the two halves of the length word are equal, the tile's output channels `n` (low half
 //! of word 94 / 179) are a positive multiple of 64, and `n x K x bits == 8 x 64 x length` with `K`
 //! the input rows (high half of word 99 / 184). Other fetches, raw loads such as RMSNorm gamma, stay
-//! INT8 and are not counted.
+//! INT8 and are not counted. A fetch with a packed width (W2, W4 or W6) that is not a weight tile is
+//! an inconsistent weight fetch and an error, as `dxcc validate` reports it.
 
 use crate::schema::{ImatrixRef, QuantExt, WeightBits};
 use crate::xylo_ext::xylo_ext_from_header;
@@ -68,8 +69,9 @@ impl WeightFetch {
 
 /// Every weight fetch of a command stream, in command order, PE0 before PE1.
 ///
-/// Fails when the stream is not a whole number of 960-byte commands, or when a fetching command's
-/// width field is not 1, 2, 3 or 4.
+/// Fails when the stream is not a whole number of 960-byte commands, when a fetching command's width
+/// field is not 1, 2, 3 or 4, or when a fetch with a packed width (not the INT8 code 4) is not a
+/// weight tile.
 pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
     if !rmap.len().is_multiple_of(COMMAND_BYTES) {
         return Err(Error::format(format!(
@@ -98,6 +100,12 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
                 && n > 0
                 && n.is_multiple_of(LANES)
                 && n * k * u64::from(bits) == 8 * u64::from(FETCH_UNIT) * u64::from(high);
+            if bits != 8 && !tile {
+                return Err(Error::format(format!(
+                    "command {command} PE{pe}: inconsistent weight fetch: W{bits} width field, but not a weight tile \
+                     (length halves {high} and {low} units, {n} outputs x {k} input rows)"
+                )));
+            }
             fetches.push(WeightFetch { command, pe: pe as u8, bits, bytes: high * FETCH_UNIT, tile });
         }
     }
@@ -668,6 +676,30 @@ mod tests {
         // A whole-graph block leaves nothing for the default.
         let ext = quant(Some(WeightBits::W2), vec![block("all", None, &[], WeightBits::W6)]);
         assert!(verify_quant(&ext, &f[..2]).is_ok());
+    }
+
+    #[test]
+    fn scanner_refuses_a_packed_width_off_a_weight_tile() {
+        // A W6 tile with only its width field changed to W4: the length no longer fits the tile.
+        let mut cmd = command(&[(0, 3, 96)]);
+        cmd[4 * 125..4 * 126].copy_from_slice(&(0x01u32 | (2 << 4)).to_le_bytes());
+        let err = weight_fetches(&stream(&[&[], &[]]).into_iter().chain(cmd).collect::<Vec<_>>()).unwrap_err();
+        assert_eq!(
+            err.message,
+            "command 2 PE0: inconsistent weight fetch: W4 width field, but not a weight tile \
+             (length halves 96 and 96 units, 64 outputs x 128 input rows)"
+        );
+        // Packed widths on raw loads (no tile shape) and on uneven length halves are refused too.
+        for field in [1, 2, 3] {
+            assert!(
+                weight_fetches(&command_with(&[], &[(1, field, 12)])).unwrap_err().message.contains("inconsistent")
+            );
+        }
+        let mut uneven = command(&[(1, 3, 96)]);
+        uneven[4 * 216..4 * 217].copy_from_slice(&((96u32 << 16) | 48).to_le_bytes());
+        assert!(weight_fetches(&uneven).unwrap_err().message.contains("command 0 PE1: inconsistent weight fetch"));
+        // The INT8 code on a fetch that is not a tile is a raw load, not an error.
+        assert!(!weight_fetches(&command_with(&[], &[(0, 4, 12)])).unwrap()[0].tile);
     }
 
     #[test]
