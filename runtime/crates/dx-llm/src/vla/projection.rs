@@ -1152,14 +1152,14 @@ mod tests {
         let out = scratch.run(&mut dev, &graph, &op, None, &x, &mut Timing::default(), &Off).unwrap();
         assert_eq!(scratch.output.len(), 3 * op.rows);
         assert_eq!(dev.0.len(), 6);
-        for group in dev.0.chunks_exact(3) {
+        for group in dev.0.as_chunks::<3>().0 {
             assert_eq!(group[0], group[1]);
             assert_ne!(group[1], group[2]);
         }
         assert_ne!(dev.0[0], dev.0[3]);
-        for (r, row) in out.chunks_exact(4).enumerate() {
+        for (r, row) in out.as_chunks::<4>().0.iter().enumerate() {
             let first = (10 * (r % op.rows)) as f32;
-            assert_eq!(row, [first, first + 1.0, first + 2.0, first + 2.0]);
+            assert_eq!(*row, [first, first + 1.0, first + 2.0, first + 2.0]);
         }
     }
 

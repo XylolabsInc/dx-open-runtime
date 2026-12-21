@@ -743,7 +743,7 @@ impl Prefill {
                 .zip(scratch.par_chunks_exact_mut(stride))
                 .enumerate()
                 .for_each(|(job, (rows, scores))| {
-                    for (j, out) in rows.chunks_exact_mut(WIDTH).enumerate() {
+                    for (j, out) in rows.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
                         let r = job * chunk + j;
                         let row = &a[r * 3 * WIDTH..][..QKV_GATE];
                         let query = &row[..WIDTH];
