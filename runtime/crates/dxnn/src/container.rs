@@ -9,6 +9,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+const MAX_HEADER_BYTES: u32 = 16 << 20;
+const MAX_METADATA_BYTES: u32 = 4 << 20;
+
 /// Reflected CRC-32 (polynomial 0xedb88320), as used for the header text.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -54,8 +57,8 @@ impl Container {
         self.file.read_exact(dst).map_err(|_| Error::new(format!("cannot read {}", self.path.display())))
     }
 
-    fn text(&mut self, blob: Blob) -> Result<String> {
-        require(blob.size > 0 && blob.size <= 4 << 20, "metadata size")?;
+    fn text(&mut self, blob: Blob, limit: u32) -> Result<String> {
+        require(blob.size > 0 && blob.size <= limit, "metadata size")?;
         let mut raw = vec![0u8; blob.size as usize];
         self.read(blob, &mut raw)?;
         String::from_utf8(raw).map_err(|_| Error::new("metadata encoding"))
@@ -68,7 +71,7 @@ impl Container {
         let word =
             |i: usize| u32::from_le_bytes([prefix[4 * i], prefix[4 * i + 1], prefix[4 * i + 2], prefix[4 * i + 3]]);
         require(&prefix[..4] == b"DXNN" && word(1) == 9 && word(3) == 0, "invalid preamble")?;
-        let raw = self.text(Blob { offset: 32, size: word(2) })?;
+        let raw = self.text(Blob { offset: 32, size: word(2) }, MAX_HEADER_BYTES)?;
         require(crc32(raw.as_bytes()) == word(4), "header CRC mismatch")?;
         let j = Json::parse(&raw)?;
         self.base = u64::from(j.get("payload_offset")?.u32()?);
@@ -95,13 +98,41 @@ impl Container {
 
     pub fn metadata(&mut self, j: &Json) -> Result<Json> {
         let blob = self.section(j, "str")?;
-        Json::parse(&self.text(blob)?)
+        Json::parse(&self.text(blob, MAX_METADATA_BYTES)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::crc32;
+    use super::*;
+
+    #[test]
+    fn header_limit_is_independent_of_section_limit() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("dxnn-header-{}", std::process::id()));
+        let mut file = File::options().write(true).create_new(true).open(&path).unwrap();
+        let mut c = Container::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let size = 16 << 20;
+        let mut raw = format!(
+            r#"{{"version":9,"schema_version":1,"payload_offset":{},"payload_size":0,"hw_config":{{"mac":4,"chip_version":"M1A"}}}}"#,
+            size + 32
+        ).into_bytes();
+        raw.resize(size, b' ');
+        let mut prefix = [0; 32];
+        prefix[..4].copy_from_slice(b"DXNN");
+        prefix[4] = 9;
+        prefix[8..12].copy_from_slice(&(size as u32).to_le_bytes());
+        prefix[16..20].copy_from_slice(&crc32(&raw).to_le_bytes());
+        file.write_all(&prefix).unwrap();
+        file.write_all(&raw).unwrap();
+        c.header().unwrap();
+        let blob = Blob { offset: 32, size: (4 << 20) + 1 };
+        assert!(c.text(blob, MAX_METADATA_BYTES).is_err());
+        file.seek(SeekFrom::Start(8)).unwrap();
+        file.write_all(&(size as u64 + 1).to_le_bytes()).unwrap();
+        assert_eq!(c.header().unwrap_err().message, "metadata size");
+    }
 
     #[test]
     fn crc_check_value() {
