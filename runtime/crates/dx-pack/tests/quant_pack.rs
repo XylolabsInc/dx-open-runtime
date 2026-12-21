@@ -7,7 +7,7 @@
 //! raw INT8 loads left as they are, each with an `xylo_ext` quant section, and the `pack/quant.json`
 //! naming their widths. The compiler checks the same files in `crates/dxcc/tests/quant_pack_fixture.rs`.
 
-use dx_pack::{GraphQuant, QuantFile, WeightBits, sha256_bytes, verify_graphs, verify_load};
+use dx_pack::{GraphQuant, QuantFile, WeightBits, sha256_bytes, verify_graphs, verify_load, weight_fetches};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -74,4 +74,76 @@ fn compiler_written_xylo_ext_reads_field_for_field() {
             assert!(g.fetches.iter().all(|f| f.tile), "{name}");
         }
     }
+}
+
+#[test]
+fn fused_w6_graph_with_int8_gamma_loads_passes() {
+    // dxcc pack --bits 6 took the three weight tiles; the RMSNorm gamma loads stay INT8 and the
+    // graph declares W6 (default_bits and one whole-graph block). The raw loads are not counted.
+    let path = dir().join("graphs/l00_sconv.dxnn");
+    let g = GraphQuant::open(&path).unwrap();
+    assert_eq!(g.quant.as_ref().unwrap().default_bits, Some(WeightBits::W6));
+    assert_eq!((g.fetches.len(), g.tiles()), (5, 3));
+    assert!(g.fetches.iter().all(|f| if f.tile { f.bits == 6 } else { f.bits == 8 }));
+    assert_eq!(verify_graphs([&path]).unwrap(), 1);
+    let q = QuantFile::parse(r#"{"version": 1, "bits": {"l00_sconv": 6}}"#).unwrap();
+    assert_eq!(q.verify(&[dir().join("graphs")]).unwrap().graphs, 1);
+}
+
+/// A copy of the fixture in which the first weight tile of `graph` is stored at `bits` instead:
+/// width field and both halves of the length word rewritten (the tile stays a tile by the packer's
+/// rule), command checksum (word 237) recomputed.
+fn with_one_tile_repacked(tag: &str, graph: &str, bits: u32) -> PathBuf {
+    let out = std::env::temp_dir().join(format!("dx_pack_quant_pack_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    for sub in ["graphs", "pack"] {
+        std::fs::create_dir_all(out.join(sub)).unwrap();
+        for e in std::fs::read_dir(dir().join(sub)).unwrap() {
+            let p = e.unwrap().path();
+            std::fs::copy(&p, out.join(sub).join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let path = out.join("graphs").join(format!("{graph}.dxnn"));
+    let model = dxnn::inspect(&path).unwrap();
+    let mut raw = std::fs::read(&path).unwrap();
+    let at = model.rmap.offset as usize;
+    let rmap = &raw[at..at + model.rmap.size as usize];
+    let tile = *weight_fetches(rmap).unwrap().iter().find(|f| f.tile).unwrap();
+    let (ctrl, len) = if tile.pe == 0 { (125, 131) } else { (210, 216) };
+    let units = tile.bytes / 64;
+    assert_eq!(units * bits % u32::from(tile.bits), 0, "{graph}: tile does not repack evenly");
+    let units = units * bits / u32::from(tile.bits);
+    let cmd = at + tile.command * 960;
+    let word = |raw: &[u8], i: usize| u32::from_le_bytes(raw[cmd + 4 * i..cmd + 4 * i + 4].try_into().unwrap());
+    let c = word(&raw, ctrl);
+    for (i, v) in [(ctrl, (c & !0xF0) | ((bits / 2) << 4)), (len, (units << 16) | units)] {
+        raw[cmd + 4 * i..cmd + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let checksum = (0..237).fold(0, |x, i| x ^ word(&raw, i));
+    raw[cmd + 4 * 237..cmd + 4 * 238].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&path, raw).unwrap();
+    out
+}
+
+#[test]
+fn one_altered_tile_width_is_refused() {
+    let out = with_one_tile_repacked("altered", "l00_o", 4);
+    let (pack, graphs) = (out.join("pack"), out.join("graphs"));
+    let path = graphs.join("l00_o.dxnn");
+    let g = GraphQuant::open(&path).unwrap();
+    let t = *g.fetches.iter().find(|f| f.tile && f.bits == 4).expect("the altered fetch is still a weight tile");
+    assert!(g.fetches.iter().filter(|f| f.tile).any(|f| f.bits == 6), "the other tiles keep W6");
+    let tail = format!("command {} PE{} fetches W4 weights", t.command, t.pe);
+    // The graph's own quant section (a whole-graph W6 block and default_bits W6) refuses it ...
+    let err = verify_graphs([&path]).unwrap_err();
+    assert_eq!(err.message, format!("{}: {tail}; quant block l00_o declares W6", path.display()));
+    let files: Vec<PathBuf> = std::fs::read_dir(&graphs).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(verify_load(&pack, &[&graphs], &files).unwrap_err(), err);
+    // ... and so does quant.json (l00_o: 6), checked on its own.
+    let (_, errors) = QuantFile::read(&pack.join("quant.json")).unwrap().check(&[&graphs]);
+    let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, [format!("quant.json group l00_o: {}: {tail}; quant.json declares W6", path.display())]);
+    // The untouched fixture still passes.
+    assert!(verify_load(&dir().join("pack"), &[dir().join("graphs")], [dir().join("graphs/l00_o.dxnn")]).is_ok());
+    std::fs::remove_dir_all(&out).unwrap();
 }

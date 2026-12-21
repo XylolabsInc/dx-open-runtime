@@ -599,6 +599,34 @@ mod quant_tests {
 }
 
 #[cfg(test)]
+mod quant_fixture_tests {
+    use super::*;
+
+    /// dx-pack's vendored copy of dx-open-compiler's mixed-width pack fixture.
+    fn fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dx-pack/tests/data/quant-pack")
+    }
+
+    #[test]
+    fn loaders_accept_the_compiler_fixture_and_refuse_a_mismatched_group() {
+        let (pack, graphs) = (fixture().join("pack"), fixture().join("graphs"));
+        let mut files: Vec<_> = std::fs::read_dir(&graphs).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        // Includes the fused ShortConv graph declared W6 with its INT8 gamma loads.
+        assert!(files.iter().any(|f| f.ends_with("l00_sconv.dxnn")));
+        assert_eq!(check_quant(&pack, &[&graphs], &files), Ok(()));
+        assert_eq!(check_graphs(&files), Ok(()));
+        // The same graphs under a quant.json that gives l00_o W4: its W6 tiles are refused.
+        let other = TestPack::new("quant-fixture-w4");
+        let text = std::fs::read_to_string(pack.join("quant.json")).unwrap().replace(r#""l00_o": 6"#, r#""l00_o": 4"#);
+        other.write("quant.json", text);
+        let err = check_quant(&other.0, &[&graphs], &files).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Model);
+        assert!(err.message.contains("l00_o.dxnn: command") && err.message.ends_with("quant.json declares W4"), "{err}");
+    }
+}
+
+#[cfg(test)]
 mod kv_tests {
     use super::*;
 
