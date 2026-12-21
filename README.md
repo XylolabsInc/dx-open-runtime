@@ -32,43 +32,110 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
-## Requirements
+## Quickstart (for agents)
 
-- To run models: Linux, a DX-M1 card, and
-  [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) 3.2.2.
-  DEEPX's stock driver also works, but only through the slower legacy
-  submission path. We test on x86-64 with firmware 2.7.6. Only one process
-  can use a card at a time.
-- Release binaries: Linux x86-64 with AVX2 and FMA, plus Bash, Git, curl, tar
-  and `sha256sum` or `shasum`.
-- Source builds: Rust 1.100 or newer and a C toolchain for linking.
-  `--with-python` also needs Python 3.11+ and `maturin`.
-
-`dx_open_prof demo` and the `dx_open_pack` checks run without a card,
-including on macOS.
-
-## Install
-
-Release binaries go to `~/.local/bin`:
+Check the host first. On a ready host each command prints what its comment
+says:
 
 ```sh
-git clone --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
-cd dx-open-runtime
-./scripts/install.sh --prebuilt
-export PATH="$HOME/.local/bin:$PATH"
-dx_open_prof demo
+uname -sm                     # Linux x86_64 to run models (the build and host-only checks also work on macOS)
+grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && echo avx2-fma-ok  # avx2-fma-ok (x86-64 builds target x86-64-v3)
+rustc --version               # rustc 1.100.0 or newer (rust-version in runtime/Cargo.toml)
+cc --version | head -1        # any C compiler; Cargo links with it
+df -Pk /tmp | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'  # disk-ok
+dkms status -m dxm1-open      # needs the device: dxm1-open/3.2.2, <kernel>, x86_64: installed
 ```
 
-`dx_open_prof demo` prints a profile summary of a synthetic decode trace.
-To build from source instead, run `./scripts/install.sh`. It builds in
-`/tmp/dx-build` and installs to `~/.local/bin`; change these with
-`--target-dir` and `--prefix`. Add `--with-capi` for `libdx_open` and
-`dx_open.h`, or `--with-python` for the `dx_open` wheel.
-`./scripts/install.sh --help` lists every option.
+The last line checks for [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#quickstart-for-agents)
+3.2.2. DEEPX's stock driver also works, but only through the slower legacy
+submission path. `--with-python` below also needs Python 3.11+ and
+`maturin` 1.9 or newer.
+
+Clone `main` (the `v0.1.1` tag has no `scripts/`) and build with the
+committed `Cargo.lock`. Run Cargo from the repository root so it reads
+`.cargo/config.toml`:
+
+```sh
+git clone https://github.com/XylolabsInc/dx-open-runtime.git
+cd dx-open-runtime
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dx-build}" PREFIX="${PREFIX:-$HOME/.local}"
+cargo build --release --locked --manifest-path runtime/Cargo.toml
+./scripts/install.sh
+```
+
+`install.sh` reuses that build, copies the seven tools to `$PREFIX/bin` and
+runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
+`dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
+without Rust, `./scripts/install.sh --prebuilt --version v0.1.1` installs the
+v0.1.1 release binaries after checking them against `SHA256SUMS.txt`.
+
+Smoke test without a card. It profiles a synthetic eight-token decode trace
+and hashes the printed summary (use `shasum -a 256` on macOS):
+
+```sh
+"$PREFIX/bin/dx_open_prof" demo | sha256sum
+```
+
+Expected output:
+
+```text
+8ac2289b8d983a4753735bcb03b34b1419b5459a03d0f3a73ed1a3f62dc5b335  -
+```
+
+The summary itself starts with `=== DX-M1 Open Profiler Summary: dx-m1-synthetic-decode ===`.
+
+`cargo test --locked --manifest-path runtime/Cargo.toml -p dx-pack --test integration`
+goes further without a card: it loads bundles and runs mock execution on
+in-memory fixtures, and ends with `test result: ok.`. [AGENTS.md](AGENTS.md)
+lists the workspace test and lint commands.
+
+Device checks (needs the device). Only one process can use a card at a time,
+so stop if `fuser` prints a PID:
+
+```sh
+test -c /dev/dxrt0 && echo device-ok   # device-ok
+sudo fuser /dev/dxrt0                  # no output
+"$PREFIX/bin/dx_open_rt" --info        # one line with firmware and memory; fw=2.7.6 is the tested firmware
+"$PREFIX/bin/dx_open_rt" --caps        # exec_abi=... ops=... plans=... max_mapping=...
+"$PREFIX/bin/dx_open_rt" --dma-test    # 4 MiB bit-exact write_GB/s=... read_GB/s=...
+```
+
+To run a model from the Hugging Face collection, continue with
+[Run an LLM on the DX-M1](#run-an-llm-on-the-dx-m1).
+
+Common failures:
+
+- `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust 1.100 or newer, or use `--prebuilt`.
+- `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
+- `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#quickstart-for-agents) and check the card with its `./install.sh --status`.
+- `EACCES` or `EBUSY` when opening `/dev/dxrt0` → add the [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions), or stop the client that `sudo fuser /dev/dxrt0` prints.
+- `dx_open_llm not found. Run ./scripts/install.sh first.` → run `./scripts/install.sh` or put `$PREFIX/bin` on `PATH`.
+- `EIO` on every call after a timeout → stop all clients and run `sudo "$(command -v dx_open_rt)" --recover` ([troubleshooting](docs/troubleshooting.md#recover-a-fenced-device)).
+
+Outputs:
+
+- Cargo writes the tools, `libdx_open.so` and `libdx_open.a` to `$CARGO_TARGET_DIR/release/` (default `/tmp/dx-build/release/`).
+- `install.sh` copies the tools to `$PREFIX/bin` (default `~/.local/bin`). `--with-capi` adds `$PREFIX/lib/libdx_open.*` and `$PREFIX/include/dx_open.h`; `--with-python` builds the wheel in `$CARGO_TARGET_DIR/wheels/` and installs it with `pip`.
+- `dx_open_prof demo --json FILE` writes the summary as JSON (`"model": "dx-m1-synthetic-decode"`), and `--out FILE` writes the Perfetto trace.
+- `run-llm.sh` downloads models to `~/.cache/dx-open/` (`--cache-dir` changes it), runs in a temporary directory that it deletes on exit and prints the decoded text.
+
+### Slow start (for humans)
+
+dx-open-runtime is the userspace side of the DX-M1 stack. It loads compiled
+graphs and bundles onto the card and runs the LLM, VLM, VLA and TTS decoders
+built on them. Running anything on the card needs dx-open-driver; the profiler
+and the bundle checks work without one.
+
+1. `./scripts/install.sh --prebuilt` downloads the latest Linux x86-64 release binaries to `~/.local/bin` and checks their SHA-256 sums. It needs Bash, Git, curl, tar and `sha256sum` or `shasum`, but no Rust.
+2. Or `./scripts/install.sh` builds from source with Rust 1.100 or newer in `/tmp/dx-build`. `--with-capi` adds the C library and `--with-python` the Python module; `--help` lists every option.
+3. `export PATH="$HOME/.local/bin:$PATH"`, then `dx_open_prof demo` prints a profile summary of a synthetic decode trace.
+4. With the card and driver in place, `dx_open_rt --info` reads the firmware version, and [Run an LLM on the DX-M1](#run-an-llm-on-the-dx-m1) runs a first model.
+
+The [runtime README](runtime/README.md) covers the crates and every tool flag.
 
 ## Run an LLM on the DX-M1
 
-Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#install)
+Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#quickstart-for-agents)
 first, with its [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions)
 if you run as a normal user. Then check the card, set up a Python environment
 for the download and tokenizer (on Debian and Ubuntu, install `python3-venv`
@@ -108,26 +175,6 @@ can generate a test model with matching input files.
 If a call times out and every later call fails with `EIO`, stop all clients and
 run `sudo "$(command -v dx_open_rt)" --recover`
 ([troubleshooting](docs/troubleshooting.md#recover-a-fenced-device)).
-
-## Quickstart for agents
-
-From the checkout, with Rust 1.100 or newer, build into a fresh prefix and
-save the synthetic profile as JSON. No card is needed, and this also works on
-macOS.
-
-```sh
-prefix=$(mktemp -d "${TMPDIR:-/tmp}/dx-open-runtime.XXXXXX")
-./scripts/install.sh --prefix "$prefix" --target-dir "${CARGO_TARGET_DIR:-$prefix/target}"
-"$prefix/bin/dx_open_prof" demo --json "$prefix/report.json"
-cargo test --manifest-path runtime/Cargo.toml -p dx-pack --test integration
-```
-
-Each command exits 0 on success; stop at the first nonzero exit. The JSON
-report has `"model": "dx-m1-synthetic-decode"`. The last command runs bundle
-loading and mock execution on in-memory fixtures. `test -c /dev/dxrt0` tells
-whether a card's device node exists. Before any run on the card, check that
-`sudo fuser /dev/dxrt0` prints nothing. [AGENTS.md](AGENTS.md) lists the workspace
-test and lint commands.
 
 ## LLM and VLM benchmarks
 
