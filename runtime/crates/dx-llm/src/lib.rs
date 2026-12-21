@@ -26,6 +26,7 @@ pub mod vlm;
 pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, SharedWeightReport, Submission};
 
+use std::path::Path;
 use std::time::Instant;
 
 fn flag(name: &str) -> bool {
@@ -168,6 +169,29 @@ pub struct DeviceOptions {
     pub submission: Submission,
     pub spin_us: u32,
     pub verify_shared_weights: bool,
+}
+
+/// Refuse to load graphs whose weight widths disagree with their `xylo_ext` quantization section
+/// or with the pack's `quant.json` (group names resolve in `graph_dir`). Runs before the device
+/// opens and prints the `quant.json` summary to stderr; packs with neither load as before.
+pub(crate) fn check_quant<I>(pack: &Path, graph_dir: &Path, graphs: I) -> Result<()>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    match dx_pack::verify_load(pack, graph_dir, graphs) {
+        Ok(Some(summary)) => {
+            eprintln!("{summary}");
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(e) => Err(Error::new(ErrorKind::Model, e.message)),
+    }
+}
+
+/// [`check_quant`] for a standalone graph, which has no pack and no `quant.json`.
+pub(crate) fn check_graph_quant(graph: &Path) -> Result<()> {
+    dx_pack::verify_graphs([graph]).map(drop).map_err(|e| Error::new(ErrorKind::Model, e.message))
 }
 
 pub trait Engine {
@@ -541,6 +565,29 @@ impl TestPack {
 impl Drop for TestPack {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod quant_tests {
+    use super::*;
+
+    #[test]
+    fn check_quant_refuses_widths_quant_json_does_not_declare() {
+        let pack = TestPack::new("quant-pack");
+        let graphs = TestPack::new("quant-graphs");
+        let graph = graphs.0.join("l00_qkv.dxnn");
+        // One command without weight fetches.
+        test_dxnn::write_dxnn(&graph, 1, 16, 16, &[0; 64], 960);
+        assert_eq!(check_quant(&pack.0, &graphs.0, [&graph]), Ok(()));
+        assert_eq!(check_graph_quant(&graph), Ok(()));
+        pack.write("quant.json", r#"{"version": 1, "method": "plus", "bits": {"l00_qkv": 8}}"#);
+        let err = check_quant(&pack.0, &graphs.0, [&graph]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Model);
+        assert!(err.message.ends_with("l00_qkv.dxnn: fetches no weights; quant.json declares W8"), "{}", err.message);
+        pack.write("quant.json", r#"{"version": 1, "bits": {"l00_o": 8}}"#);
+        let err = check_quant(&pack.0, &graphs.0, [&graph]).unwrap_err();
+        assert!(err.message.contains("neither l00_o.dxnn nor l00_o00.dxnn"), "{}", err.message);
     }
 }
 

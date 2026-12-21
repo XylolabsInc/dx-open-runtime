@@ -975,6 +975,9 @@ impl Decoder {
             }
             None => PrefillPlan::default(),
         };
+        // Prefill sessions also load the head shards when the decode graphs end in a fused head.
+        let heads = if pf.paths.is_empty() { &[][..] } else { &decode.head_paths[..] };
+        crate::check_quant(pack, graphs, decode.paths.iter().chain(&pf.paths).chain(heads))?;
         let (scales, compact) = balanced_scales(pack, &d, &decode, &pf)?;
         let o_file = pack.join("mega_o_scales.f32");
         let mega_o_scales = if (decode.mega || decode.hybrid_mega) && o_file.exists() {

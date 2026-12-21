@@ -307,6 +307,9 @@ impl Projector {
         if p.dense.is_some() || p.fp32.is_some() {
             return Ok(p);
         }
+        if let Some(dir) = &o.graphs {
+            crate::check_quant(pack, dir, &paths)?;
+        }
         let plan = p.plan_device(&paths, strict, o.submission)?.with_weight_verification(verify_shared_weights);
         let mut session = if let Some(range) = p.pinned_graphs() {
             plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
