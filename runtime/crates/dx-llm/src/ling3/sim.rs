@@ -14,7 +14,7 @@
 
 use super::Config;
 use super::device::{Device, DeviceNpu, Manifest};
-use super::host::load_host;
+use super::host::load_host_layers;
 use super::runner::HostWeights;
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -202,7 +202,7 @@ pub fn open_sim(
 ) -> Result<(Config, HostWeights, DeviceNpu<SimDevice>)> {
     let path = if manifest.is_dir() { manifest.join("ling3.json") } else { manifest.to_path_buf() };
     let m = Manifest::load(&path)?;
-    let (cfg, w) = load_host(&m.checkpoint)?;
+    let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
     let (dev, bases) = SimDevice::new(&m, sim, work, trace)?;
     let npu = DeviceNpu::new(&m, &cfg, dev, &bases)?;

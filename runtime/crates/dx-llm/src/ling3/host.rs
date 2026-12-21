@@ -355,8 +355,18 @@ fn npu_layer(ck: &Checkpoint, cfg: &Config, i: usize) -> Result<NpuLayer> {
 
 /// The config and the host weights the runner needs, without the NPU's matrices.
 pub fn load_host(root: &Path) -> Result<(Config, HostWeights)> {
+    load_host_layers(root, None)
+}
+
+/// [`load_host`] for the first `layers` layers only (a truncated pack; the config's schedule
+/// stays the whole model's). The checkpoint needs only those layers' tensors.
+pub fn load_host_layers(root: &Path, layers: Option<usize>) -> Result<(Config, HostWeights)> {
     let ck = Checkpoint::open(root)?;
     let cfg = ck.config()?;
+    let cfg = match layers {
+        Some(n) => cfg.truncated(n)?,
+        None => cfg,
+    };
     let layers = (0..cfg.num_hidden_layers).map(|i| host_layer(&ck, &cfg, i)).collect::<Result<_>>()?;
     let w = HostWeights {
         embed: ck.bf16("model.word_embeddings.weight")?,

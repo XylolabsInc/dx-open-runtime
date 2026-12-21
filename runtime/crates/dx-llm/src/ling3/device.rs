@@ -24,7 +24,9 @@
 //! - `checkpoint`: the publisher's folder (`config.json` and safetensors) for the host tensors:
 //!   embedding, norms, KDA convolution and gate weights, MLA norms and `kv_b_proj` (for `W_UV`),
 //!   router weights and expert bias.
-//! - One object per layer, in order. `kda_in` is `q | k | v | f | g | b` (hidden -> `5 * 2048 +
+//! - One object per layer, in order. A pack may hold only the model's first layers: the runner
+//!   then runs those, on the whole model's mixer schedule (`config.json` keeps the model's
+//!   `num_hidden_layers`; the checkpoint needs only those layers' tensors). `kda_in` is `q | k | v | f | g | b` (hidden -> `5 * 2048 +
 //!   16`), `mla_a` is `q_a | kv_a | g` (hidden -> `256 + 576 + 16`), `mla_q` is `q_b` with `W_UK`
 //!   folded in (`256 -> 16 x (512 + 64)`, per head the 512 latent rows then the 64 rope rows),
 //!   `out` is `o_proj` or `dense`. KDA layers have `kda_in`, MLA layers `mla_a` and `mla_q`, every
@@ -70,7 +72,7 @@
 //! another for now. Spare slots of the last call repeat its first expert and are dropped. This
 //! path stays off until a stale-command canary passes on silicon.
 
-use super::host::load_host;
+use super::host::load_host_layers;
 use super::runner::{HostWeights, Ling3Npu, Proj};
 use super::{Config, Mixer, mla};
 use crate::{Error, Result};
@@ -864,7 +866,7 @@ pub fn open(
     slot_calls: bool,
 ) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
     let m = Manifest::load(manifest)?;
-    let (cfg, w) = load_host(&m.checkpoint)?;
+    let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
     for g in m.graphs() {
         if !g.exists() {

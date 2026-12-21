@@ -35,7 +35,10 @@ pub enum Mixer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub hidden_size: usize,
+    /// Layers to run: the model's, or fewer for a truncated pack ([`Config::truncated`]).
     pub num_hidden_layers: usize,
+    /// The model's layer count, which the mixer schedule follows.
+    pub schedule_layers: usize,
     pub vocab_size: usize,
     pub num_attention_heads: usize,
     pub head_dim: usize,
@@ -114,6 +117,7 @@ impl Config {
         let c = Self {
             hidden_size: uint(&v, "hidden_size")?,
             num_hidden_layers: uint(&v, "num_hidden_layers")?,
+            schedule_layers: uint(&v, "num_hidden_layers")?,
             vocab_size: uint(&v, "vocab_size")?,
             num_attention_heads: uint(&v, "num_attention_heads")?,
             head_dim: uint(&v, "head_dim")?,
@@ -151,10 +155,18 @@ impl Config {
         Ok(c)
     }
 
-    /// The mixer of layer `i`, as the publisher's layer schedule.
+    /// The mixer of layer `i`, as the publisher's layer schedule for the whole model.
     pub fn mixer(&self, i: usize) -> Mixer {
         let g = self.layer_group_size;
-        if (i + 1).is_multiple_of(g) || i >= self.num_hidden_layers / g * g { Mixer::Mla } else { Mixer::Kda }
+        if (i + 1).is_multiple_of(g) || i >= self.schedule_layers / g * g { Mixer::Mla } else { Mixer::Kda }
+    }
+
+    /// The first `layers` layers of the model (a truncated pack), on the model's own schedule.
+    pub fn truncated(&self, layers: usize) -> Result<Self> {
+        if layers == 0 || layers > self.schedule_layers {
+            return Err(Error::invalid(format!("cannot run {layers} of {} layers", self.schedule_layers)));
+        }
+        Ok(Self { num_hidden_layers: layers, ..self.clone() })
     }
 
     /// Whether layer `i` has the routed MoE (otherwise a dense SwiGLU).
@@ -247,6 +259,11 @@ mod tests {
         let c = Config::parse(&TINY.replace(r#""num_hidden_layers": 24"#, r#""num_hidden_layers": 26"#)).unwrap();
         assert_eq!(c.mixer(24), Mixer::Mla);
         assert_eq!(c.mixer(25), Mixer::Mla);
+        // A truncated pack keeps the whole model's schedule: layers 0-2 stay KDA.
+        let t = Config::parse(TINY).unwrap().truncated(3).unwrap();
+        assert_eq!(t.num_hidden_layers, 3);
+        assert_eq!((t.mixer(1), t.mixer(2)), (Mixer::Kda, Mixer::Kda));
+        assert!(t.truncated(25).is_err() && t.truncated(0).is_err());
     }
 
     #[test]
