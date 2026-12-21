@@ -715,6 +715,46 @@ struct Prefill {
 }
 
 impl Prefill {
+    // The caller has ruled out ring wrap. Gate/up has no live data until the
+    // FFN runs. For long contexts the decode score buffer can be larger.
+    fn attention_rows(
+        &mut self,
+        pool: &rayon::ThreadPool,
+        layer: &Layer,
+        first: usize,
+        count: usize,
+        double: bool,
+        decode: &mut [f32],
+    ) {
+        if count == 0 {
+            return;
+        }
+        let scratch = if self.gu.len() >= decode.len() { &mut self.gu[..] } else { decode };
+        let planes = if double { 1 } else { GROUP };
+        let stride = (first + count) * planes;
+        // Decode reserves context * HEADS scores, enough for at least KV_HEADS jobs.
+        let jobs = pool.current_num_threads().min(scratch.len() / stride);
+        let chunk = count.div_ceil(jobs);
+        let attend = if double { attend_lfm3 } else { attend_lfm3_f32 };
+        let a = &self.a;
+        pool.install(|| {
+            self.b[..count * WIDTH]
+                .par_chunks_mut(chunk * WIDTH)
+                .zip(scratch.par_chunks_exact_mut(stride))
+                .enumerate()
+                .for_each(|(job, (rows, scores))| {
+                    for (j, out) in rows.chunks_exact_mut(WIDTH).enumerate() {
+                        let r = job * chunk + j;
+                        let row = &a[r * 3 * WIDTH..][..QKV_GATE];
+                        let query = &row[..WIDTH];
+                        let gates = &row[WIDTH + 2 * KV_WIDTH..];
+                        let probs = &mut scores[..(first + r + 1) * planes];
+                        attend(query, &layer.keys, &layer.values, gates, probs, out, KV_HEADS, layer.slots, 0);
+                    }
+                });
+        });
+    }
+
     fn short_conv_rows(&mut self, pool: &rayon::ThreadPool, conv: &mut ShortConv, first: usize, count: usize) {
         // B*x of every row first; a row's sum reads the batch's own rows and, for positions
         // before `first`, the ring, which this batch only updates afterwards.
@@ -1145,8 +1185,13 @@ impl Lfm3 {
                     vec![0.0; rows * WIDTH],
                     vec![0.0; rows * WIDTH],
                 );
-                (p.a, p.gu, p.pr, p.gain) =
-                    (vec![0.0; rows * 3 * WIDTH], vec![0.0; rows * 2 * FFN], vec![0.0; rows * FFN], vec![0.0; rows]);
+                p.a = vec![0.0; rows * 3 * WIDTH];
+                p.gain = vec![0.0; rows];
+                let all_fused = p.ffn.len() == LAYERS && p.ffn.iter().all(Option::is_some);
+                if !model.plan.prefill_ffn2 && !all_fused {
+                    p.gu = vec![0.0; rows * 2 * FFN];
+                    p.pr = vec![0.0; rows * FFN];
+                }
             }
             let heads = &model.plan.heads;
             if use_batch
@@ -1668,7 +1713,7 @@ impl Lfm3 {
                 true
             }
             kind => {
-                let (a, b) = (&mut self.prefill.a, &mut self.prefill.b);
+                let a = &mut self.prefill.a;
                 if self.spin_kv.is_some() || first + count > layer.slots {
                     return false;
                 }
@@ -1702,24 +1747,7 @@ impl Lfm3 {
                         layer.values[at..at + HEAD_DIM].copy_from_slice(v);
                     }
                 }
-                let (keys, values, slots) = (&layer.keys, &layer.values, layer.slots);
-                let a = &*a;
-                pool.install(|| {
-                    b.par_chunks_mut(WIDTH).take(count).enumerate().for_each(|(r, out)| {
-                        let position = first + r;
-                        let row = &a[r * 3 * WIDTH..r * 3 * WIDTH + rows];
-                        let (query, gates) = (&row[..WIDTH], &row[WIDTH + 2 * KV_WIDTH..WIDTH + 2 * KV_WIDTH + HEADS]);
-                        let live = (position + 1).min(slots);
-                        let start = position + 1 - live;
-                        if double {
-                            let mut probs = vec![0.0f32; live];
-                            attend_lfm3(query, keys, values, gates, &mut probs, out, KV_HEADS, slots, start);
-                        } else {
-                            let mut probs = vec![0.0f32; live * GROUP];
-                            attend_lfm3_f32(query, keys, values, gates, &mut probs, out, KV_HEADS, slots, start);
-                        }
-                    })
-                });
+                self.prefill.attention_rows(pool, layer, first, count, double, &mut self.probabilities);
                 true
             }
         }
@@ -2891,6 +2919,42 @@ mod tests {
         );
         assert!(!paths.iter().any(|p| matches!(*p, "l00_downA.dxnn" | "p00_down.dxnn" | "p00_gate_up.dxnn")));
         assert_eq!(both.groups().len(), 2 * LAYERS + 1);
+    }
+
+    #[test]
+    fn prefill_attention_matches_fresh_scores_with_and_without_gate_scratch() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let slots = 12;
+        let data = |n: usize, step: usize| (0..n).map(|i| ((i * step % 191) as f32 - 95.0) / 128.0).collect();
+        let layer = Layer {
+            kind: Kind::Full,
+            slots,
+            keys: data(slots * KV_WIDTH, 13),
+            values: data(slots * KV_WIDTH, 17),
+            conv: None,
+            norms: 0,
+            matrices: 0,
+        };
+        let mut p = Prefill { a: data(8 * 3 * WIDTH, 29), b: vec![f32::NAN; 8 * WIDTH], ..Prefill::default() };
+        let mut decode = vec![f32::NAN; slots * HEADS];
+        for double in [false, true] {
+            for (first, count, size) in [(5, 7, 0), (2, 5, 1024), (10, 1, 0)] {
+                p.gu.resize(size, f32::NAN);
+                p.b.fill(f32::NAN);
+                p.attention_rows(&pool, &layer, first, count, double, &mut decode);
+                for r in 0..count {
+                    let row = &p.a[r * 3 * WIDTH..];
+                    let q = &row[..WIDTH];
+                    let gates = &row[WIDTH + 2 * KV_WIDTH..QKV_GATE];
+                    let mut out = vec![0.0; WIDTH];
+                    let mut probs = vec![0.0; (first + r + 1) * if double { 1 } else { GROUP }];
+                    let attend = if double { attend_lfm3 } else { attend_lfm3_f32 };
+                    attend(q, &layer.keys, &layer.values, gates, &mut probs, &mut out, KV_HEADS, slots, 0);
+                    assert!(out.iter().zip(&p.b[r * WIDTH..]).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+                assert!(p.b[count * WIDTH..].iter().all(|x| x.is_nan()));
+            }
+        }
     }
 
     #[test]
