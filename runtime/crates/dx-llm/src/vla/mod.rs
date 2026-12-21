@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! SmolVLA and Pi05 flow policies with resident DX-M1 row projections and host attention.
+//! SmolVLA, Pi05 and GR00T-N1.7 flow policies with resident DX-M1 row projections and host attention.
 //! Prefix keys and values belong to a single observation and are immutable while denoising.
 
 mod attention;
 #[doc(hidden)]
 pub mod benchmark;
+mod gr00t;
 mod math;
 mod observation;
 mod pack;
@@ -31,6 +32,7 @@ use rayon::prelude::*;
 use std::path::Path;
 use std::time::Instant;
 
+pub use gr00t::{Gr00t, Gr00tObservation};
 pub use math::seeded_noise;
 pub use observation::{Image, Observation};
 pub use profile::VisionProfile;
