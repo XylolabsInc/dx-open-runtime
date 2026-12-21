@@ -44,6 +44,8 @@ python3 tools/ling3/host_fixtures.py   # runtime/crates/dx-llm/tests/data/ling3_
 python3 tools/ling3/host_fixtures.py --ckpt /path/to/Ling-3.0-tiny --out /tmp/ling3_real.golden
 LING3_HOST_FIXTURES=/tmp/ling3_real.golden cargo test --manifest-path runtime/Cargo.toml \
   --target-dir /tmp/dx-build -p dx-llm --test ling3_host -- --ignored
+cargo run --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build \
+  -p dx-llm --example ling3_host_bench -- 1 512   # threads, MLA context
 ```
 
 ## Weight layout probe
