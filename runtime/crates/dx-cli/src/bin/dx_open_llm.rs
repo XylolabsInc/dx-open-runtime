@@ -447,6 +447,21 @@ fn resident_options(o: &Options) -> Result<()> {
     Ok(())
 }
 
+/// Without `--resident-dir` or `--hybrid`, a Qwen3-1.7B or -4B text run selects resident
+/// decode only when the graph folder holds a compiled `resident/` companion. Packs and
+/// scripts without one keep the hybrid decoder.
+fn default_resident(o: &Options) -> Result<bool> {
+    let companion = o.graphs.as_ref().is_some_and(|g| g.join("resident").join("resident.txt").is_file());
+    if !companion || !text_only(o) {
+        return Ok(false);
+    }
+    let d = dense::Dimensions::load(o.pack.as_ref().expect("validated"), 1)?;
+    Ok(matches!(
+        (d.layers, d.width, d.ffn, d.heads, d.kv_heads, d.head_dim, d.vocab, d.qk_norm),
+        (28, 2048, 6144, 16, 8, 128, 151936, true) | (36, 2560, 9728, 32, 8, 128, 151936, true)
+    ))
+}
+
 fn run_resident(o: &Options, start: Instant) -> Result<()> {
     resident_options(o)?;
     let graphs = o.graphs.as_ref().expect("validated");
@@ -487,19 +502,8 @@ fn run(args: &[String]) -> Result<()> {
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
     let start = Instant::now();
-    if !o.lfm3 && !o.hybrid {
-        if o.plan || o.resident_dir.is_some() {
-            return run_resident(&o, start);
-        }
-        if text_only(&o) {
-            let d = dense::Dimensions::load(&pack, 1)?;
-            if matches!(
-                (d.layers, d.width, d.ffn, d.heads, d.kv_heads, d.head_dim, d.vocab, d.qk_norm),
-                (28, 2048, 6144, 16, 8, 128, 151936, true) | (36, 2560, 9728, 32, 8, 128, 151936, true)
-            ) {
-                return run_resident(&o, start);
-            }
-        }
+    if !o.lfm3 && !o.hybrid && (o.plan || o.resident_dir.is_some() || default_resident(&o)?) {
+        return run_resident(&o, start);
     }
     if o.plan {
         let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill, o.submission)?;
@@ -570,6 +574,28 @@ mod tests {
         assert!(parse(&args(&["--hybrid", "--resident-dir", "aux"])).is_err());
         assert!(parse(&args(&["--hybrid", "--plan"])).is_err());
         assert!(parse(&args(&["--plan"])).is_ok());
+    }
+
+    #[test]
+    fn hybrid_stays_default_without_a_resident_companion() {
+        let dir = std::env::temp_dir().join(format!("dx-open-llm-default-{}", std::process::id()));
+        let (pack, graphs) = (dir.join("pack"), dir.join("graphs"));
+        std::fs::create_dir_all(graphs.join("resident")).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("dims.txt"), "28 2048 6144 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n").unwrap();
+        std::fs::write(pack.join("zoo.txt"), "0 ".repeat(29)).unwrap();
+        let options = |extra: &[&str]| {
+            let mut a = args(extra);
+            a[2] = pack.display().to_string();
+            a[4] = graphs.display().to_string();
+            parse(&a).unwrap()
+        };
+        assert!(!default_resident(&options(&[])).unwrap());
+        std::fs::write(graphs.join("resident").join("resident.txt"), "QWEN3-R1 256").unwrap();
+        assert!(default_resident(&options(&[])).unwrap());
+        std::fs::write(pack.join("dims.txt"), "28 1024 3072 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n").unwrap();
+        assert!(!default_resident(&options(&[])).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
