@@ -115,6 +115,50 @@ fn mla_errors(f: &Fixture, pool: Option<&rayon::ThreadPool>) -> [f64; 4] {
     ]
 }
 
+/// Max normwise errors, against the reference head outputs, of the two folded layouts: W_UK in
+/// `q_b` (the host returns the head outputs), and both (the host returns the gated latent
+/// context, expanded here with W_UV in f64). Also checks that a pool gives the same bits.
+fn mla_fold_errors(f: &Fixture, pool: &rayon::ThreadPool) -> [f64; 2] {
+    let (s, _) = mla_setup(f);
+    let (a, q, kv_b, want) = (f.get("mla.a_rows"), f.get("mla.q_rows_fold"), f.get("mla.kv_b"), f.get("mla.out"));
+    let t = a.len() / s.a_width();
+    let mut errs = [0.0; 2];
+    for (i, fold) in [mla::Fold { uk: true, uv: false }, mla::Fold::BOTH].into_iter().enumerate() {
+        let w = mla::Weights::with_fold(
+            s,
+            fold,
+            f.get("mla.q_a_norm"),
+            f.get("mla.kv_a_norm"),
+            if fold.uv { &[] } else { kv_b },
+        )
+        .unwrap();
+        let mut outs = [vec![0.0; t * fold.out_width(&s)], vec![0.0; t * fold.out_width(&s)]];
+        for (out, p) in outs.iter_mut().zip([None, Some(pool)]) {
+            let mut cache = mla::Cache::new(s, t);
+            mla::run(s, &w, &mut cache, a, q, out, p).unwrap();
+        }
+        let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&outs[0]), bits(&outs[1]), "{fold:?}: the pool changed the bits");
+        let got = if fold.uv { expand_values(s, kv_b, &outs[0]) } else { outs[0].clone() };
+        errs[i] = rel_error(&got, want);
+    }
+    errs
+}
+
+/// `W_UV ctx` per head in f64, rounded: `ctx` is `[T][heads][kv_rank]`, the result `[T][heads][v_dim]`.
+fn expand_values(s: mla::Shape, kv_b: &[f32], ctx: &[f32]) -> Vec<f32> {
+    let (r, hw) = (s.kv_rank, (s.nope + s.v_dim) * s.kv_rank);
+    let mut out = Vec::with_capacity(ctx.len() / r * s.v_dim);
+    for row in ctx.chunks_exact(s.heads * r) {
+        for (h, c) in row.chunks_exact(r).enumerate() {
+            for v in kv_b[h * hw + s.nope * r..(h + 1) * hw].chunks_exact(r) {
+                out.push(v.iter().zip(c).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>() as f32);
+            }
+        }
+    }
+    out
+}
+
 /// (tokens whose ids match exactly, max relative weight error, tokens whose pick the group
 /// limit changes).
 fn route_check(f: &Fixture) -> (usize, usize, f64, usize) {
@@ -200,6 +244,18 @@ fn mla_absorbed_cache_matches_the_full_attention() {
 }
 
 #[test]
+fn mla_with_w_uk_and_w_uv_folded_into_the_npu_graphs_matches_the_full_attention() {
+    let f = Fixture::synthetic();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    let [uk, both] = mla_fold_errors(&f, &pool);
+    eprintln!("mla folds: W_UK {uk:.2e}, W_UK and W_UV {both:.2e}");
+    assert!(uk < 1e-5 && both < 1e-5, "{uk:.2e} {both:.2e}");
+    let (s, _) = mla_setup(&f);
+    let (qn, kvn) = (f.get("mla.q_a_norm"), f.get("mla.kv_a_norm"));
+    assert!(mla::Weights::with_fold(s, mla::Fold { uk: true, uv: false }, qn, kvn, &[]).is_err(), "W_UV needs kv_b");
+}
+
+#[test]
 fn mla_steps_equal_one_pass_bit_for_bit_and_refuse_a_full_cache() {
     let f = Fixture::synthetic();
     let (s, w) = mla_setup(&f);
@@ -280,9 +336,11 @@ fn real_layers_match_the_reference() {
     eprintln!("real kda: out {out:.2e} state {state:.2e} conv {conv:.2e}");
     let [mout, q_in, lat, kr] = mla_errors(&f, Some(&pool));
     eprintln!("real mla: out {mout:.2e} q_b input {q_in:.2e} latents {lat:.2e} rope keys {kr:.2e}");
+    let [uk, both] = mla_fold_errors(&f, &pool);
+    eprintln!("real mla folds: W_UK {uk:.2e}, W_UK and W_UV {both:.2e}");
     let (tokens, same, err, limited) = route_check(&f);
     eprintln!("real router: {same}/{tokens} picks exact, weights {err:.2e}, group limit changed {limited}");
     assert!(out < 1e-5 && state < 1e-5 && conv == 0.0);
-    assert!(mout < 1e-5 && q_in < 1e-6 && lat < 1e-6 && kr < 1e-6);
+    assert!(mout < 1e-5 && q_in < 1e-6 && lat < 1e-6 && kr < 1e-6 && uk < 1e-5 && both < 1e-5);
     assert!(same == tokens && err < 1e-6);
 }

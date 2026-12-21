@@ -6,7 +6,8 @@
 The reference math follows the publisher's `modeling_bailing_moe_v3.py` (inclusionAI/Ling-3.0-tiny,
 `bailing_hybrid`) layer by layer and runs in float64 on inputs rounded to float32; outputs are
 rounded to float32. MLA here is the publisher's non-absorbed form (k_nope and v expanded from the
-latent by kv_b_proj for every position), so the Rust absorbed cache is checked against it.
+latent by kv_b_proj for every position), so the Rust absorbed cache is checked against it, both with
+the host's own W_UK/W_UV and fed from a q_b with W_UK folded in (`mla.q_rows_fold`).
 
 Small random shapes (default) write `runtime/crates/dx-llm/tests/data/ling3_host.golden`:
 
@@ -157,11 +158,24 @@ def kda_case(out, rows, conv, a_log, dt_bias, o_norm, heads, d, lb, eps):
     out.put("kda.conv_state", cs)
 
 
-def mla_case(out, a_rows, q_rows, q_a_norm, kv_a_norm, kv_b, sh, theta, eps):
+def fold_q_b(q_b, kv_b, sh):
+    """W_UK folded into q_b: per head W_UK_h^T q_b_nope_h (kv_rank rows), then q_b_rope_h."""
+    heads, qr, r, nope, rope, vd = sh
+    qb = q_b.view(heads, nope + rope, qr)
+    uk = kv_b.view(heads, nope + vd, r)[:, :nope]
+    return torch.cat([uk.transpose(1, 2) @ qb[:, :nope], qb[:, nope:]], 1).reshape(heads * (r + rope), qr)
+
+
+def mla_case(out, a_rows, q_b, q_a_norm, kv_a_norm, kv_b, sh, theta, eps):
+    """q_b's output in both layouts comes from rms(q_a) in float64, rounded to float32."""
+    q_in = rms(a_rows[:, : sh[1]], q_a_norm, eps)
+    q_rows, q_rows_fold = f32(q_in @ q_b.T), f32(q_in @ fold_q_b(q_b, kv_b, sh).T)
     o, q_in, c, kr = mla_ref(a_rows, q_rows, q_a_norm, kv_a_norm, kv_b, sh, theta, eps)
     out.put("mla.shape", [*sh, theta, eps])
     for tag, v in [("a_rows", a_rows), ("q_rows", q_rows), ("q_a_norm", q_a_norm), ("kv_a_norm", kv_a_norm)]:
         out.put(f"mla.{tag}", v)
+    # The same attention fed from the W_UK-folded q_b (its rounding differs from q_rows).
+    out.put("mla.q_rows_fold", q_rows_fold)
     out.put("mla.kv_b", kv_b)
     out.put("mla.q_input", q_in)
     out.put("mla.out", o)
@@ -196,16 +210,18 @@ def synthetic(path):
     heads, d, k, t = 3, 16, 4, 11
     n = heads * d
     rows = torch.cat([rnd(t, 3 * n), rnd(t, n, std=2.0), rnd(t, n), rnd(t, heads)], 1)
-    kda_case(out, rows, rnd(3 * n, k, std=0.5), rnd(heads, std=0.7), rnd(n, std=0.5), rnd(d, std=0.1, mean=1.0), heads, d, -5.0, 1e-6)
+    conv, a_log, dt_bias = rnd(3 * n, k, std=0.5), rnd(heads, std=0.7), rnd(n, std=0.5)
+    o_norm = rnd(d, std=0.1, mean=1.0)
+    kda_case(out, rows, conv, a_log, dt_bias, o_norm, heads, d, -5.0, 1e-6)
 
     sh = (heads, qr, r, nope, rope, vd) = (4, 12, 24, 8, 6, 10)
     t = 9
     a_rows = rnd(t, qr + r + rope + heads)
     q_b = rnd(heads * (nope + rope), qr, std=0.4)
     q_a_norm = rnd(qr, std=0.1, mean=1.0)
-    q_rows = f32(rms(a_rows[:, :qr], q_a_norm, 1e-6) @ q_b.T)
     # theta 10 turns the RoPE angles fast enough to matter over 9 positions.
-    mla_case(out, a_rows, q_rows, q_a_norm, rnd(r, std=0.1, mean=1.0), rnd(heads * (nope + vd), r, std=0.4), sh, 10.0, 1e-6)
+    kv_a_norm, kv_b = rnd(r, std=0.1, mean=1.0), rnd(heads * (nope + vd), r, std=0.4)
+    mla_case(out, a_rows, q_b, q_a_norm, kv_a_norm, kv_b, sh, 10.0, 1e-6)
 
     groups, keep, top_k, experts = 8, 4, 8, 128
     logits = rnd(16, experts, std=2.0)
@@ -244,25 +260,29 @@ def real(root, path):
     w = lambda name: ck.get(a + name + ".weight")
     rows = f32(torch.cat([x @ w(m).T for m in ("q_proj", "k_proj", "v_proj", "f_proj", "g_proj", "b_proj")], 1))
     conv = torch.cat([w(m)[:, 0, :] for m in ("q_conv1d", "k_conv1d", "v_conv1d")])
-    kda_case(out, rows, f32(conv), f32(ck.get(a + "A_log")), f32(ck.get(a + "dt_bias")), f32(w("o_norm")), heads, cfg["head_dim"], cfg["kda_lower_bound"], eps)
+    gates = f32(ck.get(a + "A_log")), f32(ck.get(a + "dt_bias")), f32(w("o_norm"))
+    kda_case(out, rows, f32(conv), *gates, heads, cfg["head_dim"], cfg["kda_lower_bound"], eps)
 
     p = "model.layers.3."
     x = rms(h, ck.get(p + "input_layernorm.weight"), eps)
     a = p + "attention."
     w = lambda name: ck.get(a + name + ".weight")
-    sh = (heads, cfg["q_lora_rank"], cfg["kv_lora_rank"], cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"])
+    dims = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
+    sh = (heads, *(cfg[k] for k in dims))
     a_rows = f32(torch.cat([x @ w("q_a_proj").T, x @ w("kv_a_proj_with_mqa").T, x @ w("g_proj").T], 1))
     q_a_norm = f32(w("q_a_layernorm"))
-    q_rows = f32(rms(a_rows[:, : sh[1]], q_a_norm, eps) @ w("q_b_proj").T)
-    mla_case(out, a_rows, q_rows, q_a_norm, f32(w("kv_a_layernorm")), f32(w("kv_b_proj")), sh, float(cfg["rope_theta"]), eps)
+    kv_a_norm, kv_b = f32(w("kv_a_layernorm")), f32(w("kv_b_proj"))
+    mla_case(out, a_rows, w("q_b_proj"), q_a_norm, kv_a_norm, kv_b, sh, float(cfg["rope_theta"]), eps)
 
     p = "model.layers.1."
     x = rms(h, ck.get(p + "post_attention_layernorm.weight"), eps)
     logits = f32(x @ ck.get(p + "mlp.gate.weight").T)
     bias = f32(ck.get(p + "mlp.gate.expert_bias"))
-    margin, changed = route_case(out, logits, bias, cfg["n_group"], cfg["topk_group"], cfg["num_experts_per_tok"], cfg["routed_scaling_factor"], False)
+    route = (cfg["n_group"], cfg["topk_group"], cfg["num_experts_per_tok"], cfg["routed_scaling_factor"])
+    margin, changed = route_case(out, logits, bias, *route, need_change=False)
     out.write(path)
-    print(f"{path}: {len(out.lines)} records; router margin {margin:.2e}, group limit changed {changed}/{len(tok)} picks")
+    print(f"{path}: {len(out.lines)} records; router margin {margin:.2e}, "
+          f"group limit changed {changed}/{len(tok)} picks")
 
 
 def main():

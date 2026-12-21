@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Host-op timing for one Ling-3.0-tiny token: a KDA step (16 heads of 128, 4 taps), an MLA
-//! step at a given context (latent 512, RoPE 64) and the router (128 experts, 1536 hidden).
+//! step at a given context (latent 512, RoPE 64) with the up-projections on the host and with
+//! both folded into the NPU graphs, and the router (128 experts, 1536 hidden).
 //! `cargo run --release -p dx-llm --example ling3_host_bench -- [threads] [context]`.
 
 use dx_llm::ling3::{kda, mla, route};
@@ -67,6 +68,19 @@ fn main() {
         mla::step(ms, &mw, &mut cache, black_box(&a), &q, &mut mout, pool.as_ref()).unwrap();
     });
 
+    // W_UK and W_UV folded into the q_b and dense graphs: the host keeps the latent attention.
+    let fw = mla::Weights::with_fold(ms, mla::Fold::BOTH, &synth(6, 256, 1.0), &synth(7, 512, 1.0), &[]).unwrap();
+    let qf = synth(14, mla::Fold::BOTH.q_width(&ms), 1.0);
+    let mut fout = vec![0.0; mla::Fold::BOTH.out_width(&ms)];
+    let mut fcache = mla::Cache::new(ms, context);
+    for _ in 0..context - 1 {
+        mla::step(ms, &fw, &mut fcache, &a, &qf, &mut fout, None).unwrap();
+    }
+    let fold_us = time(500, || {
+        fcache.truncate(context - 1);
+        mla::step(ms, &fw, &mut fcache, black_box(&a), &qf, &mut fout, pool.as_ref()).unwrap();
+    });
+
     let rs = route::Shape { experts: 128, top_k: 8, groups: 8, keep_groups: 4, scale: 2.5 };
     let r = route::Router::new(rs, &synth(11, 128, 0.05)).unwrap();
     let gate = synth(12, 128 * 1536, 0.05);
@@ -81,9 +95,10 @@ fn main() {
     println!("threads {threads}, MLA context {context}");
     println!("KDA step          {kda_us:8.1} us/layer  x18 = {:7.1} us", kda_us * 18.0);
     println!("MLA step          {mla_us:8.1} us/layer  x6  = {:7.1} us", mla_us * 6.0);
+    println!("MLA step, folded  {fold_us:8.1} us/layer  x6  = {:7.1} us", fold_us * 6.0);
     println!(
         "router logits+pick{route_us:8.1} us/layer  x23 = {:7.1} us (pick alone {pick_us:.1} us)",
         route_us * 23.0
     );
-    black_box((&out, &mout, &ids, &weights));
+    black_box((&out, &mout, &fout, &ids, &weights));
 }
