@@ -538,11 +538,16 @@ impl RowScratch {
         p: &impl Measure,
     ) -> Result<Vec<f32>> {
         let (i, o, rows) = (op.input, op.output, graph.rows);
+        let shared = graph.group.is_some() || graph.tiles.len() == 1;
+        let direct = matches!(&graph.tiles[..], [tile] if tile.padded == o);
         let mut result = p.measure(Phase::Copy, || {
-            self.output.resize(rows * graph.tiles.iter().map(|tile| tile.padded).sum::<usize>(), 0.0);
+            if !direct || !x.len().is_multiple_of(i * rows) {
+                let widths = graph.tiles.iter().map(|tile| tile.padded);
+                let width = if shared { widths.sum() } else { widths.max().unwrap_or(0) };
+                self.output.resize(rows * width, 0.0);
+            }
             vec![0.0; x.len() / i * o]
         });
-        let shared = graph.group.is_some() || graph.tiles.len() == 1;
         let input_scale = scales.map(|s| &s[..i]);
         for (x, y) in x.chunks(i * rows).zip(result.chunks_mut(o * rows)) {
             let mut submit = |tile, input: &[u8], output: &mut [f32], extent| {
@@ -554,6 +559,26 @@ impl RowScratch {
             };
             if shared {
                 p.measure(Phase::Encode, || self.prepare_encoded(&graph.encoded[0], x, i, rows, input_scale, false));
+                // A complete unpadded tile already has the caller's row stride.
+                if direct && y.len() == rows * o {
+                    let extent = graph.transfer_bytes.map_or(y.len() * 4, |(_, o)| o);
+                    submit(None, &self.encoded, y, extent)?;
+                    if let Some(s) = scales {
+                        p.measure(Phase::Scale, || {
+                            let scale = |(row, &gain): (&mut [f32], &f32)| {
+                                for (v, &s) in row.iter_mut().zip(&s[i..]) {
+                                    *v *= s * gain;
+                                }
+                            };
+                            if y.len() >= 1024 * 1024 {
+                                y.par_chunks_exact_mut(o).zip(&self.gains).with_min_len(16).for_each(scale);
+                            } else {
+                                y.chunks_exact_mut(o).zip(&self.gains).for_each(scale);
+                            }
+                        });
+                    }
+                    continue;
+                }
                 let extent = graph.transfer_bytes.map_or(self.output.len() * 4, |(_, o)| o);
                 submit(None, &self.encoded, &mut self.output, extent)?;
             }
@@ -561,10 +586,12 @@ impl RowScratch {
             for (index, tile) in graph.tiles.iter().enumerate() {
                 let end = offset + rows * tile.padded;
                 if !shared {
-                    p.measure(Phase::Encode, || {
-                        self.prepare_encoded(&graph.encoded[index], x, i, rows, input_scale, index != 0);
-                    });
-                    submit(Some(index), &self.encoded, &mut self.output[offset..end], (end - offset) * 4)?;
+                    if index == 0 || graph.encoded[index] != graph.encoded[index - 1] {
+                        p.measure(Phase::Encode, || {
+                            self.prepare_encoded(&graph.encoded[index], x, i, rows, input_scale, index != 0);
+                        });
+                    }
+                    submit(Some(index), &self.encoded, &mut self.output[..end], end * 4)?;
                 }
                 p.measure(if scales.is_some() { Phase::Scale } else { Phase::Copy }, || {
                     collect_tile(
@@ -577,7 +604,9 @@ impl RowScratch {
                         scales.map(|s| &s[i + channel..]),
                     );
                 });
-                offset = end;
+                if shared {
+                    offset = end;
+                }
                 channel += tile.output;
             }
         }
@@ -1090,6 +1119,77 @@ mod tests {
     }
 
     #[test]
+    fn encoded_tiles_reuse_one_output_without_mixing_grids_or_rows() {
+        #[derive(Debug, Default)]
+        struct Tiles(Vec<Vec<u8>>);
+        impl RowDevice for Tiles {
+            fn rows(&mut self, _: &Graph, _: Option<usize>, _: &[f32], _: &mut [f32]) -> Result<u64> {
+                unreachable!()
+            }
+            fn encoded_rows(&mut self, g: &Graph, tile: Option<usize>, x: &[u8], y: &mut [f32]) -> Result<u64> {
+                let t = tile.unwrap();
+                assert_eq!(t, self.0.len() % 3);
+                self.0.push(x.to_vec());
+                for (r, row) in y.chunks_exact_mut(g.tiles[t].padded).enumerate() {
+                    row.fill(f32::NAN);
+                    row[..g.tiles[t].output].fill((10 * r + t) as f32);
+                }
+                Ok(1)
+            }
+        }
+        let (op, _) = tiled_projection(Vec::new());
+        let tile = |output, padded| Tile { path: "test.dxnn".into(), output, padded };
+        let enc = |inv| VlaRowInput::Single(conversion(inv, 0.0));
+        let graph = Graph {
+            rows: op.rows,
+            tiles: vec![tile(1, 2), tile(1, 3), tile(2, 2)],
+            encoded: vec![enc(32.0), enc(32.0), enc(64.0)],
+            ..Graph::default()
+        };
+        let mut scratch = RowScratch::default();
+        let mut dev = Tiles::default();
+        let x = [0.5; 20];
+        let out = scratch.run(&mut dev, &graph, &op, None, &x, &mut Timing::default(), &Off).unwrap();
+        assert_eq!(scratch.output.len(), 3 * op.rows);
+        assert_eq!(dev.0.len(), 6);
+        for group in dev.0.chunks_exact(3) {
+            assert_eq!(group[0], group[1]);
+            assert_ne!(group[1], group[2]);
+        }
+        assert_ne!(dev.0[0], dev.0[3]);
+        for (r, row) in out.chunks_exact(4).enumerate() {
+            let first = (10 * (r % op.rows)) as f32;
+            assert_eq!(row, [first, first + 1.0, first + 2.0, first + 2.0]);
+        }
+    }
+
+    #[test]
+    fn encoded_full_tile_bypasses_scratch_and_matches_a_padded_batch() {
+        let grid = conversion(93.0, -1.0);
+        let (op, _) = tiled_projection(Vec::new());
+        let mut graph = Graph {
+            rows: op.rows,
+            tiles: vec![Tile { path: "test.dxnn".into(), output: 4, padded: 4 }],
+            ..Graph::default()
+        };
+        let scales = [1.0, 1.25, 2.0, 0.75, 0.1, 0.7, 1.1, 2.5];
+        let x: Vec<_> = (0..2 * op.rows * op.input).map(|i| (i as f32 - 13.0) / 23.0).collect();
+        for encoding in [VlaRowInput::Single(grid), VlaRowInput::Projection2 { grid, low_gain: 1.0 / 128.0 }] {
+            graph.encoded = vec![encoding];
+            let mut device = FormattedRows { grid, calls: 0 };
+            let mut scratch = RowScratch::default();
+            let mut t = Timing::default();
+            graph.rows = op.rows;
+            let full = scratch.run(&mut device, &graph, &op, Some(&scales), &x, &mut t, &Off).unwrap();
+            assert!(scratch.output.is_empty());
+            assert_eq!(device.calls, 2);
+            graph.rows = 2 * op.rows + 1;
+            let padded = scratch.run(&mut device, &graph, &op, Some(&scales), &x, &mut t, &Off).unwrap();
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&full), bytemuck::cast_slice::<_, u8>(&padded));
+        }
+    }
+
+    #[test]
     fn formatted_input_bytes_match_the_previous_encoder_at_vla_shapes() {
         let mut state = 0x1234_abcd_u32;
         let mut random = || {
@@ -1219,7 +1319,10 @@ mod tests {
         // Refused before scales_prefill.f32 (absent here) is read or a session opens.
         let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
         assert_eq!(err.kind, crate::ErrorKind::Model);
-        assert!(err.message.ends_with(&format!("{}: has no weight tiles; quant.json declares W8", graph.display())), "{err}");
+        assert!(
+            err.message.ends_with(&format!("{}: has no weight tiles; quant.json declares W8", graph.display())),
+            "{err}"
+        );
         std::fs::remove_file(pack.0.join("quant.json")).unwrap();
         let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
         assert!(err.message.contains("scales_prefill.f32"), "{err}");
