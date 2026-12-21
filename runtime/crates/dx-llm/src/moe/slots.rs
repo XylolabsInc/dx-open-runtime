@@ -7,10 +7,12 @@
 //!   list from record `first` to its end, uploads one of two lists before
 //!   every call B of the slot graph. The lists alternate, back to back, and
 //!   every output of B must match the simulator's output of the list just
-//!   uploaded. An output that matches the other list's instead is stale.
+//!   uploaded. An output that matches the other list's instead is stale;
+//!   one that matches neither stops the loop.
 //! - `wide`: the list's WEIGHT sources point at table sections far into
 //!   the arena (`ids` times `stride`), with the WEIGHT base at the table
-//!   start and a WEIGHT span that reaches the last section.
+//!   start and a WEIGHT span that reaches the last section. A call that
+//!   differs stops the loop.
 //!
 //! `DIR` holds `slots.dxnn`, `x.bin` (B's input), the lists (`list0.bin`
 //! and `list1.bin`, or `list.bin`), the expected outputs (`y0.bin` and
@@ -158,7 +160,8 @@ pub fn drive_stale(
         r.calls += 1;
         r.diffs += usize::from(!ok);
         r.stale += usize::from(stale);
-        if !ok && r.diffs <= SHOWN || k % 100 == 0 || k + 1 == iterations {
+        let stop = !ok && !stale;
+        if !ok && r.diffs <= SHOWN || k % 100 == 0 || k + 1 == iterations || stop {
             let worst = per.iter().map(|c| c.max_abs).fold(0f32, f32::max);
             let cos = per.iter().map(|c| c.cos).fold(1f64, f64::min);
             emit(format!(
@@ -171,6 +174,10 @@ pub fn drive_stale(
                     "DIFF"
                 }
             ));
+        }
+        if stop {
+            emit(format!("stale stopped after call {k}: the output matches neither list"));
+            break;
         }
     }
     r.pass = r.diffs == 0;
@@ -199,8 +206,9 @@ pub fn drive_wide(
         let fw = step(k == 0, bytemuck::cast_slice_mut(&mut out))?;
         outputs.extend_from_slice(bytemuck::cast_slice(&out));
         let (per, _) = verdict(&out, want, None, slots);
+        let ok = per.iter().all(|c| c.ok);
         r.calls += 1;
-        r.diffs += usize::from(!per.iter().all(|c| c.ok));
+        r.diffs += usize::from(!ok);
         for (s, c) in per.iter().enumerate() {
             emit(format!(
                 "wide call {k} slot={s} id={} units={} weight=+{} fw_us={fw} exact={}/{} max_abs={:.3e} cos={:.8} {}",
@@ -213,6 +221,10 @@ pub fn drive_wide(
                 c.cos,
                 if c.ok { "MATCH" } else { "DIFF" }
             ));
+        }
+        if !ok {
+            emit(format!("wide stopped after call {k}"));
+            break;
         }
     }
     r.pass = r.diffs == 0;
@@ -430,6 +442,20 @@ mod tests {
     }
 
     #[test]
+    fn an_output_matching_neither_list_stops_the_loop() {
+        let want = [vec![1f32, 2., 3.], vec![4f32, 5., 6.]];
+        let mut lines = Vec::new();
+        let step = |which: usize, _: bool, out: &mut [u8]| {
+            let y: [f32; 3] = if which == 1 { [9., 9., 9.] } else { [1., 2., 3.] };
+            out.copy_from_slice(bytemuck::cast_slice(&y));
+            Ok(0)
+        };
+        let r = drive_stale([&want[0], &want[1]], 3, 1000, &mut Vec::new(), step, &mut |l| lines.push(l)).unwrap();
+        assert!(!r.pass && r.calls == 2 && r.diffs == 1 && r.stale == 0, "{lines:?}");
+        assert!(lines.iter().any(|l| l == "stale stopped after call 1: the output matches neither list"));
+    }
+
+    #[test]
     fn wide_calls_compare_every_slot() {
         let want: Vec<f32> = (0..12).map(|i| i as f32 * 0.5 - 2.).collect();
         let mut lines = Vec::new();
@@ -449,7 +475,8 @@ mod tests {
             Ok(2)
         };
         let mut lines = Vec::new();
-        let r = drive_wide(&want, &[1, 2, 3], 64, 1, &mut Vec::new(), shifted, &mut |l| lines.push(l)).unwrap();
-        assert!(!r.pass && lines[2].ends_with(" DIFF") && lines[1].ends_with(" MATCH"));
+        let r = drive_wide(&want, &[1, 2, 3], 64, 3, &mut Vec::new(), shifted, &mut |l| lines.push(l)).unwrap();
+        assert!(!r.pass && r.calls == 1 && lines[2].ends_with(" DIFF") && lines[1].ends_with(" MATCH"));
+        assert_eq!(lines.last().unwrap(), "wide stopped after call 0");
     }
 }
