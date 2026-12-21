@@ -5,15 +5,16 @@
 //!
 //! A command stream (the `rmap` section of a DXNN v9 graph) is a sequence of 240-word commands of
 //! little-endian 32-bit words. A command fetches weights on PE0 when word 130 is `0x4001` and word
-//! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 4-7 of word
-//! 125 (PE0) or 210 (PE1) hold the width of that fetch divided by two: 4 for INT8, and 3, 2 and 1
-//! for 6-, 4- and 2-bit weights (dx-open-compiler `FORMAT.md` section 3a).
+//! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 10:3 of word
+//! 125 (PE0) or 210 (PE1) hold the width of that fetch in bits: 8 for INT8, and 7, 6, 5, 4 and 2 for
+//! packed weights; for even widths this equals width / 2 in bits 4-7 (dx-open-compiler `FORMAT.md`
+//! section 3a). Widths 3 and 1 do not decode on DX-M1 and are refused.
 //!
 //! Only weight tiles are held to the metadata, counted by the compiler packer's rule (`m1a_pack`
 //! `Tile::ok`): the two halves of the length word are equal, the tile's output channels `n` (low half
 //! of word 94 / 179) are a positive multiple of 64, and `n x K x bits == 8 x 64 x length` with `K`
 //! the input rows (high half of word 99 / 184). Other fetches, raw loads such as RMSNorm gamma, stay
-//! INT8 and are not counted. A fetch with a packed width (W2, W4 or W6) that is not a weight tile is
+//! INT8 and are not counted. A fetch with a packed width (W2 to W7) that is not a weight tile is
 //! an inconsistent weight fetch and an error, as `dxcc validate` reports it.
 
 use crate::schema::{ImatrixRef, QuantExt, WeightBits};
@@ -27,6 +28,8 @@ use std::path::{Path, PathBuf};
 
 /// Words per command.
 pub const COMMAND_WORDS: usize = 240;
+/// Weight widths DX-M1 decodes, in bits.
+pub const WIDTHS: [u8; 6] = [2, 4, 5, 6, 7, 8];
 /// Bytes per command.
 pub const COMMAND_BYTES: usize = COMMAND_WORDS * 4;
 /// File name of a pack's projection-group widths.
@@ -52,7 +55,7 @@ pub struct WeightFetch {
     pub command: usize,
     /// 0 for PE0 (words 125, 130, 131), 1 for PE1 (words 210, 215, 216).
     pub pe: u8,
-    /// Weight width in bits: 2, 4, 6 or 8.
+    /// Weight width in bits: 2, 4, 5, 6, 7 or 8.
     pub bits: u8,
     /// Bytes the fetch loads: the high half of the length word, in 64-byte units.
     pub bytes: u32,
@@ -70,8 +73,8 @@ impl WeightFetch {
 /// Every weight fetch of a command stream, in command order, PE0 before PE1.
 ///
 /// Fails when the stream is not a whole number of 960-byte commands, when a fetching command's width
-/// field is not 1, 2, 3 or 4, or when a fetch with a packed width (not the INT8 code 4) is not a
-/// weight tile.
+/// field is not 2, 4, 5, 6, 7 or 8, or when a fetch with a packed width (not INT8) is not a weight
+/// tile.
 pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
     if !rmap.len().is_multiple_of(COMMAND_BYTES) {
         return Err(Error::format(format!(
@@ -87,13 +90,12 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
             if word(fetch) != FETCH || word(len) == 0 {
                 continue;
             }
-            let field = (word(ctrl) >> 4) & 0xF;
-            if !(1..=4).contains(&field) {
+            let field = (word(ctrl) >> 3) & 0xFF;
+            let Some(bits) = WIDTHS.into_iter().find(|&b| u32::from(b) == field) else {
                 return Err(Error::format(format!(
-                    "command {command} PE{pe}: weight width field {field} in word {ctrl} (1 to 4 for 2, 4, 6 or 8 bits)"
+                    "command {command} PE{pe}: weight width field {field} in word {ctrl} (2, 4, 5, 6, 7 or 8 bits)"
                 )));
-            }
-            let bits = 2 * field as u8;
+            };
             let (high, low) = (word(len) >> 16, word(len) & 0xFFFF);
             let (n, k) = (u64::from(word(outputs) & 0xFFFF), u64::from(word(rows) >> 16));
             let tile = high == low
@@ -329,7 +331,7 @@ impl QuantFile {
         Self::parse(&text).map_err(|e| at(path, e))
     }
 
-    /// The version is 1, group names are plain file stems, widths are 2, 4, 6 or 8 bits, and the
+    /// The version is 1, group names are plain file stems, widths are 2, 4, 5, 6, 7 or 8 bits, and the
     /// importance matrix reference is valid.
     pub fn validate(&self) -> Result<()> {
         if self.version != QUANT_FILE_VERSION {
@@ -343,7 +345,7 @@ impl QuantFile {
                 return Err(Error::invalid(format!("{QUANT_FILE} group name {name:?} is not a file stem")));
             }
             if WeightBits::from_bits(bits).is_none() {
-                return Err(Error::invalid(format!("{QUANT_FILE} group {name}: {bits} bits (2, 4, 6 or 8)")));
+                return Err(Error::invalid(format!("{QUANT_FILE} group {name}: {bits} bits (2, 4, 5, 6, 7 or 8)")));
             }
         }
         if let Some(imatrix) = &self.imatrix {
@@ -520,6 +522,24 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// A command with weight tiles `(pe, width in bits, 64-byte units)` written at word 125/210
+    /// bits 10:3: 64 output channels and the input rows that fill the length at that width.
+    fn command_bits(tiles: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut words = [0u32; COMMAND_WORDS];
+        words[0] = 0x2008;
+        for &(pe, bits, units) in tiles {
+            let (fetch, len, ctrl, outputs, rows) = SLOTS[pe];
+            words[fetch] = FETCH;
+            words[len] = (units << 16) | units;
+            words[ctrl] = 0x01 | (bits << 3);
+            if bits > 0 && (8 * units).is_multiple_of(bits) {
+                words[outputs] = 64;
+                words[rows] = (8 * units / bits) << 16;
+            }
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
     fn stream(commands: &[&[(usize, u32, u32)]]) -> Vec<u8> {
         commands.iter().flat_map(|c| command(c)).collect()
     }
@@ -593,8 +613,10 @@ mod tests {
         assert!(err.message.contains("959 bytes is not a multiple of 960"), "{}", err.message);
         let err = weight_fetches(&[rmap.as_slice(), &[0; 4]].concat()).unwrap_err();
         assert!(err.message.contains("964 bytes"), "{}", err.message);
-        for field in [0, 5, 15] {
-            let err = weight_fetches(&stream(&[&[], &[(1, field, 8)]])).unwrap_err();
+        // 3 and 1 bits do not decode on DX-M1; 0 and widths above 8 are not widths
+        for field in [0, 1, 3, 9, 10, 30] {
+            let rmap = [command_bits(&[]), command_bits(&[(1, field, 24)])].concat();
+            let err = weight_fetches(&rmap).unwrap_err();
             assert!(
                 err.message.contains(&format!("command 1 PE1: weight width field {field} in word 210")),
                 "{}",
@@ -605,6 +627,33 @@ mod tests {
         let mut idle = command(&[]);
         idle[4 * 125..4 * 126].copy_from_slice(&0xF1u32.to_le_bytes());
         assert_eq!(weight_fetches(&idle).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn scanner_reads_odd_widths() {
+        // W5 and W7 tiles decode bit-exact on DX-M1 (width in bits at word 125/210 bits 10:3)
+        let rmap = [command_bits(&[(0, 5, 40), (1, 7, 56)]), command_bits(&[(0, 8, 64), (1, 2, 16)])].concat();
+        let tile = |command, pe, bits, units: u32| WeightFetch { command, pe, bits, bytes: units * 64, tile: true };
+        let fetches = weight_fetches(&rmap).unwrap();
+        assert_eq!(fetches, vec![tile(0, 0, 5, 40), tile(0, 1, 7, 56), tile(1, 0, 8, 64), tile(1, 1, 2, 16)]);
+        assert_eq!(fetches[0].weights(), 40 * 64 * 8 / 5);
+        assert_eq!(format_widths(&tile_widths(&fetches)), "W2,W5,W7,W8");
+        // the even widths read the same as the old width / 2 field in bits 4-7
+        assert_eq!(
+            weight_fetches(&command(&[(0, 3, 96)])).unwrap(),
+            weight_fetches(&command_bits(&[(0, 6, 96)])).unwrap()
+        );
+        // a W5 tile whose length does not match its shape is an inconsistent fetch
+        let mut bad = command_bits(&[(0, 5, 40)]);
+        bad[4 * 131..4 * 132].copy_from_slice(&((48u32 << 16) | 48).to_le_bytes());
+        assert!(weight_fetches(&bad).unwrap_err().message.contains("inconsistent weight fetch: W5"));
+        let q = quant(Some(WeightBits::W5), vec![]);
+        assert!(verify_quant(&q, &fetches[..1]).is_ok());
+        assert!(verify_quant(&q, &fetches[1..2]).is_err());
+        assert_eq!(
+            (WeightBits::from_bits(5), WeightBits::from_bits(7), WeightBits::from_bits(3)),
+            (Some(WeightBits::W5), Some(WeightBits::W7), None)
+        );
     }
 
     #[test]
@@ -893,7 +942,8 @@ mod tests {
         assert!(bad(r#"{"version": 2, "bits": {}}"#).contains("version 2"));
         assert!(bad(r#"{"bits": {}}"#).contains("version"));
         assert!(bad(r#"{"version": 1}"#).contains("bits"));
-        assert!(bad(&quant_json(r#""l00_o": 5"#, "")).contains("l00_o: 5 bits"));
+        assert!(bad(&quant_json(r#""l00_o": 3"#, "")).contains("l00_o: 3 bits"));
+        assert!(QuantFile::parse(&quant_json(r#""l00_o": 5, "head": 7"#, "")).is_ok());
         assert!(bad(&quant_json(r#""l00_o": 6.5"#, "")).contains("quant.json"));
         assert!(bad(&quant_json(r#""../l00_o": 6"#, "")).contains("not a file stem"));
         assert!(bad(&quant_json(r#""a/b": 6"#, "")).contains("not a file stem"));
