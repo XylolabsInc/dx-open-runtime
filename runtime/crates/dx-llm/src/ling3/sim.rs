@@ -6,9 +6,11 @@
 //! encodings and the expert offsets are the device executor's own, so a sim run checks the pack
 //! and the runner together without a device. Slot calls are not simulated.
 //!
-//! With a trace folder each call keeps its input and output there as `NNNNN-<graph>[-at<N>].in`
-//! and `.out` (little-endian FP32, the graph's whole input and output), for comparison with the
-//! pack builder's own emulation.
+//! With a trace folder each call keeps its input and output there as
+//! `NNNNN-gGGG-<graph>[-at<N>].in` and `.out`: the call number, the session graph index (the
+//! order of [`Manifest::graphs`]), the graph file's stem and, for a rebound call, the offset in
+//! its table file; little-endian FP32, the graph's whole input and output. That is what a
+//! comparison with the pack builder's own emulation needs.
 
 use super::Config;
 use super::device::{Device, DeviceNpu, Manifest};
@@ -146,7 +148,7 @@ impl SimDevice {
         if let Some(t) = &self.trace {
             let stem = g.path.file_stem().and_then(|s| s.to_str()).unwrap_or("graph");
             let at = weights.map_or(String::new(), |(_, at)| format!("-at{at}"));
-            let name = format!("{:05}-{stem}{at}", self.calls);
+            let name = format!("{:05}-g{graph:03}-{stem}{at}", self.calls);
             for (ext, data) in [("in", &bytes), ("out", &y)] {
                 let p = t.join(format!("{name}.{ext}"));
                 std::fs::write(&p, data).map_err(|e| Error::system(&p.display().to_string(), &e))?;
