@@ -15,6 +15,10 @@ name = "dx_open_rt"
 path = "src/bin/dx_open_rt.rs"
 
 [[bin]]
+name = "dx_open_encoder"
+path = "src/bin/dx_open_encoder.rs"
+
+[[bin]]
 name = "dx_open_llm"
 path = "src/bin/dx_open_llm.rs"
 

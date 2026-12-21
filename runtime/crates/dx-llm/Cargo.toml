@@ -18,6 +18,8 @@ dx-pack.workspace = true
 dx-profiler.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 dx-rt-test = { path = "../dx-rt-test" }

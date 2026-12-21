@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Synchronous ABI 3 execution with persistent device storage and no
-//! serial host fallback. Only a terminal graph may return a single word.
+//! serial host fallback. Only terminal graphs need an output transfer.
 
 use super::{
     CHUNK_BYTES, Device, DmaBuffer, Error, FastGraph, MapOutcome, PAGE, Plan, Residency, ResidentGraph, Result,
@@ -158,25 +158,48 @@ impl ResidentSession {
     /// Return firmware microseconds and optionally the four-byte result.
     /// Reusing a single synchronous slot keeps dynamic row bindings bounded.
     pub fn execute(&mut self, call: ResidentCall) -> Result<(u32, Option<u32>)> {
+        let mut word = [0; 4];
+        let out = if call.return_word { &mut word[..] } else { &mut [][..] };
+        let us = self.execute_into(call, out)?;
+        Ok((us, call.return_word.then(|| u32::from_le_bytes(word))))
+    }
+
+    /// Copy exactly one complete FP32 terminal vector. Ordinary calls keep
+    /// SKIP_OUT and the decoder's winner path still transfers only four bytes.
+    pub fn execute_vector(&mut self, call: ResidentCall, out: &mut [u8]) -> Result<u32> {
+        let graph = self.graphs.get(call.graph).ok_or_else(|| Error::invalid("invalid graph index"))?;
+        if call.return_word || out.len() != graph.model.output_bytes as usize {
+            return Err(Error::invalid("terminal vector size mismatch"));
+        }
+        self.execute_into(call, out)
+    }
+
+    fn execute_into(&mut self, call: ResidentCall, out: &mut [u8]) -> Result<u32> {
         if self.failed {
             return Err(Error::runtime("resident submission previously failed"));
         }
         let g = self.graphs.get(call.graph).ok_or_else(|| Error::invalid("invalid resident graph index"))?;
-        let plan = call.plan(g, self.bytes, self.info.spin_us)?;
+        let mut plan = call.plan(g, self.bytes, self.info.spin_us)?;
+        if !out.is_empty() {
+            plan.flags &= !SKIP_OUT;
+            plan.graph[0].output_bytes = out.len() as u32;
+        }
         self.failed = true;
         self.device.install(&plan, None)?;
         self.device.execute(plan.slot, false)?;
         let response = self.device.result(0)?;
-        let word = if call.return_word {
+        if !out.is_empty() {
             let start = PAGE as usize + plan.input_bytes as usize;
-            let bytes =
-                self.device.os.window().get(start..start + 4).ok_or_else(|| Error::runtime("missing token result"))?;
-            Some(u32::from_le_bytes(bytes.try_into().unwrap()))
-        } else {
-            None
-        };
+            let bytes = self
+                .device
+                .os
+                .window()
+                .get(start..start + out.len())
+                .ok_or_else(|| Error::runtime("missing terminal output"))?;
+            out.copy_from_slice(bytes);
+        }
         self.failed = false;
-        Ok((response.inf_time, word))
+        Ok(response.inf_time)
     }
 }
 

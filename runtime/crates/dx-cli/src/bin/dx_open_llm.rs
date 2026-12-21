@@ -15,7 +15,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
+const USAGE: &str = "dx_open_llm --embed --pack DIR [--plan | --ids FILE --output FILE] [--hybrid] [--simulate DXCC_SIM]
+dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid] [--lfm3] [--fp32 FILE] [--plan] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
@@ -498,6 +499,11 @@ fn run(args: &[String]) -> Result<()> {
     if args.len() == 2 && args[1] == "--help" {
         print!("{USAGE}");
         return Ok(());
+    }
+    if args.iter().skip(1).any(|arg| arg == "--embed") {
+        let mut rest = args[1..].to_vec();
+        rest.remove(rest.iter().position(|arg| arg == "--embed").unwrap());
+        return dx_cli::encoder(&rest, true);
     }
     let o = parse(args)?;
     let pack = o.pack.clone().expect("validated");
