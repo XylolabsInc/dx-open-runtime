@@ -87,7 +87,14 @@ impl Meta {
             if self.vision() {
                 check(
                     self.output > 0
+                        && self.output.is_multiple_of(64)
                         && !self.vision.is_empty()
+                        && self.vision.len() <= 8
+                        && self.vision.iter().enumerate().all(|(i, &(layer, at))| {
+                            self.vision[..i].iter().all(|&(other, start)| {
+                                layer != other && start.abs_diff(at) >= self.frames * self.output
+                            })
+                        })
                         && self.vision.iter().all(|&(_, at)| {
                             at.is_multiple_of(64)
                                 && at <= self.workspace
@@ -140,13 +147,13 @@ fn check_embed_bank(g: &Graph, m: &Model) -> Result<()> {
         "linear" => (n, t),
         "balance" => (2 * n, n + 64),
         "post" => (2 * n + 64, n),
-        "ln" => (3 * n, n),
+        "ln" | "clip" => (3 * n, n),
         "rms" | "add" | "mul" | "swiglu" | "geglu" | "glu" => (2 * n, n),
         "rope" => {
             check(t <= 2, "bad RoPE axes")?;
             (2 * n, n)
         }
-        "silu" | "sigmoid" | "relu" | "gelu" | "tanh" | "l2" | "softmax" => (n, n),
+        "silu" | "sigmoid" | "relu" | "gelu" | "gelu_erf" | "tanh" | "l2" | "softmax" => (n, n),
         "depthwise" if matches!(t, 7 | 9) => ((2 * t + 1) * n, n),
         "mean" => (t * n, n),
         "attn" => (n + t + 2 * t * n, n),
@@ -277,7 +284,13 @@ impl Plan {
                 let terminal = if meta.embedding() {
                     g.kind == "l2" && i + 1 == records.len()
                 } else if meta.vision() {
-                    g.kind == "move" && i + meta.vision.len() * meta.frames >= records.len()
+                    let index = returned - 1;
+                    g.kind == "move"
+                        && i + meta.vision.len() * meta.frames == records.len() + index
+                        && meta
+                            .vision
+                            .get(index / meta.frames)
+                            .is_some_and(|&(_, at)| row == Some(bytes(at + index % meta.frames * meta.output)))
                 } else {
                     g.kind == "winner" && (!meta.rnnt() || i + 1 == records.len())
                 };
@@ -476,6 +489,37 @@ mod tests {
         pack.write("calls.bin", bytemuck::cast_slice::<u32, u8>(&[0, 0, TABLE + 64, 1, 0, 1, 64, NONE, 0, 64]));
         assert!(open().is_err());
     }
+    #[test]
+    fn vision_retains_disjoint_features_in_decoder_layer_order() {
+        let pack = TestPack::new("vision-spans");
+        let mut manifest = json!({
+            "version":1,"family":"granite-vision","length":1,"vocab":0,
+            "input":0,"input_words":64,"workspace":512,"output":64,"frames":1,
+            "phase":[],"vision":[[9,128],[0,192]],
+            "graphs":[{"kind":"move","width":64,"rows":1,"scale":1,
+                "input":64,"output":64,"arena_bytes":256,"weight_bytes":256}]
+        });
+        pack.write("tables.bin", [0; 256]);
+        write_dxnn(&pack.0.join("0.dxnn"), 1, 64, 64, &[0; 256], 960);
+        let set = |m: &serde_json::Value| pack.write("encoder.json", m.to_string());
+        set(&manifest);
+        let mut calls = [0u32, 64, TABLE, 0, 0, 0, 128, TABLE, 0, 0, 0, 320, 128, 0, 64, 0, 320, 192, 0, 64];
+        pack.write("calls.bin", bytemuck::cast_slice::<u32, u8>(&calls));
+        let plan = Plan::open(&pack.0).unwrap();
+        assert_eq!(plan.vision_spans(), [(9, 512..768), (0, 768..1024)]);
+        assert!(Plan::open_embed(&pack.0).is_err());
+        for bad in [json!([0, 128]), json!([9, 192]), json!([0, 512])] {
+            manifest["vision"][1] = bad;
+            set(&manifest);
+            assert!(Plan::open(&pack.0).is_err());
+        }
+        manifest["vision"][1] = json!([0, 192]);
+        set(&manifest);
+        calls[12] = 192;
+        pack.write("calls.bin", bytemuck::cast_slice::<u32, u8>(&calls));
+        assert!(Plan::open(&pack.0).is_err());
+    }
+
     #[test]
     fn rnnt_blank_preserves_predictor_and_cap_advances_frame() {
         let meta: Meta = serde_json::from_value(json!({

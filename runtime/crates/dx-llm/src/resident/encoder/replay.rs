@@ -91,6 +91,21 @@ fn softmax(x: &mut [f32]) {
     }
 }
 
+// Integrate the normal density for the hybrid Q-Former reference.
+fn gaussian_gelu(x: f32) -> f32 {
+    if x.abs() > 6. {
+        return x.max(0.);
+    }
+    let step = f64::from(x) / 32.;
+    let density = |t: f64| (-0.5 * t * t).exp() / std::f64::consts::TAU.sqrt();
+    let mut cdf = 0.5;
+    for i in 0..16 {
+        let z = f64::from(2 * i) * step;
+        cdf += step * (density(z) + 4. * density(z + step) + density(z + 2. * step)) / 3.;
+    }
+    x * cdf as f32
+}
+
 fn host(g: &Graph, x: &[f32], weight: &[u8]) -> Result<Vec<f32>> {
     let (n, t) = (g.width, g.rows);
     let mut y = vec![0.; g.output];
@@ -188,6 +203,8 @@ fn host(g: &Graph, x: &[f32], weight: &[u8]) -> Result<Vec<f32>> {
                     "post" => a * x[n + i] * x[2 * n],
                     "add" => a + x[n + i],
                     "relu" => a.max(0.),
+                    "clip" => a.max(x[n + i]).min(x[2 * n + i]),
+                    "gelu_erf" => gaussian_gelu(a),
                     "sigmoid" => sigmoid(a),
                     "silu" => a * sigmoid(a),
                     "tanh" => a.tanh(),
