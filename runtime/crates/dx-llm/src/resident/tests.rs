@@ -308,3 +308,122 @@ fn plan_both_qwen3_shapes() {
         );
     }
 }
+
+// Optional golden generator for a real pack: replays the resident schedule submission by
+// submission through dxcc-sim against a byte arena, without a device or host model math.
+//   DXCC_BIN=DIR (with dxcc-sim) DX_REPLAY_PACK=PACK DX_REPLAY_GRAPHS=GRAPHS DX_REPLAY_AUX=RESIDENT
+//   DX_REPLAY_IDS=a.ids,b.ids DX_REPLAY_OUT=DIR [DX_REPLAY_MAX_NEW=4] [DX_REPLAY_TRACE=1] [DX_REPLAY_CTX=N]
+//   [DX_REPLAY_WORK=DIR (scratch, default the output)]
+// Prompts run in order in one arena, as one dx_open_llm session does. Greedy mode ignores EOS
+// and writes <stem>.tokens; trace mode teacher-forces the second line and writes <stem>.argmax.
+#[test]
+#[ignore = "requires dxcc-sim and a pack"]
+fn replay_pack() {
+    use std::process::Command;
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("set {k}"));
+    let opt = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let sim = PathBuf::from(var("DXCC_BIN")).join("dxcc-sim");
+    let (pack, graphs, aux) = (
+        PathBuf::from(var("DX_REPLAY_PACK")),
+        PathBuf::from(var("DX_REPLAY_GRAPHS")),
+        PathBuf::from(var("DX_REPLAY_AUX")),
+    );
+    let out_dir = PathBuf::from(var("DX_REPLAY_OUT"));
+    let work = opt("DX_REPLAY_WORK").map(PathBuf::from).unwrap_or_else(|| out_dir.clone());
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let max_new: usize = opt("DX_REPLAY_MAX_NEW").map_or(4, |v| v.parse().unwrap());
+    let trace = opt("DX_REPLAY_TRACE").is_some_and(|v| v == "1");
+    let ctx = opt("DX_REPLAY_CTX").map_or_else(|| capacity(&aux).unwrap(), |v| v.parse().unwrap());
+    let plan = Plan::open(&pack, &graphs, &aux, ctx).unwrap();
+    let p = &plan.program;
+    let mut mem = vec![0u8; p.arena * 4];
+    p.upload(&plan.file, &mut |at, b| {
+        mem[at as usize..at as usize + b.len()].copy_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    let (input, output, row) = (work.join("replay.in"), work.join("replay.out"), work.join("replay.row"));
+    // Row moves copy their WEIGHT span byte for byte (checked in dxcc-sim by
+    // test_resident.py); DX_REPLAY_SIM_MOVES=1 runs them through dxcc-sim too.
+    let sim_moves = opt("DX_REPLAY_SIM_MOVES").is_some_and(|v| v == "1");
+    let step = |mem: &mut Vec<u8>, id: usize, pos: usize, predict: bool| -> Option<usize> {
+        let end = if predict { p.steps.len() } else { p.head };
+        let mut result = None;
+        for s in &p.steps[..end] {
+            let c = s.bind(id, pos, 0);
+            let g = &plan.plan.models()[c.graph];
+            let off = c.input as usize;
+            let dst = off + g.input_bytes as usize;
+            let stem = p.paths[c.graph].file_stem().unwrap().to_string_lossy();
+            if !sim_moves && stem.starts_with("move-") && !c.return_word {
+                let (r, n) = (c.row.unwrap() as usize, g.output_bytes as usize);
+                assert_eq!(g.weight.size as usize, n);
+                mem.copy_within(r..r + n, dst);
+                continue;
+            }
+            fs::write(&input, &mem[off..dst]).unwrap();
+            let mut cmd = Command::new(&sim);
+            cmd.arg("run").arg(&p.paths[c.graph]).arg(&input).arg(&output);
+            if let Some(r) = c.row {
+                fs::write(&row, &mem[r as usize..r as usize + g.weight.size as usize]).unwrap();
+                cmd.arg("--weights").arg(&row);
+            }
+            let r = cmd.output().unwrap();
+            assert!(
+                r.status.success(),
+                "dxcc-sim {}: {}",
+                p.paths[c.graph].display(),
+                String::from_utf8_lossy(&r.stderr)
+            );
+            let y = fs::read(&output).unwrap();
+            assert_eq!(y.len(), g.output_bytes as usize);
+            if c.return_word {
+                result = Some(token(u32::from_le_bytes(y[..4].try_into().unwrap()), p.dims.vocab).unwrap());
+            }
+            mem[dst..dst + y.len()].copy_from_slice(&y);
+        }
+        assert_eq!(result.is_some(), predict);
+        result
+    };
+    for ids in var("DX_REPLAY_IDS").split(',') {
+        let path = PathBuf::from(ids);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let parse = |l: Option<&str>| -> Vec<usize> {
+            l.unwrap_or("").split_whitespace().map(|t| t.parse().unwrap()).collect()
+        };
+        let mut prompt = parse(lines.next());
+        let truth = parse(lines.next());
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let start = Instant::now();
+        let mut got = vec![];
+        if trace {
+            assert!(!truth.is_empty(), "trace needs a continuation line");
+            prompt.extend_from_slice(&truth[..truth.len() - 1]);
+            assert!(prompt.len() <= ctx);
+            for (pos, &id) in prompt.iter().enumerate() {
+                got.push(step(&mut mem, id, pos, true).unwrap());
+                eprintln!("replay {stem} pos {pos} id {} at {:.1} s", got[pos], start.elapsed().as_secs_f64());
+            }
+        } else {
+            assert!(prompt.len() + max_new - 1 <= ctx);
+            let mut next = 0;
+            for (pos, &id) in prompt.iter().enumerate() {
+                if let Some(t) = step(&mut mem, id, pos, pos + 1 == prompt.len()) {
+                    next = t;
+                }
+            }
+            for i in 0..max_new {
+                got.push(next);
+                if i + 1 == max_new {
+                    break;
+                }
+                next = step(&mut mem, next, prompt.len() + i, true).unwrap();
+            }
+        }
+        let body: String = got.iter().map(|t| format!("{t}\n")).collect();
+        fs::write(out_dir.join(format!("{stem}.{}", if trace { "argmax" } else { "tokens" })), body).unwrap();
+        eprintln!("replay {stem}: {} ids in {:.1} s: {got:?}", got.len(), start.elapsed().as_secs_f64());
+    }
+}

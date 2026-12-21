@@ -38,7 +38,8 @@ pub struct Options {
 /// log-softmax as IEEE halves (exact KL to about 1e-4 relative) and each `.arg` entry the
 /// reference argmax as a little-endian i32, so traces need no logit storage.
 struct Reference {
-    lp: std::io::BufReader<File>,
+    /// Absent for device-ID traces, which read only the argmax file.
+    lp: Option<std::io::BufReader<File>>,
     arg: std::io::BufReader<File>,
     half: Vec<u8>,
     kl: f64,
@@ -48,14 +49,14 @@ struct Reference {
 }
 
 impl Reference {
-    fn open(path: &Path, vocab: usize) -> Result<Self> {
+    fn open(path: &Path, vocab: usize, ids_only: bool) -> Result<Self> {
         let open = |p: &Path| {
             File::open(p)
                 .map(std::io::BufReader::new)
                 .map_err(|e| Error::system(&format!("cannot open reference {}", p.display()), &e))
         };
         Ok(Self {
-            lp: open(path)?,
+            lp: if ids_only { None } else { Some(open(path)?) },
             arg: open(&path.with_extension("arg"))?,
             half: vec![0; 2 * vocab],
             kl: 0.0,
@@ -68,7 +69,8 @@ impl Reference {
     fn score(&mut self, logits: &[f32], target: i64) -> Result<()> {
         use std::io::Read;
         let mut arg = [0u8; 4];
-        if self.lp.read_exact(&mut self.half).is_err() || self.arg.read_exact(&mut arg).is_err() {
+        let lp = self.lp.as_mut().ok_or_else(|| Error::runtime("reference without log-probabilities"))?;
+        if lp.read_exact(&mut self.half).is_err() || self.arg.read_exact(&mut arg).is_err() {
             return Err(Error::runtime("reference shorter than the trace"));
         }
         let high = crate::kernels::max(logits);
@@ -84,6 +86,18 @@ impl Reference {
         if target >= 0 {
             self.nll -= f64::from(logits[target as usize]) - log_z;
         }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Score a device-selected token ID: top-1 against the reference argmax only.
+    fn score_id(&mut self, id: i64) -> Result<()> {
+        use std::io::Read;
+        let mut arg = [0u8; 4];
+        if self.arg.read_exact(&mut arg).is_err() {
+            return Err(Error::runtime("reference shorter than the trace"));
+        }
+        self.top1 += u64::from(id == i64::from(i32::from_le_bytes(arg)));
         self.rows += 1;
         Ok(())
     }
@@ -200,11 +214,16 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
     let (tokens_path, csv_path, trace_path) = (file("tokens"), file("csv"), file("logits.f32"));
     let mut tokens = create(&tokens_path)?;
     let mut csv = create(&csv_path)?;
+    // An engine without host logits traces the device argmax per position: `<stem>.argmax`
+    // holds one ID per predicting position and `<stem>.stats` only rows and top-1.
+    let ids_trace = options.trace && engine.ids_only();
     let mut reference = match (&options.reference, options.trace) {
-        (Some(dir), true) => Some(Reference::open(&dir.join(format!("{stem}.lp16")), engine.vocab())?),
+        (Some(dir), true) => Some(Reference::open(&dir.join(format!("{stem}.lp16")), engine.vocab(), ids_trace)?),
         _ => None,
     };
-    let mut trace = if options.trace && reference.is_none() { Some(create(&trace_path)?) } else { None };
+    let argmax_path = file("argmax");
+    let mut argmax = if ids_trace { Some(create(&argmax_path)?) } else { None };
+    let mut trace = if options.trace && reference.is_none() && !ids_trace { Some(create(&trace_path)?) } else { None };
     // The token each predicting position is scored against.
     let target = |position: usize| prompt.get(position + 1).or(truth.last()).copied().unwrap_or(-1);
     writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms,host_cpu_ms,since_prompt_ms")
@@ -309,6 +328,8 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
             return Err(Error::invalid("deepstack residuals require an active --prefill path"));
         } else if predict && greedy_direct {
             engine.forward_greedy(token, position as i64, &mut t)? as i64
+        } else if predict && ids_trace {
+            engine.forward_argmax(token, position as i64, &mut t)? as i64
         } else if predict && !options.trace
             && let Some(result) = engine.forward_sampled(token, position as i64, options.temperature, &mut t)
         {
@@ -350,7 +371,12 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
             t.wall, t.device, t.runtime, t.head_wall, t.head_device
         )
         .map_err(write_err(&csv_path))?;
-        if let (Some(r), true) = (reference.as_mut(), predict) {
+        if let (Some(a), true) = (argmax.as_mut(), predict) {
+            writeln!(a, "{next}").map_err(write_err(&argmax_path))?;
+        }
+        if let (Some(r), true, true) = (reference.as_mut(), predict, ids_trace) {
+            r.score_id(next)?;
+        } else if let (Some(r), true) = (reference.as_mut(), predict) {
             r.score(engine.output(), target(position))?;
         } else if let (Some(trace), true) = (trace.as_mut(), predict) {
             trace.write_all(bytemuck::cast_slice(engine.output())).map_err(write_err(&trace_path))?;
@@ -380,11 +406,18 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
     if let Some(r) = reference {
         let stats_path = file("stats");
         let mut stats = create(&stats_path)?;
-        writeln!(stats, "rows {} kl_sum {} top1 {} nll_sum {}", r.rows, general17(r.kl), r.top1, general17(r.nll))
-            .map_err(write_err(&stats_path))?;
+        if ids_trace {
+            writeln!(stats, "rows {} top1 {}", r.rows, r.top1)
+        } else {
+            writeln!(stats, "rows {} kl_sum {} top1 {} nll_sum {}", r.rows, general17(r.kl), r.top1, general17(r.nll))
+        }
+        .map_err(write_err(&stats_path))?;
         stats.flush().map_err(write_err(&stats_path))?;
     } else if let Some(mut trace) = trace {
         trace.flush().map_err(write_err(&trace_path))?;
+    }
+    if let Some(mut a) = argmax {
+        a.flush().map_err(write_err(&argmax_path))?;
     }
     tokens.flush().map_err(write_err(&tokens_path))?;
     csv.flush().map_err(write_err(&csv_path))?;
@@ -449,6 +482,76 @@ mod tests {
         assert_eq!(half_to_f64(0x3c00), 1.0);
         assert_eq!(half_to_f64(0xc400), -4.0);
         assert_eq!(half_to_f64(0x0001), 2f64.powi(-24));
+    }
+
+    #[test]
+    fn id_only_trace_scores_device_argmax_without_logits() {
+        use super::{Options, run_prompt};
+        use crate::sample::Mt19937_64;
+        use crate::{Engine, Error, Result, Timing};
+
+        struct Ids;
+        impl Engine for Ids {
+            fn context(&self) -> usize {
+                16
+            }
+            fn vocab(&self) -> usize {
+                8
+            }
+            fn stop(&self, _token: u32) -> bool {
+                false
+            }
+            fn output(&self) -> &[f32] {
+                &[]
+            }
+            fn residency(&self) -> crate::Residency {
+                crate::Residency::default()
+            }
+            fn kv_bytes(&self) -> u64 {
+                0
+            }
+            fn head_shards(&self) -> usize {
+                0
+            }
+            fn head_batched(&self) -> bool {
+                false
+            }
+            fn ids_only(&self) -> bool {
+                true
+            }
+            fn forward(&mut self, _token: i64, _position: i64, predict: bool, _timing: &mut Timing) -> Result<()> {
+                if predict { Err(Error::invalid("no logits")) } else { Ok(()) }
+            }
+            fn forward_argmax(&mut self, token: i64, _position: i64, _timing: &mut Timing) -> Result<usize> {
+                Ok((token as usize + 1) % 8)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("dx-llm-id-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = dir.join("w.ids");
+        std::fs::write(&ids, "1 2\n3 4 5\n").unwrap();
+        let arg: Vec<u8> = [2i32, 3, 0, 5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("w.arg"), arg).unwrap();
+        let opts = Options {
+            output: dir.clone(),
+            max_new: 1,
+            temperature: 0.0,
+            trace: true,
+            continuation_only: false,
+            prefill: false,
+            fixed_length: false,
+            reference: Some(dir.clone()),
+            profiler: None,
+        };
+        run_prompt(&mut Ids, &opts, &ids, &mut Mt19937_64::new(0)).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("w.argmax")).unwrap(), "2\n3\n4\n5\n");
+        assert_eq!(std::fs::read_to_string(dir.join("w.stats")).unwrap(), "rows 4 top1 3\n");
+        assert!(!dir.join("w.logits.f32").exists());
+        std::fs::write(dir.join("w.arg"), [0u8; 12]).unwrap();
+        assert!(run_prompt(&mut Ids, &opts, &ids, &mut Mt19937_64::new(0)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

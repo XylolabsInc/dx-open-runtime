@@ -429,8 +429,7 @@ fn resident_options(o: &Options) -> Result<()> {
         || !o.temperature.is_finite()
         || o.temperature < 0.
         || o.max_new < 1
-        || o.trace
-        || o.reference.is_some()
+        || ((o.trace || o.reference.is_some()) && o.temperature != 0.)
         || o.prefill
         || o.numerics != Numerics::Default
         || o.kv_dtype != KvDtype::Fp32
@@ -442,7 +441,7 @@ fn resident_options(o: &Options) -> Result<()> {
         || o.verify_shared_weights
     {
         return Err(Error::invalid(
-            "resident decode requires serial text, FP32 KV and synchronous ABI 3 without logit reads or profiling. Use --hybrid for comparison",
+            "resident decode requires serial text, FP32 KV and synchronous ABI 3 without logit reads or profiling; traces are greedy and record device IDs. Use --hybrid for comparison",
         ));
     }
     Ok(())
@@ -574,7 +573,8 @@ mod tests {
     #[test]
     fn resident_decode_never_falls_back_for_sampling_or_logits() {
         assert!(resident_options(&parse(&args(&[])).unwrap()).is_ok());
-        for extra in [&["--trace"][..], &["--prefill"], &["--kv-dtype", "bf16"], &["--split"]] {
+        assert!(resident_options(&parse(&args(&["--trace"])).unwrap()).is_ok());
+        for extra in [&["--trace", "--temperature", "0.7"][..], &["--prefill"], &["--kv-dtype", "bf16"], &["--split"]] {
             assert!(resident_options(&parse(&args(extra)).unwrap()).is_err());
         }
         assert!(parse(&args(&["--hybrid", "--resident-dir", "aux"])).is_err());
