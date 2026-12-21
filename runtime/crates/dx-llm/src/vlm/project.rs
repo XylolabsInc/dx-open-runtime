@@ -152,7 +152,9 @@ impl RowScratch {
         for (g, layout) in proj.row_io.iter().enumerate() {
             if matches!(layout, Some(Input::Float | Input::Fixed)) {
                 let graph = &proj.graphs[g];
-                scaled = scaled.max(graph.seq * graph.input);
+                if proj.outlier_k[g] != 0 || matches!(layout, Some(Input::Fixed)) {
+                    scaled = scaled.max(graph.seq * graph.input);
+                }
                 rows = rows.max(graph.seq);
                 if proj.outlier_k[g] != 0 {
                     order = order.max(graph.seq * graph.input);
@@ -216,6 +218,37 @@ fn normalize(
                 .for_each(|(r, ((dst, gain), order))| prepare(r, dst, gain, order));
         }
     }
+}
+
+/// Write normalized FP32 rows directly into the transfer buffer. Inactive
+/// rows and stride padding must match the standard tensor packer.
+fn pack_normalized_float(
+    m: &Model,
+    dst: &mut [u8],
+    x: &[f32],
+    scale: &[f32],
+    gains: &[f32],
+    shift: f32,
+    pool: Option<&ThreadPool>,
+) -> Result<()> {
+    let t = &m.inputs[0];
+    let bytes = &mut dst[t.offset as usize..(t.offset + t.bytes) as usize];
+    let rows: &mut [f32] =
+        bytemuck::try_cast_slice_mut(bytes).map_err(|_| Error::runtime("misaligned FP32 prefill input"))?;
+    let (width, stride) = (t.channels, t.stride / 4);
+    let (active, tail) = rows.split_at_mut(gains.len() * stride);
+    tail.fill(0.0);
+    let a = 1.0 / (1.0 + shift);
+    let b = shift * a;
+    for_rows(pool.filter(|_| x.len() >= 8192), active, stride, |r, row| {
+        let inv = 1.0 / gains[r];
+        let src = &x[r * width..(r + 1) * width];
+        for ((d, &v), &s) in row[..width].iter_mut().zip(src).zip(scale) {
+            *d = ((v * s) * inv).mul_add(a, b);
+        }
+        row[width..].fill(0.0);
+    });
+    Ok(())
 }
 
 fn pack_rows(
@@ -335,7 +368,13 @@ impl Projector {
         } else {
             n * iw
         }];
+        let direct = !is_fused && k == 0 && matches!(layout, Input::Float);
         let input = if is_fused {
+            x
+        } else if direct {
+            for_rows(pool.filter(|_| x.len() >= 8192), gain, 1, |r, g| {
+                g[0] = scaled_absmax(&x[r * iw..(r + 1) * iw], in_s);
+            });
             x
         } else {
             let scaled = &mut self.row_scratch.scaled[..x.len()];
@@ -344,7 +383,13 @@ impl Projector {
         };
         let weights = self.outlier_wt[g].and_then(|at| self.outlier_map.as_ref().map(|m| &m.all()[at..]));
         let start = Instant::now();
-        let fill = |m: &Model, dst: &mut [u8]| pack_rows(m, dst, layout, input, in_s, n, pool);
+        let fill = |m: &Model, dst: &mut [u8]| {
+            if direct {
+                pack_normalized_float(m, dst, input, in_s, gain, shift, pool)
+            } else {
+                pack_rows(m, dst, layout, input, in_s, n, pool)
+            }
+        };
         let read = |m: &Model, data: &[u8]| {
             let (data, stride) = output_rows(m, data)?;
             let rescale = |r: usize, row: &mut [f32]| {
@@ -433,6 +478,12 @@ mod tests {
             m.inputs[0].pack_f32(&legacy, bytemuck::cast_slice_mut(&mut expected)).unwrap();
             pack_rows(&m, bytemuck::cast_slice_mut(&mut packed), Input::Float, &scaled, &s, n, pool.as_ref()).unwrap();
             assert_eq!(expected, packed, "k={k} shift={shift}");
+            if k == 0 {
+                packed[16..].fill(0xdead_beef);
+                pack_normalized_float(&m, bytemuck::cast_slice_mut(&mut packed), &x, &s, &gain, shift, pool.as_ref())
+                    .unwrap();
+                assert_eq!(expected, packed);
+            }
         }
     }
 
