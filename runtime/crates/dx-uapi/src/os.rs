@@ -27,7 +27,6 @@ use crate::abi::{
 };
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
@@ -54,85 +53,94 @@ pub fn page_size() -> io::Result<usize> {
 
 /// Page-aligned, zero-initialised buffer used for DMA. Buffers >= 1 MiB are
 /// allocated via 2 MiB-aligned anonymous `mmap` + `MADV_HUGEPAGE` before faulting
-/// so dxm1-open 3.2.0 polled SG eDMA coalesces transfers into 2 MiB hugepages.
+/// when available. All sizes use isolated mappings. On a failed wait, closing
+/// the descriptor precedes unmapping. Driver pins can outlive the mapping
+/// without exposing those pages to another heap allocation.
 #[derive(Debug)]
 pub struct DmaBuffer {
     ptr: NonNull<u8>,
-    layout: Layout,
+    len: usize,
     mmap_len: usize,
 }
 
-// SAFETY: the buffer is uniquely owned heap/mmap memory.
+// SAFETY: the anonymous mapping is exclusively owned by this buffer.
 unsafe impl Send for DmaBuffer {}
 
 impl DmaBuffer {
+    const HUGE: usize = 2 << 20;
+
     pub fn new(bytes: usize) -> io::Result<Self> {
         let size = bytes.max(1);
-        let layout =
-            Layout::from_size_align(size, host_page()?).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        const HP: usize = 2 << 20;
         if size >= (1 << 20)
-            && let Some(rounded) = size.checked_add(HP - 1).map(|n| n & !(HP - 1))
-            && let Some(total) = rounded.checked_add(HP)
+            && let Ok(buf) = Self::map(size, true, false)
         {
-            // SAFETY: fresh private anonymous mapping.
-            let raw = unsafe {
-                libc::mmap(
-                    core::ptr::null_mut(),
-                    total,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if raw != libc::MAP_FAILED {
-                let base = raw as usize;
-                let aligned = (base + HP - 1) & !(HP - 1);
-                let prefix = aligned - base;
-                // SAFETY: trim unaligned head/tail outside the 2 MiB-aligned region.
-                unsafe {
-                    if prefix > 0 {
-                        libc::munmap(raw, prefix);
-                    }
-                    let suffix = total - prefix - rounded;
-                    if suffix > 0 {
-                        libc::munmap((aligned + rounded) as *mut c_void, suffix);
-                    }
-                    #[cfg(target_os = "linux")]
-                    libc::madvise(aligned as *mut c_void, rounded, libc::MADV_HUGEPAGE);
-                    core::ptr::write_bytes(aligned as *mut u8, 0, size);
-                }
-                let ptr = NonNull::new(aligned as *mut u8).expect("aligned mmap address is non-null");
-                return Ok(Self { ptr, layout, mmap_len: rounded });
-            }
+            return Ok(buf);
         }
-        // SAFETY: the layout has a non-zero size.
-        let ptr = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(ptr).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        Ok(Self { ptr, layout, mmap_len: 0 })
+        Self::map(size, false, false)
     }
 
-    /// A zeroed 2 MiB-aligned buffer with a length rounded to 2 MiB. On Linux,
-    /// advise `MADV_HUGEPAGE` before the first write for short polled SG lists.
+    /// Round the visible length and alignment to 2 MiB and require huge page advice on Linux.
     pub fn huge(bytes: usize) -> io::Result<Self> {
-        const HUGE: usize = 2 << 20;
-        let span = bytes.max(1).div_ceil(HUGE) * HUGE;
-        let layout = Layout::from_size_align(span, HUGE).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: the layout has a non-zero size.
-        let ptr = NonNull::new(unsafe { alloc(layout) }).ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        // Owned from here, so an error below frees it; nothing reads it before the zeroing.
-        let buffer = Self { ptr, layout, mmap_len: 0 };
-        // SAFETY: madvise on memory this buffer owns.
-        #[cfg(target_os = "linux")]
-        check(unsafe { libc::madvise(ptr.as_ptr().cast(), span, libc::MADV_HUGEPAGE) })?;
-        // SAFETY: ptr is valid for `span` writable bytes.
-        unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, span) };
-        Ok(buffer)
+        let len = bytes.max(1).checked_next_multiple_of(Self::HUGE).ok_or(io::ErrorKind::InvalidInput)?;
+        Self::map(len, true, true)
+    }
+
+    fn map(len: usize, huge: bool, require_advice: bool) -> io::Result<Self> {
+        let page = host_page()?;
+        let align = if huge { Self::HUGE } else { page };
+        let span = len.checked_next_multiple_of(align).ok_or(io::ErrorKind::InvalidInput)?;
+        let bytes = align
+            .checked_sub(page)
+            .and_then(|extra| span.checked_add(extra))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: a fresh, private, writable anonymous mapping, owned immediately.
+        let mut mapping = unsafe {
+            let p = libc::mmap(
+                core::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            Self { ptr: checked_mapping(p, bytes)?, len, mmap_len: bytes }
+        };
+        let prefix = mapping.ptr.as_ptr().align_offset(align);
+        let suffix = (bytes - span).checked_sub(prefix).ok_or(io::ErrorKind::InvalidInput)?;
+        // SAFETY: both cuts are page multiples outside the retained span. Update
+        // ownership after each successful cut so Drop covers every error path.
+        unsafe {
+            if prefix != 0 {
+                check(libc::munmap(mapping.ptr.as_ptr().cast(), prefix))?;
+                mapping.ptr = mapping.ptr.add(prefix);
+                mapping.mmap_len -= prefix;
+            }
+            if suffix != 0 {
+                check(libc::munmap(mapping.ptr.as_ptr().add(span).cast(), suffix))?;
+                mapping.mmap_len -= suffix;
+            }
+            #[cfg(target_os = "linux")]
+            if huge {
+                let rc = libc::madvise(mapping.ptr.as_ptr().cast(), span, libc::MADV_HUGEPAGE);
+                if require_advice {
+                    check(rc)?;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = require_advice;
+            // Fault the pages before registration, after the huge page hint.
+            core::ptr::write_bytes(mapping.ptr.as_ptr(), 0, len);
+        }
+        #[cfg(test)]
+        if FAIL_AFTER_MAP.replace(false) {
+            return Err(io::Error::other("injected DMA setup failure"));
+        }
+        Ok(mapping)
     }
 
     pub fn len(&self) -> usize {
-        self.layout.size()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,16 +163,35 @@ impl DmaBuffer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static UNMAPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAIL_AFTER_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
-        if self.mmap_len > 0 {
-            // SAFETY: mapped with this aligned pointer and rounded length in `new`.
-            unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.mmap_len) };
-        } else {
-            // SAFETY: allocated with this layout in `new`.
-            unsafe { dealloc(self.ptr.as_ptr(), self.layout) }
+        // SAFETY: the buffer owns the remaining mapping, including during setup.
+        let _rc = unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.mmap_len) };
+        #[cfg(test)]
+        if _rc == 0 {
+            UNMAPPED.set(UNMAPPED.get() + self.mmap_len);
         }
     }
+}
+
+/// # Safety
+/// Pass the result of a fresh mmap and its exact requested length.
+unsafe fn checked_mapping(p: *mut c_void, bytes: usize) -> io::Result<NonNull<u8>> {
+    if p == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let Some(ptr) = NonNull::new(p.cast::<u8>()) else {
+        // SAFETY: even a successful mapping at address zero must be released.
+        unsafe { libc::munmap(p, bytes) };
+        return Err(io::Error::other("null mapping"));
+    };
+    Ok(ptr)
 }
 
 #[derive(Debug)]
@@ -320,11 +347,8 @@ impl Device {
         let p = unsafe {
             libc::mmap(core::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, self.fd(), 0)
         };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let ptr = NonNull::new(p.cast::<u8>()).ok_or_else(|| io::Error::other("null mapping"))?;
-        self.window = Some(Window { ptr, bytes });
+        // SAFETY: p is the result of the fresh mapping above.
+        self.window = Some(Window { ptr: unsafe { checked_mapping(p, bytes)? }, bytes });
         Ok(())
     }
 
@@ -715,6 +739,31 @@ mod tests {
             let (s, c) = sincosf(x);
             assert!((s - x.sin()).abs() <= f32::EPSILON && (c - x.cos()).abs() <= f32::EPSILON);
         }
+    }
+
+    #[test]
+    fn failed_dma_setup_unmaps_the_retained_span() {
+        let before = UNMAPPED.get();
+        FAIL_AFTER_MAP.set(true);
+        assert!(DmaBuffer::huge(1).is_err());
+        assert_eq!(UNMAPPED.get() - before, DmaBuffer::HUGE);
+    }
+
+    #[test]
+    fn failed_wait_releases_anonymous_dma_mappings() {
+        let buffers =
+            vec![DmaBuffer::new(1).unwrap(), DmaBuffer::new((1 << 20) + 1).unwrap(), DmaBuffer::huge(4096).unwrap()];
+        let bytes = buffers.iter().map(|b| b.mmap_len).sum::<usize>();
+        let before = UNMAPPED.get();
+        // A closed mock descriptor makes both the explicit wait and the drop retry fail.
+        let mut dev = Device { window: None, file: None, buffers, in_flight: Some(3) };
+        assert_eq!(dev.exec_wait(3).unwrap_err().raw_os_error(), Some(libc::EBADF));
+        assert_eq!(dev.in_flight(), Some(3));
+        assert_eq!(UNMAPPED.get(), before);
+        drop(dev);
+        assert_eq!(UNMAPPED.get() - before, bytes);
+        assert!(DmaBuffer::huge(usize::MAX).is_err());
+        assert!(DmaBuffer::new(usize::MAX).is_err());
     }
 
     #[test]
