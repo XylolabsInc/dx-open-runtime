@@ -623,5 +623,7 @@ impl Engine for Decoder {
     }
 }
 
+pub mod encoder;
+
 #[cfg(test)]
 mod tests;

@@ -150,6 +150,8 @@ dependencies = [
  "dxnn",
  "libc",
  "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
