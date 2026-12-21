@@ -134,7 +134,7 @@ Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 grap
 
 ## `dx_open_pack`
 
-`.dxpack` (`DXPK` v1) bundles run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`). Driver probes (`chain_test`, `map_probe`, `dispatch_bench`): [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark).
+`.dxpack` (`DXPK` v1) bundles run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`); `dx_open_pack quant` reports graph weight widths and checks them against `xylo_ext` and `quant.json` ([runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md)). Driver probes (`chain_test`, `map_probe`, `dispatch_bench`): [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark).
 
 ## `dx_open_tts`
 
