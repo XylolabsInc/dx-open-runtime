@@ -44,9 +44,31 @@
 //!   `offset` in the table; their `source` folder names (`e000` ... `e127`, `shared`) say which
 //!   expert an entry is. The shared expert is the `shared` entry, called like the routed ones.
 //!
+//! - `E` may add `"slots": {"graph": "l01_slots.dxnn", "spec": "l01_slots.json"}`: the
+//!   `dxcc expert-slots` graph of `slots` copies of the expert graph over the whole layer table,
+//!   and its spec: `{"slots": 3, "commands": 87, "record_bytes": 960, "stride": S, "entries": 129,
+//!   "list": "l01_slots.cmd", "patches": "l01_slot_patches.bin", "records": [[...], ...]}`.
+//!   `list` is the slot graph's command records as stored in its RMAP; `records[s]` are the record
+//!   numbers `patch_slot` rewrites for slot `s` (the same count `P` for every slot); `patches`
+//!   holds those records patched to each table section, `[slot][section][P][record_bytes]`.
+//!
 //! The session loads, in order, each layer's projections (`kda_in`, `mla_a`, `mla_q`, `out`,
-//! `dense`), its expert graph, then the head shards. The arena holds every table at a 4 KiB
-//! boundary, then the expert calls' input and output.
+//! `dense`), its expert graph and its slot graph, then the head shards. The arena holds every
+//! table at a 4 KiB boundary, then the expert calls' input and output.
+//!
+//! # Slot calls (off by default)
+//!
+//! With [`DeviceNpu::enable_slot_calls`] an MoE layer runs its routed experts as
+//! `ceil(top_k / slots)` calls of the slot graph instead of one rebound call each. The driver
+//! refuses to write device memory while the window is mapped, so each call's command list
+//! (`list` with its slots' patched records copied in) reaches the arena as part of an earlier
+//! call's input: the shared-expert call, which runs first, uploads `[its input | list 0 | list 1
+//! | ...]` into the carrier region, and slot call `j` then runs the records of list `j` there, its
+//! WEIGHT bound to the whole layer table and its own input and output in a separate region. The
+//! driver copies a plan's input before it runs it and waits for that copy before it queues the
+//! next plan, so the lists are in place when the slot calls read them. The calls run one after
+//! another for now. Spare slots of the last call repeat its first expert and are dropped. This
+//! path stays off until a stale-command canary passes on silicon.
 
 use super::host::load_host;
 use super::runner::{HostWeights, Ling3Npu, Proj};
@@ -84,6 +106,14 @@ pub struct ExpertEntry {
     pub inv_x: f32,
     pub k: f32,
     pub bits: Option<u8>,
+    pub slots: Option<SlotEntry>,
+}
+
+/// A layer's slot graph and its spec file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotEntry {
+    pub graph: PathBuf,
+    pub spec: PathBuf,
 }
 
 /// One layer of the manifest.
@@ -164,6 +194,10 @@ impl Manifest {
                     inv_x: num(e, "inv_x", &at)?,
                     k: num(e, "k", &at)?,
                     bits: bits(e),
+                    slots: match e.get("slots") {
+                        None => None,
+                        Some(sl) => Some(SlotEntry { graph: path(sl, "graph", &at)?, spec: path(sl, "spec", &at)? }),
+                    },
                 });
             }
             layers.push(entry);
@@ -205,7 +239,10 @@ impl Manifest {
         let mut out = Vec::new();
         for l in &self.layers {
             out.extend(l.proj.iter().flat_map(|(_, g)| g.iter().map(|g| g.graph.clone())));
-            out.extend(l.experts.iter().map(|e| e.graph.clone()));
+            if let Some(e) = &l.experts {
+                out.push(e.graph.clone());
+                out.extend(e.slots.iter().map(|sl| sl.graph.clone()));
+            }
         }
         out.extend(self.head.iter().map(|g| g.graph.clone()));
         out
@@ -239,6 +276,112 @@ pub fn expert_offsets(index: &str, experts: usize) -> Result<(Vec<u64>, u64)> {
     Ok((routed, shared.ok_or_else(|| bad("the expert index has no shared expert"))?))
 }
 
+/// A slot graph's command records and their per-section patches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotSpec {
+    pub slots: usize,
+    pub commands: usize,
+    pub record_bytes: usize,
+    pub stride: u64,
+    pub entries: usize,
+    /// Per slot, the record numbers a section change rewrites.
+    pub records: Vec<Vec<usize>>,
+    list: Vec<u8>,
+    patches: Vec<u8>,
+}
+
+impl SlotSpec {
+    pub fn load(path: &Path) -> Result<Self> {
+        let read = |p: &Path| std::fs::read(p).map_err(|e| Error::system(&p.display().to_string(), &e));
+        let v: Value = serde_json::from_slice(&read(path)?).map_err(bad)?;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let file = |key: &str| -> Result<Vec<u8>> {
+            read(&dir.join(v[key].as_str().ok_or_else(|| bad(format!("{}: no {key}", path.display())))?))
+        };
+        let n = |key: &str| v[key].as_u64().ok_or_else(|| bad(format!("{}: no {key}", path.display())));
+        let records = v["records"]
+            .as_array()
+            .ok_or_else(|| bad("slot spec without records"))?
+            .iter()
+            .map(|r| r.as_array().map(|r| r.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()))
+            .collect::<Option<Vec<Vec<usize>>>>()
+            .ok_or_else(|| bad("slot spec records must be lists of record numbers"))?;
+        Self::new(
+            n("slots")? as usize,
+            n("commands")? as usize,
+            n("record_bytes")? as usize,
+            n("stride")?,
+            n("entries")? as usize,
+            records,
+            file("list")?,
+            file("patches")?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        slots: usize,
+        commands: usize,
+        record_bytes: usize,
+        stride: u64,
+        entries: usize,
+        records: Vec<Vec<usize>>,
+        list: Vec<u8>,
+        patches: Vec<u8>,
+    ) -> Result<Self> {
+        let p = records.first().map_or(0, Vec::len);
+        let sorted = records.iter().all(|r| r.len() == p && r.windows(2).all(|w| w[0] < w[1]));
+        let ok = slots > 0
+            && records.len() == slots
+            && p > 0
+            && sorted
+            && records.iter().flatten().all(|&r| r < commands)
+            && record_bytes as u64 == dx_rt::COMMAND_BYTES
+            && stride > 0
+            && stride.is_multiple_of(64)
+            && list.len() == commands * record_bytes
+            && patches.len() == slots * entries * p * record_bytes;
+        if !ok {
+            return Err(bad(format!(
+                "slot spec: {slots} slots of {commands} records, {} patch bytes for {entries} sections",
+                patches.len()
+            )));
+        }
+        Ok(Self { slots, commands, record_bytes, stride, entries, records, list, patches })
+    }
+
+    /// Bytes of one command list.
+    pub fn list_bytes(&self) -> usize {
+        self.list.len()
+    }
+
+    /// The command list with slot `s` reading table section `sections[s]`.
+    pub fn patched(&self, sections: &[usize], out: &mut [u8]) -> Result<()> {
+        if sections.len() != self.slots || out.len() != self.list.len() || sections.iter().any(|&e| e >= self.entries) {
+            return Err(bad(format!("slot sections {sections:?}")));
+        }
+        out.copy_from_slice(&self.list);
+        let (rb, p) = (self.record_bytes, self.records[0].len());
+        for (s, (&e, recs)) in sections.iter().zip(&self.records).enumerate() {
+            let at = ((s * self.entries + e) * p) * rb;
+            for (k, &r) in recs.iter().enumerate() {
+                out[r * rb..(r + 1) * rb].copy_from_slice(&self.patches[at + k * rb..at + (k + 1) * rb]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Arena regions of the slot calls: the carrier's span (the shared-expert call's input, the
+/// carried command lists, its output) and each slot call's own input and output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotRegions {
+    pub carrier: u64,
+    pub carrier_bytes: u64,
+    pub io: Vec<u64>,
+    pub io_bytes: u64,
+}
+
 /// What [`DeviceNpu`] needs from a session.
 pub trait Device {
     /// `(input, output)` bytes of a graph.
@@ -247,6 +390,12 @@ pub trait Device {
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()>;
     /// The same with the graph's WEIGHT region rebound to the arena row at `row`.
     fn run_rebound(&mut self, graph: usize, row: u64, input: &[f32], out: &mut [f32]) -> Result<()>;
+    /// Bytes a call of `graph` spans from its input offset: its input and its output region.
+    fn extent(&self, graph: usize) -> Result<u64>;
+    /// Run `graph` rebound to `row` with `upload` (its input, then carried bytes) at arena `at`.
+    fn carry(&mut self, graph: usize, row: u64, at: u64, upload: &[u8], out: &mut [f32]) -> Result<()>;
+    /// Run the command records at arena `cmd` as a call of `graph`: WEIGHT at `row`, input at `at`.
+    fn run_list(&mut self, graph: usize, cmd: u64, row: u64, at: u64, input: &[f32], out: &mut [f32]) -> Result<()>;
 }
 
 /// A loaded session; expert calls place their input and output at arena offset `io`.
@@ -296,6 +445,41 @@ impl Device for SessionDevice {
         }
         Ok(())
     }
+
+    fn extent(&self, graph: usize) -> Result<u64> {
+        let m = self.session.model(graph)?;
+        Ok(u64::from(m.input_bytes) + u64::from(m.output_arena))
+    }
+
+    fn carry(&mut self, graph: usize, row: u64, at: u64, upload: &[u8], out: &mut [f32]) -> Result<()> {
+        let o = self.io_bytes(graph)?.1;
+        self.output.resize(o, 0);
+        let input_bytes = u32::try_from(upload.len()).map_err(|_| Error::invalid("carried upload too large"))?;
+        let run =
+            dx_rt::ArenaRun { call: dx_rt::ArenaCall { graph, input: at, row: Some(row) }, cmd: None, input_bytes };
+        self.session.arena_run(run, Some(upload), Some(&mut self.output))?;
+        for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
+            *v = f32::from_le_bytes(*b);
+        }
+        Ok(())
+    }
+
+    fn run_list(&mut self, graph: usize, cmd: u64, row: u64, at: u64, input: &[f32], out: &mut [f32]) -> Result<()> {
+        let (i, o) = self.io_bytes(graph)?;
+        self.input.resize(i, 0);
+        self.output.resize(o, 0);
+        self.input.fill(0);
+        for (d, v) in self.input.as_chunks_mut::<4>().0.iter_mut().zip(input) {
+            *d = v.to_le_bytes();
+        }
+        let call = dx_rt::ArenaCall { graph, input: at, row: Some(row) };
+        let run = dx_rt::ArenaRun { call, cmd: Some(cmd), input_bytes: i as u32 };
+        self.session.arena_run(run, Some(&self.input), Some(&mut self.output))?;
+        for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
+            *v = f32::from_le_bytes(*b);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -316,6 +500,16 @@ struct Table {
     enc: Enc,
     rows: Vec<u64>,
     shared: u64,
+    base: u64,
+    slots: Option<Slots>,
+}
+
+#[derive(Clone, Debug)]
+struct Slots {
+    graph: usize,
+    spec: std::sync::Arc<SlotSpec>,
+    /// Table section of each routed expert, and of the shared one.
+    sections: Vec<usize>,
 }
 
 /// [`Ling3Npu`] on a [`Device`]: the pack's graphs and expert tables.
@@ -327,6 +521,20 @@ pub struct DeviceNpu<D> {
     head: Vec<(Bound, usize)>,
     xin: Vec<f32>,
     yout: Vec<f32>,
+    slot_calls: Option<SlotRegions>,
+    /// The shared expert's output of the last slot-call layer, for the [`Proj::Shared`] call
+    /// that follows.
+    shared_out: Option<(usize, Vec<f32>)>,
+    carried: Vec<u8>,
+}
+
+/// `[x_hi, k (x - x_hi)]`, `x_hi` being `x` on the grid of `1 / inv_x` (codes clipped to +-127).
+fn encode_two_plane(x: &[f32], inv_x: f32, k: f32, out: &mut [f32]) {
+    let (hi, lo) = out.split_at_mut(x.len());
+    for ((h, l), &v) in hi.iter_mut().zip(lo.iter_mut()).zip(x) {
+        *h = (v * inv_x).round().clamp(-127.0, 127.0) / inv_x;
+        *l = k * (v - *h);
+    }
 }
 
 fn in_scale(path: &Path) -> Result<Vec<f32>> {
@@ -401,23 +609,137 @@ impl<D: Device> DeviceNpu<D> {
                     let (rows, shared) = expert_offsets(&index, cfg.num_experts)?;
                     let e = Enc::TwoPlane { inv_x: x.inv_x, k: x.k };
                     check(&dev, next, &e, (h, h), &format!("layer {li} experts"))?;
-                    let t = Table {
-                        graph: next,
+                    next += 1;
+                    let slots = match &x.slots {
+                        None => None,
+                        Some(sl) => {
+                            let spec = SlotSpec::load(&sl.spec)?;
+                            let at = format!("layer {li} slots");
+                            let section = |off: u64| -> Result<usize> {
+                                let e = (off / spec.stride) as usize;
+                                if off.is_multiple_of(spec.stride) && e < spec.entries {
+                                    Ok(e)
+                                } else {
+                                    Err(bad(format!("{at}: expert offset {off} is not a table section")))
+                                }
+                            };
+                            let mut sections = rows.iter().map(|&r| section(r)).collect::<Result<Vec<_>>>()?;
+                            sections.push(section(shared)?);
+                            let (i, o) = dev.io_bytes(next)?;
+                            if i != 8 * h || o < 4 * h * spec.slots {
+                                return Err(bad(format!("{at}: graph I/O {i} -> {o} bytes for {} slots", spec.slots)));
+                            }
+                            let g = Slots { graph: next, spec: std::sync::Arc::new(spec), sections };
+                            next += 1;
+                            Some(g)
+                        }
+                    };
+                    Some(Table {
+                        graph: next - 1 - usize::from(slots.is_some()),
                         enc: e,
                         rows: rows.iter().map(|r| base + r).collect(),
                         shared: base + shared,
-                    };
-                    next += 1;
-                    Some(t)
+                        base,
+                        slots,
+                    })
                 }
             });
         }
         let head = shards(&dev, next, &m.head, (h, cfg.vocab_size), "head")?;
-        Ok(Self { dev, proj, tables, head, xin: Vec::new(), yout: Vec::new() })
+        Ok(Self {
+            dev,
+            proj,
+            tables,
+            head,
+            xin: Vec::new(),
+            yout: Vec::new(),
+            slot_calls: None,
+            shared_out: None,
+            carried: Vec::new(),
+        })
     }
 
     pub fn device(&self) -> &D {
         &self.dev
+    }
+
+    /// Slot calls per MoE layer: `ceil(top_k / slots)`, or `None` without slot graphs.
+    pub fn slot_call_count(&self, top_k: usize) -> Option<usize> {
+        let slots =
+            self.tables.iter().flatten().map(|t| t.slots.as_ref().map(|s| s.spec.slots)).collect::<Option<Vec<_>>>()?;
+        let s = *slots.first()?;
+        slots.iter().all(|&x| x == s).then(|| top_k.div_ceil(s))
+    }
+
+    /// Run routed experts as slot calls in `regions` (`None` turns them off again). Every MoE
+    /// layer needs a slot graph, and the regions must hold the carrier upload and each call's I/O.
+    pub fn enable_slot_calls(&mut self, regions: Option<SlotRegions>, top_k: usize) -> Result<()> {
+        let Some(r) = regions else {
+            self.slot_calls = None;
+            return Ok(());
+        };
+        let calls =
+            self.slot_call_count(top_k).ok_or_else(|| bad("slot calls need a slot graph in every MoE layer"))?;
+        for t in self.tables.iter().flatten() {
+            let sl = t.slots.as_ref().expect("checked above");
+            let carrier = self.dev.extent(t.graph)? + (calls * sl.spec.list_bytes()) as u64;
+            if carrier > r.carrier_bytes || self.dev.extent(sl.graph)? > r.io_bytes || r.io.len() < calls {
+                return Err(bad(format!("slot regions too small: carrier {carrier} bytes, {calls} calls")));
+            }
+        }
+        let spans = std::iter::once((r.carrier, r.carrier_bytes)).chain(r.io.iter().map(|&a| (a, r.io_bytes)));
+        let spans: Vec<(u64, u64)> = spans.collect();
+        for (i, &(a, al)) in spans.iter().enumerate() {
+            let tables = self
+                .tables
+                .iter()
+                .flatten()
+                .map(|t| (t.base, t.slots.as_ref().map_or(0, |s| s.spec.stride * s.spec.entries as u64)));
+            if spans[i + 1..].iter().chain(tables.collect::<Vec<_>>().iter()).any(|&(b, bl)| a < b + bl && b < a + al) {
+                return Err(bad(format!("slot region at {a} overlaps another region or a table")));
+            }
+        }
+        self.slot_calls = Some(r);
+        Ok(())
+    }
+
+    /// The routed experts `ids` (and the shared expert, kept for [`Proj::Shared`]) as slot calls.
+    fn slot_experts(&mut self, layer: usize, t: &Table, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()> {
+        let r = self.slot_calls.clone().expect("slot calls enabled");
+        let sl = t.slots.as_ref().ok_or_else(|| bad(format!("layer {layer} has no slot graph")))?;
+        let (spec, s, d) = (sl.spec.clone(), sl.spec.slots, x.len());
+        let calls = ids.len().div_ceil(s);
+        let list = spec.list_bytes();
+        // The carrier upload: the shared expert's two-plane input, then each call's list.
+        let (input_bytes, _) = self.dev.io_bytes(t.graph)?;
+        self.xin.resize(2 * d, 0.0);
+        let Enc::TwoPlane { inv_x, k } = t.enc else { return Err(bad("expert graphs take two planes")) };
+        encode_two_plane(x, inv_x, k, &mut self.xin);
+        self.carried.clear();
+        self.carried.resize(input_bytes + calls * list, 0);
+        for (b, v) in self.carried.as_chunks_mut::<4>().0.iter_mut().zip(&self.xin) {
+            *b = v.to_le_bytes();
+        }
+        for j in 0..calls {
+            let sections: Vec<usize> =
+                (0..s).map(|q| ids.get(j * s + q).copied().unwrap_or(ids[j * s])).map(|e| sl.sections[e]).collect();
+            let at = input_bytes + j * list;
+            spec.patched(&sections, &mut self.carried[at..at + list])?;
+        }
+        let mut shared = vec![0.0; d];
+        self.dev.carry(t.graph, t.shared, r.carrier, &self.carried, &mut shared)?;
+        self.shared_out = Some((layer, shared));
+        let mut y = vec![0.0; s * d];
+        for j in 0..calls {
+            let cmd = r.carrier + (input_bytes + j * list) as u64;
+            self.dev.run_list(sl.graph, cmd, t.base, r.io[j], &self.xin, &mut y)?;
+            for q in 0..s {
+                if let Some(o) = out.chunks_exact_mut(d).nth(j * s + q).filter(|_| j * s + q < ids.len()) {
+                    o.copy_from_slice(&y[q * d..(q + 1) * d]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Encode `x`, run the graph (rebound to `row` when given) and decode into `out`.
@@ -433,11 +755,7 @@ impl<D: Device> DeviceNpu<D> {
             }
             Enc::TwoPlane { inv_x, k } => {
                 self.xin.resize(2 * x.len(), 0.0);
-                let (hi, lo) = self.xin.split_at_mut(x.len());
-                for ((h, l), &v) in hi.iter_mut().zip(lo.iter_mut()).zip(x) {
-                    *h = (v * inv_x).round().clamp(-127.0, 127.0) / inv_x;
-                    *l = k * (v - *h);
-                }
+                encode_two_plane(x, *inv_x, *k, &mut self.xin);
                 1.0
             }
         };
@@ -456,6 +774,13 @@ impl<D: Device> DeviceNpu<D> {
 impl<D: Device> Ling3Npu for DeviceNpu<D> {
     fn proj(&mut self, layer: usize, p: Proj, x: &[f32], out: &mut [f32]) -> Result<()> {
         if p == Proj::Shared {
+            if let Some((l, y)) = self.shared_out.take()
+                && l == layer
+                && y.len() == out.len()
+            {
+                out.copy_from_slice(&y);
+                return Ok(());
+            }
             let t = self
                 .tables
                 .get(layer)
@@ -477,6 +802,10 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
     fn experts(&mut self, layer: usize, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()> {
         let t =
             self.tables.get(layer).cloned().flatten().ok_or_else(|| bad(format!("layer {layer} has no experts")))?;
+        self.shared_out = None;
+        if self.slot_calls.is_some() {
+            return self.slot_experts(layer, &t, ids, x, out);
+        }
         for (&e, o) in ids.iter().zip(out.chunks_exact_mut(x.len())) {
             let row = *t.rows.get(e).ok_or_else(|| Error::range(format!("expert {e} out of range")))?;
             self.call(Bound { graph: t.graph, enc: t.enc.clone() }, Some(row), x, o)?;
@@ -526,8 +855,14 @@ pub fn arena_tables(m: &Manifest) -> Result<ArenaLayout> {
 }
 
 /// Open a pack on the device: host weights from the manifest's checkpoint, every graph in one
-/// session, the expert tables in its arena (plus `io_bytes` for the expert calls' I/O).
-pub fn open(manifest: &Path, spin_us: u32, io_bytes: u64) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
+/// session, the expert tables in its arena, then the rebound calls' I/O and, with `slot_calls`,
+/// the carrier and slot-call regions (see the module docs; keep `slot_calls` off until the
+/// stale-command canary has passed on silicon).
+pub fn open(
+    manifest: &Path,
+    spin_us: u32,
+    slot_calls: bool,
+) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
     let m = Manifest::load(manifest)?;
     let (cfg, w) = load_host(&m.checkpoint)?;
     m.check(&cfg)?;
@@ -536,11 +871,40 @@ pub fn open(manifest: &Path, spin_us: u32, io_bytes: u64) -> Result<(Config, Hos
             return Err(bad(format!("{} is missing", g.display())));
         }
     }
-    let ArenaLayout { tables, bases, io } = arena_tables(&m)?;
-    let arena = dx_rt::Arena { bytes: io + io_bytes.next_multiple_of(ALIGN), tables };
-    let session = dx_rt::SessionPlan::open(&m.graphs())?.with_arena(arena).load(dx_rt::Submission::Fast, spin_us)?;
-    let dev = SessionDevice { session, io, input: Vec::new(), output: Vec::new() };
-    let npu = DeviceNpu::new(&m, &cfg, dev, &bases)?;
+    let plan = dx_rt::SessionPlan::open(&m.graphs())?;
+    let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
+    let widest = widest.next_multiple_of(ALIGN);
+    let layout = arena_tables(&m)?;
+    let mut end = layout.io + widest;
+    let regions = if slot_calls {
+        let mut list = 0u64;
+        let mut slots = None;
+        for e in m.layers.iter().filter_map(|l| l.experts.as_ref()) {
+            let sl = e.slots.as_ref().ok_or_else(|| bad("slot calls need a slot graph in every MoE layer"))?;
+            let spec = SlotSpec::load(&sl.spec)?;
+            list = list.max(spec.list_bytes() as u64);
+            slots = Some(spec.slots);
+        }
+        let calls = cfg.num_experts_per_tok.div_ceil(slots.ok_or_else(|| bad("no MoE layer has slot graphs"))?);
+        let carrier_bytes = (widest + calls as u64 * list).next_multiple_of(ALIGN);
+        let r = SlotRegions {
+            carrier: end,
+            carrier_bytes,
+            io: (0..calls as u64).map(|j| end + carrier_bytes + j * widest).collect(),
+            io_bytes: widest,
+        };
+        end += carrier_bytes + calls as u64 * widest;
+        Some(r)
+    } else {
+        None
+    };
+    let arena = dx_rt::Arena { bytes: end, tables: layout.tables };
+    let session = plan.with_arena(arena).load(dx_rt::Submission::Fast, spin_us)?;
+    let dev = SessionDevice { session, io: layout.io, input: Vec::new(), output: Vec::new() };
+    let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;
+    if regions.is_some() {
+        npu.enable_slot_calls(regions, cfg.num_experts_per_tok)?;
+    }
     Ok((cfg, w, npu))
 }
 
@@ -641,11 +1005,28 @@ mod tests {
         io: (usize, usize),
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Clone, Debug, Default)]
     struct Fake {
         graphs: Vec<FakeGraph>,
         rows: HashMap<u64, Op>,
         rebound: usize,
+        /// Slot graphs: the record each slot's patch rewrites.
+        slot_graphs: HashMap<usize, Vec<usize>>,
+        /// `(offset, bytes)` of every expert table.
+        tables: Vec<(u64, u64)>,
+        /// The last carrier upload: where and what.
+        carried: Option<(u64, Vec<u8>)>,
+        carries: usize,
+        list_calls: usize,
+    }
+
+    fn overlap((a, al): (u64, u64), (b, bl): (u64, u64)) -> bool {
+        a < b + bl && b < a + al
+    }
+
+    fn planes(input: &[f32], k: f32) -> Vec<f32> {
+        let (hi, lo) = input.split_at(input.len() / 2);
+        hi.iter().zip(lo).map(|(h, l)| h + l / k).collect()
     }
 
     impl Device for Fake {
@@ -673,13 +1054,72 @@ mod tests {
             out.copy_from_slice(&op.apply(&x)[..out.len()]);
             Ok(())
         }
+        fn extent(&self, graph: usize) -> Result<u64> {
+            let (i, o) = self.graphs[graph].io;
+            Ok((i + o) as u64)
+        }
+        fn carry(&mut self, graph: usize, row: u64, at: u64, upload: &[u8], out: &mut [f32]) -> Result<()> {
+            self.carries += 1;
+            let (i, o) = self.graphs[graph].io;
+            let own = (at, (upload.len() + o) as u64);
+            assert!(upload.len() >= i && upload.len().is_multiple_of(64), "carrier upload of {} bytes", upload.len());
+            assert!(self.tables.iter().all(|&t| !overlap(own, t)), "the carrier span overlaps a table");
+            let k = self.graphs[graph].k.expect("two planes");
+            let x: Vec<f32> = upload[..i].as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+            let op = self.rows.get(&row).ok_or_else(|| Error::invalid(format!("no expert at row {row}")))?;
+            out.copy_from_slice(&op.apply(&planes(&x, k))[..out.len()]);
+            self.carried = Some((at, upload.to_vec()));
+            Ok(())
+        }
+        fn run_list(
+            &mut self,
+            graph: usize,
+            cmd: u64,
+            row: u64,
+            at: u64,
+            input: &[f32],
+            out: &mut [f32],
+        ) -> Result<()> {
+            self.list_calls += 1;
+            let recs = self.slot_graphs[&graph].clone();
+            let len = (RECORDS * RB) as u64;
+            let (c0, bytes) = self.carried.as_ref().expect("a carrier call ran first");
+            let carried = (*c0, bytes.len() as u64);
+            let (own, list) = ((at, self.extent(graph)?), (cmd, len));
+            let table = *self.tables.iter().find(|t| t.0 == row).expect("WEIGHT is a whole table");
+            assert!(
+                cmd >= carried.0 && cmd + len <= carried.0 + carried.1,
+                "the list is not inside the carrier upload"
+            );
+            assert!(!overlap(list, own) && !overlap(own, carried), "the call's I/O overlaps command records");
+            assert!(!overlap(table, own) && !overlap(table, list), "the table overlaps the call");
+            let list = &bytes[(cmd - carried.0) as usize..][..len as usize];
+            for r in (0..RECORDS).filter(|r| !recs.contains(r)) {
+                assert_eq!(&list[r * RB..r * RB + 2], &[b'L', r as u8], "static record {r}");
+            }
+            let x = planes(input, self.graphs[graph].k.expect("two planes"));
+            let d = x.len();
+            for (s, &r) in recs.iter().enumerate() {
+                let rec = &list[r * RB..(r + 1) * RB];
+                assert_eq!((rec[0], rec[1] as usize), (b'P', s), "record {r} is slot {s}'s patch");
+                let op = self.rows.get(&(row + rec[2] as u64 * STRIDE)).expect("a table section");
+                out[s * d..(s + 1) * d].copy_from_slice(&op.apply(&x)[..d]);
+            }
+            Ok(())
+        }
     }
+
+    /// Slot-graph shape of the test pack: 3 slots of 3 records, the middle one patched.
+    const SLOTS: usize = 3;
+    const RECORDS: usize = 9;
+    const RB: usize = 960;
+    const PATCHED: [usize; SLOTS] = [1, 4, 7];
 
     const STRIDE: u64 = 4096;
 
     /// A pack for the tiny config: manifest, scales and index files in `dir`; the device's fake
     /// graphs and arena rows; the FP32 reference over the same weights.
-    fn pack(dir: &Path) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
+    fn pack(dir: &Path, slots: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
         let cfg = tiny_config();
         std::fs::create_dir_all(dir).unwrap();
         let (h, (inv_x, k)) = (cfg.hidden_size, (9.5f32, 256.0f32));
@@ -740,12 +1180,32 @@ mod tests {
                 )
                 .unwrap();
                 fake.graphs.push(FakeGraph { op: None, k: Some(k), io: (8 * h, 4 * (h + 8)) });
+                let entries = cfg.num_experts + 1;
+                fake.tables.push((base, entries as u64 * STRIDE));
                 let g = format!("l{i}_experts");
-                l.insert(
-                    "experts".into(),
-                    serde_json::json!({"graph": format!("{g}.dxnn"), "table": format!("{g}.bin"),
-                        "index": format!("l{i}_index.json"), "inv_x": inv_x, "k": k, "bits": 4}),
-                );
+                let mut e = serde_json::json!({"graph": format!("{g}.dxnn"), "table": format!("{g}.bin"),
+                    "index": format!("l{i}_index.json"), "inv_x": inv_x, "k": k, "bits": 4});
+                if slots {
+                    let list: Vec<u8> =
+                        (0..RECORDS).flat_map(|r| [vec![b'L', r as u8], vec![0; RB - 2]].concat()).collect();
+                    let mut patches = Vec::new();
+                    for slot in 0..SLOTS {
+                        for sec in 0..entries {
+                            patches.extend([vec![b'P', slot as u8, sec as u8], vec![0; RB - 3]].concat());
+                        }
+                    }
+                    std::fs::write(dir.join(format!("l{i}_slots.cmd")), list).unwrap();
+                    std::fs::write(dir.join(format!("l{i}_patches.bin")), patches).unwrap();
+                    let spec = serde_json::json!({"slots": SLOTS, "commands": RECORDS, "record_bytes": RB,
+                        "stride": STRIDE, "entries": entries, "list": format!("l{i}_slots.cmd"),
+                        "patches": format!("l{i}_patches.bin"), "records": PATCHED.map(|r| [r])});
+                    std::fs::write(dir.join(format!("l{i}_slots.json")), spec.to_string()).unwrap();
+                    fake.slot_graphs.insert(fake.graphs.len(), PATCHED.to_vec());
+                    fake.graphs.push(FakeGraph { op: None, k: Some(k), io: (8 * h, 4 * h * SLOTS) });
+                    e["slots"] =
+                        serde_json::json!({"graph": format!("l{i}_slots.dxnn"), "spec": format!("l{i}_slots.json")});
+                }
+                l.insert("experts".into(), e);
                 bases.push(Some(base));
             } else {
                 let op = Op::glu(seed + 90, h, cfg.intermediate_size);
@@ -780,7 +1240,7 @@ mod tests {
     #[test]
     fn device_executor_matches_fp32_math_through_the_manifest() {
         let dir = scratch("device");
-        let (m, fake, mut direct, bases) = pack(&dir);
+        let (m, fake, mut direct, bases) = pack(&dir, false);
         let cfg = tiny_config();
         assert_eq!(m.graphs().len(), fake.graphs.len());
         assert_eq!(m.checkpoint, dir.join("hf"));
@@ -809,14 +1269,14 @@ mod tests {
     #[test]
     fn manifest_and_graph_sizes_are_checked() {
         let dir = scratch("checks");
-        let (m, fake, _, bases) = pack(&dir);
+        let (m, fake, _, bases) = pack(&dir, false);
         let cfg = tiny_config();
         // A KDA layer without its input projection.
         let mut broken = m.clone();
         broken.layers[1].proj.retain(|(p, _)| *p != Proj::KdaIn);
         assert!(broken.check(&cfg).is_err());
         // An expert graph whose input is one plane wide.
-        let mut small = Fake { graphs: fake.graphs.clone(), rows: HashMap::new(), rebound: 0 };
+        let mut small = Fake { graphs: fake.graphs.clone(), ..Fake::default() };
         let experts = 3 + 1 + 2; // layer 0: two kda_in shards, out, dense; layer 1: kda_in, out, experts
         small.graphs[experts].io = (4 * cfg.hidden_size, 4 * cfg.hidden_size);
         let err = DeviceNpu::new(&m, &cfg, small, &bases).unwrap_err();
@@ -835,7 +1295,7 @@ mod tests {
         assert!(expert_offsets(index, 3).is_err(), "expert 2 is missing");
         assert!(expert_offsets(r#"{"experts": [{"source": "e000", "offset": 65}]}"#, 1).is_err(), "unaligned");
         let dir = scratch("arena");
-        let (m, ..) = pack(&dir);
+        let (m, ..) = pack(&dir, false);
         for (i, l) in m.layers.iter().enumerate() {
             if let Some(e) = &l.experts {
                 std::fs::write(&e.table, vec![i as u8; 5000 + i]).unwrap();
@@ -850,5 +1310,67 @@ mod tests {
         assert_eq!(io, 24576);
         assert!(expects(mla::Fold { uk: true, uv: false }) && !expects(mla::Fold::BOTH));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slot_calls_carry_their_lists_and_match_the_rebound_experts() {
+        let dir = scratch("slots");
+        let (m, fake, _, bases) = pack(&dir, true);
+        let cfg = tiny_config();
+        assert_eq!(m.graphs().len(), fake.graphs.len());
+        let mut plain = DeviceNpu::new(&m, &cfg, fake.clone(), &bases).unwrap();
+        let mut slotted = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let calls = slotted.slot_call_count(cfg.num_experts_per_tok).unwrap();
+        assert_eq!(calls, 2, "4 experts in slots of 3");
+        // Past the tables (the last one ends below 4 MiB): the carrier, then one region per call.
+        let (carrier, io_bytes) = (8u64 << 20, 4096u64);
+        // The expert call's input and output plus both lists.
+        let h = cfg.hidden_size;
+        let carrier_bytes = (8 * h + 4 * (h + 8) + calls * RECORDS * RB) as u64;
+        let regions = |c: u64, cb: u64| SlotRegions {
+            carrier: c,
+            carrier_bytes: cb,
+            io: (0..calls as u64).map(|j| c + cb.next_multiple_of(4096) + j * io_bytes).collect(),
+            io_bytes,
+        };
+        assert!(slotted.enable_slot_calls(Some(regions(carrier, carrier_bytes - 64)), 4).is_err(), "carrier too small");
+        assert!(slotted.enable_slot_calls(Some(regions(1 << 20, carrier_bytes)), 4).is_err(), "carrier on a table");
+        slotted.enable_slot_calls(Some(regions(carrier, carrier_bytes)), 4).unwrap();
+        let (mut a, mut b) = (
+            Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap(),
+            Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap(),
+        );
+        let tokens = [3u32, 14, 15, 9, 26];
+        for &t in &tokens {
+            let x = a.step(&mut plain, t).unwrap().to_vec();
+            let y = b.step(&mut slotted, t).unwrap().to_vec();
+            assert!(
+                x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "token {t}: slot calls changed the logits"
+            );
+        }
+        let moe = 3 * tokens.len();
+        let dev = slotted.device();
+        assert_eq!((dev.carries, dev.list_calls, dev.rebound), (moe, calls * moe, 0));
+        assert_eq!(plain.device().rebound, moe * 5);
+        // Turned off again, the layer goes back to rebound calls.
+        slotted.enable_slot_calls(None, 4).unwrap();
+        b.step(&mut slotted, 7).unwrap();
+        assert_eq!(slotted.device().rebound, 3 * 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slot_specs_patch_each_slot_to_its_section() {
+        let list: Vec<u8> = (0..4u8).flat_map(|r| [r; 960]).collect();
+        let patches: Vec<u8> = (0..2u8).flat_map(|s| (0..3u8).flat_map(move |e| [100 + 10 * s + e; 960])).collect();
+        let spec = SlotSpec::new(2, 4, 960, 64, 3, vec![vec![1], vec![2]], list.clone(), patches.clone()).unwrap();
+        let mut out = vec![0; 4 * 960];
+        spec.patched(&[2, 0], &mut out).unwrap();
+        let first: Vec<u8> = out.chunks(960).map(|r| r[0]).collect();
+        assert_eq!(first, [0, 102, 110, 3]);
+        assert!(spec.patched(&[3, 0], &mut out).is_err(), "section outside the table");
+        assert!(SlotSpec::new(2, 4, 960, 64, 3, vec![vec![1], vec![2, 3]], list.clone(), patches.clone()).is_err());
+        assert!(SlotSpec::new(2, 4, 512, 64, 3, vec![vec![1], vec![2]], list, patches).is_err(), "record size");
     }
 }
