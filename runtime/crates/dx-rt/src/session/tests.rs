@@ -640,3 +640,42 @@ fn resident_session_checks_uploads_and_aborts_on_failed_execution() {
     assert!(session.execute(call).is_err());
     assert_eq!(card.lock().unwrap().executed_slots, [0]);
 }
+
+#[test]
+fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let files = f.graphs(&[(b"first weights", 1), (b"second weights", 1)]);
+    let arena = Arena { bytes: 2 * PAGE, tables: vec![(64, vec![1, 2, 3, 4])] };
+    assert!(SessionPlan::open(&files).unwrap().with_arena(arena.clone()).load(Submission::Combined, 0).is_err());
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let mut s = SessionPlan::open(&files).unwrap().with_arena(arena).load(Submission::Fast, 0).unwrap();
+    let state = s.arena.as_ref().unwrap();
+    let (base, slot) = (state.base, state.slot);
+    let lowest = s.graphs.iter().map(|g| g.request.cmd_offset.min(g.request.weight_offset)).min().unwrap();
+    assert!(base >= PAGE + s.arena_end - PAGE && base + 2 * PAGE <= u64::from(lowest));
+    assert_eq!(s.arena_bytes(), 2 * PAGE);
+    assert!((s.fast_count..s.max_plans).contains(&(slot as usize)));
+    {
+        let c = card.lock().unwrap();
+        assert_eq!(&c.memory[base as usize + 64..base as usize + 68], &[1, 2, 3, 4]);
+        assert!(c.memory[base as usize..base as usize + 64].iter().all(|&b| b == 0));
+        let map = c.calls.iter().position(|&x| x == Call::Map).unwrap();
+        let last_write = c.calls.iter().rposition(|&x| x == Call::Message(Command::WriteMem, 0)).unwrap();
+        assert!(last_write < map);
+    }
+    let call = ArenaCall { graph: 0, input: 256, row: Some(1024) };
+    let mut out = [0u8; 128];
+    assert_eq!(s.arena_call(call, Some(&[9; 64]), Some(&mut out)).unwrap(), 5);
+    assert_eq!(*card.lock().unwrap().executed_slots.last().unwrap(), slot);
+    assert_eq!(s.arena_call(call, None, None).unwrap(), 5);
+    // Size or range errors leave the arena usable; nothing reaches the device.
+    let execs = card.lock().unwrap().executed_slots.len();
+    assert!(s.arena_call(call, Some(&[9; 32]), None).is_err());
+    assert!(s.arena_call(ArenaCall { row: Some(300), ..call }, None, None).is_err());
+    assert!(s.arena_call(ArenaCall { input: 2 * PAGE - 64, ..call }, None, None).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+    assert!(s.arena_call(call, None, None).is_ok());
+}

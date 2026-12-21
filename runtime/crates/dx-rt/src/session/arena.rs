@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! A persistent device arena inside an ordinary session. The session's
+//! graphs keep their own plans; arena calls place a graph's input and
+//! output at arena offsets, may rebind WEIGHT to an arena row, and
+//! choose per call whether the input is uploaded and the output read.
+
+use super::{
+    Error, FastGraph, Model, PAGE, Plan, Request, Result, SKIP_IN, SKIP_OUT, Session, SessionPlan, host, host_mut,
+};
+use crate::device::Host;
+
+/// Device bytes kept for the whole session. Tables are written before the
+/// execution window is mapped; every other byte starts zeroed.
+#[derive(Clone, Debug, Default)]
+pub struct Arena {
+    pub bytes: u64,
+    pub tables: Vec<(u64, Vec<u8>)>,
+}
+
+/// Offsets are arena-relative bytes. The driver places OUTPUT right after INPUT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaCall {
+    pub graph: usize,
+    pub input: u64,
+    /// Rebind the full WEIGHT region to a span inside the arena.
+    pub row: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ArenaState {
+    pub(crate) base: u64,
+    pub(crate) bytes: u64,
+    pub(crate) slot: u32,
+    pub(crate) failed: bool,
+}
+
+impl SessionPlan {
+    pub fn with_arena(mut self, arena: Arena) -> Self {
+        self.arena = Some(arena);
+        self
+    }
+}
+
+fn span(at: u64, len: u64, bytes: u64) -> Result<()> {
+    if !at.is_multiple_of(64) || len == 0 || at.checked_add(len).is_none_or(|end| end > bytes) {
+        return Err(Error::invalid("arena region is misaligned or out of range"));
+    }
+    Ok(())
+}
+
+impl Arena {
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.bytes == 0 || !self.bytes.is_multiple_of(PAGE) || self.bytes > u64::from(u32::MAX) {
+            return Err(Error::invalid("arena size must be a positive multiple of a page"));
+        }
+        for (at, data) in &self.tables {
+            span(*at, data.len() as u64, self.bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl ArenaCall {
+    pub fn validate(&self, m: &Model, bytes: u64) -> Result<()> {
+        let extent = u64::from(m.input_bytes) + u64::from(m.output_arena);
+        span(self.input, extent, bytes)?;
+        if m.input_bytes == 0
+            || m.weight.size == 0
+            || m.output_bytes < 4
+            || m.output_bytes > m.output_arena
+            || !m.input_bytes.is_multiple_of(64)
+            || !m.output_arena.is_multiple_of(64)
+        {
+            return Err(Error::invalid("invalid arena graph memory layout"));
+        }
+        if let Some(row) = self.row {
+            let size = u64::from(m.weight.size);
+            span(row, size, bytes)?;
+            if row < self.input + extent && self.input < row + size {
+                return Err(Error::invalid("arena row overlaps graph I/O"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plan(
+        &self,
+        m: &Model,
+        request: &Request,
+        state: &ArenaState,
+        spin_us: u32,
+        io: (bool, bool),
+    ) -> Result<Plan> {
+        self.validate(m, state.bytes)?;
+        let (upload, read) = io;
+        let mut plan = Plan {
+            slot: state.slot,
+            count: 1,
+            flags: if upload { 0 } else { SKIP_IN } | if read { 0 } else { SKIP_OUT },
+            spin_us,
+            input_offset: (state.base + self.input) as u32,
+            input_bytes: m.input_bytes,
+            ..Plan::default()
+        };
+        plan.graph[0] = FastGraph {
+            cmd_offset: request.cmd_offset,
+            commands: m.commands,
+            weight_offset: self.row.map_or(request.weight_offset, |at| (state.base + at) as u32),
+            weight_bytes: m.weight.size,
+            output_bytes: m.output_bytes,
+            output_arena: m.output_arena,
+        };
+        Ok(plan)
+    }
+}
+
+impl Session {
+    /// Arena bytes, or zero without an arena.
+    pub fn arena_bytes(&self) -> u64 {
+        self.arena.as_ref().map_or(0, |a| a.bytes)
+    }
+
+    /// Run one graph inside the arena and return firmware microseconds.
+    /// `upload` replaces the graph's input and `read` receives its output;
+    /// without them the input stays as stored and the output stays on the
+    /// device. A failed call poisons later arena calls.
+    pub fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
+        if self.is_in_flight() {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let state = self.arena.as_ref().ok_or_else(|| Error::invalid("session has no arena"))?;
+        if state.failed {
+            return Err(Error::runtime("an arena call previously failed"));
+        }
+        let g = self.graphs.get(call.graph).ok_or_else(|| Error::range("graph index out of range"))?;
+        let m = &g.model;
+        let (input, output) = (m.input_bytes as usize, m.output_bytes as usize);
+        if upload.is_some_and(|u| u.len() != input) || read.as_ref().is_some_and(|r| r.len() != output) {
+            return Err(Error::invalid("arena call I/O size mismatch"));
+        }
+        let need = PAGE as usize
+            + if upload.is_some() || read.is_some() { input } else { 0 }
+            + if read.is_some() { output } else { 0 };
+        if need > self.device.os.window_len() {
+            return Err(Error::runtime("arena call I/O exceeds the execution window"));
+        }
+        let plan = call.plan(m, &g.request, state, self.spin, (upload.is_some(), read.is_some()))?;
+        if let Some(u) = upload {
+            host_mut(&mut self.device.os, Host::Window(PAGE as usize), input).copy_from_slice(u);
+        }
+        let slot = plan.slot;
+        self.arena.as_mut().unwrap().failed = true;
+        self.device.install(&plan, None)?;
+        self.device.execute(slot, false)?;
+        let response = self.device.result(0)?;
+        if let Some(r) = read {
+            r.copy_from_slice(&host(&self.device.os, Host::Window(PAGE as usize + input), output)[..output]);
+        }
+        self.arena.as_mut().unwrap().failed = false;
+        Ok(response.inf_time)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> Model {
+        Model {
+            input_bytes: 256,
+            output_bytes: 512,
+            output_arena: 512,
+            commands: 2,
+            weight: dxnn::Blob { size: 512, ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn calls_bind_arena_offsets_and_choose_transfers() {
+        let m = model();
+        let request = Request { cmd_offset: 1 << 20, weight_offset: 2 << 20, ..Request::default() };
+        let state = ArenaState { base: 1 << 16, bytes: 8192, slot: 1023, failed: false };
+        let call = ArenaCall { graph: 0, input: 1024, row: Some(4096) };
+        let p = call.plan(&m, &request, &state, 7, (false, false)).unwrap();
+        assert_eq!((p.slot, p.count, p.spin_us), (1023, 1, 7));
+        assert_eq!(p.flags, SKIP_IN | SKIP_OUT);
+        assert_eq!((p.input_offset, p.input_bytes), ((1 << 16) + 1024, 256));
+        assert_eq!(p.graph[0].weight_offset, (1 << 16) + 4096);
+        assert_eq!(p.graph[0].cmd_offset, 1 << 20);
+        let p = ArenaCall { row: None, ..call }.plan(&m, &request, &state, 0, (true, true)).unwrap();
+        assert_eq!(p.flags, 0);
+        assert_eq!(p.graph[0].weight_offset, 2 << 20);
+        assert_eq!(
+            ArenaCall { row: None, ..call }.plan(&m, &request, &state, 0, (true, false)).unwrap().flags,
+            SKIP_OUT
+        );
+        // I/O extent 768 bytes from 1024; the row must stay outside [1024, 1792).
+        for bad in [1600, 1024, 600, 7900, 8192, 100] {
+            assert!(ArenaCall { row: Some(bad), ..call }.validate(&m, 8192).is_err(), "{bad}");
+        }
+        for bad in [7680, 7500, 8192] {
+            assert!(ArenaCall { input: bad, row: None, ..call }.validate(&m, 8192).is_err(), "{bad}");
+        }
+        assert!(ArenaCall { row: Some(1792), ..call }.validate(&m, 8192).is_ok());
+        assert!(ArenaCall { row: Some(512), ..call }.validate(&m, 8192).is_ok());
+    }
+
+    #[test]
+    fn arena_tables_stay_inside_and_aligned() {
+        assert!(Arena { bytes: 8192, tables: vec![(64, vec![0; 64])] }.check().is_ok());
+        assert!(Arena { bytes: 8192, tables: vec![(8190, vec![0; 4])] }.check().is_err());
+        assert!(Arena { bytes: 8192, tables: vec![(4, vec![0; 4])] }.check().is_err());
+        assert!(Arena { bytes: 1000, tables: vec![] }.check().is_err());
+    }
+}

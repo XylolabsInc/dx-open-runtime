@@ -28,6 +28,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[path = "session/arena.rs"]
+mod arena;
 #[path = "session/resident.rs"]
 mod resident;
 #[cfg(test)]
@@ -35,6 +37,8 @@ mod resident;
 mod tests;
 #[path = "session/verify.rs"]
 mod verify;
+use arena::ArenaState;
+pub use arena::{Arena, ArenaCall};
 pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
 use verify::SharedWeights;
@@ -256,6 +260,8 @@ pub struct Session {
     exec_timing: bool,
     /// Actual dispatch mode and ioctl timing of the most recent run when `exec_timing` is true.
     last_exec: Option<ExecTiming>,
+    /// Persistent device arena for [`Session::arena_call`].
+    arena: Option<ArenaState>,
 }
 
 /// One installed shared-input group (see [`Session::with_groups`]).
@@ -383,7 +389,7 @@ impl Session {
         pinned_io: Option<(Range<usize>, usize)>,
         require_abi4: bool,
     ) -> Result<Self> {
-        let SessionPlan { paths, models, weights, verify_shared_weights } = plan;
+        let SessionPlan { paths, models, weights, verify_shared_weights, arena } = plan;
         let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
@@ -424,6 +430,7 @@ impl Session {
             top_slot: 0,
             exec_timing: false,
             last_exec: None,
+            arena: None,
         };
         s.load(
             &paths,
@@ -431,7 +438,7 @@ impl Session {
             spin_us,
             fast_graphs,
             pinned_io.map(|(range, _)| range),
-            (verify_shared_weights, require_abi4),
+            (verify_shared_weights, require_abi4, arena),
         )?;
         Ok(s)
     }
@@ -443,10 +450,19 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        (verify_shared_weights, require_abi4): (bool, bool),
+        (verify_shared_weights, require_abi4, arena): (bool, bool, Option<Arena>),
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
+        }
+        if let Some(a) = &arena {
+            a.check()?;
+            if matches!(self.submission, Submission::Combined | Submission::Split)
+                || fast_graphs != 0
+                || pinned_io.is_some()
+            {
+                return Err(Error::invalid("an arena needs execution ABI 3 for every graph"));
+            }
         }
         let fast_end = if fast_graphs == 0 { self.graphs.len() } else { fast_graphs };
         let caps = match self.submission {
@@ -461,10 +477,18 @@ impl Session {
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
         self.shared_weights = SharedWeights::new(&self.graphs, weights);
-        self.available = top - PAGE;
+        // The arena sits right below the command and weight blobs.
+        let arena_base = match &arena {
+            Some(a) => {
+                let base = top.checked_sub(a.bytes).map(|b| b / PAGE * PAGE).filter(|&b| b >= activation_end);
+                Some(base.ok_or_else(|| Error::runtime("arena does not fit between activations and graphs"))?)
+            }
+            None => None,
+        };
+        self.available = arena_base.unwrap_or(top) - PAGE;
         self.device_available = self.available;
         self.arena_end = activation_end;
-        self.used = weights.memory.device_bytes();
+        self.used = weights.memory.device_bytes() + arena.as_ref().map_or(0, |a| a.bytes);
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
@@ -480,6 +504,9 @@ impl Session {
             None
         };
         upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
+        if let (Some(a), Some(base)) = (&arena, arena_base) {
+            self.upload_arena(a, base)?;
+        }
         self.device.schedule()?;
         if verify_shared_weights {
             self.post_load_weight_report = Some(self.verify_shared_weights()?);
@@ -563,6 +590,9 @@ impl Session {
             }
             fast = mapped;
         }
+        if !fast && arena.is_some() {
+            return Err(Error::runtime("an arena needs a mapped execution ABI 3 window"));
+        }
         if !fast {
             let to_prep = unprepared_graphs(&prepared, None);
             let pinned = if !to_prep.is_empty() {
@@ -592,6 +622,13 @@ impl Session {
         self.max_plans = max_plans;
         self.top_slot = self.max_plans;
         self.coherent = coherent;
+        if let (Some(a), Some(base)) = (&arena, arena_base) {
+            if self.top_slot <= fast_end + 1 {
+                return Err(Error::runtime("no execution plan slot left for arena calls"));
+            }
+            self.top_slot -= 1;
+            self.arena = Some(ArenaState { base, bytes: a.bytes, slot: self.top_slot as u32, failed: false });
+        }
         let window = self.device.os.window_len() as u64;
         if batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE {
             self.batch_capacity = caps.max_ops;
@@ -624,6 +661,27 @@ impl Session {
         }
         for (first, count) in self.group_specs.clone() {
             self.install_group(first, count)?;
+        }
+        Ok(())
+    }
+
+    /// Zero the arena, then write its tables, through one DMA staging buffer.
+    fn upload_arena(&mut self, arena: &Arena, base: u64) -> Result<()> {
+        let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
+        let zero = vec![0u8; CHUNK_BYTES];
+        let mut send = |at: u64, buf: &[u8]| -> Result<()> {
+            for (i, chunk) in buf.chunks(CHUNK_BYTES).enumerate() {
+                let dst = &mut staging.as_mut_slice()[..chunk.len()];
+                dst.copy_from_slice(chunk);
+                self.device.upload(dst, (base + at) as u32 + (i * CHUNK_BYTES) as u32)?;
+            }
+            Ok(())
+        };
+        for at in (0..arena.bytes).step_by(CHUNK_BYTES) {
+            send(at, &zero[..CHUNK_BYTES.min((arena.bytes - at) as usize)])?;
+        }
+        for (at, data) in &arena.tables {
+            send(*at, data)?;
         }
         Ok(())
     }
