@@ -132,8 +132,9 @@ else
 
     if [[ $WITH_CAPI -eq 1 ]]; then
         mkdir -p "$LIB_DIR" "$INC_DIR"
-        for lib in "$TARGET_DIR/release"/libdx_open.*; do
-            [[ -e $lib ]] && install -m 0644 "$lib" "$LIB_DIR/"
+        # Only the shared and static libraries: the release dir also holds .d and .rlib leftovers.
+        for lib in "$TARGET_DIR/release"/libdx_open.{so,dylib,a}; do
+            if [[ -e $lib ]]; then install -m 0644 "$lib" "$LIB_DIR/"; fi
         done
         install -m 0644 "$HERE/runtime/crates/dx-capi/include/dx_open.h" "$INC_DIR/dx_open.h"
         echo "Installed C ABI library and header under $LIB_DIR and $INC_DIR"

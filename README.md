@@ -116,7 +116,7 @@ Common failures:
 Outputs:
 
 - Cargo writes the tools, `libdx_open.so` and `libdx_open.a` to `$CARGO_TARGET_DIR/release/` (`/tmp/dx-build/release/` with the export above). Without `--target-dir`, `DX_TARGET_DIR` or `CARGO_TARGET_DIR`, `install.sh` builds in a new `${TMPDIR:-/tmp}/dx-open-runtime-build.*` directory and deletes it when it exits.
-- `install.sh` copies the tools to `$PREFIX/bin` (default `~/.local/bin`). `--with-capi` adds `$PREFIX/lib/libdx_open.*` and `$PREFIX/include/dx_open.h`; `--with-python` builds the wheel in `$CARGO_TARGET_DIR/wheels/` and installs it with `pip`.
+- `install.sh` copies the tools to `$PREFIX/bin` (default `~/.local/bin`). `--with-capi` adds `$PREFIX/lib/libdx_open.so` (`.dylib` on macOS), `$PREFIX/lib/libdx_open.a` and `$PREFIX/include/dx_open.h`; `--with-python` builds the wheel in `$CARGO_TARGET_DIR/wheels/` and installs it with `pip`.
 - `dx_open_prof demo --json FILE` writes the summary as JSON (`"model": "dx-m1-synthetic-decode"`), and `--out FILE` writes the Perfetto trace.
 - `run-llm.sh` downloads models to `~/.cache/dx-open/` (`--cache-dir` changes it), runs in a temporary directory that it deletes on exit and prints the decoded text.
 

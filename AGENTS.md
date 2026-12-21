@@ -18,6 +18,7 @@ Guide for automated agents working in `dx-open-runtime`.
 ```sh
 ./scripts/install.sh
 cargo test --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
+bash tests/install-capi.sh   # --with-capi install layout, stub cargo (no build)
 cargo clippy --workspace --all-targets --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 dx_open_rt --info && dx_open_rt --caps && dx_open_rt --dma-test
 ```
