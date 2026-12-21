@@ -589,6 +589,9 @@ impl Engine for Decoder {
     fn output(&self) -> &[f32] {
         &[]
     }
+    fn ids_only(&self) -> bool {
+        true
+    }
     fn residency(&self) -> Residency {
         self.session.residency()
     }
