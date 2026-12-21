@@ -35,6 +35,17 @@ python3 tools/lfm3/compile.py compile --work /tmp/lfm3-work --head-shards 18 --m
 python3 tools/lfm3/compile.py package --work /tmp/lfm3-work --head-shards 18 --mlp-shards 1
 ```
 
+## Ling-3.0 host ops
+
+`ling3/host_fixtures.py` writes the records `dx_llm::ling3` is tested against: a KDA step, MLA in the publisher's non-absorbed form and the group-limited router, computed in float64 from inputs rounded to float32. Needs PyTorch and NumPy (and `safetensors` with `--ckpt`):
+
+```sh
+python3 tools/ling3/host_fixtures.py   # runtime/crates/dx-llm/tests/data/ling3_host.golden
+python3 tools/ling3/host_fixtures.py --ckpt /path/to/Ling-3.0-tiny --out /tmp/ling3_real.golden
+LING3_HOST_FIXTURES=/tmp/ling3_real.golden cargo test --manifest-path runtime/Cargo.toml \
+  --target-dir /tmp/dx-build -p dx-llm --test ling3_host -- --ignored
+```
+
 ## Weight layout probe
 
 Reproduces DX-COM INT8 pointwise weight packing (`4608 + floor(o / 64) * 576 * 64 + i * 64 + (o mod 64)`) and runs weight swaps on DX-M1:
