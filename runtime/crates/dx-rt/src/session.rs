@@ -28,11 +28,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[path = "session/resident.rs"]
+mod resident;
 #[cfg(test)]
 #[path = "session/tests.rs"]
 mod tests;
 #[path = "session/verify.rs"]
 mod verify;
+pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
 use verify::SharedWeights;
 

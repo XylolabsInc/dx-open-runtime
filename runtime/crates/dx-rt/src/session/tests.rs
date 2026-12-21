@@ -617,3 +617,26 @@ fn load_checked_fast_rejects_abi3_before_upload_and_accepts_abi4_sync() {
     assert_eq!(cp.ext_probes_before_upload, 0);
     assert_eq!(cp.ext_probes_after_upload, 1);
 }
+
+#[test]
+fn resident_session_checks_uploads_and_aborts_on_failed_execution() {
+    let fixture = Fixture::new();
+    let paths = fixture.graphs(&[(&[0; 64], 1)]);
+    let card = MockCard::fresh();
+    let plan = || SessionPlan::open(&paths).unwrap();
+    assert!(plan().load_resident(4096, 0, |send| send(4096, &[0; 64])).is_err());
+    let mut session = plan().load_resident(4096, 0, |send| send(512, &[9; 64])).unwrap();
+    {
+        let mut state = card.lock().unwrap();
+        assert_eq!(&state.memory[PAGE as usize + 512..PAGE as usize + 576], &[9; 64]);
+        state.exec_inf_us = Some(12);
+        state.eval = Some(Box::new(|_, _, out| out.copy_from_slice(&42u32.to_le_bytes())));
+    }
+    let call = ResidentCall { graph: 0, input: 0, row: Some(512), return_word: true };
+    assert_eq!(session.execute(call).unwrap(), (12, Some(42)));
+    card.lock().unwrap().exec_inf_us = None;
+    assert!(session.execute(call).is_err());
+    card.lock().unwrap().exec_inf_us = Some(12);
+    assert!(session.execute(call).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots, [0]);
+}

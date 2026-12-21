@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! LLM decoders for DX-M1. Projections and LM heads run as resident INT8 graphs on the
-//! NPU. The host handles embeddings, RoPE, attention, sampling and any unfused stages
-//! in a fixed evaluation order (see [`kernels`]).
+//! LLM decoders for DX-M1. The resident Qwen3 path keeps activations,
+//! attention, KV and token selection on device. Hybrid engines use
+//! host kernels around the packed NPU projections.
 
 pub mod build_info;
 pub mod dense;
@@ -14,6 +14,7 @@ pub mod multimodal;
 mod pack;
 mod prefill;
 mod quant;
+pub mod resident;
 pub mod sample;
 mod shortconv;
 mod spinkv;
@@ -254,6 +255,11 @@ pub trait Engine {
     fn forward_greedy(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
         self.forward(token, position, true, timing)?;
         Ok(crate::kernels::argmax(self.output()))
+    }
+    /// Device temperature sampling. Engines that produce host logits leave
+    /// this unimplemented and use the driver's existing sampler.
+    fn forward_sampled(&mut self, _id: i64, _pos: i64, _temperature: f32, _t: &mut Timing) -> Option<Result<usize>> {
+        None
     }
     /// Host arithmetic; see [`Numerics`].
     fn set_numerics(&mut self, _numerics: Numerics) {}
