@@ -3,6 +3,8 @@
 //! Open format extensions for `dx-open-runtime`:
 //! - Zero-copy `mmap` `.dxpack` (`DXPK` v1) archive loader and verifier ([`DxPackArchive`]).
 //! - Optional `.dxnn` v9 `xylo_ext` reader ([`read_xylo_ext`], [`read_xylo_ext_path`]).
+//! - DX-M1 weight widths checked against `xylo_ext` quantization metadata and `quant.json`
+//!   ([`weight_fetches`], [`verify_quant`], [`QuantFile`]).
 //! - Single-copy LPDDR5 shared weight memory planner ([`SharedWeightPlanner`]).
 //! - `dxm1-open 3.2.2` ABI 4 execution chain scheduler ([`ExecChainScheduler`]).
 //! - Declarative pre/post-processing ([`PrePostProcessor`]).
@@ -15,6 +17,7 @@ pub mod hybrid;
 pub mod model_config;
 pub mod planner;
 pub mod prepost;
+pub mod quant;
 pub mod scheduler;
 pub mod schema;
 pub mod xylo_ext;
@@ -32,6 +35,10 @@ pub use hybrid::{GraphBackend, HybridGraphExecutor, MockGraphBackend, TensorValu
 pub use model_config::{DeclarativeModelConfig, WorkloadClass};
 pub use planner::{DEFAULT_DXM1_LPDDR5_BYTES, GraphMemoryBinding, MemoryPlan, PoolBinding, SharedWeightPlanner};
 pub use prepost::{Detection, LetterboxTransform, PrePostProcessor};
+pub use quant::{
+    GraphQuant, QUANT_FILE, QuantFile, QuantSummary, WeightFetch, fetch_widths, group_graphs, verify_graphs,
+    verify_load, verify_quant, weight_fetches,
+};
 pub use scheduler::{
     ABI4_MAX_CHAIN, ChainGroup, ExecChainScheduler, LoweredAlias, PLAN_FLAG_SKIP_IN, PLAN_FLAG_SKIP_OUT,
     ScheduledChain, ScheduledPlanSlot,

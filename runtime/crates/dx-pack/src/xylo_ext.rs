@@ -12,6 +12,11 @@ use std::path::Path;
 /// Works on standard `.dxnn` v9 files without interfering with [`dxnn::parse`].
 pub fn read_xylo_ext(file: &mut Container) -> Result<Option<XyloExt>> {
     let header = file.header().map_err(|e| Error::format(e.to_string()))?;
+    xylo_ext_from_header(file, &header)
+}
+
+/// [`read_xylo_ext`] for a header the caller has already read with [`Container::header`].
+pub(crate) fn xylo_ext_from_header(file: &mut Container, header: &Json) -> Result<Option<XyloExt>> {
     let data = header.get("data").map_err(|e| Error::format(e.to_string()))?;
     let entry = data.field("xylo_ext");
     if entry.is_null() {

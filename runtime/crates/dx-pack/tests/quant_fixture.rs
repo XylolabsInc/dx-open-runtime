@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Weight widths of a real packed graph: `tests/data/ffn.packed.dxnn` is dx-open-compiler's
+//! `tests/fixtures/pack/ffn.packed.dxnn`, a two-plane feed-forward graph from `dxcc ffn2` whose
+//! tiles `dxcc pack --bits auto` stored at 4 and 6 bits.
+
+use dx_pack::{GraphQuant, QuantBlock, QuantExt, WeightBits, WeightFetch, fetch_widths, verify_quant};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/ffn.packed.dxnn")
+}
+
+fn block(name: &str, cmd_range: [u32; 2], bits: WeightBits) -> QuantBlock {
+    QuantBlock {
+        name: name.to_owned(),
+        cmd_range: Some(cmd_range),
+        tile_indices: Vec::new(),
+        weight_bits: bits,
+        act_bits: None,
+        two_plane_residual: false,
+        group_size: None,
+        scales: Vec::new(),
+        zero_points: Vec::new(),
+    }
+}
+
+#[test]
+fn packed_ffn_fixture_widths() {
+    let g = GraphQuant::open(&fixture()).unwrap();
+    assert_eq!((g.commands, g.rmap_bytes, g.weight_bytes), (28, 28 * 960, 16_896));
+    assert_eq!(g.quant, None);
+    assert_eq!(
+        g.fetches,
+        vec![
+            WeightFetch { command: 2, pe: 0, bits: 4, bytes: 4096 },
+            WeightFetch { command: 2, pe: 1, bits: 4, bytes: 4096 },
+            WeightFetch { command: 22, pe: 0, bits: 6, bytes: 6144 },
+        ]
+    );
+    assert_eq!(fetch_widths(&g.fetches), BTreeSet::from([4, 6]));
+
+    // Metadata that matches the stream, and metadata that does not.
+    let ext = QuantExt {
+        default_bits: Some(WeightBits::W6),
+        blocks: vec![block("ffn_in", [0, 21], WeightBits::W4)],
+        ..QuantExt::default()
+    };
+    assert!(verify_quant(&ext, &g.fetches).is_ok());
+    let ext = QuantExt { default_bits: Some(WeightBits::W4), ..QuantExt::default() };
+    assert_eq!(
+        verify_quant(&ext, &g.fetches).unwrap_err().message,
+        "command 22 PE0 fetches W6 weights; default_bits declares W4"
+    );
+}

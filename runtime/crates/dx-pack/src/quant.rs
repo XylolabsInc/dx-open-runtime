@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Weight widths of DX-M1 command streams, checked against `xylo_ext` quantization metadata and
+//! against a pack's `quant.json`.
+//!
+//! A command stream (the `rmap` section of a DXNN v9 graph) is a sequence of 240-word commands of
+//! little-endian 32-bit words. A command fetches weights on PE0 when word 130 is `0x4001` and word
+//! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 4-7 of word
+//! 125 (PE0) or 210 (PE1) hold the width of that fetch divided by two: 4 for INT8, and 3, 2 and 1
+//! for 6-, 4- and 2-bit weights (dx-open-compiler `FORMAT.md` section 3a).
+
+use crate::schema::{ImatrixRef, QuantExt, WeightBits};
+use crate::xylo_ext::xylo_ext_from_header;
+use crate::{Error, Result};
+use dxnn::Container;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Words per command.
+pub const COMMAND_WORDS: usize = 240;
+/// Bytes per command.
+pub const COMMAND_BYTES: usize = COMMAND_WORDS * 4;
+/// File name of a pack's projection-group widths.
+pub const QUANT_FILE: &str = "quant.json";
+/// `quant.json` version this runtime reads.
+pub const QUANT_FILE_VERSION: u32 = 1;
+
+/// Descriptor class of a weight fetch (words 130 and 215).
+const FETCH: u32 = 0x4001;
+/// Fetch lengths count 64-byte units.
+const FETCH_UNIT: u32 = 64;
+/// Per PE: the fetch descriptor, length and width control words.
+const SLOTS: [(usize, usize, usize); 2] = [(130, 131, 125), (215, 216, 210)];
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// One weight fetch of one command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightFetch {
+    /// Index of the command in the graph's command stream.
+    pub command: usize,
+    /// 0 for PE0 (words 125, 130, 131), 1 for PE1 (words 210, 215, 216).
+    pub pe: u8,
+    /// Weight width in bits: 2, 4, 6 or 8.
+    pub bits: u8,
+    /// Bytes the fetch loads: the high half of the length word, in 64-byte units.
+    pub bytes: u32,
+}
+
+impl WeightFetch {
+    /// Weights in the fetched bytes.
+    pub fn weights(&self) -> u64 {
+        u64::from(self.bytes) * 8 / u64::from(self.bits)
+    }
+}
+
+/// Every weight fetch of a command stream, in command order, PE0 before PE1.
+///
+/// Fails when the stream is not a whole number of 960-byte commands, or when a fetching command's
+/// width field is not 1, 2, 3 or 4.
+pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
+    if !rmap.len().is_multiple_of(COMMAND_BYTES) {
+        return Err(Error::format(format!(
+            "command stream of {} bytes is not a multiple of {COMMAND_BYTES}",
+            rmap.len()
+        )));
+    }
+    let mut fetches = Vec::new();
+    for (command, bytes) in rmap.as_chunks::<COMMAND_BYTES>().0.iter().enumerate() {
+        let words = bytes.as_chunks::<4>().0;
+        let word = |i: usize| u32::from_le_bytes(words[i]);
+        for (pe, &(fetch, len, ctrl)) in SLOTS.iter().enumerate() {
+            if word(fetch) != FETCH || word(len) == 0 {
+                continue;
+            }
+            let field = (word(ctrl) >> 4) & 0xF;
+            if !(1..=4).contains(&field) {
+                return Err(Error::format(format!(
+                    "command {command} PE{pe}: weight width field {field} in word {ctrl} (1 to 4 for 2, 4, 6 or 8 bits)"
+                )));
+            }
+            fetches.push(WeightFetch {
+                command,
+                pe: pe as u8,
+                bits: 2 * field as u8,
+                bytes: (word(len) >> 16) * FETCH_UNIT,
+            });
+        }
+    }
+    Ok(fetches)
+}
+
+/// The distinct weight widths of a graph's fetches, in bits.
+pub fn fetch_widths(fetches: &[WeightFetch]) -> BTreeSet<u8> {
+    fetches.iter().map(|f| f.bits).collect()
+}
+
+/// `W4,W6`, narrowest first; `-` for a graph without weight fetches.
+pub fn format_widths(widths: &BTreeSet<u8>) -> String {
+    if widths.is_empty() {
+        return "-".to_owned();
+    }
+    widths.iter().map(|b| format!("W{b}")).collect::<Vec<_>>().join(",")
+}
+
+fn mismatch(f: &WeightFetch, want: WeightBits, source: &str) -> Error {
+    Error::invalid(format!(
+        "command {} PE{} fetches W{} weights; {source} declares W{}",
+        f.command,
+        f.pe,
+        f.bits,
+        want.bits()
+    ))
+}
+
+/// Check a graph's weight fetches against its `xylo_ext` quantization section.
+///
+/// - Each block with `cmd_range = Some([a, b])` requires every fetch of commands `a..=b` to have
+///   the block's `weight_bits`; `tile_indices` index the fetch list in order; a block with neither
+///   covers the whole graph.
+/// - Fetches no block covers must have `default_bits` when it is set. Without blocks, every fetch
+///   must have `default_bits`.
+/// - A section that names a width (a block or `default_bits`) on a graph with no weight fetch is
+///   an error.
+///
+/// Also runs [`QuantExt::validate`]. Errors name the command, the PE and both widths.
+pub fn verify_quant(ext: &QuantExt, fetches: &[WeightFetch]) -> Result<()> {
+    ext.validate()?;
+    if ext.blocks.is_empty() && ext.default_bits.is_none() {
+        return Ok(());
+    }
+    if fetches.is_empty() {
+        return Err(Error::invalid("the quant section names weight widths, but the graph fetches no weights"));
+    }
+    let mut covered = vec![false; fetches.len()];
+    for block in &ext.blocks {
+        let want = block.weight_bits;
+        let source = format!("quant block {}", block.name);
+        let mut check = |i: usize| -> Result<()> {
+            covered[i] = true;
+            if fetches[i].bits == want.bits() { Ok(()) } else { Err(mismatch(&fetches[i], want, &source)) }
+        };
+        if let Some([first, last]) = block.cmd_range {
+            let range = first as usize..=last as usize;
+            for i in (0..fetches.len()).filter(|&i| range.contains(&fetches[i].command)) {
+                check(i)?;
+            }
+        }
+        for &tile in &block.tile_indices {
+            if tile as usize >= fetches.len() {
+                return Err(Error::invalid(format!(
+                    "{source}: tile index {tile} is past the graph's {} weight fetches",
+                    fetches.len()
+                )));
+            }
+            check(tile as usize)?;
+        }
+        if block.cmd_range.is_none() && block.tile_indices.is_empty() {
+            for i in 0..fetches.len() {
+                check(i)?;
+            }
+        }
+    }
+    if let Some(want) = ext.default_bits {
+        for (f, _) in fetches.iter().zip(&covered).filter(|(_, c)| !**c) {
+            if f.bits != want.bits() {
+                return Err(mismatch(f, want, "default_bits"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn at(path: &Path, e: Error) -> Error {
+    Error { kind: e.kind, message: format!("{}: {}", path.display(), e.message) }
+}
+
+fn read_fetches(file: &mut Container, path: &Path) -> Result<(dxnn::Model, Vec<WeightFetch>)> {
+    let model = dxnn::parse(file).map_err(|e| at(path, Error::format(e.to_string())))?;
+    let mut rmap = vec![0; model.rmap.size as usize];
+    file.read(model.rmap, &mut rmap).map_err(|e| at(path, Error::io(e.to_string())))?;
+    let fetches = weight_fetches(&rmap).map_err(|e| at(path, e))?;
+    Ok((model, fetches))
+}
+
+/// Weight fetches, section sizes and `xylo_ext` quantization section of one `.dxnn` graph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphQuant {
+    pub path: PathBuf,
+    pub commands: u32,
+    pub rmap_bytes: u32,
+    /// The weight section: packed weights plus FP32 scales and biases.
+    pub weight_bytes: u32,
+    pub fetches: Vec<WeightFetch>,
+    pub quant: Option<QuantExt>,
+}
+
+impl GraphQuant {
+    /// Read a graph's command stream and `xylo_ext` quantization section.
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = Container::open(path).map_err(|e| Error::io(e.to_string()))?;
+        let header = file.header().map_err(|e| at(path, Error::format(e.to_string())))?;
+        let quant = xylo_ext_from_header(&mut file, &header).map_err(|e| at(path, e))?.and_then(|x| x.quant);
+        let (model, fetches) = read_fetches(&mut file, path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            commands: model.commands,
+            rmap_bytes: model.rmap.size,
+            weight_bytes: model.weight.size,
+            fetches,
+            quant,
+        })
+    }
+
+    pub fn widths(&self) -> BTreeSet<u8> {
+        fetch_widths(&self.fetches)
+    }
+
+    /// [`verify_quant`] when the graph has a quantization section; errors name the file.
+    pub fn verify(&self) -> Result<()> {
+        match &self.quant {
+            Some(q) => verify_quant(q, &self.fetches).map_err(|e| at(&self.path, e)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Check the `xylo_ext` quantization section of each graph a loader is about to upload against the
+/// graph's command stream; returns how many graphs had one. A graph without `xylo_ext` or without
+/// `quant` costs one header read. Files that do not open or whose header is invalid are skipped:
+/// the loader reports those itself, as it does without this check.
+pub fn verify_graphs<I>(graphs: I) -> Result<usize>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    let mut seen = BTreeSet::new();
+    let mut checked = 0;
+    for graph in graphs {
+        let path = graph.as_ref();
+        if !seen.insert(path.to_owned()) {
+            continue;
+        }
+        let Ok(mut file) = Container::open(path) else { continue };
+        let Ok(header) = file.header() else { continue };
+        let Some(quant) = xylo_ext_from_header(&mut file, &header).map_err(|e| at(path, e))?.and_then(|x| x.quant)
+        else {
+            continue;
+        };
+        let (_, fetches) = read_fetches(&mut file, path)?;
+        verify_quant(&quant, &fetches).map_err(|e| at(path, e))?;
+        checked += 1;
+    }
+    Ok(checked)
+}
+
+/// The checks a loader runs before it opens the device: [`verify_graphs`] on `graphs`, then, when
+/// `pack` holds [`QUANT_FILE`], [`QuantFile::verify`] with group names resolved in `graph_dir`.
+/// Returns the `quant.json` summary when there is one.
+pub fn verify_load<I>(pack: &Path, graph_dir: &Path, graphs: I) -> Result<Option<QuantSummary>>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    verify_graphs(graphs)?;
+    let file = pack.join(QUANT_FILE);
+    if !file.is_file() {
+        return Ok(None);
+    }
+    QuantFile::read(&file)?.verify(graph_dir).map(Some)
+}
+
+/// A pack's `quant.json`: the weight width of every projection group, as the compiler's
+/// `tools/llm/qwen3_plus.py` writes it. Unknown keys are ignored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuantFile {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Group name to weight width in bits (see [`group_graphs`] for the files of a group).
+    pub bits: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imatrix: Option<ImatrixRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<String>,
+}
+
+impl QuantFile {
+    pub fn parse(text: &str) -> Result<Self> {
+        let q: Self = serde_json::from_str(text).map_err(|e| Error::format(format!("{QUANT_FILE}: {e}")))?;
+        q.validate()?;
+        Ok(q)
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::io(format!("{}: {e}", path.display())))?;
+        Self::parse(&text).map_err(|e| at(path, e))
+    }
+
+    /// The version is 1, group names are plain file stems, widths are 2, 4, 6 or 8 bits, and the
+    /// importance matrix reference is valid.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != QUANT_FILE_VERSION {
+            return Err(Error::format(format!(
+                "{QUANT_FILE} version {} (this runtime reads {QUANT_FILE_VERSION})",
+                self.version
+            )));
+        }
+        for (name, &bits) in &self.bits {
+            if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+                return Err(Error::invalid(format!("{QUANT_FILE} group name {name:?} is not a file stem")));
+            }
+            if WeightBits::from_bits(bits).is_none() {
+                return Err(Error::invalid(format!("{QUANT_FILE} group {name}: {bits} bits (2, 4, 6 or 8)")));
+            }
+        }
+        if let Some(imatrix) = &self.imatrix {
+            imatrix.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Check every group: each of its graphs must exist and fetch only weights of the group's
+    /// width. Returns the summary over the groups and every problem found, in group order.
+    pub fn check(&self, graph_dir: &Path) -> (QuantSummary, Vec<Error>) {
+        let mut s = QuantSummary {
+            method: self.method.clone(),
+            imatrix: self.imatrix.as_ref().map(|i| i.sha256.clone()),
+            ..QuantSummary::default()
+        };
+        let mut errors = Vec::new();
+        for (name, &bits) in &self.bits {
+            s.groups += 1;
+            *s.groups_by_bits.entry(bits).or_default() += 1;
+            let paths = match group_graphs(graph_dir, name) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            for path in paths {
+                let g = match GraphQuant::open(&path) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+                s.graphs += 1;
+                s.weight_bytes += u64::from(g.weight_bytes);
+                s.rmap_bytes += u64::from(g.rmap_bytes);
+                s.fetched_bytes += g.fetches.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
+                s.weights += g.fetches.iter().map(WeightFetch::weights).sum::<u64>();
+                let problem = if g.fetches.is_empty() {
+                    Some(format!("fetches no weights; {QUANT_FILE} declares W{bits}"))
+                } else {
+                    g.fetches.iter().find(|f| f.bits != bits).map(|f| {
+                        format!(
+                            "command {} PE{} fetches W{} weights; {QUANT_FILE} declares W{bits}",
+                            f.command, f.pe, f.bits
+                        )
+                    })
+                };
+                if let Some(problem) = problem {
+                    errors.push(Error::invalid(format!("{QUANT_FILE} group {name}: {}: {problem}", path.display())));
+                }
+            }
+        }
+        (s, errors)
+    }
+
+    /// [`QuantFile::check`] that fails on the first problem (and counts the rest).
+    pub fn verify(&self, graph_dir: &Path) -> Result<QuantSummary> {
+        let (summary, errors) = self.check(graph_dir);
+        let mut errors = errors.into_iter();
+        let Some(first) = errors.next() else { return Ok(summary) };
+        let more = errors.count();
+        if more == 0 {
+            return Err(first);
+        }
+        Err(Error { kind: first.kind, message: format!("{} (and {more} more)", first.message) })
+    }
+}
+
+/// Graph files of one `quant.json` group in `graph_dir`: `<name>.dxnn`, or when that file does not
+/// exist the shards `<name>00.dxnn`, `<name>01.dxnn`, ... up to the first missing index (the LM
+/// head is `head00.dxnn` ... `head18.dxnn`). A group with neither is an error.
+pub fn group_graphs(graph_dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    let single = graph_dir.join(format!("{name}.dxnn"));
+    if single.is_file() {
+        return Ok(vec![single]);
+    }
+    let shards: Vec<PathBuf> =
+        (0usize..).map(|i| graph_dir.join(format!("{name}{i:02}.dxnn"))).take_while(|p| p.is_file()).collect();
+    if shards.is_empty() {
+        return Err(Error::invalid(format!(
+            "{QUANT_FILE} group {name}: neither {name}.dxnn nor {name}00.dxnn is in {}",
+            graph_dir.display()
+        )));
+    }
+    Ok(shards)
+}
+
+/// Totals of a [`QuantFile::check`], printed by loaders as one line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuantSummary {
+    pub method: Option<String>,
+    pub groups: usize,
+    /// Groups per weight width in bits.
+    pub groups_by_bits: BTreeMap<u8, usize>,
+    pub graphs: usize,
+    /// Sum of the graphs' weight sections (packed weights plus FP32 scales and biases).
+    pub weight_bytes: u64,
+    pub rmap_bytes: u64,
+    /// Bytes the graphs' weight fetches load, and the weights in them.
+    pub fetched_bytes: u64,
+    pub weights: u64,
+    /// SHA-256 of the importance matrix, when `quant.json` names one.
+    pub imatrix: Option<String>,
+}
+
+impl QuantSummary {
+    /// Mean width of the fetched weights.
+    pub fn bits_per_weight(&self) -> Option<f64> {
+        (self.weights > 0).then(|| self.fetched_bytes as f64 * 8.0 / self.weights as f64)
+    }
+}
+
+impl fmt::Display for QuantSummary {
+    /// `quant: plus, 113 groups in 131 graphs, W8 12 / W6 61 / W4 40, 5.48 bits/weight,
+    /// 1.13 GiB weights; imatrix 1a2b3c4d...`
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("quant: ")?;
+        if let Some(method) = &self.method {
+            write!(f, "{method}, ")?;
+        }
+        let count = |n: usize, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
+        write!(f, "{} in {}", count(self.groups, "group"), count(self.graphs, "graph"))?;
+        let widths: Vec<String> = self.groups_by_bits.iter().rev().map(|(b, n)| format!("W{b} {n}")).collect();
+        if !widths.is_empty() {
+            write!(f, ", {}", widths.join(" / "))?;
+        }
+        if let Some(bpw) = self.bits_per_weight() {
+            write!(f, ", {bpw:.2} bits/weight")?;
+        }
+        write!(f, ", {:.2} GiB weights", self.weight_bytes as f64 / GIB)?;
+        if let Some(sha) = &self.imatrix {
+            write!(f, "; imatrix {}...", sha.get(..8).unwrap_or(sha))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{QuantBlock, XyloExt};
+
+    const SHA: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809";
+
+    /// A command with weight fetches `(pe, width field, 64-byte units)`.
+    fn command(fetches: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut words = [0u32; COMMAND_WORDS];
+        words[0] = 0x2008;
+        for &(pe, field, units) in fetches {
+            let (fetch, len, ctrl) = SLOTS[pe];
+            words[fetch] = FETCH;
+            words[len] = (units << 16) | units;
+            words[ctrl] = 0x01 | (field << 4);
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn stream(commands: &[&[(usize, u32, u32)]]) -> Vec<u8> {
+        commands.iter().flat_map(|c| command(c)).collect()
+    }
+
+    fn fetch(command: usize, pe: u8, bits: u8) -> WeightFetch {
+        WeightFetch { command, pe, bits, bytes: 64 * u32::from(bits) }
+    }
+
+    fn block(name: &str, cmd_range: Option<[u32; 2]>, tile_indices: &[u32], bits: WeightBits) -> QuantBlock {
+        QuantBlock {
+            name: name.to_owned(),
+            cmd_range,
+            tile_indices: tile_indices.to_vec(),
+            weight_bits: bits,
+            act_bits: None,
+            two_plane_residual: false,
+            group_size: None,
+            scales: Vec::new(),
+            zero_points: Vec::new(),
+        }
+    }
+
+    fn quant(default_bits: Option<WeightBits>, blocks: Vec<QuantBlock>) -> QuantExt {
+        QuantExt { default_bits, blocks, ..QuantExt::default() }
+    }
+
+    #[test]
+    fn scanner_reads_widths_lengths_and_both_pes() {
+        // Command 0 loads nothing; a descriptor with a zero length and a length without the fetch
+        // descriptor are not fetches.
+        let mut rmap = stream(&[&[], &[(0, 3, 96), (1, 2, 64)], &[(1, 4, 128)], &[(0, 1, 16)]]);
+        let mut extra = command(&[]);
+        extra[4 * 130..4 * 131].copy_from_slice(&FETCH.to_le_bytes());
+        extra[4 * 216..4 * 217].copy_from_slice(&0x0010_0010u32.to_le_bytes());
+        rmap.extend_from_slice(&extra);
+        let fetches = weight_fetches(&rmap).unwrap();
+        assert_eq!(
+            fetches,
+            vec![
+                WeightFetch { command: 1, pe: 0, bits: 6, bytes: 96 * 64 },
+                WeightFetch { command: 1, pe: 1, bits: 4, bytes: 64 * 64 },
+                WeightFetch { command: 2, pe: 1, bits: 8, bytes: 128 * 64 },
+                WeightFetch { command: 3, pe: 0, bits: 2, bytes: 16 * 64 },
+            ]
+        );
+        assert_eq!(fetches[0].weights(), 96 * 64 * 8 / 6);
+        assert_eq!(fetch_widths(&fetches), BTreeSet::from([2, 4, 6, 8]));
+        assert_eq!(format_widths(&fetch_widths(&fetches[..2])), "W4,W6");
+        assert_eq!(format_widths(&BTreeSet::new()), "-");
+        assert_eq!(weight_fetches(&[]).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn scanner_rejects_partial_commands_and_bad_width_fields() {
+        let rmap = stream(&[&[(0, 4, 8)]]);
+        let err = weight_fetches(&rmap[..959]).unwrap_err();
+        assert!(err.message.contains("959 bytes is not a multiple of 960"), "{}", err.message);
+        let err = weight_fetches(&[rmap.as_slice(), &[0; 4]].concat()).unwrap_err();
+        assert!(err.message.contains("964 bytes"), "{}", err.message);
+        for field in [0, 5, 15] {
+            let err = weight_fetches(&stream(&[&[], &[(1, field, 8)]])).unwrap_err();
+            assert!(
+                err.message.contains(&format!("command 1 PE1: weight width field {field} in word 210")),
+                "{}",
+                err.message
+            );
+        }
+        // An invalid field on a command that does not fetch weights is not an error.
+        let mut idle = command(&[]);
+        idle[4 * 125..4 * 126].copy_from_slice(&0xF1u32.to_le_bytes());
+        assert_eq!(weight_fetches(&idle).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn verify_default_bits_without_blocks() {
+        let f = [fetch(3, 0, 6), fetch(3, 1, 6), fetch(9, 0, 6)];
+        assert!(verify_quant(&quant(Some(WeightBits::W6), vec![]), &f).is_ok());
+        let bad = [fetch(3, 0, 6), fetch(9, 1, 8)];
+        let err = verify_quant(&quant(Some(WeightBits::W6), vec![]), &bad).unwrap_err();
+        assert_eq!(err.message, "command 9 PE1 fetches W8 weights; default_bits declares W6");
+        // Nothing to check without widths, even on a graph without fetches.
+        assert!(verify_quant(&QuantExt::default(), &[]).is_ok());
+        assert!(verify_quant(&QuantExt { two_plane_residual: true, ..QuantExt::default() }, &bad).is_ok());
+    }
+
+    #[test]
+    fn verify_cmd_range_blocks() {
+        let f = [fetch(2, 0, 6), fetch(2, 1, 6), fetch(5, 0, 8), fetch(11, 0, 4)];
+        let ext = quant(
+            None,
+            vec![block("qkv", Some([0, 4]), &[], WeightBits::W6), block("o", Some([5, 5]), &[], WeightBits::W8)],
+        );
+        // Command 11 is outside every block and there is no default: not checked.
+        assert!(verify_quant(&ext, &f).is_ok());
+        let ext = quant(None, vec![block("qkv", Some([0, 5]), &[], WeightBits::W6)]);
+        let err = verify_quant(&ext, &f).unwrap_err();
+        assert_eq!(err.message, "command 5 PE0 fetches W8 weights; quant block qkv declares W6");
+        // Range ends are inclusive.
+        let ext = quant(None, vec![block("ffn", Some([11, 11]), &[], WeightBits::W8)]);
+        let err = verify_quant(&ext, &f).unwrap_err();
+        assert!(err.message.starts_with("command 11 PE0 fetches W4"), "{}", err.message);
+        let ext = quant(None, vec![block("rev", Some([5, 2]), &[], WeightBits::W8)]);
+        assert!(verify_quant(&ext, &f).unwrap_err().message.contains("ends before it starts"));
+    }
+
+    #[test]
+    fn verify_tile_index_blocks() {
+        let f = [fetch(2, 0, 4), fetch(2, 1, 4), fetch(7, 0, 6)];
+        let ext = quant(None, vec![block("t", None, &[0, 1], WeightBits::W4)]);
+        assert!(verify_quant(&ext, &f).is_ok());
+        let ext = quant(None, vec![block("t", None, &[2], WeightBits::W4)]);
+        assert_eq!(
+            verify_quant(&ext, &f).unwrap_err().message,
+            "command 7 PE0 fetches W6 weights; quant block t declares W4"
+        );
+        let ext = quant(None, vec![block("t", None, &[3], WeightBits::W4)]);
+        assert_eq!(
+            verify_quant(&ext, &f).unwrap_err().message,
+            "quant block t: tile index 3 is past the graph's 3 weight fetches"
+        );
+    }
+
+    #[test]
+    fn verify_whole_graph_block_and_default_for_uncovered() {
+        let f = [fetch(2, 0, 6), fetch(4, 0, 6), fetch(8, 1, 8)];
+        let ext = quant(None, vec![block("all", None, &[], WeightBits::W6)]);
+        assert_eq!(
+            verify_quant(&ext, &f).unwrap_err().message,
+            "command 8 PE1 fetches W8 weights; quant block all declares W6"
+        );
+        assert!(verify_quant(&ext, &f[..2]).is_ok());
+        // The block covers command 8; the default applies to the rest.
+        let ext = quant(Some(WeightBits::W6), vec![block("head", Some([8, 8]), &[], WeightBits::W8)]);
+        assert!(verify_quant(&ext, &f).is_ok());
+        let ext = quant(Some(WeightBits::W4), vec![block("head", Some([8, 8]), &[], WeightBits::W8)]);
+        assert_eq!(
+            verify_quant(&ext, &f).unwrap_err().message,
+            "command 2 PE0 fetches W6 weights; default_bits declares W4"
+        );
+        // A whole-graph block leaves nothing for the default.
+        let ext = quant(Some(WeightBits::W2), vec![block("all", None, &[], WeightBits::W6)]);
+        assert!(verify_quant(&ext, &f[..2]).is_ok());
+    }
+
+    #[test]
+    fn verify_widths_on_a_graph_without_fetches() {
+        let msg = "the quant section names weight widths, but the graph fetches no weights";
+        assert_eq!(verify_quant(&quant(Some(WeightBits::W8), vec![]), &[]).unwrap_err().message, msg);
+        let ext = quant(None, vec![block("b", Some([0, 3]), &[], WeightBits::W4)]);
+        assert_eq!(verify_quant(&ext, &[]).unwrap_err().message, msg);
+    }
+
+    #[test]
+    fn verify_validates_the_imatrix_reference() {
+        let mut ext = quant(Some(WeightBits::W6), vec![]);
+        ext.imatrix = Some(ImatrixRef {
+            sha256: SHA.to_owned(),
+            format: "gguf".to_owned(),
+            datasets: Vec::new(),
+            chunk_count: None,
+            chunk_size: None,
+            entries: Vec::new(),
+        });
+        let f = [fetch(0, 0, 6)];
+        assert!(verify_quant(&ext, &f).is_ok());
+        ext.imatrix.as_mut().unwrap().sha256 = "abc".to_owned();
+        assert!(verify_quant(&ext, &f).unwrap_err().message.contains("64 lowercase hex"));
+    }
+
+    /// A temporary directory removed on drop.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("dx_pack_quant_{}_{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A DXNN v9 graph with `rmap`, a 64-byte weight section and an optional `xylo_ext`.
+    fn write_graph(path: &Path, rmap: &[u8], ext: Option<&XyloExt>) {
+        let commands = rmap.len() / COMMAND_BYTES;
+        let graph_info =
+            br#"{"inputs":["x"],"outputs":["y"],"toposort_order":["npu_0"],"graphs":[{"name":"npu_0","device":"NPU"}]}"#;
+        let tensor = |name: &str, region: &str, size: u32, align: u32| {
+            serde_json::json!({"name": name, "dtype": "FLOAT32", "dtype_encoded": "FLOAT32", "layout": "ALIGNED",
+                "align_unit": align, "scale": null, "bias": null, "transpose": null, "shape": [1, 16],
+                "shape_encoded": [1, 16], "memory": {"name": region, "type": "DRAM", "offset": 0, "size": size}})
+        };
+        let region =
+            |name: &str, size: usize| serde_json::json!({"name": name, "type": "DRAM", "offset": 0, "size": size});
+        let rmap_info = serde_json::to_vec(&serde_json::json!({
+            "name": "npu_0", "version": {"npu": "M1A_4K"}, "counts": {"cmd": commands},
+            "memory": [region("RMAP", rmap.len()), region("WEIGHT", 64), region("INPUT", 256), region("OUTPUT", 64), region("TEMP", 0)],
+            "inputs": [tensor("x", "INPUT", 256, 64)], "outputs": [tensor("y", "OUTPUT", 64, 16)]
+        }))
+        .unwrap();
+        let ext = ext.map(|e| serde_json::to_vec(e).unwrap()).unwrap_or_default();
+        let mut payload = Vec::new();
+        let mut section = |kind: &str, bytes: &[u8]| {
+            let offset = payload.len();
+            payload.extend_from_slice(bytes);
+            serde_json::json!({"type": kind, "offset": offset, "size": bytes.len()})
+        };
+        let graph_section = section("str", graph_info);
+        let rmap_section = section("bytes", rmap);
+        let weight_section = section("bytes", &[1; 64]);
+        let info_section = section("str", &rmap_info);
+        let ext_section = (!ext.is_empty()).then(|| section("str", &ext));
+        let mut data = serde_json::json!({
+            "graph_info": graph_section,
+            "compiled_data": {"M1A_4K": {"npu_0": {"rmap": rmap_section, "weight": weight_section, "rmap_info": info_section}}}
+        });
+        if let Some(s) = ext_section {
+            data["xylo_ext"] = s;
+        }
+        let mut header = serde_json::json!({"schema_version": 1, "version": 9, "payload_offset": 32,
+            "payload_size": payload.len(), "hw_config": {"chip_version": "M1A", "mac": 4}, "data": data});
+        let mut text = serde_json::to_string(&header).unwrap();
+        while header["payload_offset"].as_u64() != Some(32 + text.len() as u64) {
+            header["payload_offset"] = serde_json::json!(32 + text.len());
+            text = serde_json::to_string(&header).unwrap();
+        }
+        let mut raw = b"DXNN".to_vec();
+        raw.extend_from_slice(&9u32.to_le_bytes());
+        raw.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&dxnn::crc32(text.as_bytes()).to_le_bytes());
+        raw.extend_from_slice(&[0; 12]);
+        raw.extend_from_slice(text.as_bytes());
+        raw.extend_from_slice(&payload);
+        std::fs::write(path, raw).unwrap();
+    }
+
+    fn ext(q: QuantExt) -> XyloExt {
+        XyloExt { quant: Some(q), ..XyloExt::default() }
+    }
+
+    #[test]
+    fn graph_quant_reads_fetches_and_xylo_ext() {
+        let dir = Dir::new("graph");
+        let path = dir.0.join("l00_qkv.dxnn");
+        let rmap = stream(&[&[(0, 3, 96), (1, 3, 96)], &[], &[(0, 3, 48)]]);
+        write_graph(&path, &rmap, Some(&ext(quant(Some(WeightBits::W6), vec![]))));
+        let g = GraphQuant::open(&path).unwrap();
+        assert_eq!((g.commands, g.rmap_bytes, g.weight_bytes), (3, 2880, 64));
+        assert_eq!(g.fetches.len(), 3);
+        assert_eq!(g.widths(), BTreeSet::from([6]));
+        assert!(g.verify().is_ok());
+        assert_eq!(verify_graphs([&path]).unwrap(), 1);
+
+        write_graph(&path, &rmap, Some(&ext(quant(Some(WeightBits::W8), vec![]))));
+        let err = GraphQuant::open(&path).unwrap().verify().unwrap_err();
+        assert_eq!(
+            err.message,
+            format!("{}: command 0 PE0 fetches W6 weights; default_bits declares W8", path.display())
+        );
+        assert_eq!(verify_graphs([&path, &path]).unwrap_err(), err);
+
+        // No xylo_ext, or one without quant: nothing to check.
+        write_graph(&path, &rmap, None);
+        assert_eq!(GraphQuant::open(&path).unwrap().quant, None);
+        assert_eq!(verify_graphs([&path]).unwrap(), 0);
+        write_graph(&path, &rmap, Some(&XyloExt::default()));
+        assert_eq!(verify_graphs([&path]).unwrap(), 0);
+    }
+
+    #[test]
+    fn verify_graphs_leaves_unreadable_files_to_the_loader() {
+        let dir = Dir::new("unreadable");
+        let empty = dir.0.join("empty.dxnn");
+        std::fs::write(&empty, []).unwrap();
+        assert_eq!(verify_graphs([dir.0.join("missing.dxnn"), empty.clone()]).unwrap(), 0);
+        assert!(GraphQuant::open(&empty).is_err());
+        assert!(GraphQuant::open(&dir.0.join("missing.dxnn")).is_err());
+    }
+
+    fn quant_json(bits: &str, extra: &str) -> String {
+        format!(r#"{{"version": 1, "method": "plus", "bits": {{{bits}}}{extra}}}"#)
+    }
+
+    #[test]
+    fn quant_file_parses_and_validates() {
+        let text = quant_json(
+            r#""l00_qkv": 6, "l00_o": 8, "head": 6"#,
+            &format!(
+                r#", "imatrix": {{"sha256": "{SHA}", "format": "gguf", "datasets": ["wiki.train.raw"], "chunk_count": 100, "chunk_size": 512}}, "calibration": "WikiText-2 train", "notes": {{"ignored": true}}"#
+            ),
+        );
+        let q = QuantFile::parse(&text).unwrap();
+        assert_eq!(q.method.as_deref(), Some("plus"));
+        assert_eq!(
+            q.bits,
+            BTreeMap::from([("head".to_owned(), 6), ("l00_o".to_owned(), 8), ("l00_qkv".to_owned(), 6)])
+        );
+        let im = q.imatrix.as_ref().unwrap();
+        assert_eq!((im.format.as_str(), im.chunk_count, im.chunk_size), ("gguf", Some(100), Some(512)));
+        assert_eq!(q.calibration.as_deref(), Some("WikiText-2 train"));
+        // Without the optional keys.
+        let q = QuantFile::parse(r#"{"version": 1, "bits": {"head": 4}}"#).unwrap();
+        assert_eq!((q.method, q.imatrix, q.calibration), (None, None, None));
+
+        let bad = |text: &str| QuantFile::parse(text).unwrap_err().message;
+        assert!(bad(r#"{"version": 2, "bits": {}}"#).contains("version 2"));
+        assert!(bad(r#"{"bits": {}}"#).contains("version"));
+        assert!(bad(r#"{"version": 1}"#).contains("bits"));
+        assert!(bad(&quant_json(r#""l00_o": 5"#, "")).contains("l00_o: 5 bits"));
+        assert!(bad(&quant_json(r#""l00_o": 6.5"#, "")).contains("quant.json"));
+        assert!(bad(&quant_json(r#""../l00_o": 6"#, "")).contains("not a file stem"));
+        assert!(bad(&quant_json(r#""a/b": 6"#, "")).contains("not a file stem"));
+        assert!(bad(&quant_json(r#""": 6"#, "")).contains("not a file stem"));
+        assert!(
+            bad(&quant_json(r#""head": 6"#, r#", "imatrix": {"sha256": "00", "format": "gguf"}"#)).contains("sha256")
+        );
+        assert!(
+            bad(&quant_json(r#""head": 6"#, &format!(r#", "imatrix": {{"sha256": "{SHA}", "format": "bin"}}"#)))
+                .contains("format")
+        );
+    }
+
+    #[test]
+    fn quant_file_resolves_single_graphs_and_head_shards() {
+        let dir = Dir::new("shards");
+        let w6 = stream(&[&[(0, 3, 96), (1, 3, 96)]]);
+        let w8 = stream(&[&[(0, 4, 128)], &[(1, 4, 64)]]);
+        write_graph(&dir.0.join("l00_qkv.dxnn"), &w6, None);
+        write_graph(&dir.0.join("l00_o.dxnn"), &w8, None);
+        for s in 0..19 {
+            write_graph(&dir.0.join(format!("head{s:02}.dxnn")), &w6, None);
+        }
+        // Not named in quant.json: not checked.
+        write_graph(&dir.0.join("l01_qkv.dxnn"), &w8, None);
+        assert_eq!(group_graphs(&dir.0, "l00_qkv").unwrap(), vec![dir.0.join("l00_qkv.dxnn")]);
+        let head = group_graphs(&dir.0, "head").unwrap();
+        assert_eq!(head.len(), 19);
+        assert!(head[0].ends_with("head00.dxnn") && head[18].ends_with("head18.dxnn"));
+
+        let q = QuantFile::parse(&quant_json(
+            r#""l00_qkv": 6, "l00_o": 8, "head": 6"#,
+            &format!(r#", "imatrix": {{"sha256": "{SHA}", "format": "dat"}}"#),
+        ))
+        .unwrap();
+        let s = q.verify(&dir.0).unwrap();
+        assert_eq!((s.groups, s.graphs), (3, 21));
+        assert_eq!(s.groups_by_bits, BTreeMap::from([(6, 2), (8, 1)]));
+        assert_eq!(s.weight_bytes, 21 * 64);
+        assert_eq!(s.rmap_bytes, 20 * 960 + 2 * 960);
+        // 20 W6 graphs of 2 x 96 units, one W8 graph of 128 + 64 units.
+        assert_eq!(s.fetched_bytes, (20 * 192 + 192) * 64);
+        assert_eq!(s.weights, 20 * 192 * 64 * 8 / 6 + 192 * 64);
+        let bpw = s.bits_per_weight().unwrap();
+        assert!((bpw - (21.0 * 192.0 * 8.0) / (20.0 * 192.0 * 8.0 / 6.0 + 192.0)).abs() < 1e-9, "{bpw}");
+        assert_eq!(
+            s.to_string(),
+            format!(
+                "quant: plus, 3 groups in 21 graphs, W8 1 / W6 2, {bpw:.2} bits/weight, 0.00 GiB weights; imatrix 1a2b3c4d..."
+            )
+        );
+
+        // Wrong width for one shard, a missing group, and a graph without fetches.
+        write_graph(&dir.0.join("head07.dxnn"), &w8, None);
+        write_graph(&dir.0.join("l00_norm.dxnn"), &stream(&[&[]]), None);
+        let q =
+            QuantFile::parse(&quant_json(r#""l00_qkv": 6, "head": 6, "l00_mlp_in": 4, "l00_norm": 8"#, "")).unwrap();
+        let (s, errors) = q.check(&dir.0);
+        assert_eq!((s.groups, s.graphs), (4, 21));
+        let messages: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert_eq!(
+            messages[0],
+            format!(
+                "quant.json group head: {}: command 0 PE0 fetches W8 weights; quant.json declares W6",
+                dir.0.join("head07.dxnn").display()
+            )
+        );
+        assert_eq!(
+            messages[1],
+            format!(
+                "quant.json group l00_mlp_in: neither l00_mlp_in.dxnn nor l00_mlp_in00.dxnn is in {}",
+                dir.0.display()
+            )
+        );
+        assert!(messages[2].ends_with("l00_norm.dxnn: fetches no weights; quant.json declares W8"), "{}", messages[2]);
+        let err = q.verify(&dir.0).unwrap_err();
+        assert_eq!(err.message, format!("{} (and 2 more)", messages[0]));
+    }
+
+    #[test]
+    fn verify_load_checks_xylo_ext_then_quant_json() {
+        let pack = Dir::new("load_pack");
+        let graphs = Dir::new("load_graphs");
+        let qkv = graphs.0.join("l00_qkv.dxnn");
+        let w6 = stream(&[&[(0, 3, 96)]]);
+        write_graph(&qkv, &w6, None);
+        // No quant.json and no xylo_ext: nothing to report.
+        assert_eq!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap(), None);
+
+        std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""l00_qkv": 6"#, "")).unwrap();
+        let s = verify_load(&pack.0, &graphs.0, [&qkv]).unwrap().unwrap();
+        assert_eq!((s.groups, s.graphs, s.method.as_deref()), (1, 1, Some("plus")));
+        assert_eq!(s.to_string(), "quant: plus, 1 group in 1 graph, W6 1, 6.00 bits/weight, 0.00 GiB weights");
+
+        std::fs::write(pack.0.join(QUANT_FILE), quant_json(r#""l00_qkv": 4"#, "")).unwrap();
+        assert!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err().message.contains("quant.json declares W4"));
+
+        // xylo_ext is checked first, on the graphs the loader names.
+        write_graph(&qkv, &w6, Some(&ext(quant(Some(WeightBits::W2), vec![]))));
+        let err = verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err();
+        assert!(err.message.ends_with("default_bits declares W2"), "{}", err.message);
+
+        std::fs::write(pack.0.join(QUANT_FILE), "{").unwrap();
+        write_graph(&qkv, &w6, None);
+        assert!(verify_load(&pack.0, &graphs.0, [&qkv]).unwrap_err().message.contains("quant.json"));
+    }
+}
