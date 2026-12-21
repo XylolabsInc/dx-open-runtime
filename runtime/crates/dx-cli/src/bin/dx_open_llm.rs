@@ -20,7 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
-            [--plan] [--embed [--planes 1|2]] [--continuation-only]
+            [--plan] [--embed [--planes 1|2] [--pack-texts]] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
@@ -54,6 +54,7 @@ struct Options {
     plan: bool,
     embed: bool,
     planes: u8,
+    pack_texts: bool,
     trace: bool,
     continuation_only: bool,
     fixed_length: bool,
@@ -103,6 +104,7 @@ fn parse(args: &[String]) -> Result<Options> {
         plan: false,
         embed: false,
         planes: 1,
+        pack_texts: false,
         trace: false,
         continuation_only: false,
         fixed_length: false,
@@ -149,6 +151,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--lfm3" => o.lfm3 = true,
             "--plan" => o.plan = true,
             "--embed" => o.embed = true,
+            "--pack-texts" => o.pack_texts = true,
             "--trace" => o.trace = true,
             "--fixed-length" | "--ignore-eos" => o.fixed_length = true,
             "--prefill" => o.prefill = true,
@@ -282,6 +285,9 @@ fn parse(args: &[String]) -> Result<Options> {
     }
     if !(1..=2).contains(&o.planes) || (o.planes == 2 && !o.embed) {
         return Err(Error::invalid("--planes takes 1 or 2, and 2 only with --embed"));
+    }
+    if o.pack_texts && !o.embed {
+        return Err(Error::invalid("--pack-texts needs --embed"));
     }
     if o.embed
         && (o.lfm3
@@ -591,6 +597,58 @@ fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     run_all(&mut engine, o, &[], start)
 }
 
+/// `--embed --pack-texts`: texts share prefill frames; one longer than a frame runs alone. Writes the
+/// same `<stem>.embed.f32` vectors and one `frames.csv` row per frame.
+fn embed_packed(engine: &mut dense::Decoder, o: &Options, output: &std::path::Path) -> Result<()> {
+    use dx_llm::Timing;
+    let mut texts = Vec::with_capacity(o.ids.len());
+    for ids in &o.ids {
+        let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&ids.display().to_string(), &e))?;
+        let tokens = dx_llm::driver::token_ids(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))?;
+        if tokens.is_empty() || tokens.len() > engine.context() {
+            return Err(Error::range("invalid embedding token count"));
+        }
+        texts.push(tokens);
+    }
+    let rows = engine.prefill_rows();
+    let lens: Vec<usize> = texts.iter().map(Vec::len).collect();
+    let mut frames = dense::pack_frames(&lens, rows);
+    frames.extend((0..texts.len()).filter(|&t| lens[t] > rows).map(|t| vec![t]));
+    let mut csv = String::from("frame,texts,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms\n");
+    let mut total = 0.0;
+    for (i, frame) in frames.iter().enumerate() {
+        let parts: Vec<&[i64]> = frame.iter().map(|&t| texts[t].as_slice()).collect();
+        let tokens: usize = parts.iter().map(|p| p.len()).sum();
+        let mut timing = Timing::default();
+        let t0 = Instant::now();
+        let vectors = if tokens > rows {
+            vec![engine.embed(parts[0], &mut timing)?]
+        } else {
+            engine.embed_frame(&parts, &mut timing)?
+        };
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total += wall_ms;
+        for (&t, v) in frame.iter().zip(&vectors) {
+            let stem = o.ids[t].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let path = output.join(format!("{stem}.embed.f32"));
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(&path, &bytes).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+        }
+        let host_ms = (wall_ms - timing.runtime).max(0.0);
+        csv += &format!(
+            "{i},{},{tokens},{wall_ms:.3},{:.3},{:.3},{host_ms:.3}\n",
+            frame.len(),
+            timing.device,
+            timing.runtime
+        );
+        println!("frame={i} texts={} tokens={tokens} wall_ms={wall_ms:.3}", frame.len());
+    }
+    let path = output.join("frames.csv");
+    std::fs::write(&path, csv).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+    println!("packed texts={} frames={} wall_ms={total:.3}", texts.len(), frames.len());
+    Ok(())
+}
+
 fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result<()> {
     use dx_llm::Timing;
     engine.set_async_reap(o.async_reap);
@@ -627,7 +685,10 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
         engine.post_load_weight_report()?.check("post_load")?;
     }
     let output = o.output.clone().expect("validated");
-    for ids in &o.ids {
+    if o.pack_texts {
+        embed_packed(engine, o, &output)?;
+    }
+    for ids in o.ids.iter().filter(|_| !o.pack_texts) {
         let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&ids.display().to_string(), &e))?;
         let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         let tokens = dx_llm::driver::token_ids(first_line)?;
@@ -1191,5 +1252,8 @@ mod tests {
         assert_eq!(parse(&args(&["--embed", "--planes", "2"])).unwrap().planes, 2);
         assert!(parse(&args(&["--embed", "--planes", "3"])).is_err());
         assert!(parse(&args(&["--planes", "2"])).is_err());
+        assert!(!emb.pack_texts);
+        assert!(parse(&args(&["--embed", "--pack-texts"])).unwrap().pack_texts);
+        assert!(parse(&args(&["--pack-texts"])).is_err());
     }
 }
