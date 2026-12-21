@@ -264,6 +264,35 @@ pub(super) fn attend(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask
     }
 }
 
+/// Rotate Q and K in the projection output. Packed attention reads Q at the
+/// original row stride and packs K/V directly from the same rows.
+pub(super) fn attend_qkv(
+    qkv: &mut [f32],
+    heads: Heads,
+    rope: &[Rope],
+    prefix: Option<&Kv>,
+    mask: Mask,
+    exact: bool,
+) -> (Vec<f32>, Kv) {
+    let q = heads.query();
+    let v = q + heads.key_value();
+    let stride = v + heads.key_value();
+    for (row, rot) in qkv.chunks_exact_mut(stride).zip(rope) {
+        for head in row[..v].chunks_exact_mut(heads.dim) {
+            rot.apply(head);
+        }
+    }
+    if !qkv.is_empty() && matches!(heads.dim, 64 | 256) {
+        let kv = Kv::pack(&qkv[q..], &qkv[v..], qkv.len() / stride, stride, heads);
+        let out = attend_packed(qkv, stride, heads, prefix, &kv, mask, exact, &Off);
+        (out, kv)
+    } else {
+        let (q, k, v) = split_qkv(qkv, heads);
+        let kv = Kv::new(&k, &v, heads);
+        (attend(&q, heads, prefix, &kv, mask, exact), kv)
+    }
+}
+
 pub(super) fn attend_vision(qkv: &[f32], heads: Heads, exact: bool, p: &impl Measure) -> Vec<f32> {
     if matches!(heads.dim, 64 | 256) {
         let query = heads.query();
@@ -375,6 +404,30 @@ mod tests {
         let max = fast.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         println!("attention {}x{}+{}x{}x{} max_abs={max:.9e}", rows, keys, cached, heads.q, heads.dim);
         assert!(max <= 2.0e-6, "max |difference| {max}");
+    }
+
+    #[test]
+    fn strided_rotary_attention_matches_split_rows_and_cached_suffix() {
+        for dim in [8, 64, 256] {
+            let h = Heads { q: 4, kv: 2, dim };
+            let stride = h.query() + 2 * h.key_value();
+            let rope = rope_table(dim, 10_000.0, 26);
+            for exact in [false, true] {
+                let mut cache = None;
+                for (at, n, mask) in [(0, 19, Mask::StateLast), (19, 7, Mask::Causal)] {
+                    let mut rows = seeded_noise(n as u64, n * stride);
+                    let (mut q, mut k, v) = split_qkv(&rows, h);
+                    rotate(&mut q, h.query(), dim, &rope[at..]);
+                    rotate(&mut k, h.key_value(), dim, &rope[at..]);
+                    let expected = attend(&q, h, cache.as_ref(), &Kv::new(&k, &v, h), mask, exact);
+                    let (out, kv) = attend_qkv(&mut rows, h, &rope[at..], cache.as_ref(), mask, exact);
+                    assert!(bits_equal(&out, &expected));
+                    let (rq, rk, rv) = split_qkv(&rows, h);
+                    assert!(bits_equal(&rq, &q) && bits_equal(&rk, &k) && bits_equal(&rv, &v));
+                    cache = Some(kv);
+                }
+            }
+        }
     }
 
     #[test]

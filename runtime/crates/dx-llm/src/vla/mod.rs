@@ -21,7 +21,7 @@ use crate::pack::Table16;
 use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
 use math::{
-    Kv, Mask, attend, euler, layer_norm, layer_norm_into, patches, rope_table, rotate, shuffle, split_qkv,
+    Kv, Mask, attend, attend_qkv, euler, layer_norm, layer_norm_into, patches, rope_table, rotate, shuffle,
     time_embedding,
 };
 use pack::{Config, ExpertAttention, ExpertNorm, Ffn, Heads, Layer, Layout, Model, Norm, OpId, Tensors};
@@ -385,22 +385,30 @@ impl Runner<'_> {
             Model::SmolVla => Mask::StateLast,
             Model::Pi05 => Mask::Full,
         };
+        let mut normed = Vec::with_capacity(x.len());
         for (i, layer) in layout.prefix.iter().enumerate() {
-            let mut normed = x.clone();
+            normed.clone_from(&x);
             self.norm(&mut normed, &layer.attn_norm, c.prefix.eps);
-            let (mut q, mut k, v) = split_qkv(&self.project(layer.qkv, &normed, t)?, h);
-            rotate(&mut q, h.query(), h.dim, rope);
-            rotate(&mut k, h.key_value(), h.dim, rope);
-            let kv = Kv::new(&k, &v, h);
-            let att = attend(&q, h, None, &kv, mask, self.exact);
+            let mut qkv = self.project(layer.qkv, &normed, t)?;
+            let (att, kv) = attend_qkv(&mut qkv, h, rope, None, mask, self.exact);
             self.finish_layer(&mut x, layer, &att, c.prefix.eps, t, &Off)?;
             if cache.len() < layout.expert.len() && c.prefix_layer(cache.len()) == i {
                 match layout.expert[cache.len()].attention {
                     ExpertAttention::Joint(_) => cache.push(kv),
                     ExpertAttention::Cross { key, value, .. } => {
-                        // The expert projects the already rotated prefix keys.
-                        let key = self.project(key, &k, t)?;
-                        let value = self.project(value, &v, t)?;
+                        // Only cross-attention needs contiguous projected K and V.
+                        let width = h.key_value();
+                        let mut rows = Vec::with_capacity(kv.rows * width);
+                        let gather = |rows: &mut Vec<f32>, at: usize| {
+                            rows.clear();
+                            for row in qkv.chunks_exact(h.query() + 2 * width) {
+                                rows.extend_from_slice(&row[at..at + width]);
+                            }
+                        };
+                        gather(&mut rows, h.query());
+                        let key = self.project(key, &rows, t)?;
+                        gather(&mut rows, h.query() + width);
+                        let value = self.project(value, &rows, t)?;
                         cache.push(Kv::new(&key, &value, h));
                     }
                 }
@@ -472,8 +480,9 @@ impl Runner<'_> {
             Model::SmolVla => Mask::Causal,
             Model::Pi05 => Mask::Full,
         };
+        let mut normed = Vec::with_capacity(x.len());
         for (layer, prefix) in layout.expert.iter().zip(cache) {
-            let mut normed = x.clone();
+            normed.clone_from(&x);
             let gate = self.conditioned_norm(&mut normed, &layer.attn_norm, &cond, t)?;
             let att = match layer.attention {
                 ExpertAttention::Cross { query, .. } => {
@@ -483,10 +492,8 @@ impl Runner<'_> {
                     attend(&q, h, None, prefix, Mask::Full, self.exact)
                 }
                 ExpertAttention::Joint(qkv) => {
-                    let (mut q, mut k, v) = split_qkv(&self.project(qkv, &normed, t)?, h);
-                    rotate(&mut q, h.query(), h.dim, &rope[prefix_rows..]);
-                    rotate(&mut k, h.key_value(), h.dim, &rope[prefix_rows..]);
-                    attend(&q, h, Some(prefix), &Kv::new(&k, &v, h), mask, self.exact)
+                    let mut rows = self.project(qkv, &normed, t)?;
+                    attend_qkv(&mut rows, h, &rope[prefix_rows..], Some(prefix), mask, self.exact).0
                 }
             };
             let mut delta = self.project(layer.out, &att, t)?;
