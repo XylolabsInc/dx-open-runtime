@@ -5,7 +5,7 @@
 //! tiles `dxcc pack --bits auto` stored at 4 and 6 bits. `ffn.packed.w8-ext.dxnn` is the same graph
 //! with an `xylo_ext` quant section that declares W8 (`default_bits`), which every load path refuses.
 
-use dx_pack::{GraphQuant, QuantBlock, QuantExt, WeightBits, WeightFetch, fetch_widths, verify_graphs, verify_quant};
+use dx_pack::{GraphQuant, QuantBlock, QuantExt, WeightBits, WeightFetch, tile_widths, verify_graphs, verify_quant};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -35,12 +35,12 @@ fn packed_ffn_fixture_widths() {
     assert_eq!(
         g.fetches,
         vec![
-            WeightFetch { command: 2, pe: 0, bits: 4, bytes: 4096 },
-            WeightFetch { command: 2, pe: 1, bits: 4, bytes: 4096 },
-            WeightFetch { command: 22, pe: 0, bits: 6, bytes: 6144 },
+            WeightFetch { command: 2, pe: 0, bits: 4, bytes: 4096, tile: true },
+            WeightFetch { command: 2, pe: 1, bits: 4, bytes: 4096, tile: true },
+            WeightFetch { command: 22, pe: 0, bits: 6, bytes: 6144, tile: true },
         ]
     );
-    assert_eq!(fetch_widths(&g.fetches), BTreeSet::from([4, 6]));
+    assert_eq!(tile_widths(&g.fetches), BTreeSet::from([4, 6]));
 
     // Metadata that matches the stream, and metadata that does not.
     let ext = QuantExt {

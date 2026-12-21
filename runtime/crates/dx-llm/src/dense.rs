@@ -3989,7 +3989,8 @@ mod tests {
         pack.write("quant.json", r#"{"version": 1, "bits": {"p00_qkv": 4}}"#);
         let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
         let err = Decoder::with_prefill_options(&pack.0, &graphs.0, Some(&prefill.0), 16, false, device).unwrap_err();
-        let found = format!("{}: fetches no weights; quant.json declares W4", prefill.0.join("p00_qkv.dxnn").display());
+        let found =
+            format!("{}: has no weight tiles; quant.json declares W4", prefill.0.join("p00_qkv.dxnn").display());
         assert!(err.message.ends_with(&found), "{err}");
         let err = Decoder::with_prefill_options(&pack.0, &graphs.0, None, 16, false, device).unwrap_err();
         assert!(err.message.ends_with(&format!("nor p00_qkv00.dxnn is in {}", graphs.0.display())), "{err}");

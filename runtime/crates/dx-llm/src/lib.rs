@@ -591,7 +591,7 @@ mod quant_tests {
         pack.write("quant.json", r#"{"version": 1, "method": "plus", "bits": {"l00_qkv": 8}}"#);
         let err = check_quant(&pack.0, &[&graphs.0], [&graph]).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Model);
-        assert!(err.message.ends_with("l00_qkv.dxnn: fetches no weights; quant.json declares W8"), "{}", err.message);
+        assert!(err.message.ends_with("l00_qkv.dxnn: has no weight tiles; quant.json declares W8"), "{}", err.message);
         pack.write("quant.json", r#"{"version": 1, "bits": {"l00_o": 8}}"#);
         let err = check_quant(&pack.0, &[&graphs.0], [&graph]).unwrap_err();
         assert!(err.message.contains("neither l00_o.dxnn nor l00_o00.dxnn"), "{}", err.message);

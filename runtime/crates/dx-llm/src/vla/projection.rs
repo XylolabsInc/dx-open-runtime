@@ -1219,7 +1219,7 @@ mod tests {
         // Refused before scales_prefill.f32 (absent here) is read or a session opens.
         let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
         assert_eq!(err.kind, crate::ErrorKind::Model);
-        assert!(err.message.ends_with(&format!("{}: fetches no weights; quant.json declares W8", graph.display())), "{err}");
+        assert!(err.message.ends_with(&format!("{}: has no weight tiles; quant.json declares W8", graph.display())), "{err}");
         std::fs::remove_file(pack.0.join("quant.json")).unwrap();
         let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
         assert!(err.message.contains("scales_prefill.f32"), "{err}");

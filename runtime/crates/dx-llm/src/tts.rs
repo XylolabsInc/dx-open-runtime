@@ -2249,7 +2249,7 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Model);
         let graph = dir.join("graphs").join(format!("{}.dxnn", entries[0].name));
         assert!(
-            err.message.ends_with(&format!("{}: fetches no weights; quant.json declares W6", graph.display())),
+            err.message.ends_with(&format!("{}: has no weight tiles; quant.json declares W6", graph.display())),
             "{err}"
         );
         assert!(card.lock().unwrap().calls.is_empty(), "a refused pack must not open the device");

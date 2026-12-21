@@ -8,6 +8,12 @@
 //! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 4-7 of word
 //! 125 (PE0) or 210 (PE1) hold the width of that fetch divided by two: 4 for INT8, and 3, 2 and 1
 //! for 6-, 4- and 2-bit weights (dx-open-compiler `FORMAT.md` section 3a).
+//!
+//! Only weight tiles are held to the metadata, counted by the compiler packer's rule (`m1a_pack`
+//! `Tile::ok`): the two halves of the length word are equal, the tile's output channels `n` (low half
+//! of word 94 / 179) are a positive multiple of 64, and `n x K x bits == 8 x 64 x length` with `K`
+//! the input rows (high half of word 99 / 184). Other fetches, raw loads such as RMSNorm gamma, stay
+//! INT8 and are not counted.
 
 use crate::schema::{ImatrixRef, QuantExt, WeightBits};
 use crate::xylo_ext::xylo_ext_from_header;
@@ -31,8 +37,11 @@ pub const QUANT_FILE_VERSION: u32 = 1;
 const FETCH: u32 = 0x4001;
 /// Fetch lengths count 64-byte units.
 const FETCH_UNIT: u32 = 64;
-/// Per PE: the fetch descriptor, length and width control words.
-const SLOTS: [(usize, usize, usize); 2] = [(130, 131, 125), (215, 216, 210)];
+/// Per PE: the fetch descriptor, length and width control words, then the words holding a tile's
+/// output channels (low half) and input rows (high half).
+const SLOTS: [(usize, usize, usize, usize, usize); 2] = [(130, 131, 125, 94, 99), (215, 216, 210, 179, 184)];
+/// Output channels per tile group.
+const LANES: u64 = 64;
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// One weight fetch of one command.
@@ -46,6 +55,8 @@ pub struct WeightFetch {
     pub bits: u8,
     /// Bytes the fetch loads: the high half of the length word, in 64-byte units.
     pub bytes: u32,
+    /// A weight tile by the packer's rule (see the module documentation); only tiles are checked.
+    pub tile: bool,
 }
 
 impl WeightFetch {
@@ -70,7 +81,7 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
     for (command, bytes) in rmap.as_chunks::<COMMAND_BYTES>().0.iter().enumerate() {
         let words = bytes.as_chunks::<4>().0;
         let word = |i: usize| u32::from_le_bytes(words[i]);
-        for (pe, &(fetch, len, ctrl)) in SLOTS.iter().enumerate() {
+        for (pe, &(fetch, len, ctrl, outputs, rows)) in SLOTS.iter().enumerate() {
             if word(fetch) != FETCH || word(len) == 0 {
                 continue;
             }
@@ -80,23 +91,25 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
                     "command {command} PE{pe}: weight width field {field} in word {ctrl} (1 to 4 for 2, 4, 6 or 8 bits)"
                 )));
             }
-            fetches.push(WeightFetch {
-                command,
-                pe: pe as u8,
-                bits: 2 * field as u8,
-                bytes: (word(len) >> 16) * FETCH_UNIT,
-            });
+            let bits = 2 * field as u8;
+            let (high, low) = (word(len) >> 16, word(len) & 0xFFFF);
+            let (n, k) = (u64::from(word(outputs) & 0xFFFF), u64::from(word(rows) >> 16));
+            let tile = high == low
+                && n > 0
+                && n.is_multiple_of(LANES)
+                && n * k * u64::from(bits) == 8 * u64::from(FETCH_UNIT) * u64::from(high);
+            fetches.push(WeightFetch { command, pe: pe as u8, bits, bytes: high * FETCH_UNIT, tile });
         }
     }
     Ok(fetches)
 }
 
-/// The distinct weight widths of a graph's fetches, in bits.
-pub fn fetch_widths(fetches: &[WeightFetch]) -> BTreeSet<u8> {
-    fetches.iter().map(|f| f.bits).collect()
+/// The distinct widths of a graph's weight tiles, in bits.
+pub fn tile_widths(fetches: &[WeightFetch]) -> BTreeSet<u8> {
+    fetches.iter().filter(|f| f.tile).map(|f| f.bits).collect()
 }
 
-/// `W4,W6`, narrowest first; `-` for a graph without weight fetches.
+/// `W4,W6`, narrowest first; `-` for a graph without weight tiles.
 pub fn format_widths(widths: &BTreeSet<u8>) -> String {
     if widths.is_empty() {
         return "-".to_owned();
@@ -114,15 +127,16 @@ fn mismatch(f: &WeightFetch, want: WeightBits, source: &str) -> Error {
     ))
 }
 
-/// Check a graph's weight fetches against its `xylo_ext` quantization section.
+/// Check a graph's weight tiles against its `xylo_ext` quantization section. Fetches that are not
+/// weight tiles are not counted.
 ///
-/// - Each block with `cmd_range = Some([a, b])` requires every fetch of commands `a..=b` to have
-///   the block's `weight_bits`; `tile_indices` index the fetch list in order; a block with neither
-///   covers the whole graph.
-/// - Fetches no block covers must have `default_bits` when it is set. Without blocks, every fetch
+/// - Each block with `cmd_range = Some([a, b])` requires every tile of commands `a..=b` to have
+///   the block's `weight_bits`; `tile_indices` index the graph's tiles in command order, PE0 before
+///   PE1; a block with neither covers the whole graph.
+/// - Tiles no block covers must have `default_bits` when it is set. Without blocks, every tile
 ///   must have `default_bits`.
-/// - A section that names a width (a block or `default_bits`) on a graph with no weight fetch is
-///   an error.
+/// - A section that names a width (a block or `default_bits`) on a graph without weight tiles is an
+///   error.
 ///
 /// Also runs [`QuantExt::validate`]. Errors name the command, the PE and both widths.
 pub fn verify_quant(ext: &QuantExt, fetches: &[WeightFetch]) -> Result<()> {
@@ -130,8 +144,9 @@ pub fn verify_quant(ext: &QuantExt, fetches: &[WeightFetch]) -> Result<()> {
     if ext.blocks.is_empty() && ext.default_bits.is_none() {
         return Ok(());
     }
+    let fetches: Vec<&WeightFetch> = fetches.iter().filter(|f| f.tile).collect();
     if fetches.is_empty() {
-        return Err(Error::invalid("the quant section names weight widths, but the graph fetches no weights"));
+        return Err(Error::invalid("the quant section names weight widths, but the graph has no weight tiles"));
     }
     let mut covered = vec![false; fetches.len()];
     for block in &ext.blocks {
@@ -139,7 +154,7 @@ pub fn verify_quant(ext: &QuantExt, fetches: &[WeightFetch]) -> Result<()> {
         let source = format!("quant block {}", block.name);
         let mut check = |i: usize| -> Result<()> {
             covered[i] = true;
-            if fetches[i].bits == want.bits() { Ok(()) } else { Err(mismatch(&fetches[i], want, &source)) }
+            if fetches[i].bits == want.bits() { Ok(()) } else { Err(mismatch(fetches[i], want, &source)) }
         };
         if let Some([first, last]) = block.cmd_range {
             let range = first as usize..=last as usize;
@@ -150,7 +165,7 @@ pub fn verify_quant(ext: &QuantExt, fetches: &[WeightFetch]) -> Result<()> {
         for &tile in &block.tile_indices {
             if tile as usize >= fetches.len() {
                 return Err(Error::invalid(format!(
-                    "{source}: tile index {tile} is past the graph's {} weight fetches",
+                    "{source}: tile index {tile} is past the graph's {} weight tiles",
                     fetches.len()
                 )));
             }
@@ -213,8 +228,14 @@ impl GraphQuant {
         })
     }
 
+    /// Widths of the weight tiles.
     pub fn widths(&self) -> BTreeSet<u8> {
-        fetch_widths(&self.fetches)
+        tile_widths(&self.fetches)
+    }
+
+    /// Number of weight tiles among the fetches.
+    pub fn tiles(&self) -> usize {
+        self.fetches.iter().filter(|f| f.tile).count()
     }
 
     /// [`verify_quant`] when the graph has a quantization section; errors name the file.
@@ -324,7 +345,7 @@ impl QuantFile {
     }
 
     /// Check every group: each of its graphs must exist in one of `graph_dirs` (see
-    /// [`group_graphs`]) and fetch only weights of the group's width. Returns the summary over the
+    /// [`group_graphs`]) and hold only weight tiles of the group's width. Returns the summary over the
     /// groups and every problem found, in group order.
     pub fn check<P: AsRef<Path>>(&self, graph_dirs: &[P]) -> (QuantSummary, Vec<Error>) {
         let mut s = QuantSummary {
@@ -354,12 +375,13 @@ impl QuantFile {
                 s.graphs += 1;
                 s.weight_bytes += u64::from(g.weight_bytes);
                 s.rmap_bytes += u64::from(g.rmap_bytes);
-                s.fetched_bytes += g.fetches.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
-                s.weights += g.fetches.iter().map(WeightFetch::weights).sum::<u64>();
-                let problem = if g.fetches.is_empty() {
-                    Some(format!("fetches no weights; {QUANT_FILE} declares W{bits}"))
+                let tiles: Vec<&WeightFetch> = g.fetches.iter().filter(|f| f.tile).collect();
+                s.fetched_bytes += tiles.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
+                s.weights += tiles.iter().map(|f| f.weights()).sum::<u64>();
+                let problem = if tiles.is_empty() {
+                    Some(format!("has no weight tiles; {QUANT_FILE} declares W{bits}"))
                 } else {
-                    g.fetches.iter().find(|f| f.bits != bits).map(|f| {
+                    tiles.iter().find(|f| f.bits != bits).map(|f| {
                         format!(
                             "command {} PE{} fetches W{} weights; {QUANT_FILE} declares W{bits}",
                             f.command, f.pe, f.bits
@@ -421,7 +443,7 @@ pub struct QuantSummary {
     /// Sum of the graphs' weight sections (packed weights plus FP32 scales and biases).
     pub weight_bytes: u64,
     pub rmap_bytes: u64,
-    /// Bytes the graphs' weight fetches load, and the weights in them.
+    /// Bytes the graphs' weight tiles load, and the weights in them.
     pub fetched_bytes: u64,
     pub weights: u64,
     /// SHA-256 of the importance matrix, when `quant.json` names one.
@@ -429,7 +451,7 @@ pub struct QuantSummary {
 }
 
 impl QuantSummary {
-    /// Mean width of the fetched weights.
+    /// Mean width of the weight tiles.
     pub fn bits_per_weight(&self) -> Option<f64> {
         (self.weights > 0).then(|| self.fetched_bytes as f64 * 8.0 / self.weights as f64)
     }
@@ -467,15 +489,25 @@ mod tests {
 
     const SHA: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809";
 
-    /// A command with weight fetches `(pe, width field, 64-byte units)`.
+    /// A command with weight tiles `(pe, width field, 64-byte units)`: 64 output channels and the
+    /// input rows that fill the length at that width.
     fn command(fetches: &[(usize, u32, u32)]) -> Vec<u8> {
+        command_with(fetches, &[])
+    }
+
+    /// [`command`] plus raw loads `(pe, width field, 64-byte units)`: no tile shape.
+    fn command_with(tiles: &[(usize, u32, u32)], raw: &[(usize, u32, u32)]) -> Vec<u8> {
         let mut words = [0u32; COMMAND_WORDS];
         words[0] = 0x2008;
-        for &(pe, field, units) in fetches {
-            let (fetch, len, ctrl) = SLOTS[pe];
+        for (&(pe, field, units), tile) in tiles.iter().map(|t| (t, true)).chain(raw.iter().map(|r| (r, false))) {
+            let (fetch, len, ctrl, outputs, rows) = SLOTS[pe];
             words[fetch] = FETCH;
             words[len] = (units << 16) | units;
             words[ctrl] = 0x01 | (field << 4);
+            if tile && (1..=4).contains(&field) {
+                words[outputs] = 64;
+                words[rows] = (8 * units / (2 * field)) << 16;
+            }
         }
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
@@ -485,7 +517,11 @@ mod tests {
     }
 
     fn fetch(command: usize, pe: u8, bits: u8) -> WeightFetch {
-        WeightFetch { command, pe, bits, bytes: 64 * u32::from(bits) }
+        WeightFetch { command, pe, bits, bytes: 64 * u32::from(bits), tile: true }
+    }
+
+    fn raw(command: usize, pe: u8, bits: u8) -> WeightFetch {
+        WeightFetch { tile: false, ..fetch(command, pe, bits) }
     }
 
     fn block(name: &str, cmd_range: Option<[u32; 2]>, tile_indices: &[u32], bits: WeightBits) -> QuantBlock {
@@ -515,19 +551,29 @@ mod tests {
         extra[4 * 130..4 * 131].copy_from_slice(&FETCH.to_le_bytes());
         extra[4 * 216..4 * 217].copy_from_slice(&0x0010_0010u32.to_le_bytes());
         rmap.extend_from_slice(&extra);
+        // A raw INT8 load (no tile shape) next to a tile, and a tile whose length halves differ.
+        rmap.extend_from_slice(&command_with(&[(1, 3, 48)], &[(0, 4, 12)]));
+        let mut uneven = command(&[(0, 4, 8)]);
+        uneven[4 * 131..4 * 132].copy_from_slice(&((8u32 << 16) | 4).to_le_bytes());
+        rmap.extend_from_slice(&uneven);
         let fetches = weight_fetches(&rmap).unwrap();
+        let tile = |command, pe, bits, units: u32| WeightFetch { command, pe, bits, bytes: units * 64, tile: true };
         assert_eq!(
             fetches,
             vec![
-                WeightFetch { command: 1, pe: 0, bits: 6, bytes: 96 * 64 },
-                WeightFetch { command: 1, pe: 1, bits: 4, bytes: 64 * 64 },
-                WeightFetch { command: 2, pe: 1, bits: 8, bytes: 128 * 64 },
-                WeightFetch { command: 3, pe: 0, bits: 2, bytes: 16 * 64 },
+                tile(1, 0, 6, 96),
+                tile(1, 1, 4, 64),
+                tile(2, 1, 8, 128),
+                tile(3, 0, 2, 16),
+                WeightFetch { command: 5, pe: 0, bits: 8, bytes: 12 * 64, tile: false },
+                tile(5, 1, 6, 48),
+                WeightFetch { command: 6, pe: 0, bits: 8, bytes: 8 * 64, tile: false },
             ]
         );
         assert_eq!(fetches[0].weights(), 96 * 64 * 8 / 6);
-        assert_eq!(fetch_widths(&fetches), BTreeSet::from([2, 4, 6, 8]));
-        assert_eq!(format_widths(&fetch_widths(&fetches[..2])), "W4,W6");
+        assert_eq!(tile_widths(&fetches), BTreeSet::from([2, 4, 6, 8]));
+        assert_eq!(format_widths(&tile_widths(&fetches[..2])), "W4,W6");
+        assert_eq!(tile_widths(&fetches[4..5]), BTreeSet::new());
         assert_eq!(format_widths(&BTreeSet::new()), "-");
         assert_eq!(weight_fetches(&[]).unwrap(), vec![]);
     }
@@ -598,7 +644,7 @@ mod tests {
         let ext = quant(None, vec![block("t", None, &[3], WeightBits::W4)]);
         assert_eq!(
             verify_quant(&ext, &f).unwrap_err().message,
-            "quant block t: tile index 3 is past the graph's 3 weight fetches"
+            "quant block t: tile index 3 is past the graph's 3 weight tiles"
         );
     }
 
@@ -625,8 +671,30 @@ mod tests {
     }
 
     #[test]
+    fn verify_counts_weight_tiles_only() {
+        // Raw INT8 loads (RMSNorm gamma and similar) next to W6 tiles.
+        let f = [raw(1, 0, 8), fetch(2, 0, 6), raw(2, 1, 8), fetch(4, 1, 6)];
+        assert!(verify_quant(&quant(Some(WeightBits::W6), vec![]), &f).is_ok());
+        let ext = quant(None, vec![block("all", None, &[], WeightBits::W6)]);
+        assert!(verify_quant(&ext, &f).is_ok());
+        // tile_indices count tiles, not fetches: tile 1 is command 4.
+        let ext = quant(None, vec![block("t", None, &[1], WeightBits::W4)]);
+        assert_eq!(
+            verify_quant(&ext, &f).unwrap_err().message,
+            "command 4 PE1 fetches W6 weights; quant block t declares W4"
+        );
+        let ext = quant(None, vec![block("t", None, &[2], WeightBits::W6)]);
+        assert!(
+            verify_quant(&ext, &f).unwrap_err().message.contains("tile index 2 is past the graph's 2 weight tiles")
+        );
+        // Only raw loads: no tiles to hold to a width.
+        let msg = "the quant section names weight widths, but the graph has no weight tiles";
+        assert_eq!(verify_quant(&quant(Some(WeightBits::W8), vec![]), &[raw(0, 0, 8)]).unwrap_err().message, msg);
+    }
+
+    #[test]
     fn verify_widths_on_a_graph_without_fetches() {
-        let msg = "the quant section names weight widths, but the graph fetches no weights";
+        let msg = "the quant section names weight widths, but the graph has no weight tiles";
         assert_eq!(verify_quant(&quant(Some(WeightBits::W8), vec![]), &[]).unwrap_err().message, msg);
         let ext = quant(None, vec![block("b", Some([0, 3]), &[], WeightBits::W4)]);
         assert_eq!(verify_quant(&ext, &[]).unwrap_err().message, msg);
@@ -869,7 +937,7 @@ mod tests {
                 dir.0.display()
             )
         );
-        assert!(messages[2].ends_with("l00_norm.dxnn: fetches no weights; quant.json declares W8"), "{}", messages[2]);
+        assert!(messages[2].ends_with("l00_norm.dxnn: has no weight tiles; quant.json declares W8"), "{}", messages[2]);
         let err = q.verify(&[&dir.0]).unwrap_err();
         assert_eq!(err.message, format!("{} (and 2 more)", messages[0]));
     }

@@ -117,7 +117,8 @@ fn quant_report(args: &[String]) -> Result<()> {
     let mut seen = BTreeSet::new();
     graphs.retain(|g| seen.insert(g.clone()));
 
-    let (mut weight, mut rmap, mut fetched, mut weights, mut fetches, mut read) = (0u64, 0u64, 0u64, 0u64, 0, 0);
+    let (mut weight, mut rmap, mut fetched, mut weights) = (0u64, 0u64, 0u64, 0u64);
+    let (mut fetches, mut tiles, mut read) = (0, 0, 0);
     for path in &graphs {
         let g = match GraphQuant::open(path) {
             Ok(g) => g,
@@ -127,9 +128,10 @@ fn quant_report(args: &[String]) -> Result<()> {
             }
         };
         println!(
-            "graph {} fetches={} widths={} weight={} B rmap={} B {}",
+            "graph {} fetches={} tiles={} widths={} weight={} B rmap={} B {}",
             path.display(),
             g.fetches.len(),
+            g.tiles(),
             format_widths(&g.widths()),
             g.weight_bytes,
             g.rmap_bytes,
@@ -142,8 +144,9 @@ fn quant_report(args: &[String]) -> Result<()> {
         weight += u64::from(g.weight_bytes);
         rmap += u64::from(g.rmap_bytes);
         fetches += g.fetches.len();
-        fetched += g.fetches.iter().map(|f| u64::from(f.bytes)).sum::<u64>();
-        weights += g.fetches.iter().map(|f| f.weights()).sum::<u64>();
+        tiles += g.tiles();
+        fetched += g.fetches.iter().filter(|f| f.tile).map(|f| u64::from(f.bytes)).sum::<u64>();
+        weights += g.fetches.iter().filter(|f| f.tile).map(|f| f.weights()).sum::<u64>();
     }
     for (file, dirs, q) in &checks {
         let (summary, errors) = q.check(dirs);
@@ -161,7 +164,7 @@ fn quant_report(args: &[String]) -> Result<()> {
     let bpw =
         if weights > 0 { format!(" bits/weight={:.2}", fetched as f64 * 8.0 / weights as f64) } else { String::new() };
     println!(
-        "total graphs={read} fetches={fetches}{bpw} weight={weight} B rmap={rmap} B weight+rmap={resident} B ({:.2} GiB) \
+        "total graphs={read} fetches={fetches} tiles={tiles}{bpw} weight={weight} B rmap={rmap} B weight+rmap={resident} B ({:.2} GiB) \
          dram={DEFAULT_DXM1_LPDDR5_BYTES} B ({:.2} GiB) fits={}",
         resident as f64 / GIB,
         DEFAULT_DXM1_LPDDR5_BYTES as f64 / GIB,
@@ -639,13 +642,16 @@ mod tests {
         assert!(!dispatch(&["dx_open_pack".into(), "unknown".into()]).unwrap());
     }
 
-    /// A one-command graph whose PE0 fetches 96 x 64 bytes of `bits`-bit weights.
+    /// A one-command graph whose PE0 loads a 96 x 64-byte tile of `bits`-bit weights.
     fn graph_with_fetch(bits: u32) -> Vec<u8> {
         let mut words = [0u32; 240];
         words[0] = 0x2008;
         words[125] = 0x01 | ((bits / 2) << 4);
         words[130] = 0x4001;
         words[131] = (96 << 16) | 96;
+        // a weight tile: 64 output channels, n x K x bits == 8 x 64 x 96
+        words[94] = 64;
+        words[99] = (8 * 96 / bits) << 16;
         let rmap: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build_standalone_dxnn(&standalone_meta(), &rmap, &[1u8; 64]).unwrap()
     }
