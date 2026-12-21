@@ -1278,8 +1278,9 @@ impl Decoder {
         decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_bank()?;
         if let Some(rot) = &decoder.down {
+            // one FP32 input and exactly `width` outputs, so a misplaced head shard or projection fails here
             for (slot, &width) in rot.widths.iter().enumerate() {
-                decoder.check_io(rot.first + slot, width, width)?;
+                decoder.check_fused(rot.first + slot, width, width)?;
             }
         }
         Ok(decoder)
