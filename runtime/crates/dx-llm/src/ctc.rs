@@ -42,6 +42,11 @@ pub struct CtcDims {
 }
 
 impl CtcDims {
+    /// Fewest input frames a clip may have: each subsampling layer halves them and needs at least one.
+    pub fn min_frames(&self) -> usize {
+        1 << self.subsample_layers.len().min(16)
+    }
+
     pub fn load(pack: &Path) -> Result<Self> {
         let path = pack.join("dims.txt");
         let toks = words(&path)?;
@@ -61,7 +66,11 @@ impl CtcDims {
         let seq_len = parse(9)?;
         let mut subsample_layers = Vec::with_capacity(toks.len() - 10);
         for tok in &toks[10..] {
-            subsample_layers.push(tok.parse().map_err(|_| invalid(&path))?);
+            let layer: usize = tok.parse().map_err(|_| invalid(&path))?;
+            if layer >= layers || subsample_layers.contains(&layer) {
+                return Err(invalid(&path));
+            }
+            subsample_layers.push(layer);
         }
         if layers == 0
             || !layers.is_multiple_of(2)
@@ -573,8 +582,7 @@ pub fn encode_with_backend<B: LinearBackend>(
         return Err(Error::invalid("CTC feature float count must be a positive multiple of 320"));
     }
     let mut t = feats.len() / feat_d;
-    // Each subsampling layer halves the frames; every layer needs at least one.
-    let min_frames = 1usize << dims.subsample_layers.len().min(16);
+    let min_frames = dims.min_frames();
     if t < min_frames {
         return Err(Error::invalid(format!("CTC input has {t} frames; at least {min_frames} are needed")));
     }
@@ -974,6 +982,11 @@ mod tests {
         assert!(logits.iter().all(|x| x.is_finite()));
         // One frame cannot survive a stride-2 subsampling layer.
         assert!(encode_with_backend(&pack, &mut mock, &vec![0.5f32; 320]).is_err());
+        // Two of them need four frames, as in the released pack.
+        let mut two = pack.clone();
+        two.dims.subsample_layers = vec![0, 1];
+        assert!(encode_with_backend(&two, &mut mock, &vec![0.5f32; 3 * 320]).is_err());
+        assert_eq!(encode_with_backend(&two, &mut mock, &vec![0.5f32; 4 * 320]).unwrap().0, 1);
 
         // Also exercise CtcPack::load end-to-end from flat binary pack files.
         let dir = std::env::temp_dir().join(format!("dx_ctc_pack_test_{}", std::process::id()));
@@ -996,6 +1009,13 @@ mod tests {
         assert_eq!(loaded.dims, pack.dims);
         assert_eq!(loaded.layers.len(), 2);
         assert_eq!(loaded.graph_paths(&dir).len(), 1 + 2 * 8 + 2 * 2);
+        // The position table must cover the attention block, and each subsampling layer must exist once.
+        for (max_pos, sub, ok) in
+            [(3, "0", true), (2, "0", false), (3, "0 1", true), (3, "0 0 1", false), (3, "2", false)]
+        {
+            std::fs::write(dir.join("dims.txt"), format!("2 {d} {f} 2 4 4 {max_pos} {v} {sh} 4 {sub}\n")).unwrap();
+            assert_eq!(CtcDims::load(&dir).is_ok(), ok, "max_pos {max_pos}, subsampling {sub}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
