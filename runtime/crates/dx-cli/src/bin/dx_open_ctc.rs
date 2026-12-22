@@ -6,6 +6,7 @@
 
 use dx_llm::ctc::{CtcEncoder, CtcPack, SimBackend, ctc_greedy_collapse, encode_with_backend};
 use dx_llm::{Error, Result, Submission};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -80,6 +81,10 @@ impl Options {
                 }
                 _ => return Err(Error::invalid(format!("unknown option {flag}\n{USAGE}"))),
             }
+        }
+        let mut stems = BTreeSet::new();
+        if !o.dry_run && o.feats.iter().filter_map(|path| path.file_stem()).any(|stem| !stems.insert(stem)) {
+            return Err(Error::invalid("each feature file must have a distinct filename stem"));
         }
         Ok(o)
     }
