@@ -10,10 +10,14 @@
 //! `mlp_out` then reads as before. `B` is a graph's output for code 0, read once from the device. The
 //! compiler emulates the same FP32 steps (`plane_codes`, `DownRotation`), so the host side matches it
 //! bit for bit; the rotation's signs live in the `up` rows, so the host applies none.
+//!
+//! A NaN channel is not reported: `max|x|` skips it and it is sent as code 0, as the host's other
+//! per-token gains skip NaN when they take a maximum.
 
+use crate::quant::{INPUT_INV, INPUT_OFF, device_input_q};
 use crate::{Error, Result, Timing, ms};
 use dx_pack::DownRotation;
-use dx_rt::Session;
+use dx_rt::{DType, Model, Session};
 use std::time::Instant;
 
 /// The low plane carries 256 times the high plane's rounding residual.
@@ -78,6 +82,15 @@ impl DownRot {
         if rotation.layers.len() != layers {
             return bad(format!("{} layers for a {layers}-layer model", rotation.layers.len()));
         }
+        let lut = plane_inputs(rotation.inv, rotation.off);
+        // A nearby inv can still return every code and only get the output scale wrong, so compare both.
+        let codes_survive = (0..256).all(|i| i32::from(device_input_q(lut[i]) as i8) == i as i32 - 128);
+        if (rotation.inv as f32, rotation.off as f32) != (INPUT_INV, INPUT_OFF) || !codes_survive {
+            return bad(format!(
+                "inv {} off {} are not the device's input conversion ({INPUT_INV}, {INPUT_OFF})",
+                rotation.inv, rotation.off
+            ));
+        }
         let names: Vec<String> = rotation.graph_widths.keys().cloned().collect();
         let widths: Vec<usize> = names.iter().map(|n| rotation.graph_widths[n]).collect();
         let mut plan = Vec::with_capacity(layers);
@@ -96,7 +109,7 @@ impl DownRot {
         }
         let widest = widths.iter().copied().max().unwrap_or(0);
         Ok(Self {
-            lut: plane_inputs(rotation.inv, rotation.off),
+            lut,
             scale: rotation.inv as f32 / 127.0,
             layers: plan,
             bias: vec![None; names.len()],
@@ -108,6 +121,23 @@ impl DownRot {
             y_hi: vec![0.0; widest],
             y_lo: vec![0.0; widest],
         })
+    }
+
+    /// Each rotation graph of a session's `models` has one FP32 input and one FP32 output, both exactly
+    /// as wide as `quant.json` says.
+    pub(crate) fn check_graphs(&self, models: &[Model]) -> Result<()> {
+        for (slot, (name, &width)) in self.names.iter().zip(&self.widths).enumerate() {
+            let fits = models.get(self.first + slot).is_some_and(|m| {
+                let vector = |t: &dx_rt::Tensor| t.dtype == DType::F32 && t.elements() == width;
+                m.inputs.len() == 1 && m.outputs.len() == 1 && vector(&m.inputs[0]) && vector(&m.outputs[0])
+            });
+            if !fits {
+                return Err(Error::invalid(format!(
+                    "rotation graph {name} does not take and return {width} FP32 values, as quant.json declares"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Rotate layer `layer`'s SwiGLU product in place on the device: two calls per chunk (one per plane),
@@ -315,5 +345,9 @@ mod tests {
         let short = DownRot::new(&r, 2, 6144, 40).unwrap_err();
         assert!(short.message.contains("cover 5632 of 6144"), "{}", short.message);
         assert!(DownRot::new(&r, 3, 5632, 40).unwrap_err().message.contains("2 layers for a 3-layer model"));
+        for (inv, off) in [(127.0, OFF), (INV, 0.5), (INV * 2.0, OFF)] {
+            let other = DownRotation { inv, off, ..r.clone() };
+            assert!(DownRot::new(&other, 2, 5632, 40).unwrap_err().message.contains("input conversion"), "{inv} {off}");
+        }
     }
 }

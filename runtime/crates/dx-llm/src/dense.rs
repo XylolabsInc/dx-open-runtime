@@ -938,6 +938,16 @@ fn active_ref(session: &Option<Session>) -> Result<&Session> {
 }
 
 /// RMSNorm into `out`, exact or fast.
+/// Open the decode graphs without a device. A down rotation's graphs must have the widths that
+/// `quant.json` gives them, so a mismatch fails here, before the device opens.
+fn open_decode_plan(paths: &[PathBuf], down: Option<&DownRot>) -> Result<SessionPlan> {
+    let plan = SessionPlan::open(paths)?;
+    if let Some(rot) = down {
+        rot.check_graphs(plan.models())?;
+    }
+    Ok(plan)
+}
+
 fn rms_mode(fast: bool, input: &[f32], weight: &[f32], out: &mut [f32], epsilon: f32) {
     if fast { rms_fast(input, weight, out, epsilon) } else { rms(input, weight, out, epsilon) }
 }
@@ -1025,7 +1035,8 @@ impl Decoder {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
         // as at load, refuse a pack whose quant.json does not fit, a down rotation included
-        dx_pack::verify_load(pack, &[graphs], &decode.paths).map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
+        dx_pack::verify_load(pack, &[graphs], &decode.paths)
+            .map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
         let c = npu_companion(&d, &decode, pack, aux, mode)?;
         let mut paths = decode.paths.clone();
         paths.extend(c.paths.iter().cloned());
@@ -1093,6 +1104,7 @@ impl Decoder {
                 let first = decode.head_offset;
                 let rot = DownRot::new(rotation, d.layers, d.ffn, first)?;
                 let files: Vec<PathBuf> = rot.names.iter().map(|n| graphs.join(format!("{n}.dxnn"))).collect();
+                dx_pack::verify_graphs(&files).map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
                 decode.paths.splice(first..first, files);
                 decode.head_offset += rot.names.len();
                 Some(rot)
@@ -1152,7 +1164,7 @@ impl Decoder {
             if let Some(c) = &companion {
                 paths.extend(c.paths.iter().cloned());
             }
-            let plan = SessionPlan::open(&paths)?;
+            let plan = open_decode_plan(&paths, down.as_ref())?;
             plan.memory_for(device.submission, &decode.groups, None)?;
             let plan = match &companion {
                 Some(c) => plan.with_arena(c.arena()),
@@ -1277,12 +1289,6 @@ impl Decoder {
         };
         decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_bank()?;
-        if let Some(rot) = &decoder.down {
-            // one FP32 input and exactly `width` outputs, so a misplaced head shard or projection fails here
-            for (slot, &width) in rot.widths.iter().enumerate() {
-                decoder.check_fused(rot.first + slot, width, width)?;
-            }
-        }
         Ok(decoder)
     }
 
@@ -4301,6 +4307,34 @@ mod tests {
         assert_eq!(plan.models().len(), dx_uapi::FAST_MAX_PLANS as usize);
         assert_eq!(rows, 2);
         assert!(bank.is_empty());
+    }
+
+    #[test]
+    fn decode_plan_refuses_rotation_graphs_of_the_wrong_width() {
+        let p = TestPack::new("rotation-width");
+        let rotation = dx_pack::DownRotation {
+            version: 1,
+            planes: 2,
+            plane_scale: 256.0,
+            inv: 127.498046875,
+            off: -0.5019378662109375,
+            graph_widths: [("rot32_b0032".to_owned(), 32)].into(),
+            layers: vec![dx_pack::DownRotationLayer { block: 32, graphs: vec!["rot32_b0032".into(); 2] }],
+        };
+        let paths = ["l00_mlp_out.dxnn", "rot32_b0032.dxnn"].map(|n| p.0.join(n));
+        write_dxnn(&paths[0], 1, 64, 16, &[1; 64], 960);
+        let rot = DownRot::new(&rotation, 1, 64, 1).unwrap();
+        for (rows, inputs, outputs, fits) in
+            [(1, 32, 32, true), (1, 64, 32, false), (1, 32, 64, false), (1, 16, 16, false), (2, 32, 32, false)]
+        {
+            write_dxnn(&paths[1], rows, inputs, outputs, &[2; 64], 960);
+            // no device here: only the graph files are read
+            match open_decode_plan(&paths, Some(&rot)) {
+                Ok(plan) => assert!(fits && plan.models().len() == 2, "{rows} x {inputs} -> {outputs}"),
+                Err(e) => assert!(!fits && e.message.contains("rot32_b0032"), "{e}"),
+            }
+        }
+        assert!(open_decode_plan(&paths, None).is_ok());
     }
 
     #[test]

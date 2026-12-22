@@ -34,7 +34,7 @@ pub const WIDTHS: [u8; 6] = [2, 4, 5, 6, 7, 8];
 pub const COMMAND_BYTES: usize = COMMAND_WORDS * 4;
 /// File name of a pack's projection-group widths.
 pub const QUANT_FILE: &str = "quant.json";
-/// `quant.json` version this runtime reads.
+/// `quant.json` version of packs without an on-NPU rotation.
 pub const QUANT_FILE_VERSION: u32 = 1;
 /// `quant.json` version of packs that rotate the `down` input on the NPU ([`DownRotation`]). Only
 /// loaders that run the rotation graphs accept it ([`verify_load_file`]); [`verify_load`] refuses it.
@@ -431,7 +431,7 @@ impl QuantFile {
         Self::parse(&text).map_err(|e| at(path, e))
     }
 
-    /// The version is 1, group names are plain file stems, widths are 2, 4, 5, 6, 7 or 8 bits, and the
+    /// The version is 1, or 3 with a valid [`DownRotation`]; group names are plain file stems, widths are 2, 4, 5, 6, 7 or 8 bits, and the
     /// importance matrix reference is valid.
     pub fn validate(&self) -> Result<()> {
         match (self.version, &self.down_rotation) {
