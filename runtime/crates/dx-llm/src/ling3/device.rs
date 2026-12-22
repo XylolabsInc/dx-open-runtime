@@ -50,9 +50,9 @@
 //!   The input is encoded as for `F`. The index's `experts` entries give each expert's
 //!   `offset` in the table; their `source` folder names (`e000` ... `e127`, `shared`) say which
 //!   expert an entry is. The shared expert is the `shared` entry, called like the routed ones.
-//! - `shared`, on a MoE layer: a graph of its own (an `F`) for the shared expert, for a width the
-//!   table's graph does not have. It replaces the table's `shared` entry, which stays unused. Such a
-//!   pack has `"version": 2`, so that a runner without this feature refuses it.
+//! - `shared`: a graph of its own (an `F`) for the shared expert, for a width the table's graph does
+//!   not have. It replaces the table's `shared` entry, which stays unused. A pack with it has
+//!   `"version": 2`, so that a runner without this feature refuses it, and has it in every MoE layer.
 //!
 //! - `E` may add `"slots": {"graph": "l01_slots.dxnn", "spec": "l01_slots.json"}`: the
 //!   `dxcc expert-slots` graph of `slots` copies of the expert graph over the whole layer table,
@@ -165,6 +165,8 @@ impl QRows {
 pub struct Manifest {
     /// `None` when the pack does not name it, which only a pack without MLA layers may do.
     pub mla_q_rows: Option<QRows>,
+    /// Version 2: every MoE layer has a shared graph of its own.
+    pub own_shared: bool,
     pub dir: PathBuf,
     pub checkpoint: PathBuf,
     pub layers: Vec<LayerEntry>,
@@ -232,6 +234,9 @@ impl Manifest {
             }
             if let Some(e) = l.get("experts") {
                 let at = format!("layer {i} experts");
+                if e.get("shared").is_some() {
+                    return Err(bad(format!("{at}: shared belongs to the layer, not to its experts")));
+                }
                 entry.experts = Some(ExpertEntry {
                     graph: path(e, "graph", &at)?,
                     table: path(e, "table", &at)?,
@@ -244,10 +249,6 @@ impl Manifest {
                         Some(sl) => Some(SlotEntry { graph: path(sl, "graph", &at)?, spec: path(sl, "spec", &at)? }),
                     },
                 });
-            }
-            // A runner that knows only version 1 would run the table's shared expert instead.
-            if version == Some(1) && entry.proj.iter().any(|(p, _)| *p == Proj::Shared) {
-                return Err(bad(format!("layer {i}: a shared graph needs version 2")));
             }
             layers.push(entry);
         }
@@ -264,7 +265,14 @@ impl Manifest {
             Some(Some("latents_then_rope")) => Some(QRows::LatentsThenRope),
             Some(_) => return Err(bad("mla_q_rows must be \"per_head\" or \"latents_then_rope\"")),
         };
-        Ok(Self { mla_q_rows, dir: dir.to_path_buf(), checkpoint: path(&v, "checkpoint", "manifest")?, layers, head })
+        Ok(Self {
+            mla_q_rows,
+            own_shared: version == Some(2),
+            dir: dir.to_path_buf(),
+            checkpoint: path(&v, "checkpoint", "manifest")?,
+            layers,
+            head,
+        })
     }
 
     /// Refuse a manifest whose layers do not follow `cfg`'s schedule.
@@ -288,6 +296,14 @@ impl Manifest {
             };
             if !(mixer_ok && has(Proj::Out) && ffn_ok) {
                 return Err(bad(format!("layer {i} does not match the {:?} schedule", cfg.mixer(i))));
+            }
+            // The other shared expert would run without a word, here or in a version 1 runner.
+            if cfg.is_moe(i) && has(Proj::Shared) != self.own_shared {
+                return Err(bad(if self.own_shared {
+                    format!("layer {i}: a version 2 pack has a shared graph in every MoE layer")
+                } else {
+                    format!("layer {i}: a shared graph needs version 2")
+                }));
             }
             if cfg.mixer(i) == Mixer::Mla && self.mla_q_rows.is_none() {
                 return Err(bad(
@@ -1555,11 +1571,23 @@ mod tests {
         let err = dev.enable_slot_calls(Some(r), cfg.num_experts_per_tok).unwrap_err();
         assert!(err.message.contains("shared expert"), "{err}");
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ling3.json")).unwrap()).unwrap();
-        for old in [1, 3] {
-            v["version"] = old.into();
-            assert!(Manifest::parse(&v.to_string(), &dir).unwrap_err().message.contains("version"));
+        let refused = |v: &Value, why: &str| {
+            let err = Manifest::parse(&v.to_string(), &dir).and_then(|m| m.check(&cfg)).unwrap_err();
+            assert!(err.message.contains(why), "{err}");
+        };
+        for (version, why) in [(1, "needs version 2"), (3, "version must be 1 or 2")] {
+            v["version"] = version.into();
+            refused(&v, why);
         }
         v["version"] = 2.into();
+        // Missing from one layer, and written into the experts.
+        let own = v["layers"][2].as_object_mut().unwrap().remove("shared").unwrap();
+        refused(&v, "in every MoE layer");
+        v["layers"][2]["experts"]["shared"] = own.clone();
+        refused(&v, "belongs to the layer");
+        v["layers"][2]["experts"].as_object_mut().unwrap().remove("shared");
+        v["layers"][2]["shared"] = own;
+        Manifest::parse(&v.to_string(), &dir).unwrap().check(&cfg).unwrap();
         // A dense layer has no shared expert.
         v["layers"][0]["shared"] = v["layers"][1]["shared"].clone();
         assert!(Manifest::parse(&v.to_string(), &dir).unwrap().check(&cfg).is_err());
