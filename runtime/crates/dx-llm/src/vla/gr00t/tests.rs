@@ -109,6 +109,10 @@ fn host_fp32_zero_weights_return_the_noise_and_every_stage() {
     let chunk =
         model.infer(&observation(7, Some(noise.clone())), InferenceOptions { steps: Some(3), seed: 1 }).unwrap();
     assert_eq!(chunk.actions, noise);
+    // Nothing to record without graphs; the model stays usable.
+    let calls = dir.0.join("calls");
+    let err = model.infer_recorded(&observation(7, None), InferenceOptions::default(), &calls).unwrap_err();
+    assert!(err.to_string().contains("run as graphs") && !calls.exists(), "{err}");
     assert_eq!(
         chunk.timings.iter().map(|t| t.stage).collect::<Vec<_>>(),
         [Stage::Vision, Stage::Prefix, Stage::Denoise(1), Stage::Denoise(2), Stage::Denoise(3), Stage::Total]

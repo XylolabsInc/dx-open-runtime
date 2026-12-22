@@ -4,6 +4,7 @@
 
 use super::pack::{Op, OpId, Tensors, number, optional_text, read_text, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
+use crate::call_list::{Part, ReplayOptions, ReplayReport};
 use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, SessionPlan, Submission, Tensor, VlaRowInput};
 use rayon::prelude::*;
@@ -16,6 +17,7 @@ mod emulated;
 mod host_encoding;
 pub(super) mod hostenc_bench;
 mod mock;
+mod recorded;
 pub(super) use mock::mock_projections;
 
 const RESIDENT_LIMIT: u64 = 7 << 29;
@@ -52,6 +54,21 @@ pub(super) trait Projections: Debug + Send {
 
     fn run_profiled(&mut self, id: OpId, op: &Op, x: &[f32], t: &mut Timing, p: &VisionProfile) -> Result<Vec<f32>> {
         p.measure(Phase::HostLinear, || self.run(id, op, x, t))
+    }
+
+    /// Record every graph submission into a call list in `dir` until [`Self::end_recording`].
+    /// `parts` names the part of the model each projection belongs to.
+    fn record(&mut self, _dir: &Path, _parts: Vec<Part>) -> Result<()> {
+        Err(Error::invalid("only projections that run as graphs can be recorded"))
+    }
+
+    /// Write the call list, or drop it when not `keep`.
+    fn end_recording(&mut self, _keep: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn replay(&mut self, _dir: &Path, _options: ReplayOptions) -> Result<ReplayReport> {
+        Err(Error::invalid("only projections that run as graphs can be replayed"))
     }
 }
 
@@ -400,6 +417,7 @@ pub(super) struct DeviceProjections<D = Session> {
     scales: Vec<f32>,
     small: Matrices,
     scratch: RowScratch,
+    recording: Option<recorded::Recording>,
 }
 
 impl DeviceProjections {
@@ -430,7 +448,7 @@ impl<D> DeviceProjections<D> {
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
         let small = Matrices::open(&pack.join("small.f32"), layout.ops(), |id, _| plan.small[id])?;
         let (device, graphs) = load(plan)?;
-        Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
+        Ok(Self { device, graphs, scales, small, scratch: RowScratch::default(), recording: None })
     }
 }
 
@@ -446,6 +464,19 @@ impl<D: RowDevice> Projections for DeviceProjections<D> {
     fn run_profiled(&mut self, id: OpId, op: &Op, x: &[f32], t: &mut Timing, p: &VisionProfile) -> Result<Vec<f32>> {
         self.run_rows(id, op, x, t, p)
     }
+
+    fn record(&mut self, dir: &Path, parts: Vec<Part>) -> Result<()> {
+        self.recording = Some(recorded::Recording::create(dir, &self.graphs, parts)?);
+        Ok(())
+    }
+
+    fn end_recording(&mut self, keep: bool) -> Result<()> {
+        self.recording.take().filter(|_| keep).map_or(Ok(()), recorded::Recording::finish)
+    }
+
+    fn replay(&mut self, dir: &Path, options: ReplayOptions) -> Result<ReplayReport> {
+        recorded::replay(&mut self.device, &self.graphs, dir, options)
+    }
 }
 
 impl<D> DeviceProjections<D> {
@@ -458,6 +489,10 @@ impl<D> DeviceProjections<D> {
             return p.measure(Phase::HostLinear, || self.small.run(id, op, x, timing));
         }
         let scales = graph.scale_at.map(|at| &self.scales[at..at + op.input + op.output]);
+        if let Some(recording) = &mut self.recording {
+            let mut device = recording.rows(&mut self.device, id, x.len() / op.input);
+            return self.scratch.run(&mut device, graph, op, scales, x, timing, p);
+        }
         self.scratch.run(&mut self.device, graph, op, scales, x, timing, p)
     }
 }
@@ -1039,6 +1074,7 @@ mod tests {
             scales: scales.to_vec(),
             small: Matrices::open(&dir.0.join("small.f32"), &layout.ops, |_, _| false).unwrap(),
             scratch: RowScratch::default(),
+            recording: None,
         };
         let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];
         let mut runner = Runner {
@@ -1068,6 +1104,7 @@ mod tests {
             scales: projections.scales,
             small: projections.small,
             scratch: projections.scratch,
+            recording: None,
         };
         let mut runner = Runner {
             c: &c,

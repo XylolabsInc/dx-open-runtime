@@ -60,5 +60,6 @@ pub(in crate::vla) fn mock_projections(layout: &impl RowLayout) -> Result<Box<dy
         scales,
         small,
         scratch: RowScratch::default(),
+        recording: None,
     }))
 }

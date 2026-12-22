@@ -125,12 +125,19 @@ impl RowDevice for EmulatedRows {
 }
 
 #[cfg(test)]
-mod tests {
+impl EmulatedRows {
+    pub(super) fn change_weight(&mut self, graph: usize) {
+        self.graphs[graph].weights[0] ^= 0x40;
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
     use crate::test_dxnn::RowGraphFile;
     use crate::vla::tests::{TestDir, tensor_file};
 
-    struct One([Op; 1]);
+    pub(in crate::vla::projection) struct One([Op; 1]);
 
     impl RowLayout for One {
         fn ops(&self) -> &[Op] {
@@ -139,16 +146,27 @@ mod tests {
     }
 
     const ROWS: usize = 4;
-    const K: usize = 128;
-    const N: usize = 192;
+    pub(in crate::vla::projection) const K: usize = 128;
+    pub(in crate::vla::projection) const N: usize = 256;
 
     fn weights() -> Vec<i8> {
         // mostly one sign, so that a bias left out shows
         (0..N * K).map(|i| ((i * 37 + i / K * 11) % 160) as i32 - 33).map(|w| w as i8).collect()
     }
 
-    /// A pack whose only projection is one or two graphs, and its rows run without a card.
-    fn run(x: &[f32], planes: usize, bits: [u32; 2], swap: bool) -> Result<Vec<f32>> {
+    pub(in crate::vla::projection) fn rows(n: usize) -> Vec<f32> {
+        (0..n * K).map(|i| ((i * 73 % 1009) as f32 / 504.5 - 1.0) * (1 + i / K) as f32).collect()
+    }
+
+    type Pack = (TestDir, One, DeviceProjections<EmulatedRows>);
+
+    /// A pack whose only projection has a graph for each of `tiles`, to run without a card.
+    pub(in crate::vla::projection) fn emulated(
+        tiles: &[usize],
+        planes: usize,
+        bits: [u32; 2],
+        swap: bool,
+    ) -> Result<Pack> {
         let dir = TestDir::new();
         let (w, grid) = (weights(), (127.0f32, -1.0f32));
         let scale: Vec<f32> = (0..N).map(|i| (1.0 + i as f32 / 64.0) / (grid.0 * 127.0)).collect();
@@ -161,9 +179,10 @@ mod tests {
             .map(|(w, s)| -s * grid.1 * w.iter().map(|&v| f32::from(v)).sum::<f32>())
             .collect();
         let mut list = String::new();
-        // 64 outputs in the first graph, 128 in the second
-        for (name, outputs) in [("a", 0..64), ("b", 64..N)] {
-            let n = outputs.len();
+        let mut end = 0;
+        for (i, &n) in tiles.iter().enumerate() {
+            let (name, outputs) = (format!("t{i}"), end..end + n);
+            end += n;
             RowGraphFile {
                 rows: ROWS,
                 inputs: K,
@@ -189,7 +208,12 @@ mod tests {
         let op =
             Op { name: "p".into(), input: K, output: N, rows: ROWS, bias: None, fused: false, host_allowed: false };
         let layout = One([op]);
-        let mut projections = DeviceProjections::emulated(&dir.0, &dir.0, &layout)?;
+        let projections = DeviceProjections::emulated(&dir.0, &dir.0, &layout)?;
+        Ok((dir, layout, projections))
+    }
+
+    fn run(x: &[f32], planes: usize, bits: [u32; 2], swap: bool) -> Result<Vec<f32>> {
+        let (_dir, layout, mut projections) = emulated(&[64, 192], planes, bits, swap)?;
         projections.run(0, &layout.0[0], x, &mut Timing::default())
     }
 
@@ -210,7 +234,7 @@ mod tests {
     #[test]
     fn graph_files_run_as_the_product_with_one_and_two_planes() {
         // 6 rows: one full submission and a short one
-        let x: Vec<f32> = (0..6 * K).map(|i| ((i * 73 % 1009) as f32 / 504.5 - 1.0) * (1 + i / K) as f32).collect();
+        let x = rows(6);
         let (one, two) = (
             relative_error(&run(&x, 1, [8, 0], false).unwrap(), &x),
             relative_error(&run(&x, 2, [8, 0], false).unwrap(), &x),

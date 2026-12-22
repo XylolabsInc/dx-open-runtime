@@ -9,7 +9,12 @@
 //! (f32), u32 token count and u32 tokens, u32 state width and f32 state, u32 embodiment, u32 noise
 //! count and f32 noise. In a `DXG17OB2` case the images come as a u32 count, u32 patch rows and columns
 //! of each, and the f32 patch rows of all, as Qwen3-VL's processor returns them. Each case writes `OUT_DIR/NAME.actions.f32` and prints its stage times.
+//!
+//! With `--record` before `PACK`, every graph submission of a case goes to a call list in
+//! `OUT_DIR/NAME.calls`. With `--replay`, the last arguments are such directories instead of cases:
+//! their calls are submitted again and the outputs compared.
 
+use dx_llm::call_list::{CallList, Part, ReplayOptions};
 use dx_llm::vla::{Gr00t, Gr00tObservation, InferenceOptions, Weights};
 use std::path::{Path, PathBuf};
 
@@ -77,9 +82,21 @@ fn read_case(path: &Path, model: &Gr00t) -> Result<Gr00tObservation, String> {
 }
 
 fn main() -> Result<(), String> {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mode = args.first().and_then(|a| a.to_str()).filter(|a| a.starts_with("--")).map(str::to_owned);
+    if mode.is_some() {
+        args.remove(0);
+    }
+    let (record, replay) = match mode.as_deref() {
+        None => (false, false),
+        Some("--record") => (true, false),
+        Some("--replay") => (false, true),
+        Some(other) => return Err(format!("unknown option {other}")),
+    };
     let [pack, linear, out, cases @ ..] = args.as_slice() else {
-        return Err("usage: gr00t_host PACK LINEAR.f32|GRAPH_DIR OUT_DIR CASE.g17obs...".into());
+        return Err(
+            "usage: gr00t_host [--record|--replay] PACK LINEAR.f32|GRAPH_DIR OUT_DIR CASE.g17obs|CALLS_DIR...".into()
+        );
     };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
@@ -87,10 +104,25 @@ fn main() -> Result<(), String> {
         Gr00t::open(pack, if linear.is_dir() { Weights::Emulated(linear) } else { Weights::HostFp32(linear) })
             .map_err(|e| e.to_string())?;
     println!("open {:.1} s", t0.elapsed().as_secs_f64());
+    if replay {
+        for dir in cases {
+            let calls = CallList::open(dir).map_err(|e| e.to_string())?.calls().len();
+            let report = model.replay(dir, ReplayOptions::default()).map_err(|e| e.to_string())?;
+            let parts = Part::ALL.map(|p| format!("{p} {:.0} ms", report.part(p).wall_ms()));
+            println!("{}: {calls} calls, no difference; {}", dir.display(), parts.join(", "));
+        }
+        return Ok(());
+    }
     for case in cases {
         let obs = read_case(case, &model)?;
-        let chunk = model.infer(&obs, InferenceOptions::default()).map_err(|e| e.to_string())?;
         let name = case.file_stem().unwrap().to_string_lossy();
+        let options = InferenceOptions::default();
+        let chunk = if record {
+            model.infer_recorded(&obs, options, &out.join(format!("{name}.calls")))
+        } else {
+            model.infer(&obs, options)
+        }
+        .map_err(|e| e.to_string())?;
         let bytes: Vec<u8> = chunk.actions.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(out.join(format!("{name}.actions.f32")), bytes).map_err(|e| e.to_string())?;
         let stages: Vec<String> =

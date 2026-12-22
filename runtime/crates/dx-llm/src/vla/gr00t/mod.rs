@@ -17,6 +17,7 @@ use super::observation::fingerprint;
 use super::pack::{Norm, OpId, Tensors};
 use super::projection::{DeviceProjections, Matrices, Projections};
 use super::{ActionChunk, InferenceOptions, Stage, StageTiming, Weights, seeded_noise};
+use crate::call_list::{Part, ReplayOptions, ReplayReport};
 use crate::kernels::bf16;
 use crate::pack::Table16;
 use crate::vlm::math::{gelu_tanh, silu};
@@ -164,6 +165,27 @@ impl Gr00t {
         Ok((embodiment, positions))
     }
 
+    /// [`Self::infer`], with every graph submission and the hashes of its outputs written to a call
+    /// list in `dir` ([`crate::call_list`]). A run that fails leaves no list. Needs graphs with
+    /// host-encoded INT8 inputs, on the card or emulated.
+    pub fn infer_recorded(
+        &mut self,
+        obs: &Gr00tObservation,
+        options: InferenceOptions,
+        dir: &Path,
+    ) -> Result<ActionChunk> {
+        let parts = self.layout.ops.iter().map(|op| part(&op.name)).collect();
+        self.projections.record(dir, parts)?;
+        let chunk = self.infer(obs, options);
+        self.projections.end_recording(chunk.is_ok())?;
+        chunk
+    }
+
+    /// Submit the calls recorded in `dir` to the graphs in use and compare the outputs.
+    pub fn replay(&mut self, dir: &Path, options: ReplayOptions) -> Result<ReplayReport> {
+        self.projections.replay(dir, options)
+    }
+
     pub fn infer(&mut self, obs: &Gr00tObservation, options: InferenceOptions) -> Result<ActionChunk> {
         let steps = options.steps.unwrap_or(self.config.steps);
         let (embodiment, prompt) = self.validate(obs, steps)?;
@@ -220,6 +242,17 @@ impl Gr00t {
         };
         timings.push(StageTiming { stage: Stage::Total, time });
         Ok(ActionChunk { actions: x, action_dim: c.action, noise_fingerprint, steps, timings })
+    }
+}
+
+/// The part of the model a projection belongs to, by its name.
+fn part(op: &str) -> Part {
+    match op.as_bytes()[0] {
+        b'v' => Part::Vision,
+        b'l' => Part::Lm,
+        b's' => Part::Vl,
+        b'e' => Part::Head,
+        _ => Part::Dit,
     }
 }
 
