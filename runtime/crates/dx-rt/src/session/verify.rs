@@ -25,7 +25,7 @@ impl SharedWeightReport {
             "shared_weights stage={stage} regions={regions} bytes={bytes} matches={matches} mismatches={mismatches}"
         );
         if mismatches != 0 {
-            return Err(Error::runtime("shared weights differ from the host snapshot"));
+            return Err(Error::runtime("device memory differs from what was sent (shared weights or arena tables)"));
         }
         Ok(())
     }
