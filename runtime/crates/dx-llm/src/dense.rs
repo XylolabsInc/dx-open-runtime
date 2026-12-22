@@ -500,6 +500,41 @@ impl DecodePlan {
         Self { paths, layers, groups, chains, head_paths, head_offset, fused_head, mega, split_mega, hybrid_mega, ffn2 }
     }
 
+    /// FFN2 partials all have the full width, so a missing part would only make their sum wrong. The
+    /// numbers of a group must run from 0 without a gap, and all split FFN2 layers must have the same
+    /// number of parts: that also shows a missing last file, unless every layer lacks it.
+    fn check_shards(&self, folder: &Path) -> Result<()> {
+        if self.groups.is_empty() {
+            return Ok(());
+        }
+        let mut found = BTreeMap::<String, Vec<usize>>::new();
+        for (stem, number, _) in shard_files(folder, 'l') {
+            found.entry(stem).or_default().push(number);
+        }
+        let parts = self.layers.iter().map(|l| l.ffn_shards).max().unwrap_or(1);
+        for (i, l) in self.layers.iter().enumerate() {
+            for (kind, count) in [("qkv", l.qkv_shards), ("o", l.o_shards), ("ffn2", l.ffn_shards)] {
+                if count < 2 {
+                    continue;
+                }
+                let stem = format!("l{i:02}_{kind}");
+                let numbers = found.entry(stem.clone()).or_default();
+                numbers.sort_unstable();
+                let expected = if kind == "ffn2" { parts } else { count };
+                if count != expected || !numbers.iter().copied().eq(0..count) {
+                    let names: Vec<_> = numbers.iter().map(|s| format!("{stem}_s{s}.dxnn")).collect();
+                    return Err(Error::invalid(format!(
+                        "incomplete decode group in {}: found {}, expected {} parts",
+                        folder.display(),
+                        names.join(", "),
+                        expected.max(numbers.last().map_or(0, |s| s.saturating_add(1)))
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prefill_bank(&self, mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
         paths.extend_from_slice(&self.head_paths);
         paths
@@ -536,7 +571,7 @@ struct PrefillLayer {
 
 impl PrefillPlan {
     fn detect(folder: &Path, d: &Dimensions) -> Result<Self> {
-        let mut shards = prefill_shards(folder).peekable();
+        let mut shards = shard_files(folder, 'p').peekable();
         if shards.peek().is_some() {
             return Self::build(folder, d, shards);
         }
@@ -556,7 +591,7 @@ impl PrefillPlan {
     /// Strict batched-prefill plan for embedding packs: requires `pXX_{kind}.dxnn` for every layer
     /// without falling back to single-token `lXX_*` decode graphs.
     fn detect_embed(folder: &Path, d: &Dimensions) -> Result<Self> {
-        if let Some((_, _, path)) = prefill_shards(folder).next() {
+        if let Some((_, _, path)) = shard_files(folder, 'p').next() {
             return Err(Error::invalid(format!("--embed does not support split prefill graph {}", path.display())));
         }
         let ffn2 = folder.join("p00_ffn2.dxnn").is_file() && !folder.join("p00_mlp_in.dxnn").is_file();
@@ -688,24 +723,6 @@ impl PrefillPlan {
         Ok(())
     }
 
-    fn open_session_plan(&self, paths: &[PathBuf]) -> Result<SessionPlan> {
-        let plan = SessionPlan::open(paths);
-        if self.groups.is_empty() {
-            return plan;
-        }
-        plan.map_err(|err| {
-            // Model parsing can fail before `rows` has the tensor metadata to validate.
-            self.paths
-                .iter()
-                .find_map(|path| {
-                    dxnn::inspect(path)
-                        .err()
-                        .map(|source| Error::new(crate::ErrorKind::Model, format!("{}: {source}", path.display())))
-                })
-                .unwrap_or(err)
-        })
-    }
-
     fn rows(&self, models: &[dx_rt::Model], d: &Dimensions) -> Result<usize> {
         for (path, model) in self.paths.iter().zip(models) {
             if model.inputs.iter().any(|t| t.dtype == DType::I8) {
@@ -767,6 +784,35 @@ fn balanced_scales(pack: &Path, d: &Dimensions, decode: &DecodePlan, pf: &Prefil
     Ok((positive(&file, d.scale_count(compact))?, compact))
 }
 
+/// Open `paths`; with `named`, a graph that can't be parsed is reported with its file name.
+fn open_plan(paths: &[PathBuf], named: bool) -> Result<SessionPlan> {
+    let plan = SessionPlan::open(paths);
+    if !named {
+        return plan;
+    }
+    plan.map_err(|err| {
+        paths
+            .iter()
+            .find_map(|path| {
+                dxnn::inspect(path)
+                    .err()
+                    .map(|source| Error::new(crate::ErrorKind::Model, format!("{}: {source}", path.display())))
+            })
+            .unwrap_or(err)
+    })
+}
+
+/// Refuse graphs whose tensors differ from those of the first load of the same bank.
+fn check_unchanged(paths: &[PathBuf], now: &[dx_rt::Model], first: &[dx_rt::Model]) -> Result<()> {
+    let io = |m: &dx_rt::Model| (m.inputs.clone(), m.outputs.clone(), m.input_bytes, m.output_bytes, m.output_arena);
+    match paths.iter().zip(now.iter().zip(first)).find(|(_, (now, first))| io(now) != io(first)) {
+        Some((path, _)) => {
+            Err(Error::runtime(format!("{} has other inputs or outputs than at the first load", path.display())))
+        }
+        None => Ok(()),
+    }
+}
+
 fn sum_group_bytes(session: &Session, first: usize, count: usize) -> (u64, u64, u64) {
     let (mut wb, mut rb, mut ib, mut ob) = (0u64, 0u64, 0u64, 0u64);
     for j in 0..count {
@@ -789,12 +835,12 @@ fn mega_input(dst: &mut [f32], attention: &[f32], scale: &[f32], hidden: &[f32])
 }
 
 // Enumerate all numbered files so a shard after a gap still reaches validation.
-fn prefill_shards(folder: &Path) -> impl Iterator<Item = (String, usize, PathBuf)> {
-    folder.read_dir().into_iter().flatten().filter_map(|entry| {
+fn shard_files(folder: &Path, prefix: char) -> impl Iterator<Item = (String, usize, PathBuf)> {
+    folder.read_dir().into_iter().flatten().filter_map(move |entry| {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let (stem, shard) = name.to_str()?.strip_suffix(".dxnn")?.rsplit_once("_s")?;
-        let (layer, _) = stem.strip_prefix('p')?.split_once('_')?;
+        let (layer, _) = stem.strip_prefix(prefix)?.split_once('_')?;
         if layer.len() < 2 || !layer.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -808,7 +854,7 @@ fn prefill_shards(folder: &Path) -> impl Iterator<Item = (String, usize, PathBuf
 
 /// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn` or split prompt graph files).
 pub fn has_prefill(folder: &Path) -> bool {
-    folder.join("p00_qkv.dxnn").is_file() || prefill_shards(folder).next().is_some()
+    folder.join("p00_qkv.dxnn").is_file() || shard_files(folder, 'p').next().is_some()
 }
 
 /// Prefill graph files in session order: `pXX_{qkv,o,mlp_in,mlp_out}` for every layer.
@@ -1020,6 +1066,8 @@ struct Layer {
 #[derive(Debug, Default)]
 struct PrefillBufs {
     rows: usize,
+    /// Graphs of the prompt and the decode bank as first loaded, kept for banks with split graphs.
+    loaded: [Vec<dx_rt::Model>; 2],
     first_graph: usize,
     ffn2: bool,
     paths: Vec<PathBuf>,
@@ -1456,6 +1504,7 @@ impl Decoder {
     ) -> Result<NpuAttnPlan> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
+        decode.check_shards(graphs)?;
         // as at load, refuse a pack whose quant.json does not fit, a down rotation included
         dx_pack::verify_load(pack, &[graphs], &decode.paths)
             .map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
@@ -1486,6 +1535,7 @@ impl Decoder {
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let mut decode = DecodePlan::detect(graphs, &d);
+        decode.check_shards(graphs)?;
         let companion = match npu {
             Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
@@ -1575,6 +1625,7 @@ impl Decoder {
             return Err(Error::invalid("a pack with an on-NPU down rotation cannot also carry host outliers"));
         }
         let mut prefill_bank = Vec::new();
+        let mut loaded = <[Vec<dx_rt::Model>; 2]>::default();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
         let mut pf_rows = 0;
@@ -1620,7 +1671,7 @@ impl Decoder {
             let mut co_plan = None;
             let plan_slots = combined.len() + if groups.is_empty() { 0 } else { groups.len() + 2 };
             if (device.submission != Submission::Fast && !split) || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
-                let plan = pf.open_session_plan(&combined)?;
+                let plan = open_plan(&combined, split)?;
                 if split {
                     pf_rows = pf.rows(&plan.models()[decode.paths.len()..], &d)?;
                 }
@@ -1642,13 +1693,18 @@ impl Decoder {
                 pf_paths = pf.paths;
                 load(plan, groups)?
             } else {
-                SessionPlan::open(&decode.paths)?.memory_for(device.submission, &decode.groups, None)?;
+                let plan = SessionPlan::open(&decode.paths)?;
+                plan.memory_for(device.submission, &decode.groups, None)?;
+                if !decode.groups.is_empty() {
+                    loaded[1] = plan.models().to_vec();
+                }
                 head_offset = pf.paths.len();
                 let paths = if split { pf.paths.clone() } else { std::mem::take(&mut pf.paths) };
                 prefill_bank = decode.prefill_bank(paths);
-                let plan = pf.open_session_plan(&prefill_bank)?;
+                let plan = open_plan(&prefill_bank, split)?;
                 if split {
                     pf_rows = pf.rows(plan.models(), &d)?;
+                    loaded[0] = plan.models().to_vec();
                 }
                 plan.memory_for(device.submission, &pf.groups, None)?;
                 if !split {
@@ -1667,6 +1723,7 @@ impl Decoder {
             let pf_scales = prefill_scales(pack, &d, compact)?;
             PrefillBufs {
                 rows: pf_rows,
+                loaded,
                 first_graph: pf_first,
                 ffn2: pf.ffn2,
                 paths: pf_paths,
@@ -1817,6 +1874,7 @@ impl Decoder {
         let prefill_bank = pf.paths.clone();
         let prefill = PrefillBufs {
             rows: pf_rows,
+            loaded: Default::default(),
             first_graph: 0,
             ffn2: pf.ffn2,
             paths: pf.paths,
@@ -2416,19 +2474,9 @@ impl Decoder {
         }
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
         let groups = if decode { &self.decode.groups } else { &self.prefill.groups };
-        let plan = SessionPlan::open(paths)?;
-        if !decode && !groups.is_empty() {
-            // The files may have changed since the first load: repeat its check of the split graphs.
-            let body = PrefillPlan {
-                paths: paths[..paths.len() - self.dims.head_shards()].to_vec(),
-                ffn2: self.prefill.ffn2,
-                layers: self.prefill.layers.clone(),
-                groups: groups.clone(),
-            };
-            if body.rows(plan.models(), &self.dims)? != self.prefill.rows {
-                return Err(Error::runtime(format!("prefill graph {} changed its rows", paths[0].display())));
-            }
-        }
+        let first = &self.prefill.loaded[usize::from(decode)];
+        let plan = open_plan(paths, !first.is_empty())?;
+        check_unchanged(paths, plan.models(), first)?;
         plan.memory_for(self.device.submission, groups, None)?;
         let plan = plan.with_weight_verification(self.device.verify_shared_weights);
         let mut session = if groups.is_empty() {
@@ -5136,6 +5184,31 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_decode_groups_are_refused() {
+        let (pack, d) = bank_pack("incomplete-decode-group", 2, 1);
+        let shard = |i, s| pack.0.join(format!("l{i:02}_ffn2_s{s}.dxnn"));
+        for i in 0..d.layers {
+            for s in 0..4 {
+                write_dxnn(&shard(i, s), 1, d.width, d.width, &[s as u8], 960);
+            }
+        }
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let load = || Decoder::build(&pack.0, &pack.0, None, 16, false, device, None);
+        drop(load().unwrap());
+        // One part missing in the middle, then the last one: without it the numbering has no gap.
+        for (missing, found) in [(2, "l01_ffn2_s0.dxnn, l01_ffn2_s1.dxnn, l01_ffn2_s3.dxnn"), (3, "l01_ffn2_s2.dxnn")] {
+            let hidden = pack.0.join("hidden");
+            fs::rename(shard(1, missing), &hidden).unwrap();
+            let err = load().unwrap_err();
+            assert!(err.message.contains("incomplete decode group") && err.message.contains(found), "{err}");
+            assert!(err.message.contains("expected 4 parts"), "{err}");
+            fs::rename(&hidden, shard(1, missing)).unwrap();
+        }
+        drop(load().unwrap());
+    }
+
+    #[test]
     fn split_prefill_refuses_encoded_input_before_group_planning() {
         use crate::test_dxnn::write_projection2_dxnn;
 
@@ -5472,7 +5545,18 @@ mod tests {
                 }
                 assert_eq!(logits.len(), TOKENS.len() * head_shards * W);
                 assert_eq!(timing.device, (TOKENS.len().div_ceil(ROWS) * prompt_graphs) as f64);
-                assert_eq!(std::mem::take(&mut card.lock().unwrap().executed_slots), expected_calls);
+                let (calls, weights) = {
+                    let mut card = card.lock().unwrap();
+                    (std::mem::take(&mut card.executed_slots), std::mem::take(&mut card.executed_weights))
+                };
+                assert_eq!(calls, expected_calls);
+                // Every part has a weight of its own, so a plan with swapped parts shows.
+                for (slot, weights) in calls.iter().zip(weights) {
+                    if let Some(i) = slots.iter().position(|s| s == slot) {
+                        let parts = if split[i] { specs[i % 3].1.len() } else { 1 };
+                        assert_eq!(weights, (0..parts).map(|s| (4 * i + s) as u8).collect::<Vec<_>>());
+                    }
+                }
                 logits
             };
             let logits = prompt(&mut dec, TOKENS.len());
@@ -5498,11 +5582,19 @@ mod tests {
             if swap && split[0] {
                 // Graphs that no longer fit the pack are refused when their bank is loaded again.
                 dec.after_prefill().unwrap();
+                for (s, name) in ["p00_qkv_s0.dxnn", "p00_qkv_s1.dxnn"].into_iter().enumerate() {
+                    fs::remove_file(folder.0.join(name)).unwrap();
+                    write_dxnn(&folder.0.join(name), ROWS, W, 24, &[s as u8], 960);
+                }
+                let mut load = || dec.prefill(&TOKENS, 0, false, &mut Timing::default(), None).unwrap_err();
+                // The parts still add up to 48 channels.
+                let err = load();
+                assert!(err.message.contains("p00_qkv_s0.dxnn has other inputs or outputs"), "{err}");
                 let shard = folder.0.join("p00_qkv_s1.dxnn");
                 fs::remove_file(&shard).unwrap();
-                write_dxnn(&shard, ROWS, W, 8, &[1], 960);
-                let err = dec.prefill(&TOKENS, 0, false, &mut Timing::default(), None).unwrap_err();
-                assert!(err.message.contains("prefill tensor size or type mismatch"), "{err}");
+                crate::test_dxnn::write_dxnn_tensors(&shard, ROWS, &[W], &[], &[1], 960);
+                let err = load();
+                assert!(err.message.contains("p00_qkv_s1.dxnn"), "{err}");
             }
             logits
         };
@@ -6692,6 +6784,7 @@ mod tests {
                 .collect();
             dec.prefill = PrefillBufs {
                 rows: ROWS,
+                loaded: Default::default(),
                 first_graph: 0,
                 ffn2: false,
                 paths: pf.paths,

@@ -54,6 +54,8 @@ pub struct MockCard {
     pub calls: Vec<Call>,
     pub drop_events: Vec<DropEvent>,
     pub executed_slots: Vec<u32>,
+    /// First weight byte of every graph in each executed plan, read from card memory in plan order.
+    pub executed_weights: Vec<Vec<u8>>,
     pub ext_probes_before_upload: usize,
     pub ext_probes_after_upload: usize,
     pub fast_caps_supported: bool,
@@ -110,6 +112,7 @@ impl MockCard {
             calls: Vec::new(),
             drop_events: Vec::new(),
             executed_slots: Vec::new(),
+            executed_weights: Vec::new(),
             ext_probes_before_upload: 0,
             ext_probes_after_upload: 0,
             fast_caps_supported: true,
@@ -158,6 +161,7 @@ struct InstalledSlot {
     output: Host,
     output_bytes: usize,
     count: usize,
+    weights: [u32; dx_uapi::MAX_OPS],
 }
 
 /// A file on the mock card. Card memory persists across file lifetimes.
@@ -328,7 +332,14 @@ impl MockDevice {
         });
         self.installed.insert(
             plan.slot,
-            InstalledSlot { input, input_bytes: plan.input_bytes as usize, output, output_bytes: out_bytes, count },
+            InstalledSlot {
+                input,
+                input_bytes: plan.input_bytes as usize,
+                output,
+                output_bytes: out_bytes,
+                count,
+                weights: plan.graph.map(|g| g.weight_offset),
+            },
         );
         Ok(())
     }
@@ -353,6 +364,10 @@ impl MockDevice {
         let mut eval = {
             let mut card = self.card.lock().unwrap();
             card.executed_slots.push(slot);
+            if let Some(spec) = self.installed.get(&slot) {
+                let weights = spec.weights[..spec.count].iter().map(|&at| card.memory[at as usize]).collect();
+                card.executed_weights.push(weights);
+            }
             card.eval.take()
         };
         if let (Some(spec), Some(f)) = (self.installed.get(&slot).copied(), eval.as_mut()) {
