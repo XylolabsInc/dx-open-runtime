@@ -134,6 +134,7 @@ To run a model from the Hugging Face collection, continue with
 Common failures:
 
 - `the dx-open-runtime tools need AVX2 and FMA` → `cargo` ran outside the repository, so it missed `.cargo/config.toml`, or a `RUSTFLAGS` variable replaced it. Run it from the repository root, or set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+- `AVX2 and FMA are not available on this PC, but the dx-open-runtime tools need them.` → use a PC that has both, or pass them through to the virtual machine. Most Intel Core processors since Haswell (2013) and all AMD Ryzen processors have them. A slower build without them is possible from source: set `RUSTFLAGS="-C target-cpu=x86-64"` and `DX_ALLOW_GENERIC_BUILD=1`.
 - `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust 1.100 or newer, or use `--prebuilt`.
 - `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
 - `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#quickstart-for-agents) and check the card with its `./install.sh --status`.
