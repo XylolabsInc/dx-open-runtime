@@ -408,6 +408,10 @@ mod tests {
         call.plan(m, &request, &state, 7, io, b).unwrap()
     }
 
+    /// Output regions of the one-expert and three-slot graphs, larger than their 6,144 and 18,432 output bytes.
+    const EXPERT_OUT: u32 = 53_760;
+    const SLOTS_OUT: u32 = 161_280;
+
     /// The whole plan of one arena call: every other field stays zero.
     fn pinned(flags: u32, input_offset: u32, input_bytes: u32, graph: FastGraph) -> Plan {
         let mut p = Plan { slot: 1023, count: 1, flags, spin_us: 7, input_offset, input_bytes, ..Plan::default() };
@@ -426,7 +430,7 @@ mod tests {
     fn rebound_expert_calls_keep_their_plans() {
         // One expert graph rebound to table rows; I/O at the arena start; the first call of a
         // token uploads its input and the next ones keep it.
-        let m = graph(12288, 6144, 29, 1_200_128);
+        let m = Model { output_arena: EXPERT_OUT, ..graph(12288, 6144, 29, 1_200_128) };
         let bytes = TABLE + 129 * STRIDE;
         let expert = |id: u64| ArenaCall { graph: 0, input: 0, row: Some(TABLE + id * STRIDE) };
         let fg = |weight_offset| FastGraph {
@@ -435,7 +439,7 @@ mod tests {
             weight_offset,
             weight_bytes: 1_200_128,
             output_bytes: 6144,
-            output_arena: 6144,
+            output_arena: EXPERT_OUT,
         };
         let none = ArenaBinding::default();
         assert_eq!(plan_at(&m, expert(29), none, bytes, (true, true)), pinned(0, 65536, 12288, fg(35_917_824)));
@@ -455,7 +459,7 @@ mod tests {
         // graph uploads records 2..87 of the list (from 264,064), then the slot graph runs with
         // its own WEIGHT. `wide`: the slot graph's WEIGHT spans the table up to section 2966.
         const CMDS: u64 = 256 << 10;
-        let slots = graph(12288, 18432, 87, 3 * 1_200_128);
+        let slots = Model { output_arena: SLOTS_OUT, ..graph(12288, 18432, 87, 3 * 1_200_128) };
         let stage = graph(81664, 64, 1, 64);
         let listed = ArenaBinding { cmds: Some(CMDS), ..ArenaBinding::default() };
         let staged = ArenaCall { graph: 0, input: CMDS + 2 * COMMAND_BYTES, row: None };
@@ -479,7 +483,7 @@ mod tests {
             weight_offset: OWN_WEIGHT,
             weight_bytes: 3_600_384,
             output_bytes: 18432,
-            output_arena: 18432,
+            output_arena: SLOTS_OUT,
         };
         assert_eq!(plan_at(&slots, b, listed, stale, (true, true)), pinned(0, 65536, 12288, fg));
         assert_eq!(plan_at(&slots, b, listed, stale, (false, true)), pinned(SKIP_IN, 65536, 12288, fg));
@@ -496,10 +500,10 @@ mod tests {
         // A layer table of 129 sections from the arena start, the shared expert in the last one.
         // The carrier at 154,849,280 takes the shared expert's input and three 87-record lists
         // (262,848 bytes); slot call j then runs list j with WEIGHT over the whole table and its
-        // own I/O 32 KiB apart from 155,136,000.
-        let expert = graph(12288, 6144, 29, 1_200_128);
-        let slots = graph(12288, 18432, 87, 129 * 1_200_128);
-        let bytes = 155_234_304;
+        // own I/O 172 KiB apart from 155,168,768.
+        let expert = Model { output_arena: EXPERT_OUT, ..graph(12288, 6144, 29, 1_200_128) };
+        let slots = Model { output_arena: SLOTS_OUT, ..graph(12288, 18432, 87, 129 * 1_200_128) };
+        let bytes = 155_697_152;
         let carrier = 154_849_280;
         let list = 87 * COMMAND_BYTES;
         let carry = ArenaCall { graph: 0, input: carrier, row: Some(128 * STRIDE) };
@@ -510,7 +514,7 @@ mod tests {
             weight_offset: 153_681_920,
             weight_bytes: 1_200_128,
             output_bytes: 6144,
-            output_arena: 6144,
+            output_arena: EXPERT_OUT,
         };
         assert_eq!(plan_at(&expert, carry, carried, bytes, (true, true)), pinned(0, 154_914_816, 262_848, fg));
         let fg = |cmd_offset| FastGraph {
@@ -519,10 +523,10 @@ mod tests {
             weight_offset: 65536,
             weight_bytes: 154_816_512,
             output_bytes: 18432,
-            output_arena: 18432,
+            output_arena: SLOTS_OUT,
         };
-        for (j, input_offset, cmd_offset) in [(0, 155_201_536, 154_927_104), (2, 155_267_072, 155_094_144)] {
-            let call = ArenaCall { graph: 1, input: 155_136_000 + j * 32768, row: Some(0) };
+        for (j, input_offset, cmd_offset) in [(0, 155_234_304, 154_927_104), (2, 155_586_560, 155_094_144)] {
+            let call = ArenaCall { graph: 1, input: 155_168_768 + j * 176_128, row: Some(0) };
             let cmds = Some(carrier + 12288 + j * list);
             for input_bytes in [None, Some(12288)] {
                 let b = ArenaBinding { cmds, weight_bytes: None, input_bytes };
@@ -532,6 +536,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `call` on a session whose arena starts at `base` and whose graph has these own blobs,
+    /// against the whole expected plan; a call that uploads and one that keeps its input.
+    fn pin_real(
+        m: &Model,
+        base: u64,
+        own: (u32, u32),
+        spin: u32,
+        call: ArenaCall,
+        b: ArenaBinding,
+        want: (u32, FastGraph),
+    ) {
+        let request = Request { cmd_offset: own.0, weight_offset: own.1, ..Request::default() };
+        let state = ArenaState { base, bytes: (1 << 32) - base, slot: 1023, failed: false };
+        for (io, flags) in [((true, true), 0), ((false, true), SKIP_IN), ((true, false), SKIP_OUT)] {
+            let input_bytes = b.input_bytes.unwrap_or(m.input_bytes);
+            let mut p = Plan {
+                slot: 1023,
+                count: 1,
+                flags,
+                spin_us: spin,
+                input_offset: want.0,
+                input_bytes,
+                ..Plan::default()
+            };
+            p.graph[0] = want.1;
+            assert_eq!(call.plan(m, &request, &state, spin, io, b).unwrap(), p);
+        }
+    }
+
+    /// Plans of the Ling-3.0-tiny expert graphs on a 4 GiB card. Unlike the graphs above, an
+    /// expert graph's output region is larger than its output: 53,760 bytes for 6,144, and
+    /// 161,280 for the 18,432 of three slots. Offsets are those a session computes for them.
+    #[test]
+    fn real_expert_and_slot_graphs_keep_their_plans() {
+        let real = |input_bytes, output_bytes, output_arena, commands, weight| Model {
+            output_arena,
+            ..graph(input_bytes, output_bytes, commands, weight)
+        };
+        let expert = real(12_288, 6_144, 53_760, 29, 1_200_128);
+        let slots4 = real(12_288, 18_432, 161_280, 87, 4_800_512);
+        let slots129 = real(12_288, 18_432, 161_280, 87, 154_816_512);
+        let stage = real(98_304, 512, 512, 2, 512);
+        let fg = |m: &Model, cmd_offset, weight_offset, weight_bytes| FastGraph {
+            cmd_offset,
+            commands: m.commands,
+            weight_offset,
+            weight_bytes,
+            output_bytes: m.output_bytes,
+            output_arena: m.output_arena,
+        };
+        let none = ArenaBinding::default();
+
+        // Rebound experts: I/O at the arena start, the table 1 MiB in, experts 29, 114 and 21.
+        let (base, own) = (4_137_873_408, (4_293_738_496, 4_293_767_168));
+        for (id, weight) in [(29, 4_173_725_696), (114, 4_275_736_576), (21, 4_164_124_672)] {
+            let call = ArenaCall { graph: 0, input: 0, row: Some(TABLE + id * STRIDE) };
+            pin_real(&expert, base, own, 2000, call, none, (4_137_873_408, fg(&expert, own.0, weight, 1_200_128)));
+        }
+
+        // A list stored at 256 KiB whose records 2..87 the staging graph uploads; the slot graph
+        // over a table of four sections keeps its own WEIGHT.
+        let (base, list) = (4_289_708_032, 256 << 10);
+        let listed = ArenaBinding { cmds: Some(list), ..none };
+        let own = (4_294_959_104, 4_294_963_200);
+        let call = ArenaCall { graph: 0, input: list + 2 * COMMAND_BYTES, row: None };
+        pin_real(&stage, base, own, 2000, call, none, (4_289_972_096, fg(&stage, own.0, own.1, 512)));
+        let own = (4_290_072_576, 4_290_158_592);
+        let call = ArenaCall { graph: 1, input: 0, row: None };
+        let want = (4_289_708_032, fg(&slots4, 4_289_970_176, own.1, 4_800_512));
+        pin_real(&slots4, base, own, 2000, call, listed, want);
+        // The slot graph's I/O ends below the list only because the probe leaves 256 KiB for it.
+        assert_eq!(none.extent(&slots4), 173_568);
+        assert!(ArenaCall { input: 128 << 10, ..call }.validate_bound(&slots4, 1 << 20, listed).is_err());
+
+        // The same list with WEIGHT spanning 2,967 table sections from 1 MiB.
+        let (base, own) = (728_252_416, (4_290_080_768, 4_290_166_784));
+        let wide = ArenaBinding { weight_bytes: Some(2967 * STRIDE), ..listed };
+        let call = ArenaCall { graph: 0, input: 0, row: Some(TABLE) };
+        let want = (728_252_416, fg(&slots4, 728_514_560, 729_300_992, 3_560_779_776));
+        pin_real(&slots4, base, own, 2000, call, wide, want);
+
+        // A pack of three expert layers: 129-section tables from the arena start. The shared
+        // expert carries three lists; each slot call has its own I/O region.
+        let (base, own) = (3_113_476_096, (4_249_030_656, 4_249_059_328));
+        let (carrier, list) = (464_728_064, 87 * COMMAND_BYTES);
+        let carried = ArenaBinding { input_bytes: Some(262_848), ..none };
+        let call = ArenaCall { graph: 0, input: carrier, row: Some(128 * STRIDE) };
+        let want = (3_578_204_160, fg(&expert, own.0, 3_267_092_480, 1_200_128));
+        pin_real(&expert, base, own, 0, call, carried, want);
+        let calls = [(3_578_736_640, 3_578_216_448), (3_579_015_168, 3_578_299_968), (3_579_293_696, 3_578_383_488)];
+        for (j, (input, cmds)) in (0..).zip(calls) {
+            let call = ArenaCall { graph: 1, input: 465_260_544 + j * 278_528, row: Some(0) };
+            let b = ArenaBinding { cmds: Some(carrier + 12_288 + j * list), ..none };
+            pin_real(&slots129, base, own, 0, call, b, (input, fg(&slots129, cmds, 3_113_476_096, 154_816_512)));
+        }
+        // The carrier's output region follows the lists, so no slot call may start inside it.
+        assert_eq!(carried.extent(&expert), 316_608);
     }
 
     #[test]
