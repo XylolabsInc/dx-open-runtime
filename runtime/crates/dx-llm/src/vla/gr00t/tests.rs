@@ -63,7 +63,8 @@ fn pack(dir: &Path, random: bool, bias: Option<(&str, Vec<f32>)>) -> Layout {
 
 fn observation(embodiment: u32, noise: Option<Vec<f32>>) -> Gr00tObservation {
     Gr00tObservation {
-        pixels: values(7, 3 * 16 * 16, 0.5),
+        patches: values(7, 16 * 96, 0.5),
+        grids: vec![[4, 4]],
         tokens: vec![1, 2, 63, 63, 63, 63, 3, 9],
         state: values(8, 4, 0.5),
         embodiment,
@@ -141,4 +142,35 @@ fn seeded_weights_give_finite_repeatable_chunks_per_embodiment() {
     assert_ne!(a.actions, c.actions);
     let noise = seeded_noise(9, 15);
     assert!(a.actions.iter().zip(&noise).any(|(x, n)| (x - n).abs() > 1e-3));
+}
+
+#[test]
+fn several_wide_images_are_seen_one_by_one() {
+    let dir = TestDir::new();
+    pack(&dir.0, true, None);
+    let mut model = Gr00t::open(&dir.0, Weights::HostFp32(&dir.0.join("linear.f32"))).unwrap();
+    // a 2x4 and a 4x4 patch image: 2 and 4 merged patches
+    let mut obs = observation(2, None);
+    obs.patches = values(7, 24 * 96, 0.5);
+    obs.grids = vec![[2, 4], [4, 4]];
+    obs.tokens = vec![1, 63, 63, 2, 63, 63, 63, 63, 3];
+    let run = |model: &mut Gr00t, o: &Gr00tObservation| model.infer(o, InferenceOptions { steps: None, seed: 9 });
+    let a = run(&mut model, &obs).unwrap().actions;
+    assert!(a.iter().all(|v| v.is_finite()));
+    let mut other = obs.clone();
+    other.patches[20 * 96] += 1.0;
+    assert_ne!(run(&mut model, &other).unwrap().actions, a, "the second image must count");
+    for wrong in [
+        Gr00tObservation { grids: vec![[4, 4], [2, 4]], ..obs.clone() },
+        Gr00tObservation { grids: vec![[2, 4]], ..obs.clone() },
+        Gr00tObservation { grids: vec![[3, 4], [4, 4]], ..obs.clone() },
+        Gr00tObservation { grids: vec![[2, usize::MAX - 1], [4, 4]], ..obs.clone() },
+        Gr00tObservation { patches: vec![0.0; 23 * 96], ..obs.clone() },
+    ] {
+        assert!(run(&mut model, &wrong).is_err(), "{:?}", wrong.grids);
+    }
+    let pixels = values(3, 3 * 8 * 16, 1.0);
+    let (patches, grid) = model.patches(&pixels, [8, 16]).unwrap();
+    assert_eq!((patches.len(), grid), (8 * 96, [2, 4]));
+    assert!(model.patches(&pixels, [16, 9]).is_err());
 }

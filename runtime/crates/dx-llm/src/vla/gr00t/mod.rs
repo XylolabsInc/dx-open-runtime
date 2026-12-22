@@ -33,9 +33,12 @@ const NORM_OUT_EPS: f32 = 1e-6;
 /// One GR00T-N1.7 observation.
 #[derive(Clone, Debug)]
 pub struct Gr00tObservation {
-    /// Normalized CHW pixels [3, image, image] (Qwen3-VL normalization, (x / 255 - 0.5) / 0.5).
-    pub pixels: Vec<f32>,
-    /// Prompt token IDs with one run of image tokens, one per merged patch.
+    /// Normalized patch rows of all images in prompt order, each image in merge-block order
+    /// ([`Gr00t::patches`]).
+    pub patches: Vec<f32>,
+    /// Patch rows and columns of each image.
+    pub grids: Vec<[usize; 2]>,
+    /// Prompt token IDs with one image token per merged patch.
     pub tokens: Vec<u32>,
     /// Normalized state, padded to the pack's state width.
     pub state: Vec<f32>,
@@ -45,13 +48,13 @@ pub struct Gr00tObservation {
 }
 
 impl Gr00tObservation {
-    /// Normalize an RGB HWC frame of the pack's image size.
+    /// Normalize an RGB HWC frame to CHW pixels (Qwen3-VL normalization, (x / 255 - 0.5) / 0.5).
     pub fn pixels_from_rgb(height: usize, width: usize, rgb: &[u8]) -> Result<Vec<f32>> {
-        if height != width || rgb.len() != height * width * 3 {
-            return Err(Error::invalid("expected a square RGB frame"));
+        if rgb.len() != height * width * 3 {
+            return Err(Error::invalid("expected an RGB frame of the given size"));
         }
         let mut out = vec![0.0; rgb.len()];
-        for (i, px) in rgb.chunks_exact(3).enumerate() {
+        for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
             for c in 0..3 {
                 out[c * height * width + i] = (f32::from(px[c]) / 255.0 - 0.5) / 0.5;
             }
@@ -67,6 +70,11 @@ pub struct Gr00t {
     host: Tensors,
     token_embed: Option<Table16>,
     projections: Box<dyn Projections>,
+}
+
+/// Position rows and rotary tables of one image size.
+struct ImagePlan {
+    grid: [usize; 2],
     positions: Vec<f32>,
     rotary: Rotary,
 }
@@ -92,12 +100,7 @@ impl Gr00t {
                 ));
             }
         };
-        let (grid, merge) = (config.grid(), config.merge);
-        let positions =
-            math::resample_positions(&host[layout.pos_table], config.pos_grid, config.vision_width, grid, merge);
-        let rotary =
-            Rotary::vision(&math::patch_positions(grid, merge), config.vision_width / config.vision_heads, 10000.0);
-        Ok(Self { config, layout, host, token_embed, projections, positions, rotary })
+        Ok(Self { config, layout, host, token_embed, projections })
     }
 
     pub fn horizon(&self) -> usize {
@@ -108,31 +111,55 @@ impl Gr00t {
         self.config.action
     }
 
-    fn validate(&self, obs: &Gr00tObservation, steps: usize) -> Result<usize> {
+    /// Values per patch row.
+    pub fn patch_features(&self) -> usize {
+        self.config.patch_features()
+    }
+
+    /// Patch rows of one normalized CHW image [3, height, width] for [`Gr00tObservation::patches`].
+    pub fn patches(&self, pixels: &[f32], size: [usize; 2]) -> Result<(Vec<f32>, [usize; 2])> {
         let c = &self.config;
-        let images = obs.tokens.iter().filter(|&&t| t == c.image_token).count();
-        let first = obs.tokens.iter().position(|&t| t == c.image_token);
-        let contiguous = first.is_some_and(|f| obs.tokens[f..f + images].iter().all(|&t| t == c.image_token));
+        let block = c.patch * c.merge;
+        if size.iter().any(|&s| !(1..=4096).contains(&s) || !s.is_multiple_of(block))
+            || pixels.len() != 3 * size[0] * size[1]
+        {
+            return Err(Error::invalid(format!("expected CHW pixels with sides that are multiples of {block}")));
+        }
+        Ok((math::patchify(pixels, size, c.patch, c.merge, c.temporal), size.map(|s| s / c.patch)))
+    }
+
+    /// The embodiment's index and the text position of every token.
+    fn validate(&self, obs: &Gr00tObservation, steps: usize) -> Result<(usize, Vec<[usize; 3]>)> {
+        let c = &self.config;
+        let side = 1..=pack::MAX_PATCHES;
+        let grids_ok = (1..=pack::MAX_PATCHES).contains(&obs.grids.len())
+            && obs.grids.iter().flatten().all(|s| side.contains(s) && s.is_multiple_of(c.merge));
+        let patches = if grids_ok { obs.grids.iter().map(|g| g[0] * g[1]).sum() } else { 0 };
+        let merged: Vec<_> = obs.grids.iter().map(|g| g.map(|s| s / c.merge)).collect();
+        let positions = if grids_ok { math::prompt_positions(&obs.tokens, c.image_token, &merged) } else { None };
         let embodiment = self.layout.embodiments.iter().position(|e| e.id == obs.embodiment);
         if !(1..=super::MAX_STEPS).contains(&steps)
-            || obs.pixels.len() != 3 * c.image * c.image
-            || obs.pixels.iter().any(|x| !x.is_finite())
+            || !(1..=pack::MAX_PATCHES).contains(&patches)
+            || obs.patches.len() != patches * c.patch_features()
+            || obs.patches.iter().any(|x| !x.is_finite())
             || obs.tokens.len() > c.tokens
             || obs.tokens.iter().any(|&t| t as usize >= c.vocab)
-            || images != c.merged()
-            || !contiguous
             || obs.state.len() != c.state
             || obs.state.iter().any(|x| !x.is_finite())
             || obs.noise.as_ref().is_some_and(|x| x.len() != c.horizon * c.action || x.iter().any(|x| !x.is_finite()))
         {
             return Err(Error::invalid("observation geometry or values do not match the GR00T-N1.7 pack"));
         }
-        embodiment.ok_or_else(|| Error::invalid(format!("embodiment {} is not in the pack", obs.embodiment)))
+        let positions =
+            positions.ok_or_else(|| Error::invalid("the image tokens of the prompt do not match the images"))?;
+        let embodiment =
+            embodiment.ok_or_else(|| Error::invalid(format!("embodiment {} is not in the pack", obs.embodiment)))?;
+        Ok((embodiment, positions))
     }
 
     pub fn infer(&mut self, obs: &Gr00tObservation, options: InferenceOptions) -> Result<ActionChunk> {
         let steps = options.steps.unwrap_or(self.config.steps);
-        let embodiment = self.validate(obs, steps)?;
+        let (embodiment, prompt) = self.validate(obs, steps)?;
         let start = Instant::now();
         let mut runner = Runner {
             c: &self.config,
@@ -144,13 +171,13 @@ impl Gr00t {
         let mut timings = Vec::with_capacity(steps + 3);
         let stage = Instant::now();
         let mut t = Timing::default();
-        let (image, deepstack) = runner.vision(&obs.pixels, &self.positions, &self.rotary, &mut t)?;
+        let (image, deepstack) = runner.vision(&obs.patches, &obs.grids, &mut t)?;
         t.wall = ms(stage);
         timings.push(StageTiming { stage: Stage::Vision, time: t });
 
         let stage = Instant::now();
         let mut t = Timing::default();
-        let features = runner.text(&obs.tokens, &image, &deepstack, &mut t)?;
+        let features = runner.text(&obs.tokens, &prompt, &image, &deepstack, &mut t)?;
         let vl = runner.vl(features, &mut t)?;
         let mask: Vec<bool> = obs.tokens.iter().map(|&id| id == runner.c.image_token).collect();
         let kv = runner.project(runner.layout.kv, &vl, &mut t)?;
@@ -237,28 +264,47 @@ impl Runner<'_> {
         Some((&self.host[norm.weight], &self.host[norm.bias?]))
     }
 
-    fn vision(
-        &mut self,
-        pixels: &[f32],
-        positions: &[f32],
-        rotary: &Rotary,
-        t: &mut Timing,
-    ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+    fn vision(&mut self, patches: &[f32], grids: &[[usize; 2]], t: &mut Timing) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let (c, layout) = (self.c, self.layout);
         let v = c.vision_width;
         let heads = c.vision_heads;
         let dim = v / heads;
-        let input = math::patchify(pixels, c.image, c.patch, c.merge, c.temporal);
-        let mut x = self.project(layout.patch, &input, t)?;
-        add(&mut x, positions);
+        let mut plans: Vec<ImagePlan> = Vec::new();
+        // Each image's plan and first patch row.
+        let mut images = Vec::with_capacity(grids.len());
+        let mut first = 0;
+        for &grid in grids {
+            let plan = plans.iter().position(|p| p.grid == grid).unwrap_or_else(|| {
+                let table = &self.host[layout.pos_table];
+                plans.push(ImagePlan {
+                    grid,
+                    positions: math::resample_positions(table, c.pos_grid, v, grid, c.merge),
+                    rotary: Rotary::vision(&math::patch_positions(grid, c.merge), dim, 10000.0),
+                });
+                plans.len() - 1
+            });
+            images.push((plan, first));
+            first += grid[0] * grid[1];
+        }
+        let mut x = self.project(layout.patch, patches, t)?;
+        for &(plan, first) in &images {
+            let p = &plans[plan].positions;
+            add(&mut x[first * v..][..p.len()], p);
+        }
         let mut deepstack = Vec::with_capacity(c.deepstack.len());
         for (i, block) in layout.vision.iter().enumerate() {
             let mut h = x.clone();
             layer_norm(&mut h, v, self.affine(&block.norm1), c.vision_eps);
             let mut qkv = self.project(block.qkv, &h, t)?;
-            rotary.apply(&mut qkv, 3 * v, 0, 2 * heads);
-            let op = |offset| Operand { data: &qkv, stride: 3 * v, offset };
-            let att = attention(op(0), op(v), op(2 * v), (heads, heads, dim), |_, _| true);
+            // Patches attend within their own image only.
+            let mut att = Vec::with_capacity(x.len());
+            for &(plan, first) in &images {
+                let ImagePlan { grid, rotary, .. } = &plans[plan];
+                let rows = &mut qkv[first * 3 * v..][..grid[0] * grid[1] * 3 * v];
+                rotary.apply(rows, 3 * v, 0, 2 * heads);
+                let op = |offset| Operand { data: rows, stride: 3 * v, offset };
+                att.extend(attention(op(0), op(v), op(2 * v), (heads, heads, dim), |_, _| true));
+            }
             add(&mut x, &self.project(block.proj, &att, t)?);
             h.copy_from_slice(&x);
             layer_norm(&mut h, v, self.affine(&block.norm2), c.vision_eps);
@@ -284,13 +330,20 @@ impl Runner<'_> {
         self.project(m.fc2, &up, t)
     }
 
-    fn text(&mut self, tokens: &[u32], image: &[f32], deepstack: &[Vec<f32>], t: &mut Timing) -> Result<Vec<f32>> {
+    fn text(
+        &mut self,
+        tokens: &[u32],
+        positions: &[[usize; 3]],
+        image: &[f32],
+        deepstack: &[Vec<f32>],
+        t: &mut Timing,
+    ) -> Result<Vec<f32>> {
         let (c, layout) = (self.c, self.layout);
         let w = c.text_width;
         let n = tokens.len();
         let mut x = Vec::with_capacity(n * w);
         let mut image_rows = image.chunks_exact(w);
-        let mut slots = Vec::with_capacity(c.merged());
+        let mut slots = Vec::with_capacity(image.len() / w);
         for (i, &id) in tokens.iter().enumerate() {
             if id == c.image_token {
                 x.extend_from_slice(image_rows.next().ok_or_else(|| Error::runtime("missing image rows"))?);
@@ -301,9 +354,7 @@ impl Runner<'_> {
                 x.extend_from_slice(&self.host[layout.token_embed][id as usize * w..][..w]);
             }
         }
-        let side = c.grid() / c.merge;
-        let rope =
-            Rotary::text(&math::prompt_positions(tokens, c.image_token, side), c.text_dim, c.text_theta, c.mrope);
+        let rope = Rotary::text(positions, c.text_dim, c.text_theta, c.mrope);
         let (q, kv, dim) = (c.text_query(), c.text_kv(), c.text_dim);
         let stride = q + 2 * kv;
         for (l, layer) in layout.text.iter().enumerate() {

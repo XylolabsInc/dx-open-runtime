@@ -10,9 +10,13 @@ use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Most patches of one observation, over all images.
+pub(super) const MAX_PATCHES: usize = 4096;
+
 #[derive(Debug)]
 pub(in crate::vla) struct Config {
-    /// Square input image side in pixels, ViT patch, spatial merge and temporal patch.
+    /// Default square image side in pixels, ViT patch, spatial merge and temporal patch. An
+    /// observation brings its own images and sizes.
     pub image: usize,
     pub patch: usize,
     pub merge: usize,
@@ -170,7 +174,7 @@ impl Config {
             || !(1..=4).contains(&self.merge)
             || !(1..=4).contains(&self.temporal)
             || !self.image.is_multiple_of(block)
-            || self.patches() > 4096
+            || self.image.div_ceil(self.patch.max(1)).pow(2) > MAX_PATCHES
             || ![self.vision_width, self.vision_ffn, self.text_width, self.text_ffn, self.vl_width, self.vl_ffn]
                 .into_iter()
                 .chain([self.dit_width, self.dit_ffn, self.dit_output, self.head_hidden])
@@ -195,7 +199,6 @@ impl Config {
             || self.mrope[2] * 3 > self.text_dim / 2
             || self.image_token as usize >= self.vocab
             || !(1..=1024).contains(&self.tokens)
-            || self.merged() > self.tokens
             || !(1..=64).contains(&self.vl_blocks)
             || self.vl_heads * self.vl_dim != self.vl_width
             || self.vl_width != self.text_width
@@ -217,18 +220,6 @@ impl Config {
             return Err(Error::invalid("invalid GR00T-N1.7 geometry"));
         }
         Ok(())
-    }
-
-    pub fn grid(&self) -> usize {
-        self.image / self.patch
-    }
-
-    pub fn patches(&self) -> usize {
-        self.grid().pow(2)
-    }
-
-    pub fn merged(&self) -> usize {
-        self.patches() / self.merge.pow(2)
     }
 
     pub fn patch_features(&self) -> usize {

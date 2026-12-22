@@ -8,11 +8,10 @@ use rayon::prelude::*;
 
 /// Patch coordinates (row, column) in spatial-merge block order: block row, block column, then the
 /// row and column inside the block.
-pub(super) fn patch_positions(grid: usize, merge: usize) -> Vec<(usize, usize)> {
-    let blocks = grid / merge;
-    let mut out = Vec::with_capacity(grid * grid);
-    for br in 0..blocks {
-        for bc in 0..blocks {
+pub(super) fn patch_positions([rows, cols]: [usize; 2], merge: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(rows * cols);
+    for br in 0..rows / merge {
+        for bc in 0..cols / merge {
             for ir in 0..merge {
                 for ic in 0..merge {
                     out.push((br * merge + ir, bc * merge + ic));
@@ -23,19 +22,25 @@ pub(super) fn patch_positions(grid: usize, merge: usize) -> Vec<(usize, usize)> 
     out
 }
 
-/// Normalized CHW pixels [3, side, side] to Qwen3-VL patch rows in block order. Each row holds
+/// Normalized CHW pixels [3, height, width] to Qwen3-VL patch rows in block order. Each row holds
 /// (channel, temporal copy, y, x); a still image repeats its frame over the temporal patch.
-pub(super) fn patchify(pixels: &[f32], side: usize, patch: usize, merge: usize, temporal: usize) -> Vec<f32> {
-    let grid = side / patch;
+pub(super) fn patchify(
+    pixels: &[f32],
+    [height, width]: [usize; 2],
+    patch: usize,
+    merge: usize,
+    temporal: usize,
+) -> Vec<f32> {
+    let grid = [height / patch, width / patch];
     let features = 3 * temporal * patch * patch;
-    let mut out = vec![0.0; grid * grid * features];
+    let mut out = vec![0.0; grid[0] * grid[1] * features];
     for ((row, col), dst) in patch_positions(grid, merge).into_iter().zip(out.chunks_exact_mut(features)) {
         let mut at = 0;
         for c in 0..3 {
-            let plane = &pixels[c * side * side..][..side * side];
+            let plane = &pixels[c * height * width..][..height * width];
             for _ in 0..temporal {
                 for y in 0..patch {
-                    let line = &plane[(row * patch + y) * side + col * patch..][..patch];
+                    let line = &plane[(row * patch + y) * width + col * patch..][..patch];
                     dst[at..at + patch].copy_from_slice(line);
                     at += patch;
                 }
@@ -51,20 +56,20 @@ pub(super) fn resample_positions(
     table: &[f32],
     side_table: usize,
     width: usize,
-    grid: usize,
+    grid: [usize; 2],
     merge: usize,
 ) -> Vec<f32> {
-    let taps = |index: usize| -> [(usize, f32); 2] {
-        let src = index as f32 * (side_table - 1) as f32 / (grid.max(2) - 1) as f32;
+    let taps = |index: usize, count: usize| -> [(usize, f32); 2] {
+        let src = index as f32 * (side_table - 1) as f32 / (count.max(2) - 1) as f32;
         let floor = src.floor();
         let f = floor as usize;
         let w1 = src - floor;
         [(f.min(side_table - 1), 1.0 - w1), ((f + 1).min(side_table - 1), w1)]
     };
-    let mut out = vec![0.0; grid * grid * width];
+    let mut out = vec![0.0; grid[0] * grid[1] * width];
     for ((row, col), dst) in patch_positions(grid, merge).into_iter().zip(out.chunks_exact_mut(width)) {
-        for (hr, hw) in taps(row) {
-            for (wc, ww) in taps(col) {
+        for (hr, hw) in taps(row, grid[0]) {
+            for (wc, ww) in taps(col, grid[1]) {
                 let weight = hw * ww;
                 let src = &table[(hr * side_table + wc) * width..][..width];
                 for (d, &s) in dst.iter_mut().zip(src) {
@@ -149,29 +154,30 @@ impl Rotary {
     }
 }
 
-/// Text positions of a Qwen3-VL prompt: text tokens count up; each run of image tokens is a
-/// `side x side` grid starting at the running position, after which the position advances by `side`.
-pub(super) fn prompt_positions(tokens: &[u32], image_token: u32, side: usize) -> Vec<[usize; 3]> {
+/// Text positions of a Qwen3-VL prompt: text tokens count up; each image is a grid of merged patches
+/// starting at the running position, which then advances by the longer side. `None` unless the image
+/// tokens stand for exactly the images of `grids` ([rows, columns] of merged patches), in order.
+pub(super) fn prompt_positions(tokens: &[u32], image_token: u32, grids: &[[usize; 2]]) -> Option<Vec<[usize; 3]>> {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut grids = grids.iter();
     let (mut pos, mut i) = (0, 0);
     while i < tokens.len() {
         if tokens[i] == image_token {
-            let start = pos;
-            let mut k = 0;
-            while i < tokens.len() && tokens[i] == image_token {
-                let (r, c) = ((k / side) % side, k % side);
-                out.push([start + k / (side * side), start + r, start + c]);
-                k += 1;
-                i += 1;
+            let &[rows, cols] = grids.next()?;
+            let n = rows * cols;
+            if tokens.get(i..i + n)?.iter().any(|&t| t != image_token) {
+                return None;
             }
-            pos += side * k.div_ceil(side * side);
+            out.extend((0..n).map(|k| [pos, pos + k / cols, pos + k % cols]));
+            pos += rows.max(cols);
+            i += n;
         } else {
             out.push([pos; 3]);
             pos += 1;
             i += 1;
         }
     }
-    out
+    grids.next().is_none().then_some(out)
 }
 
 /// Strided access to one head-major operand of an attention call.
@@ -335,11 +341,11 @@ mod tests {
 
     #[test]
     fn patch_order_and_positions_follow_merge_blocks() {
-        let pos = patch_positions(4, 2);
+        let pos = patch_positions([4, 4], 2);
         assert_eq!(&pos[..6], &[(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3)]);
         // 8x8 image, patch 2, merge 2, temporal 2: patch 1 is row 0, column 1
         let px: Vec<f32> = (0..3 * 64).map(|i| i as f32).collect();
-        let rows = patchify(&px, 8, 2, 2, 2);
+        let rows = patchify(&px, [8, 8], 2, 2, 2);
         let p1 = &rows[24..48];
         assert_eq!(&p1[..4], &[2.0, 3.0, 10.0, 11.0]);
         assert_eq!(&p1[4..8], &[2.0, 3.0, 10.0, 11.0]);
@@ -349,13 +355,39 @@ mod tests {
     #[test]
     fn resampling_keeps_corners_and_prompt_positions_follow_the_grid() {
         let table: Vec<f32> = (0..9).map(|i| i as f32).collect();
-        let out = resample_positions(&table, 3, 1, 4, 2);
-        let pos = patch_positions(4, 2);
+        let out = resample_positions(&table, 3, 1, [4, 4], 2);
+        let pos = patch_positions([4, 4], 2);
         let at = |r, c| out[pos.iter().position(|&p| p == (r, c)).unwrap()];
         assert_eq!((at(0, 0), at(0, 3), at(3, 0), at(3, 3)), (0.0, 2.0, 6.0, 8.0));
         assert!((at(0, 1) - 2.0 / 3.0).abs() < 1e-6);
-        let p = prompt_positions(&[5, 9, 9, 9, 9, 6], 9, 2);
+        let p = prompt_positions(&[5, 9, 9, 9, 9, 6], 9, &[[2, 2]]).unwrap();
         assert_eq!(p, vec![[0; 3], [1, 1, 1], [1, 1, 2], [1, 2, 1], [1, 2, 2], [3; 3]]);
+    }
+
+    #[test]
+    fn wide_images_keep_their_rows_and_columns() {
+        assert_eq!(patch_positions([2, 4], 2)[4..], [(0, 2), (0, 3), (1, 2), (1, 3)]);
+        // 4x8 image, patch 2: patch 6 is row 1, column 2, so pixel (2, 4)
+        let px: Vec<f32> = (0..3 * 32).map(|i| i as f32).collect();
+        assert_eq!(patchify(&px, [4, 8], 2, 2, 1)[6 * 12..][..5], [20.0, 21.0, 28.0, 29.0, 52.0]);
+        let table: Vec<f32> = (0..9).map(|i| i as f32).collect();
+        let out = resample_positions(&table, 3, 1, [2, 4], 2);
+        assert_eq!((out[0], out[5], out[2], out[7]), (0.0, 2.0, 6.0, 8.0));
+    }
+
+    #[test]
+    fn prompt_positions_restart_after_the_longer_side_of_each_image() {
+        // two 1x3 images with text around them, then two images without text between
+        let p = prompt_positions(&[5, 9, 9, 9, 6, 9, 9, 9, 7], 9, &[[1, 3], [1, 3]]).unwrap();
+        assert_eq!(p[1..5], [[1, 1, 1], [1, 1, 2], [1, 1, 3], [4; 3]]);
+        assert_eq!(p[5..], [[5, 5, 5], [5, 5, 6], [5, 5, 7], [8; 3]]);
+        let p = prompt_positions(&[9, 9, 9], 9, &[[2, 1], [1, 1]]).unwrap();
+        assert_eq!(p, [[0, 0, 0], [0, 1, 0], [2, 2, 2]]);
+        for (tokens, grids) in
+            [(&[9, 9][..], &[[1, 3]][..]), (&[9, 5, 9], &[[1, 2]]), (&[9, 9], &[[1, 1]]), (&[9], &[[1, 1], [1, 1]])]
+        {
+            assert!(prompt_positions(tokens, 9, grids).is_none(), "{tokens:?} {grids:?}");
+        }
     }
 
     #[test]
