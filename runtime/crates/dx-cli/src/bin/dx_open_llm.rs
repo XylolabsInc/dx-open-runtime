@@ -278,7 +278,13 @@ fn parse(args: &[String]) -> Result<Options> {
         return Err(Error::invalid("incompatible decoder selection"));
     }
     if o.plan {
-        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() || o.embed {
+        if o.context < 1
+            || o.pack.is_none()
+            || o.graphs.is_none()
+            || o.fp32.is_some()
+            || o.prefill_dir.is_some()
+            || o.embed
+        {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
@@ -966,11 +972,16 @@ fn run_ling3(args: &[String]) -> Result<()> {
     let o = ling3_options(&args[1..], true)?;
     let path = ling3_plan(Path::new(&args[0]))?;
     let start = Instant::now();
+    // Made before the load, so a used folder is refused at once.
+    let trace = match &o.trace {
+        Some(dir) => {
+            let m = dx_llm::ling3::device::Manifest::load(&path)?.without_slots();
+            Some(dx_llm::ling3::device::Trace::new(dir, &m)?)
+        }
+        None => None,
+    };
     let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false)?;
-    if let Some(dir) = &o.trace {
-        let m = dx_llm::ling3::device::Manifest::load(&path)?.without_slots();
-        npu.device_mut().trace = Some(dx_llm::ling3::device::Trace::new(dir, &m)?);
-    }
+    npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
     if !npu.has_head() {

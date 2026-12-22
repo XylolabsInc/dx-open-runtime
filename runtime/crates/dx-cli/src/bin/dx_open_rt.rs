@@ -147,7 +147,11 @@ fn run(args: &[String]) -> Result<bool> {
     let mode = args.get(1).map_or("", String::as_str);
     match (mode, args.len()) {
         ("--help", _) => print!("{USAGE}"),
-        ("--inspect", 3) => describe(&dx_rt::inspect(Path::new(&args[2]))?),
+        ("--inspect", 3) => {
+            // The checks a run makes before it opens the device.
+            dx_llm::check_graphs([&args[2]])?;
+            describe(&dx_rt::inspect(Path::new(&args[2]))?);
+        }
         ("--model", n) if n >= 3 => model_command(args)?,
         ("--caps", 2) => {
             let c = dx_rt::driver_capabilities()?;

@@ -992,6 +992,7 @@ pub fn open(
             return Err(bad(format!("{} is missing", g.display())));
         }
     }
+    crate::check_graphs(m.graphs())?;
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
     let widest = widest.next_multiple_of(ALIGN);
@@ -1030,9 +1031,10 @@ pub fn open(
     Ok((cfg, w, npu))
 }
 
-/// Device bytes `m` needs without slot calls: `(graphs with their weights and I/O, arena)`. Reads
+/// Check every graph as [`open`] does, then give the device bytes `m` needs without slot calls: `(graphs with their weights and I/O, arena)`. Reads
 /// the graph files and the tables' sizes; no device is opened.
 pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
+    crate::check_graphs(m.graphs())?;
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let graphs = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.device_bytes();
     let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
