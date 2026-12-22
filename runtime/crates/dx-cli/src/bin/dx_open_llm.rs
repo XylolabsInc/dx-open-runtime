@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Greedy or sampled decoding, and teacher-forced logit traces, for DX-M1 LLM packs.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt};
 use dx_llm::multimodal::{
     AudioPreset, AudioSpec, EmbedSpec, MediaInputs, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
@@ -1022,6 +1025,9 @@ fn run_ling3_sim(args: &[String]) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_llm") {
+        return ExitCode::SUCCESS;
+    }
     if let Err(e) = dx_llm::build_info::check("dx_open_llm", false) {
         eprintln!("dx_open_llm: {e}");
         return ExitCode::from(2);

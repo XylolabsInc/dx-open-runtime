@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Run and score VLA action chunks.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_llm::vla::score::{RunIdentity, score_directory, valid_case_id};
 use dx_llm::vla::{InferenceOptions, Observation, Stage, Vla, Weights};
 use dx_llm::{Error, Result};
@@ -208,6 +211,9 @@ fn run() -> Result<bool> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_vla") {
+        return ExitCode::SUCCESS;
+    }
     if std::env::args().nth(1).is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h")) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;

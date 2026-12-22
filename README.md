@@ -94,6 +94,8 @@ runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 without Rust, `./scripts/install.sh --prebuilt --version v0.3.1` installs the
 v0.3.1 release binaries after checking them against `SHA256SUMS.txt`.
 
+Every tool answers `--version` with the release and the commit it was built from.
+
 Smoke test without a card. It profiles a synthetic eight-token decode trace
 and hashes the printed summary (use `shasum -a 256` on macOS):
 

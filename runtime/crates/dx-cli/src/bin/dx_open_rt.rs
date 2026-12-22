@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Device checks, model inspection and single-model inference.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_rt::{DEFAULT_SPIN_US, DType, Error, Model, Result, Runtime, Submission, Tensor};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -219,6 +222,9 @@ fn run(args: &[String]) -> Result<bool> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_rt") {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<String> = std::env::args().collect();
     match run(&args) {
         Ok(true) => ExitCode::SUCCESS,

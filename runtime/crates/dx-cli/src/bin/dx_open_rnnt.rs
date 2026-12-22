@@ -3,6 +3,8 @@
 //! Run offline Nemotron 3.5 ASR on DX-M1 or with dxcc-sim.
 
 mod asr;
+#[path = "../version.rs"]
+mod version;
 
 use dx_llm::ctc::SimBackend;
 use dx_llm::rnnt::{RnntDims, RnntOutput, RnntPack, RnntRunner, transcribe_with_backend};
@@ -206,6 +208,9 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_rnnt") {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

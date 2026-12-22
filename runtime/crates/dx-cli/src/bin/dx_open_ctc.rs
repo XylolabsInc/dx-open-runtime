@@ -5,6 +5,8 @@
 //! `dxcc-sim` instead and never opens the device.
 
 mod asr;
+#[path = "../version.rs"]
+mod version;
 
 use dx_llm::ctc::{CtcEncoder, CtcPack, SimBackend, ctc_greedy_collapse, encode_with_backend};
 use dx_llm::{Error, Result, Submission};
@@ -194,6 +196,9 @@ impl Engine {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_ctc") {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

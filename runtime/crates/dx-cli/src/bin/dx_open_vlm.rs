@@ -4,6 +4,9 @@
 //! Projections and the vocabulary head run on DX-M1. The host handles embeddings,
 //! norms, attention, recurrent state, activations and token selection.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_llm::multimodal::{
     AudioPreset, AudioSpec, EmbedSpec, MediaInputs, PromptPlan, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
     parse_splice_arg,
@@ -608,6 +611,9 @@ fn run() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_vlm") {
+        return ExitCode::SUCCESS;
+    }
     if let Err(e) = dx_llm::build_info::check("dx_open_vlm", false) {
         eprintln!("dx_open_vlm: {e}");
         return ExitCode::from(2);

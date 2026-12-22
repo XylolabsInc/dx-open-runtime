@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Offline roofline & hotspot analyzer CLI for DX-M1 Open Profiler Perfetto traces.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_profiler::{GraphMeta, HostOpKind, Profiler, analyze_trace_json_with_peak};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -162,6 +165,9 @@ fn build_demo_trace() -> Profiler {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_prof") {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<String> = std::env::args().collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

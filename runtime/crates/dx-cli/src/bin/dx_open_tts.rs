@@ -2,6 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! `dx_open_tts`: Qwen3-TTS 12 Hz speech codec decoder on DEEPX DX-M1.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_llm::tts::{TtsDecoder, TtsOptions, plan};
 use dx_llm::{Error, Result, Submission};
 use std::path::{Path, PathBuf};
@@ -242,6 +245,9 @@ fn run_cli() -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_tts") {
+        return ExitCode::SUCCESS;
+    }
     match run_cli() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

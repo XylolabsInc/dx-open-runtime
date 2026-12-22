@@ -3,6 +3,9 @@
 //! `dx_open_pack`: inspect, verify, plan, dry-run/benchmark, and run `.dxpack` (`DXPK` v1)
 //! bundles and `.dxnn` v9 `xylo_ext` extensions, and report graph weight widths.
 
+#[path = "../version.rs"]
+mod version;
+
 use dx_pack::quant::format_widths;
 use dx_pack::{
     DEFAULT_DXM1_LPDDR5_BYTES, DeclarativeModelConfig, DxPackArchive, Error, ExecChainScheduler, GraphQuant,
@@ -620,6 +623,9 @@ fn dispatch(args: &[String]) -> Result<bool> {
 }
 
 fn main() -> ExitCode {
+    if version::printed("dx_open_pack") {
+        return ExitCode::SUCCESS;
+    }
     let args: Vec<String> = std::env::args().collect();
     match dispatch(&args) {
         Ok(true) => ExitCode::SUCCESS,
