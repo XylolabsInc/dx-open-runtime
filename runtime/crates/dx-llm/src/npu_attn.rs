@@ -71,6 +71,12 @@ pub(crate) struct Op {
     pub(crate) io: Io,
 }
 
+/// In layer mode the staging call's output region starts at the slab's unused row, right before the
+/// mask and the first K rows, so it must be that one row: a larger region overwrites cached keys.
+fn check_stage(m: &Model) -> Result<()> {
+    check(u64::from(m.output_arena) == bytes(HD), "the staging graph's output region is not one row")
+}
+
 /// Graphs, arena layout and schedule. Built and checked without a device.
 #[derive(Debug)]
 pub struct Companion {
@@ -177,6 +183,7 @@ impl Companion {
             }
             models.push(m);
         }
+        check_stage(&models[g_stage])?;
         let words_of = |g: usize| (models[g].input_bytes / 4 + models[g].output_arena / 4) as usize;
         let causal = GUARD;
         let stage = causal + cap * cap + GUARD;
