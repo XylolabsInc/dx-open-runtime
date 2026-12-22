@@ -31,6 +31,8 @@ struct SimGraph {
     input: usize,
     output: usize,
     extent: u64,
+    commands: usize,
+    weight: u64,
 }
 
 /// [`Device`] on `dxcc-sim`.
@@ -90,6 +92,8 @@ impl SimDevice {
                 input: g.input_bytes as usize,
                 output: g.output_bytes as usize,
                 extent: u64::from(g.input_bytes) + u64::from(g.output_arena),
+                commands: g.commands as usize,
+                weight: u64::from(g.weight.size),
             });
         }
         let (bases, tables) = table_bases(m)?;
@@ -163,6 +167,11 @@ impl Device for SimDevice {
     fn io_bytes(&self, graph: usize) -> Result<(usize, usize)> {
         let g = self.graph(graph)?;
         Ok((g.input, g.output))
+    }
+
+    fn commands_and_weight(&self, graph: usize) -> Result<(usize, u64)> {
+        let g = self.graph(graph)?;
+        Ok((g.commands, g.weight))
     }
 
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()> {
