@@ -98,12 +98,14 @@ impl SimDevice {
     /// `sim` is the `dxcc-sim` binary (or a server's socket, see [`ask`]), `work` a scratch folder for the call files.
     pub fn new(m: &Manifest, sim: &Path, work: &Path, trace: Option<&Path>) -> Result<(Self, Vec<Option<u64>>)> {
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
+        // A server does not share this process's working directory.
+        let absolute = |p: &Path| std::path::absolute(p).map_err(|e| Error::system(&p.display().to_string(), &e));
         let mut graphs = Vec::new();
         for path in m.graphs() {
             let mut c = dxnn::Container::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             let g = dxnn::parse(&mut c).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             graphs.push(SimGraph {
-                path,
+                path: absolute(&path)?,
                 input: g.input_bytes as usize,
                 output: g.output_bytes as usize,
                 extent: u64::from(g.input_bytes) + u64::from(g.output_arena),
@@ -111,10 +113,13 @@ impl SimDevice {
                 weight: u64::from(g.weight.size),
             });
         }
-        let (bases, tables) = table_bases(m)?;
+        let (bases, mut tables) = table_bases(m)?;
+        for t in &mut tables {
+            t.file = absolute(&t.file)?;
+        }
         let dev = Self {
             sim: sim.to_path_buf(),
-            work: work.to_path_buf(),
+            work: absolute(work)?,
             trace: trace.map(|t| Trace::new(t, m)).transpose()?,
             graphs,
             tables,

@@ -62,10 +62,13 @@ fn a_pack_follows_the_fp32_text() {
         same as f64 / fp32.len() as f64
     };
     let shares: Vec<f64> = std::thread::scope(|s| {
-        let runs: Vec<_> = cases().into_iter().map(|c| {
-            let one = &one;
-            s.spawn(move || one(&c))
-        }).collect();
+        let runs: Vec<_> = cases()
+            .into_iter()
+            .map(|c| {
+                let one = &one;
+                s.spawn(move || one(&c))
+            })
+            .collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
     assert!(shares.iter().all(|&s| s >= AGREE), "FP32 tokens ranked first: {shares:.3?}, want {AGREE} in every case");
