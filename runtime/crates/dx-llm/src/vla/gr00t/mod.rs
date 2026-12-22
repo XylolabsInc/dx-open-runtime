@@ -63,6 +63,12 @@ impl Gr00tObservation {
     }
 }
 
+/// The projections of a pack, for tests of the graph path.
+#[cfg(test)]
+pub(super) fn layout(pack: &Path) -> Result<Layout> {
+    Ok(Layout::new(&Config::open(&pack.join("vla.txt"))?))
+}
+
 #[derive(Debug)]
 pub struct Gr00t {
     config: Config,
@@ -99,6 +105,7 @@ impl Gr00t {
         let projections: Box<dyn Projections> = match weights {
             Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout.ops, |_, _| true)?),
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
+            Weights::Emulated(dir) => Box::new(DeviceProjections::emulated(pack, dir, &layout)?),
         };
         Ok(Self { config, layout, host, token_embed, projections })
     }

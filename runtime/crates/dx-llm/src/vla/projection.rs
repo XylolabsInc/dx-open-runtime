@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod emulated;
 mod host_encoding;
 pub(super) mod hostenc_bench;
 mod mock;
@@ -255,10 +256,13 @@ impl Manifest {
         )
     }
 
-    fn load(mut self, layout: &impl RowLayout) -> Result<(Session, Vec<Graph>)> {
-        let (mut paths, mut groups) = (Vec::new(), Vec::new());
+    /// Check every graph against the layout and fill in what the encoder and the session need.
+    /// Returns the tile groups to submit together.
+    fn inspect(&mut self, layout: &impl RowLayout) -> Result<Vec<(usize, usize)>> {
+        let (mut count, mut groups) = (0, Vec::new());
         for (id, (g, op)) in self.graphs.iter_mut().zip(layout.ops()).enumerate() {
-            g.first = paths.len();
+            g.first = count;
+            count += g.tiles.len();
             let (mut input_bytes, mut outputs) = (0, 0u64);
             let mut output_extent = 0;
             let mut shared_input = None;
@@ -304,7 +308,6 @@ impl Manifest {
                 shared_input = Some(input);
                 output_extent = outputs + u64::from(model.output_bytes);
                 outputs += u64::from(model.output_arena);
-                paths.push(tile.path.as_path());
             }
             g.transfer_bytes = Some((input_bytes as usize, output_extent as usize));
             if (2..=MAX_GROUP).contains(&g.tiles.len())
@@ -314,6 +317,12 @@ impl Manifest {
                 groups.push((g.first, g.tiles.len()));
             }
         }
+        Ok(groups)
+    }
+
+    fn load(mut self, layout: &impl RowLayout) -> Result<(Session, Vec<Graph>)> {
+        let groups = self.inspect(layout)?;
+        let paths: Vec<_> = self.graphs.iter().flat_map(|g| g.tiles.iter().map(|tile| tile.path.as_path())).collect();
         let plan = SessionPlan::open(&paths)?;
         check_residency(plan.memory_for(Submission::Automatic, &groups, None)?.device_bytes())?;
         let device = plan.load_with_groups(Submission::Automatic, dx_rt::DEFAULT_SPIN_US, &groups)?;
@@ -395,11 +404,32 @@ pub(super) struct DeviceProjections<D = Session> {
 
 impl DeviceProjections {
     pub fn open(pack: &Path, dir: &Path, layout: &impl RowLayout) -> Result<Self> {
+        Self::with(pack, dir, layout, |plan| plan.load(layout))
+    }
+}
+
+impl DeviceProjections<emulated::EmulatedRows> {
+    /// The same graphs, list and encoding with the CPU in place of the card.
+    pub fn emulated(pack: &Path, dir: &Path, layout: &impl RowLayout) -> Result<Self> {
+        Self::with(pack, dir, layout, |mut plan| {
+            plan.inspect(layout)?;
+            Ok((emulated::EmulatedRows::open(&plan.graphs)?, plan.graphs))
+        })
+    }
+}
+
+impl<D> DeviceProjections<D> {
+    fn with(
+        pack: &Path,
+        dir: &Path,
+        layout: &impl RowLayout,
+        load: impl FnOnce(Manifest) -> Result<(D, Vec<Graph>)>,
+    ) -> Result<Self> {
         let plan = Manifest::open(pack, dir, layout)?;
         crate::check_quant(pack, &[dir], plan.graphs.iter().flat_map(|g| g.tiles.iter().map(|t| &t.path)))?;
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
         let small = Matrices::open(&pack.join("small.f32"), layout.ops(), |id, _| plan.small[id])?;
-        let (device, graphs) = plan.load(layout)?;
+        let (device, graphs) = load(plan)?;
         Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
     }
 }
@@ -1483,5 +1513,56 @@ mod tests {
                 Manifest::parse(&layout, &dir.0, &text, "", "", "").unwrap().load(&layout).unwrap_err().to_string();
             assert_eq!(err.contains("need host-encoded inputs"), tiles == 4, "{err}");
         }
+    }
+
+    /// Needs a real pack: DX_GR00T_PACK, DX_GR00T_GRAPHS and DX_GR00T_REF with, for each projection,
+    /// rows `x`, INT8 `codes`, row `gain` and graph outputs `y` from the reference emulator.
+    #[test]
+    #[ignore = "needs a GR00T pack, its graphs and reference rows"]
+    fn emulated_gr00t_projections_match_the_reference_rows() {
+        let dir = |name: &str| PathBuf::from(std::env::var(name).unwrap());
+        let (pack, reference) = (dir("DX_GR00T_PACK"), dir("DX_GR00T_REF"));
+        let layout = crate::vla::gr00t::layout(&pack).unwrap();
+        let mut p = DeviceProjections::emulated(&pack, &dir("DX_GR00T_GRAPHS"), &layout).unwrap();
+        let read = |op: &Op, what: &str| std::fs::read(reference.join(format!("{}.{what}", op.name))).unwrap();
+        let floats = |b: Vec<u8>| b.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect::<Vec<_>>();
+        let (mut rows_seen, mut codes_seen, mut worst) = (0usize, 0usize, 0.0f32);
+        let (mut bad_codes, mut bad_gains, mut bad_outputs, mut bad_ops) = (0usize, 0usize, 0usize, Vec::new());
+        for (id, op) in layout.ops().iter().enumerate() {
+            let x = floats(read(op, "x"));
+            let (codes, gain, y) = (read(op, "codes"), floats(read(op, "gain")), floats(read(op, "y")));
+            let live = x.len() / op.input;
+            let (padded, width) = (codes.len() / live, y.len() / live);
+            let got = p.run(id, op, &x, &mut Timing::default()).unwrap();
+            // the scratch still holds the last submission: all rows of the op
+            assert!(live <= 128, "one submission per op");
+            let rows = p.graphs[id].rows;
+            let code = |r: usize, c: usize| p.scratch.encoded[(c / 64) * rows * 64 + r * 64 + c % 64];
+            let before = (bad_codes, bad_outputs);
+            for r in 0..live {
+                bad_codes += (0..padded).filter(|&c| code(r, c) != codes[r * padded + c]).count();
+                bad_gains += usize::from(p.scratch.gains[r].to_bits() != gain[r].to_bits());
+                for (a, b) in got[r * op.output..][..op.output].iter().zip(&y[r * width..]) {
+                    let b = b * gain[r];
+                    if a.to_bits() != b.to_bits() {
+                        bad_outputs += 1;
+                        worst = worst.max((a - b).abs() / gain[r]);
+                    }
+                }
+            }
+            if before != (bad_codes, bad_outputs) {
+                bad_ops.push(op.name.clone());
+            }
+            rows_seen += live;
+            codes_seen += live * padded;
+        }
+        println!(
+            "{} projections, {rows_seen} rows, {codes_seen} codes: {bad_codes} codes, {bad_gains} gains, {bad_outputs} \
+             outputs differ, largest {worst:e} of the row gain, in {} projections {:?}",
+            layout.ops().len(),
+            bad_ops.len(),
+            &bad_ops[..bad_ops.len().min(12)]
+        );
+        assert_eq!((bad_codes, bad_gains, bad_outputs), (0, 0, 0));
     }
 }

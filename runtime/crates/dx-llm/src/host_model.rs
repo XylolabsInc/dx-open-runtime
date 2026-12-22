@@ -286,7 +286,7 @@ fn dot_i8_i32(a: &[i8], b: &[i8]) -> i32 {
 }
 
 #[inline]
-fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
+pub(crate) fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
     debug_assert_eq!(a.len(), b.len());
     if a.len() <= MAX_I32_DOT_LEN {
         i64::from(dot_i8_i32(a, b))

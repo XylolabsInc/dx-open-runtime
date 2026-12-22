@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Run GR00T-N1.7 observations with host FP32 projections.
+//! Run GR00T-N1.7 observations with host FP32 projections, or, given a directory of graphs instead of
+//! `LINEAR.f32`, with those graphs computed on the CPU as the card would.
 //!
 //! `cargo run --release --example gr00t_host -- PACK LINEAR.f32 OUT_DIR CASE.g17obs...`
 //!
@@ -78,11 +79,13 @@ fn read_case(path: &Path, model: &Gr00t) -> Result<Gr00tObservation, String> {
 fn main() -> Result<(), String> {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [pack, linear, out, cases @ ..] = args.as_slice() else {
-        return Err("usage: gr00t_host PACK LINEAR.f32 OUT_DIR CASE.g17obs...".into());
+        return Err("usage: gr00t_host PACK LINEAR.f32|GRAPH_DIR OUT_DIR CASE.g17obs...".into());
     };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
-    let mut model = Gr00t::open(pack, Weights::HostFp32(linear)).map_err(|e| e.to_string())?;
+    let mut model =
+        Gr00t::open(pack, if linear.is_dir() { Weights::Emulated(linear) } else { Weights::HostFp32(linear) })
+            .map_err(|e| e.to_string())?;
     println!("open {:.1} s", t0.elapsed().as_secs_f64());
     for case in cases {
         let obs = read_case(case, &model)?;

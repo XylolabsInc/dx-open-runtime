@@ -45,6 +45,9 @@ const MAX_STEPS: usize = 1000;
 #[derive(Clone, Copy, Debug)]
 pub enum Weights<'a> {
     Graphs(&'a Path),
+    /// Graphs with host-encoded inputs, computed on the CPU bit for bit as on the card. Slow; for
+    /// tests without a card.
+    Emulated(&'a Path),
     HostFp32(&'a Path),
 }
 
@@ -111,6 +114,7 @@ impl Vla {
         }
         let projections: Box<dyn Projections> = match weights {
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
+            Weights::Emulated(dir) => Box::new(DeviceProjections::emulated(pack, dir, &layout)?),
             Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout.ops, |_, op| !op.fused)?),
         };
         Ok(Self { config, layout, host, token_embed, projections, exact_host_math: false })
