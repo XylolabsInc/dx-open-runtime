@@ -74,13 +74,13 @@ The last line checks for [dx-open-driver](https://github.com/XylolabsInc/dx-open
 submission path. `--with-python` below also needs Python 3.11+ and
 `maturin` 1.9 or newer.
 
-Clone the `v0.3.0` release and build with its committed `Cargo.lock`. Run
+Clone the `v0.3.1` release and build with its committed `Cargo.lock`. Run
 Cargo from the repository root so it reads `.cargo/config.toml`. On a shared
 host, run `export CARGO_HOME="$(mktemp -d)"` first so parallel jobs never
 unpack the same crate at once (`File exists (os error 17)`).
 
 ```sh
-git clone --branch v0.3.0 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+git clone --branch v0.3.1 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
 cd dx-open-runtime
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dx-build}" PREFIX="${PREFIX:-$HOME/.local}"
 cargo build --release --locked --manifest-path runtime/Cargo.toml
@@ -90,8 +90,8 @@ cargo build --release --locked --manifest-path runtime/Cargo.toml
 `install.sh` reuses that build, copies the eight tools to `$PREFIX/bin` and
 runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 `dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
-without Rust, `./scripts/install.sh --prebuilt --version v0.3.0` installs the
-v0.3.0 release binaries after checking them against `SHA256SUMS.txt`.
+without Rust, `./scripts/install.sh --prebuilt --version v0.3.1` installs the
+v0.3.1 release binaries after checking them against `SHA256SUMS.txt`.
 
 Smoke test without a card. It profiles a synthetic eight-token decode trace
 and hashes the printed summary (use `shasum -a 256` on macOS):
