@@ -539,11 +539,12 @@ impl DecodePlan {
                 let expected = if kind == "ffn2" { count.max(parts) } else { count };
                 if count < 2 || count != expected || !numbers.iter().copied().eq(0..count) {
                     let expected = expected.max(numbers.last().map_or(0, |s| s.saturating_add(1))).max(2);
+                    let rule = if kind == "ffn2" { ", all layers need the same number of parts" } else { "" };
                     let names = |numbers: &mut dyn Iterator<Item = usize>| {
                         numbers.map(|s| format!("{stem}_s{s}.dxnn")).collect::<Vec<_>>().join(", ")
                     };
                     return Err(Error::invalid(format!(
-                        "incomplete decode group in {}: found {}, missing {} (expected {expected} parts); compare the files with MANIFEST.json",
+                        "incomplete decode group in {}: found {}, missing {} (expected {expected} parts{rule}); compare the files with MANIFEST.json",
                         folder.display(),
                         names(&mut numbers.iter().copied()),
                         names(&mut (0..expected.min(dx_uapi::MAX_OPS)).filter(|s| !numbers.contains(s))),
@@ -2527,7 +2528,12 @@ impl Decoder {
         self.decode_resident = decode;
         self.head_offset =
             if decode { self.decode.head_offset } else { self.prefill_bank.len() - self.dims.head_shards() };
-        self.check_bank()?;
+        if let Err(err) = self.check_bank() {
+            // Don't leave a bank that failed its check in use: the next call loads and checks it again.
+            self.session = None;
+            self.decode_resident = !decode;
+            return Err(err);
+        }
         if let (Some(prof), Some(s_us)) = (self.profiler.as_deref(), swap_start) {
             prof.record_host_op(
                 HostOpKind::BankSwap,
@@ -5209,6 +5215,26 @@ mod tests {
     }
 
     #[test]
+    fn short_group_is_not_used_after_a_failed_swap() {
+        // Room for each bank alone, not for both: the decode bank loads after the prompt.
+        let (pack, d) = bank_pack("short-group-swap", 1, dx_uapi::FAST_MAX_PLANS as usize - 10);
+        fs::remove_file(pack.0.join("l00_qkv.dxnn")).unwrap();
+        for s in 0..2 {
+            // 32 of 48 channels; without a third part the numbering has no gap.
+            write_dxnn(&pack.0.join(format!("l00_qkv_s{s}.dxnn")), 1, d.width, 16, b"d", 960);
+        }
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let mut dec = Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None).unwrap();
+        assert!(!dec.decode_resident);
+        for attempt in 0..2 {
+            let err = dec.after_prefill().expect_err(&format!("attempt {attempt} must fail"));
+            assert!(err.message.contains("outputs 32 < 48"), "{err}");
+            assert!(dec.session().is_err());
+        }
+    }
+
+    #[test]
     fn incomplete_decode_groups_are_refused() {
         let (pack, d) = bank_pack("incomplete-decode-group", 2, 1);
         let shard = |i, s| pack.0.join(format!("l{i:02}_ffn2_s{s}.dxnn"));
@@ -5235,7 +5261,7 @@ mod tests {
             let err = load().unwrap_err();
             assert!(err.message.contains("incomplete decode group") && err.message.contains(found), "{err}");
             assert!(
-                err.message.contains(&format!("missing l{layer:02}_ffn2_s{missing}.dxnn (expected 4 parts)")),
+                err.message.contains(&format!("missing l{layer:02}_ffn2_s{missing}.dxnn (expected 4 parts, all layers need the same number of parts)")),
                 "{err}"
             );
             fs::rename(&hidden, shard(layer, missing)).unwrap();
@@ -5252,7 +5278,7 @@ mod tests {
         fs::remove_file(shard(1, 1)).unwrap();
         write_dxnn(&pack.0.join("l01_ffn2.dxnn"), 1, d.width, d.width, b"w", 960);
         let err = load().unwrap_err();
-        assert!(err.message.contains("found l01_ffn2_s0.dxnn, missing l01_ffn2_s1.dxnn (expected 2 parts)"), "{err}");
+        assert!(err.message.contains("found l01_ffn2_s0.dxnn, missing l01_ffn2_s1.dxnn (expected 2 parts, all layers need the same number of parts)"), "{err}");
         write_dxnn(&shard(1, 1), 1, d.width, d.width, &[1], 960);
 
         // A ShortConv layer doesn't use the projections, so their parts may lie beside its graph.
