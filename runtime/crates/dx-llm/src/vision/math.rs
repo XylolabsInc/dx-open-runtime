@@ -3,10 +3,11 @@
 
 use super::{VisionTiming, measure, zeroed};
 use crate::Result;
-use crate::host_simd::{axpy4_f32, dot_f32_fast, dot4_f32_fast, rms_fast, rms_in_place_fast, softmax_fast_in_place};
+use crate::host_simd::{rms_fast, rms_in_place_fast, softmax_fast_in_place};
 use crate::kernels::axpy;
 use crate::prefill::each_row;
 use rayon::ThreadPool;
+use rayon::prelude::*;
 
 pub(super) fn norm_into(pool: Option<&ThreadPool>, x: &[f32], weights: &[f32], eps: f32, y: &mut [f32]) -> Result<()> {
     let width = weights.len();
@@ -79,29 +80,40 @@ pub(super) fn spatial_pool(
     })
 }
 
-const QUERY_BLOCK: usize = 32;
+/// Channels of one packed panel and rows of `a` per step of [`product`].
+const PANEL: usize = 16;
+const STEP: usize = 6;
+/// Queries of one head per task: a multiple of `STEP`.
+const QUERY_BLOCK: usize = 48;
 
+/// Bidirectional attention with a scale of 1 over all valid patches, one head after another.
 #[derive(Debug)]
 pub(super) struct Attention {
     patches: usize,
     heads: usize,
     kv_heads: usize,
     dim: usize,
-    keys: Vec<f32>,
-    values: Vec<f32>,
+    /// Transposed keys, `[kv head][panel of 16 patches][dim][16]`.
+    keys: Vec<[f32; PANEL]>,
+    /// Values, `[kv head][panel of 16 channels][patches][16]`.
+    values: Vec<[f32; PANEL]>,
     scores: Vec<f32>,
+    context: Vec<f32>,
 }
 
 impl Attention {
     pub(super) fn new(patches: usize, heads: usize, dim: usize, kv_width: usize) -> Result<Self> {
+        let kv_heads = kv_width / dim;
+        let panels = |n: usize, rows: usize| vec![[0.0; PANEL]; kv_heads * n.div_ceil(PANEL) * rows];
         Ok(Self {
             patches,
             heads,
-            kv_heads: kv_width / dim,
+            kv_heads,
             dim,
-            keys: zeroed(patches, kv_width)?,
-            values: zeroed(patches, kv_width)?,
-            scores: zeroed(patches.min(QUERY_BLOCK) * heads, patches)?,
+            keys: panels(patches, dim),
+            values: panels(dim, patches),
+            scores: zeroed(patches, patches)?,
+            context: zeroed(patches, dim)?,
         })
     }
 
@@ -112,45 +124,53 @@ impl Attention {
         out: &mut [f32],
         timing: &mut VisionTiming,
     ) -> Result<()> {
-        let Self { patches, heads, kv_heads, dim, keys, values, scores } = self;
+        let Self { patches, heads, kv_heads, dim, keys, values, scores, context } = self;
         let (patches, heads, kv_heads, dim) = (*patches, *heads, *kv_heads, *dim);
-        let kv_plane = patches * dim;
-        let groups = heads / kv_heads;
-        let transpose = |src: &[f32], dst: &mut [f32]| {
-            each_row(pool, dst, dim, patches * kv_heads, |i, row| {
-                let start = (i % patches * kv_heads + i / patches) * dim;
-                row.copy_from_slice(&src[start..start + dim]);
-                Ok(())
-            })
-        };
-        measure(&mut timing.qk, || transpose(k, keys))?;
-        measure(&mut timing.pv, || transpose(v, values))?;
-
-        // Each block finishes one phase before timing the next phase.
-        let block_width = patches.min(QUERY_BLOCK) * heads * dim;
-        for (block, out) in out.chunks_mut(block_width).enumerate() {
-            let rows = out.len() / dim;
-            let scores = &mut scores[..rows * patches];
-            let q = &q[block * block_width..];
+        let kv_width = kv_heads * dim;
+        let (key_panels, value_panels) = (patches.div_ceil(PANEL), dim.div_ceil(PANEL));
+        measure(&mut timing.qk, || {
+            each_chunk(pool, keys, dim, |i, panel| {
+                let (head, first) = (i / key_panels, i % key_panels * PANEL);
+                for (d, lanes) in panel.iter_mut().enumerate() {
+                    for (l, to) in lanes.iter_mut().enumerate().take(patches - first) {
+                        *to = k[(first + l) * kv_width + head * dim + d];
+                    }
+                }
+            });
+        });
+        measure(&mut timing.pv, || {
+            each_chunk(pool, values, patches, |i, panel| {
+                let (head, first) = (i / value_panels, i % value_panels * PANEL);
+                let width = PANEL.min(dim - first);
+                for (lanes, row) in panel.iter_mut().zip(v.chunks_exact(kv_width)) {
+                    lanes[..width].copy_from_slice(&row[head * dim + first..][..width]);
+                }
+            });
+        });
+        for head in 0..heads {
+            let kv = head / (heads / kv_heads);
+            let keys = &keys[kv * key_panels * dim..][..key_panels * dim];
+            let values = &values[kv * value_panels * patches..][..value_panels * patches];
             measure(&mut timing.qk, || {
-                each_row(pool, scores, patches, rows, |i, row| {
-                    let head = i % heads / groups;
-                    let k = &keys[head * kv_plane..(head + 1) * kv_plane];
-                    query_key(&q[i * dim..(i + 1) * dim], k, row);
-                    Ok(())
-                })
-            })?;
+                each_chunk(pool, scores, QUERY_BLOCK * patches, |block, scores| {
+                    let query = |r: usize| &q[(block * QUERY_BLOCK + r) * heads * dim + head * dim..][..dim];
+                    product(query, keys, dim, scores, patches);
+                });
+            });
             measure(&mut timing.softmax, || {
-                each_row(pool, scores, patches, rows, |_, row| {
+                each_row(pool, scores, patches, patches, |_, row| {
                     softmax_fast_in_place(row);
                     Ok(())
                 })
             })?;
+            let scores = &*scores;
             measure(&mut timing.pv, || {
-                each_row(pool, out, dim, rows, |i, row| {
-                    let head = i % heads / groups;
-                    let v = &values[head * kv_plane..(head + 1) * kv_plane];
-                    probs_value(&scores[i * patches..(i + 1) * patches], v, row);
+                each_chunk(pool, context, QUERY_BLOCK * dim, |block, context| {
+                    let probs = |r: usize| &scores[(block * QUERY_BLOCK + r) * patches..][..patches];
+                    product(probs, values, patches, context, dim);
+                });
+                each_row(pool, out, heads * dim, patches, |r, row| {
+                    row[head * dim..][..dim].copy_from_slice(&context[r * dim..][..dim]);
                     Ok(())
                 })
             })?;
@@ -159,29 +179,53 @@ impl Attention {
     }
 }
 
-fn query_key(q: &[f32], keys: &[f32], scores: &mut [f32]) {
-    let dim = q.len();
-    let (groups, tail) = scores.as_chunks_mut::<4>();
-    // Gemma 4 vision attention uses a scale of 1 and attends to every valid patch.
-    let mut k = keys.chunks_exact(dim);
-    for group in groups {
-        let four = std::array::from_fn(|_| k.next().unwrap_or_default());
-        *group = dot4_f32_fast(q, four);
-    }
-    for (score, k) in tail.iter_mut().zip(k) {
-        *score = dot_f32_fast(q, k);
+/// Run `f(index, chunk)` over chunks of `size`, on `pool` when given.
+fn each_chunk<T: Send>(pool: Option<&ThreadPool>, data: &mut [T], size: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    match pool {
+        Some(pool) => pool.install(|| data.par_chunks_mut(size).enumerate().for_each(|(i, chunk)| f(i, chunk))),
+        None => data.chunks_mut(size).enumerate().for_each(|(i, chunk)| f(i, chunk)),
     }
 }
 
-fn probs_value(scores: &[f32], values: &[f32], out: &mut [f32]) {
-    out.fill(0.0);
-    let (groups, tail) = scores.as_chunks::<4>();
-    let mut v = values.chunks_exact(out.len());
-    for &group in groups {
-        let four = std::array::from_fn(|_| v.next().unwrap_or_default());
-        axpy4_f32(group, four, out);
+/// `out[r][c] = sum over i of a(r)[i] * b[c / 16][i][c % 16]` for rows of `width` channels. `b` holds panels of `inner`
+/// rows. Every sum runs over `i` in order, so the result does not depend on the block or thread count.
+fn product<'a>(a: impl Fn(usize) -> &'a [f32], b: &[[f32; PANEL]], inner: usize, out: &mut [f32], width: usize) {
+    for (step, out) in out.chunks_mut(STEP * width).enumerate() {
+        let rows = out.len() / width;
+        // a short last step repeats its last row and drops the copies
+        let a: [&[f32]; STEP] = std::array::from_fn(|r| a(step * STEP + r.min(rows - 1)));
+        for (p, panel) in b.chunks_exact(inner).enumerate() {
+            let sums = kernel(a, panel);
+            let first = p * PANEL;
+            let lanes = PANEL.min(width - first);
+            for (row, sum) in out.chunks_exact_mut(width).zip(&sums) {
+                row[first..first + lanes].copy_from_slice(&sum[..lanes]);
+            }
+        }
     }
-    for (&prob, v) in tail.iter().zip(v) {
-        axpy(prob, v, out);
+}
+
+/// Six rows of `a` against one panel. The sums are separate locals so that they stay in registers.
+#[inline]
+fn kernel(a: [&[f32]; STEP], panel: &[[f32; PANEL]]) -> [[f32; PANEL]; STEP] {
+    #[inline(always)]
+    fn add(sum: &mut [f32; PANEL], x: f32, lanes: &[f32; PANEL]) {
+        for l in 0..PANEL {
+            sum[l] = x.mul_add(lanes[l], sum[l]);
+        }
     }
+    let n = panel.len();
+    let [a0, a1, a2, a3, a4, a5] = a.map(|row| &row[..n]);
+    let zero = [0.0f32; PANEL];
+    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5) = (zero, zero, zero, zero, zero, zero);
+    for i in 0..n {
+        let lanes = &panel[i];
+        add(&mut s0, a0[i], lanes);
+        add(&mut s1, a1[i], lanes);
+        add(&mut s2, a2[i], lanes);
+        add(&mut s3, a3[i], lanes);
+        add(&mut s4, a4[i], lanes);
+        add(&mut s5, a5[i], lanes);
+    }
+    [s0, s1, s2, s3, s4, s5]
 }
