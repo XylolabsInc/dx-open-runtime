@@ -88,7 +88,7 @@ cargo build --release --locked --manifest-path runtime/Cargo.toml
 ./scripts/install.sh
 ```
 
-`install.sh` reuses that build, copies the eight tools to `$PREFIX/bin` and
+`install.sh` reuses that build, copies the nine tools to `$PREFIX/bin` and
 runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 `dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
 without Rust, `./scripts/install.sh --prebuilt --version v0.3.1` installs the
@@ -132,6 +132,7 @@ To run a model from the Hugging Face collection, continue with
 
 Common failures:
 
+- `the dx-open-runtime tools need AVX2 and FMA` → `cargo` ran outside the repository, so it missed `.cargo/config.toml`, or a `RUSTFLAGS` variable replaced it. Run it from the repository root, or set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
 - `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust 1.100 or newer, or use `--prebuilt`.
 - `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
 - `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver#quickstart-for-agents) and check the card with its `./install.sh --status`.

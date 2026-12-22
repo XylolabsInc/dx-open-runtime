@@ -55,6 +55,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#checks[@]} -gt 0 ] || { sed -n '4,33p' "$0"; exit 2; }
 mkdir -p "$work"
+work=$(cd "$work" && pwd)
 
 # C++ 3.0 from the tag, when a vision or LLM check needs it.
 cpp="$work/cpp"
@@ -110,7 +111,8 @@ fi
 if [ -n "$rust_dir" ]; then
     rust_rt="$rust_dir/dx_open_rt" rust_llm="$rust_dir/dx_open_llm" rust_vlm="$rust_dir/dx_open_vlm"
 else
-    cargo build --release --quiet --manifest-path "$repo/runtime/Cargo.toml" --target-dir "$work/rust"
+    # From the repository: cargo reads .cargo/config.toml (AVX2, FMA) from the working directory.
+    (cd "$repo" && cargo build --release --quiet --manifest-path runtime/Cargo.toml --target-dir "$work/rust")
     r="$work/rust/release"
     rust_rt="$r/dx_open_rt" rust_llm="$r/dx_open_llm" rust_vlm="$r/dx_open_vlm"
 fi
