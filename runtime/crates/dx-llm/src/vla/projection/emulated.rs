@@ -167,6 +167,18 @@ pub(super) mod tests {
         bits: [u32; 2],
         swap: bool,
     ) -> Result<Pack> {
+        emulated_width(K, K, tiles, planes, bits, swap)
+    }
+
+    /// The projection has `width` inputs, its graphs that rounded up to `K`; the graph list names `listed`.
+    pub(in crate::vla::projection) fn emulated_width(
+        width: usize,
+        listed: usize,
+        tiles: &[usize],
+        planes: usize,
+        bits: [u32; 2],
+        swap: bool,
+    ) -> Result<Pack> {
         let dir = TestDir::new();
         let (w, grid) = (weights(), (127.0f32, -1.0f32));
         let scale: Vec<f32> = (0..N).map(|i| (1.0 + i as f32 / 64.0) / (grid.0 * 127.0)).collect();
@@ -186,6 +198,7 @@ pub(super) mod tests {
             RowGraphFile {
                 rows: ROWS,
                 inputs: K,
+                logical_input: listed,
                 outputs: n,
                 planes,
                 bits,
@@ -195,7 +208,7 @@ pub(super) mod tests {
                 grid,
             }
             .write(&dir.0.join(format!("{name}.dxnn")));
-            list += &format!("p {name} {ROWS} {K} {n} {n}\n");
+            list += &format!("p {name} {ROWS} {listed} {n} {n}\n");
         }
         if swap {
             let lines: Vec<_> = list.lines().rev().collect();
@@ -203,10 +216,10 @@ pub(super) mod tests {
         }
         std::fs::write(dir.0.join("prefill.txt"), list).unwrap();
         std::fs::write(dir.0.join("twoplane.txt"), if planes == 2 { "p" } else { "" }).unwrap();
-        std::fs::write(dir.0.join("scales_prefill.f32"), [1.0f32; K + N].map(f32::to_le_bytes).concat()).unwrap();
+        std::fs::write(dir.0.join("scales_prefill.f32"), vec![1.0f32.to_le_bytes(); width + N].concat()).unwrap();
         tensor_file(&dir.0.join("small.f32"), &[]);
         let op =
-            Op { name: "p".into(), input: K, output: N, rows: ROWS, bias: None, fused: false, host_allowed: false };
+            Op { name: "p".into(), input: width, output: N, rows: ROWS, bias: None, fused: false, host_allowed: false };
         let layout = One([op]);
         let projections = DeviceProjections::emulated(&dir.0, &dir.0, &layout)?;
         Ok((dir, layout, projections))

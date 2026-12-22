@@ -73,6 +73,8 @@ fn write_container(path: &Path, info: &str, weights: &[u8], command_bytes: u32, 
 pub(crate) struct RowGraphFile<'a> {
     pub rows: usize,
     pub inputs: usize,
+    /// Input width before rounding up to 64.
+    pub logical_input: usize,
     pub outputs: usize,
     pub planes: usize,
     /// Weight width of the fetch by each of the two engines; 0 for no fetch.
@@ -85,7 +87,7 @@ pub(crate) struct RowGraphFile<'a> {
 
 impl RowGraphFile<'_> {
     pub(crate) fn write(&self, path: &Path) {
-        let Self { rows, inputs, outputs, planes, bits, .. } = *self;
+        let Self { rows, inputs, logical_input, outputs, planes, bits, .. } = *self;
         let mut data: Vec<u8> = self.scale.iter().chain(self.bias).flat_map(|v| v.to_le_bytes()).collect();
         for tile in self.weights.chunks_exact(64 * inputs) {
             data.extend((0..inputs).flat_map(|i| (0..64).map(move |o| tile[o * inputs + i] as u8)));
@@ -112,7 +114,7 @@ impl RowGraphFile<'_> {
             r#""kind":"single""#.into()
         };
         let info = format!(
-            r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":1}},"memory":[{},{},{input},{output},{}],"inputs":[{{"name":"x","dtype":"FLOAT32","shape":[1,{inputs},{planes},{rows}],"dtype_encoded":"INT8","shape_encoded":[1,{planes},{rows},{inputs}],"layout":"FORMATTED","align_unit":64,"transpose":"CHANNEL_FIRST_TO_LAST","scale":0.9999847412109375,"bias":-128.0,"memory":{input}}}],"outputs":[{{"name":"y","dtype":"FLOAT32","shape":[1,{outputs},1,{rows}],"dtype_encoded":"FLOAT32","shape_encoded":[1,1,{rows},{outputs}],"layout":"ALIGNED","align_unit":64,"transpose":"CHANNEL_LAST_TO_FIRST","scale":null,"bias":null,"memory":{output}}}],"vla_input":{{{kind},"version":1,"logical_input":{inputs},"inv_bits":{},"off_bits":{}}}}}"#,
+            r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":1}},"memory":[{},{},{input},{output},{}],"inputs":[{{"name":"x","dtype":"FLOAT32","shape":[1,{inputs},{planes},{rows}],"dtype_encoded":"INT8","shape_encoded":[1,{planes},{rows},{inputs}],"layout":"FORMATTED","align_unit":64,"transpose":"CHANNEL_FIRST_TO_LAST","scale":0.9999847412109375,"bias":-128.0,"memory":{input}}}],"outputs":[{{"name":"y","dtype":"FLOAT32","shape":[1,{outputs},1,{rows}],"dtype_encoded":"FLOAT32","shape_encoded":[1,1,{rows},{outputs}],"layout":"ALIGNED","align_unit":64,"transpose":"CHANNEL_LAST_TO_FIRST","scale":null,"bias":null,"memory":{output}}}],"vla_input":{{{kind},"version":1,"logical_input":{logical_input},"inv_bits":{},"off_bits":{}}}}}"#,
             memory("RMAP", 960),
             memory("WEIGHT", data.len()),
             memory("TEMP", 0),

@@ -103,7 +103,7 @@ pub(super) fn replay(
             _ => return Err(Error::invalid(format!("call {} does not match its graph's tiles", call.index))),
         };
         let planes = graph.encoded.get(index).map_or(0, VlaRowInput::planes);
-        if planes == 0 || input.len() != graph.rows * planes * graph.input {
+        if planes == 0 || input.len() != graph.rows * planes * graph.input.next_multiple_of(64) {
             return Err(Error::invalid(format!("call {} does not have its graph's input size", call.index)));
         }
         let widths = graph.tiles[index..index + call.tiles].iter().map(|tile| graph.rows * tile.padded);
@@ -122,7 +122,7 @@ pub(super) fn replay(
 
 #[cfg(test)]
 mod tests {
-    use super::super::emulated::tests::{K, N, emulated, rows};
+    use super::super::emulated::tests::{K, N, emulated, emulated_width, rows};
     use super::*;
     use crate::vla::tests::TestDir;
 
@@ -157,6 +157,20 @@ mod tests {
                 let report = p.replay(&dir.0, ReplayOptions { chunks: 2, ..Default::default() }).unwrap();
                 assert_eq!(report.checked, [true; 2]);
             }
+        }
+    }
+
+    #[test]
+    fn a_width_that_is_not_a_multiple_of_64_replays() {
+        // The graph list may name the projection's own width or the rounded one.
+        for listed in [100, K] {
+            let dir = TestDir::new();
+            let (_pack, layout, mut p) = emulated_width(100, listed, &[64, 192], 2, [8, 0], false).unwrap();
+            p.record(&dir.0, vec![Part::Vision]).unwrap();
+            p.run(0, &layout.ops()[0], &rows(5)[..500], &mut Timing::default()).unwrap();
+            p.end_recording(true).unwrap();
+            assert!(CallList::open(&dir.0).unwrap().calls().iter().all(|c| c.input_bytes == 4 * 2 * K));
+            p.replay(&dir.0, ReplayOptions::default()).unwrap();
         }
     }
 
