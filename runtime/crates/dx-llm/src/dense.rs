@@ -843,6 +843,17 @@ fn row_position(positions: &[usize], first: usize, r: usize) -> usize {
     positions.get(r).copied().unwrap_or(first + r)
 }
 
+/// Rows of a frame that holds texts of `lens` tokens one after another: the sequence position of
+/// every row (restarting at 0 per text) and the last row of each text.
+fn frame_layout(lens: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let positions = lens.iter().flat_map(|&n| 0..n).collect();
+    let ends = lens.iter().scan(0, |end, &n| {
+        *end += n;
+        Some(*end - 1)
+    });
+    (positions, ends.collect())
+}
+
 /// Pack texts of `lens` tokens into batched-prefill frames of `rows` rows (first-fit decreasing).
 /// Each frame lists its text indices in row order. Empty texts and texts longer than a frame are
 /// left out.
@@ -1590,7 +1601,7 @@ impl Decoder {
     /// overwrites the layer's KV cache and reads only the positions it has written, so every
     /// vector equals the one [`Decoder::embed`] returns for that text alone.
     pub fn embed_frame(&mut self, texts: &[&[i64]], timing: &mut Timing) -> Result<Vec<Vec<f32>>> {
-        let (rows, w) = (self.prefill.rows, self.dims.width);
+        let rows = self.prefill.rows;
         if rows == 0 {
             return Err(Error::runtime("batched prefill unavailable for embedding"));
         }
@@ -1607,26 +1618,38 @@ impl Decoder {
         if self.decode_resident && !self.prefill_bank.is_empty() {
             self.swap_bank(false)?;
         }
-        for (dst, &token) in self.prefill.h.chunks_exact_mut(w).zip(texts.iter().copied().flatten()) {
+        let last_rows = self.start_frame(texts);
+        let run = (0..self.dims.layers).try_for_each(|i| self.prefill_layer(i, 0, count, timing));
+        self.prefill.positions.clear();
+        run?;
+        Ok(self.frame_vectors(&last_rows))
+    }
+
+    /// Write the token embeddings and row positions of a packed frame; returns each text's last row.
+    fn start_frame(&mut self, texts: &[&[i64]]) -> Vec<usize> {
+        let rows = self.prefill.h.chunks_exact_mut(self.dims.width);
+        for (dst, &token) in rows.zip(texts.iter().copied().flatten()) {
             for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
                 *h = f16(bits);
             }
         }
         self.cur_pos = Some(0);
-        self.prefill.positions = texts.iter().flat_map(|t| 0..t.len()).collect();
-        let run = (0..self.dims.layers).try_for_each(|i| self.prefill_layer(i, 0, count, timing));
-        self.prefill.positions.clear();
-        run?;
+        let (positions, last_rows) = frame_layout(&texts.iter().map(|t| t.len()).collect::<Vec<_>>());
+        self.prefill.positions = positions;
+        last_rows
+    }
+
+    /// Final RMSNorm and L2 normalisation of the given frame rows.
+    fn frame_vectors(&mut self, rows: &[usize]) -> Vec<Vec<f32>> {
+        let w = self.dims.width;
         let final_norm = self.norms.len() - w;
-        let mut end = 0;
-        let mut out = Vec::with_capacity(texts.len());
-        for t in texts {
-            end += t.len();
-            let last = &self.prefill.h[(end - 1) * w..end * w];
+        let mut out = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let last = &self.prefill.h[r * w..(r + 1) * w];
             rms_mode(self.fast, last, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
             out.push(l2_normalize(&self.normalized));
         }
-        Ok(out)
+        out
     }
 
     fn session(&self) -> Result<&Session> {
@@ -5257,7 +5280,9 @@ mod tests {
     #[test]
     fn row_positions_restart_per_packed_text() {
         assert_eq!((0..3).map(|r| row_position(&[], 128, r)).collect::<Vec<_>>(), [128, 129, 130]);
-        assert_eq!((0..5).map(|r| row_position(&[0, 1, 2, 0, 1], 0, r)).collect::<Vec<_>>(), [0, 1, 2, 0, 1]);
+        let (positions, last_rows) = frame_layout(&[3, 1, 2]);
+        assert_eq!((0..6).map(|r| row_position(&positions, 0, r)).collect::<Vec<_>>(), [0, 1, 2, 0, 0, 1]);
+        assert_eq!(last_rows, [2, 3, 5]);
     }
 
     #[test]
@@ -5294,7 +5319,7 @@ mod tests {
             dec.prefill.attn.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
         };
         for (threads, bf16) in [(false, false), (true, false), (false, true)] {
-            let packed = run(0..count, lens.iter().flat_map(|&n| 0..n).collect(), threads, bf16);
+            let packed = run(0..count, frame_layout(&lens).0, threads, bf16);
             let mut at = 0;
             for n in lens {
                 let alone = run(at..at + n, Vec::new(), threads, bf16);
@@ -5340,5 +5365,11 @@ mod tests {
         let first: Vec<f32> = dec.prefill.h.chunks_exact(d.width).map(|r| r[0]).collect();
         assert_eq!(first, [3.0, 1.0, 6.0, 8.0, 9.0, 9.0, 9.0, 9.0]);
         assert!(dec.prefill.positions.is_empty());
+        // Positions restart per text, and each vector is read from its own text's last row: row r is one-hot at r.
+        let last_rows = dec.start_frame(&[&[2, 0, 5], &[7], &[1, 1]]);
+        assert_eq!(dec.prefill.positions, [0, 1, 2, 0, 0, 1]);
+        dec.prefill.h = (0..8 * d.width).map(|i| if i / d.width == i % d.width { 1.0 } else { 0.0 }).collect();
+        let hot: Vec<_> = dec.frame_vectors(&last_rows).iter().map(|v| v.iter().position(|&x| x == 1.0)).collect();
+        assert_eq!(hot, [Some(2), Some(3), Some(5)]);
     }
 }
