@@ -500,3 +500,31 @@ expert_01_down expert_01_down 64 4 2 2
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_old_partial_name_that_is_a_link_is_not_written_through() {
+    let root = TempDir::new("partial-link");
+    let (pack, out) = (root.0.join("pack"), root.0.join("out"));
+    fs::create_dir(&pack).unwrap();
+    fs::create_dir(&out).unwrap();
+    let (linear, obs, other) = (root.0.join("linear.f32"), root.0.join("a.obs"), root.0.join("other"));
+    write_tiny_pack(&pack, &linear);
+    write_valid_obs(&obs);
+    fs::write(&other, b"unrelated").unwrap();
+    for kind in ["actions.f32", "run.txt", "timings.csv"] {
+        std::os::unix::fs::symlink(&other, out.join(format!("a.{kind}.partial"))).unwrap();
+    }
+    let result = Command::new(env!("CARGO_BIN_EXE_dx_open_vla"))
+        .arg("--allow-generic-build")
+        .args(["--pack", pack.to_str().unwrap(), "--host-fp32", linear.to_str().unwrap()])
+        .args(["--obs", obs.to_str().unwrap(), "--out", out.to_str().unwrap(), "--steps", "1"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(fs::read(&other).unwrap(), b"unrelated");
+    for kind in ["actions.f32", "run.txt", "timings.csv"] {
+        assert!(out.join(format!("a.{kind}")).symlink_metadata().unwrap().is_file(), "{kind}");
+        assert!(out.join(format!("a.{kind}.partial")).symlink_metadata().is_err(), "{kind}");
+    }
+}

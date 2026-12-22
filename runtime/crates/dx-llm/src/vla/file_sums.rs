@@ -43,8 +43,13 @@ fn resolve(path: &Path) -> std::io::Result<PathBuf> {
 fn names_folder(manifest: &Path, dir: &Path) -> Result<bool> {
     let text = std::fs::read(manifest).map_err(|e| file_error(manifest, &e))?;
     let Some(name) = dir.file_name() else { return Ok(false) };
-    let folder = format!("{}/", name.to_string_lossy());
+    let name = name.to_string_lossy();
+    let folder = format!("{name}/");
     Ok(String::from_utf8_lossy(&text).lines().any(|line| {
+        let entry = line.split_at_checked(64).filter(|(hash, _)| hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(path) = entry.and_then(|(_, rest)| rest.strip_prefix("  ").or_else(|| rest.strip_prefix(" *"))) {
+            return path.strip_prefix("./").unwrap_or(path).starts_with(&folder);
+        }
         line.match_indices(&folder)
             .any(|(at, _)| line[..at].is_empty() || line[..at].ends_with([' ', '*']) || line[..at].ends_with(" ./"))
     }))
@@ -329,7 +334,7 @@ mod tests {
             std::fs::write(&above, other).unwrap();
             assert!(FileSums::for_pack(&pack).unwrap().is_none(), "{other}");
         }
-        for name in ["a.zip", "mypack/vla.txt", "other/pack/vla.txt", "pack.zip"] {
+        for name in ["a.zip", "mypack/vla.txt", "old pack/vla.txt", "other/pack/vla.txt", "pack.zip"] {
             std::fs::write(&above, format!("{sum}  {name}\n")).unwrap();
             assert!(FileSums::for_pack(&pack).unwrap().is_none(), "{name}");
         }

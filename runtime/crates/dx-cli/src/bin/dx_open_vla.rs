@@ -191,7 +191,14 @@ fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
     // A reader never sees half a file, and an interrupted write leaves nothing under the final name.
     let mut partial = path.as_os_str().to_owned();
     partial.push(".partial");
-    std::fs::write(&partial, bytes)
+    // An old partial file may be a link: remove it and create a new file, so that nothing is written through it.
+    let remove = match std::fs::remove_file(&partial) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    remove
+        .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&partial))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes.as_ref()))
         .and_then(|()| std::fs::rename(&partial, path))
         .map_err(|e| Error::system(&format!("write {}", path.display()), &e))
 }
