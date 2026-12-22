@@ -9,7 +9,7 @@ use dx_llm::vla::file_sums::{FILE_SUMS, manifest_for};
 use dx_llm::vla::score::{RunIdentity, score_directory, valid_case_id};
 use dx_llm::vla::{InferenceOptions, Observation, Stage, Vla, Weights};
 use dx_llm::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -80,6 +80,111 @@ impl Args {
         }
         Ok(options)
     }
+}
+
+/// Canonicalize the longest existing prefix of `path`, normalizing any missing tail.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Ok(canon) = abs.canonicalize() {
+        return canon;
+    }
+    let mut prefix = abs.clone();
+    let mut tail = Vec::new();
+    while let Some(part) = prefix.components().next_back().map(|c| c.as_os_str().to_owned()) {
+        if !prefix.pop() {
+            break;
+        }
+        tail.push(part);
+        if let Ok(mut canon) = prefix.canonicalize() {
+            for comp in tail.into_iter().rev() {
+                if comp == "." {
+                    continue;
+                }
+                if comp == ".." {
+                    canon.pop();
+                } else {
+                    canon.push(comp);
+                }
+            }
+            return canon;
+        }
+    }
+    abs
+}
+
+/// Resolve `path`, following symlinks even if the final target does not exist yet.
+fn resolve_path(path: &Path) -> PathBuf {
+    let mut cur = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..40 {
+        if let Ok(canon) = cur.canonicalize() {
+            return canon;
+        }
+        match std::fs::read_link(&cur) {
+            Ok(link) => {
+                cur = if link.is_absolute() { link } else { cur.parent().unwrap_or(Path::new("")).join(link) };
+            }
+            Err(_) => break,
+        }
+    }
+    resolve_existing_prefix(&cur)
+}
+
+/// Resolve the parent of `path` while keeping its leaf name without following a leaf symlink.
+fn resolve_parent(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => resolve_existing_prefix(parent).join(name),
+        _ => resolve_existing_prefix(&abs),
+    }
+}
+
+#[cfg(unix)]
+fn file_ids(path: &Path) -> [Option<(u64, u64)>; 2] {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    [std::fs::metadata(path).ok().map(id), std::fs::symlink_metadata(path).ok().map(id)]
+}
+
+/// Refuse if any input refers to the same file as an output or `.partial` name.
+fn check_output_clashes(output: &Path, stems: &[&str], inputs: &[PathBuf]) -> Result<()> {
+    let mut target_paths: HashMap<PathBuf, PathBuf> = HashMap::new();
+    #[cfg(unix)]
+    let mut target_ids: HashMap<(u64, u64), PathBuf> = HashMap::new();
+
+    for stem in stems {
+        for kind in OUTPUTS {
+            let base = output.join(format!("{stem}.{kind}"));
+            let mut partial = base.as_os_str().to_owned();
+            partial.push(".partial");
+            let partial = PathBuf::from(partial);
+            for target in [base, partial] {
+                target_paths.entry(resolve_parent(&target)).or_insert_with(|| target.clone());
+                target_paths.entry(resolve_path(&target)).or_insert_with(|| target.clone());
+                #[cfg(unix)]
+                for id in file_ids(&target).into_iter().flatten() {
+                    target_ids.entry(id).or_insert_with(|| target.clone());
+                }
+            }
+        }
+    }
+
+    for input in inputs {
+        if let Some(clash) = target_paths.get(&resolve_parent(input)).or_else(|| target_paths.get(&resolve_path(input)))
+        {
+            return Err(Error::invalid(format!("input {} clashes with output {}", input.display(), clash.display())));
+        }
+        #[cfg(unix)]
+        for id in file_ids(input).into_iter().flatten() {
+            if let Some(clash) = target_ids.get(&id) {
+                return Err(Error::invalid(format!(
+                    "input {} clashes with output {}",
+                    input.display(),
+                    clash.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
@@ -171,6 +276,15 @@ fn run() -> Result<bool> {
         })
         .collect::<Result<_>>()?;
     let manifest = manifest_for(&pack)?;
+    let mut input_files = Vla::input_files(&pack, weights);
+    if let Some(path) = &manifest {
+        input_files.push(path.clone());
+    }
+    input_files.extend(a.observations.iter().cloned());
+    if let Some(stop) = &a.stop_file {
+        input_files.push(stop.clone());
+    }
+    check_output_clashes(&output, &inputs, &input_files)?;
     // Clear earlier outputs first, so that a refused run leaves no old actions behind.
     for file in inputs.iter().flat_map(|stem| OUTPUTS.map(|kind| output.join(format!("{stem}.{kind}")))) {
         match std::fs::remove_file(&file) {

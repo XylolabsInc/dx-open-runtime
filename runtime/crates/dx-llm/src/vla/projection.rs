@@ -300,6 +300,12 @@ impl Manifest {
     }
 }
 
+/// Resolved paths of all graph tiles selected by the pack's text manifests.
+pub(super) fn graph_paths(pack: &Path, dir: &Path, layout: &Layout) -> Result<Vec<PathBuf>> {
+    let plan = Manifest::open(pack, dir, layout, None)?;
+    Ok(plan.graphs.into_iter().flat_map(|g| g.tiles.into_iter().map(|t| t.path)).collect())
+}
+
 trait RowDevice: Debug + Send {
     /// Execute all tiles as usual, or one tile for a tile-specific residual.
     fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64>;

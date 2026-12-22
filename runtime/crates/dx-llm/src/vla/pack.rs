@@ -86,6 +86,14 @@ pub(super) fn read_text_checked(path: &Path, sums: Option<&FileSums>) -> Result<
     String::from_utf8(bytes).map_err(|e| file_error(path, &std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
+pub(super) fn optional_text(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(file_error(path, &e)),
+    }
+}
+
 pub(super) fn optional_text_checked(path: &Path, sums: Option<&FileSums>) -> Result<String> {
     if !exists_or_broken(path) {
         if let Some(sums) = sums.filter(|s| s.lists(path)) {
@@ -108,6 +116,10 @@ pub(super) fn number<T: std::str::FromStr>(value: &str, field: &str) -> Result<T
 }
 
 impl Config {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_checked(path, None)
+    }
+
     pub fn open_checked(path: &Path, sums: Option<&FileSums>) -> Result<Self> {
         Self::parse(&read_text_checked(path, sums)?).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))
     }

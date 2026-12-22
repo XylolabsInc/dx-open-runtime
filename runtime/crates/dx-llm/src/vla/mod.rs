@@ -137,6 +137,49 @@ impl Vla {
         Ok(Self { config, layout, host, token_embed, projections, exact_host_math: false })
     }
 
+    /// Pack, manifest, weight and graph paths that [`Vla::open`] may read.
+    /// Malformed or absent pack files are skipped here and reported by [`Vla::open`].
+    pub fn input_files(pack: &Path, weights: Weights<'_>) -> Vec<PathBuf> {
+        // The folders count too: a run would delete a link to them that has the name of an output.
+        let mut files =
+            vec![pack.to_path_buf(), pack.join("vla.txt"), pack.join("host.f32"), pack.join("token_embed.bf16")];
+        if let Ok(Some(manifest)) = file_sums::manifest_for(pack) {
+            files.push(manifest);
+        }
+        match weights {
+            Weights::HostFp32(file) => files.push(file.to_path_buf()),
+            Weights::Graphs(dir) => {
+                files.push(dir.to_path_buf());
+                for name in [
+                    "prefill.txt",
+                    "ffn.txt",
+                    "graph_map.txt",
+                    "twoplane.txt",
+                    "quant.json",
+                    "scales_prefill.f32",
+                    "small.f32",
+                ] {
+                    files.push(pack.join(name));
+                }
+                if let Ok(config) = Config::open(&pack.join("vla.txt")) {
+                    let layout = Layout::new(&config);
+                    if let Ok(graphs) = projection::graph_paths(pack, dir, &layout) {
+                        files.extend(graphs);
+                        return files;
+                    }
+                }
+                if let Ok(map) = pack::optional_text(&pack.join("graph_map.txt")) {
+                    for (_, row) in pack::records(&map) {
+                        if let Some(target) = row.get(1) {
+                            files.push(dir.join(target));
+                        }
+                    }
+                }
+            }
+        }
+        files
+    }
+
     /// Use the original dot reduction order and scalar exp and tanh for host math.
     pub fn set_exact_host_math(&mut self, exact: bool) {
         self.exact_host_math = exact;

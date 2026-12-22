@@ -240,3 +240,263 @@ fn no_manifest_warns_once_and_parent_manifest_works_with_dot_and_slash() {
     assert_eq!(res.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("SHA-256 differs"), "{stderr}");
 }
+
+#[test]
+fn input_clashing_with_output_or_partial_is_refused_without_removing_files() {
+    let run_expect_clash = |args: &[&str], preserved: &[(&Path, &[u8])]| {
+        let res =
+            Command::new(env!("CARGO_BIN_EXE_dx_open_vla")).arg("--allow-generic-build").args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("clashes with output"), "{stderr}");
+        for &(path, want) in preserved {
+            assert_eq!(fs::read(path).unwrap(), want, "{}", path.display());
+        }
+    };
+
+    // 1. Observation named like an output (`a.run.txt`) or partial (`a.actions.f32.partial`).
+    for clash_name in ["a.run.txt", "a.actions.f32.partial"] {
+        let dir = TempDir::new("obs-clash");
+        fs::write(dir.0.join("vla.txt"), PACK).unwrap();
+        let obs1 = dir.0.join("a.obs");
+        let obs2 = dir.0.join(clash_name);
+        let sentinel = dir.0.join("a.vision.csv");
+        fs::write(&obs1, b"obs1").unwrap();
+        fs::write(&obs2, b"obs2").unwrap();
+        fs::write(&sentinel, b"keep").unwrap();
+        let d = dir.0.to_str().unwrap();
+        run_expect_clash(
+            &["--pack", d, "--graphs", d, "--obs", obs1.to_str().unwrap(), obs2.to_str().unwrap(), "--out", d],
+            &[(&obs2, b"obs2"), (&sentinel, b"keep")],
+        );
+    }
+
+    // A link to the pack or graph folder named like an output: the link itself would be removed.
+    #[cfg(unix)]
+    for linked in ["--pack", "--graphs"] {
+        let dir = TempDir::new("folder-clash");
+        let real = dir.0.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("vla.txt"), PACK).unwrap();
+        let obs = dir.0.join("a.obs");
+        fs::write(&obs, b"obs").unwrap();
+        let link = dir.0.join("a.actions.f32");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let (real, link_arg) = (real.to_str().unwrap(), link.to_str().unwrap());
+        let (pack, graphs) = if linked == "--pack" { (link_arg, real) } else { (real, link_arg) };
+        let d = dir.0.to_str().unwrap();
+        run_expect_clash(&["--pack", pack, "--graphs", graphs, "--obs", obs.to_str().unwrap(), "--out", d], &[]);
+        assert!(link.symlink_metadata().is_ok(), "{linked}");
+    }
+
+    // 2. Host FP32 file named like an output or partial.
+    for clash_name in ["a.actions.f32", "a.actions.f32.partial"] {
+        let dir = TempDir::new("host-clash");
+        fs::write(dir.0.join("vla.txt"), PACK).unwrap();
+        let obs = dir.0.join("a.obs");
+        let host = dir.0.join(clash_name);
+        let sentinel = dir.0.join("a.vision.csv");
+        fs::write(&obs, b"obs").unwrap();
+        fs::write(&host, b"weights").unwrap();
+        fs::write(&sentinel, b"keep").unwrap();
+        let d = dir.0.to_str().unwrap();
+        run_expect_clash(
+            &["--pack", d, "--host-fp32", host.to_str().unwrap(), "--obs", obs.to_str().unwrap(), "--out", d],
+            &[(&host, b"weights"), (&sentinel, b"keep")],
+        );
+    }
+
+    // 3. Graph file named like an output via graph_map.txt.
+    {
+        let dir = TempDir::new("graph-clash");
+        fs::write(dir.0.join("vla.txt"), PACK).unwrap();
+        fs::write(dir.0.join("graph_map.txt"), "vision_patch a.actions.f32 8\n").unwrap();
+        let obs = dir.0.join("a.obs");
+        let graph = dir.0.join("a.actions.f32");
+        let sentinel = dir.0.join("a.vision.csv");
+        fs::write(&obs, b"obs").unwrap();
+        fs::write(&graph, b"graph-bytes").unwrap();
+        fs::write(&sentinel, b"keep").unwrap();
+        let d = dir.0.to_str().unwrap();
+        run_expect_clash(
+            &["--pack", d, "--graphs", d, "--obs", obs.to_str().unwrap(), "--out", d],
+            &[(&graph, b"graph-bytes"), (&sentinel, b"keep")],
+        );
+    }
+
+    // 4. Stop file named like an output or partial (both existing and not yet existing).
+    for (clash_name, exists) in [("a.run.txt", true), ("a.timings.csv.partial", true), ("a.run.txt", false)] {
+        let dir = TempDir::new("stop-clash");
+        fs::write(dir.0.join("vla.txt"), PACK).unwrap();
+        let obs = dir.0.join("a.obs");
+        let stop = dir.0.join(clash_name);
+        let sentinel = dir.0.join("a.vision.csv");
+        fs::write(&obs, b"obs").unwrap();
+        if exists {
+            fs::write(&stop, b"stop").unwrap();
+        }
+        fs::write(&sentinel, b"keep").unwrap();
+        let d = dir.0.to_str().unwrap();
+        let preserved: Vec<(&Path, &[u8])> =
+            if exists { vec![(&stop, b"stop"), (&sentinel, b"keep")] } else { vec![(&sentinel, b"keep")] };
+        run_expect_clash(
+            &[
+                "--pack",
+                d,
+                "--graphs",
+                d,
+                "--obs",
+                obs.to_str().unwrap(),
+                "--out",
+                d,
+                "--stop-file",
+                stop.to_str().unwrap(),
+            ],
+            &preserved,
+        );
+    }
+
+    // 5. Links (symlinks and hardlinks) for pack file, manifest, graph file, and symlinked --out dir.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Pack file (vla.txt) via symlink and via hardlink.
+        for hard in [false, true] {
+            let dir = TempDir::new("pack-link");
+            let vla = dir.0.join("vla.txt");
+            let link = dir.0.join("a.run.txt");
+            let obs = dir.0.join("a.obs");
+            let sentinel = dir.0.join("a.vision.csv");
+            fs::write(&vla, PACK).unwrap();
+            fs::write(&obs, b"obs").unwrap();
+            fs::write(&sentinel, b"keep").unwrap();
+            if hard {
+                fs::hard_link(&vla, &link).unwrap()
+            } else {
+                symlink(&vla, &link).unwrap()
+            };
+            let d = dir.0.to_str().unwrap();
+            run_expect_clash(
+                &["--pack", d, "--graphs", d, "--obs", obs.to_str().unwrap(), "--out", d],
+                &[(&vla, PACK.as_bytes()), (&link, PACK.as_bytes()), (&sentinel, b"keep")],
+            );
+        }
+
+        // Manifest (SHA256SUMS) via symlink and via hardlink.
+        for hard in [false, true] {
+            let dir = TempDir::new("manifest-link");
+            let vla = dir.0.join("vla.txt");
+            let sums = dir.0.join(FILE_SUMS);
+            let link = dir.0.join("a.run.txt");
+            let obs = dir.0.join("a.obs");
+            let sentinel = dir.0.join("a.vision.csv");
+            fs::write(&vla, PACK).unwrap();
+            let sums_text = format!("{}  vla.txt\n", sha256_hex(PACK.as_bytes()));
+            fs::write(&sums, &sums_text).unwrap();
+            fs::write(&obs, b"obs").unwrap();
+            fs::write(&sentinel, b"keep").unwrap();
+            if hard {
+                fs::hard_link(&sums, &link).unwrap()
+            } else {
+                symlink(&sums, &link).unwrap()
+            };
+            let d = dir.0.to_str().unwrap();
+            run_expect_clash(
+                &["--pack", d, "--graphs", d, "--obs", obs.to_str().unwrap(), "--out", d],
+                &[(&sums, sums_text.as_bytes()), (&link, sums_text.as_bytes()), (&sentinel, b"keep")],
+            );
+        }
+
+        // Graph file declared in prefill.txt hardlinked to an output name.
+        {
+            let dir = TempDir::new("graph-link");
+            let pack = dir.0.join("pack");
+            let graphs = dir.0.join("graphs");
+            let out = dir.0.join("out");
+            fs::create_dir(&pack).unwrap();
+            fs::create_dir(&graphs).unwrap();
+            fs::create_dir(&out).unwrap();
+            fs::write(pack.join("vla.txt"), PACK).unwrap();
+            let prefill = "\
+vision_patch vision_patch 64 3 4 4
+vision_00_qkv vision_00_qkv 64 4 12 12
+vision_00_o vision_00_o 64 4 4 4
+vision_00_up vision_00_up 64 4 6 6
+vision_00_down vision_00_down 64 6 4 4
+vision_connector vision_connector 64 16 4 4
+prefix_00_qkv prefix_00_qkv 64 4 8 8
+prefix_00_o prefix_00_o 64 4 4 4
+prefix_00_up prefix_00_up 64 4 12 12
+prefix_00_down prefix_00_down 64 6 4 4
+prefix_01_qkv prefix_01_qkv 64 4 8 8
+prefix_01_o prefix_01_o 64 4 4 4
+prefix_01_up prefix_01_up 64 4 12 12
+prefix_01_down prefix_01_down 64 6 4 4
+expert_00_qkv expert_00_qkv 64 2 8 8
+expert_00_o expert_00_o 64 4 2 2
+expert_00_up expert_00_up 64 2 8 8
+expert_00_down expert_00_down 64 4 2 2
+expert_01_q expert_01_q 64 2 4 4
+expert_01_k expert_01_k 64 2 2 2
+expert_01_v expert_01_v 64 2 2 2
+expert_01_o expert_01_o 64 4 2 2
+expert_01_up expert_01_up 64 2 8 8
+expert_01_down expert_01_down 64 4 2 2
+";
+            fs::write(pack.join("prefill.txt"), prefill).unwrap();
+            let graph = graphs.join("vision_patch.dxnn");
+            let link = out.join("a.actions.f32");
+            let obs = dir.0.join("a.obs");
+            let sentinel = out.join("a.vision.csv");
+            fs::write(&graph, b"dxnn").unwrap();
+            fs::hard_link(&graph, &link).unwrap();
+            fs::write(&obs, b"obs").unwrap();
+            fs::write(&sentinel, b"keep").unwrap();
+            run_expect_clash(
+                &[
+                    "--pack",
+                    pack.to_str().unwrap(),
+                    "--graphs",
+                    graphs.to_str().unwrap(),
+                    "--obs",
+                    obs.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                ],
+                &[(&graph, b"dxnn"), (&link, b"dxnn"), (&sentinel, b"keep")],
+            );
+        }
+
+        // Symlinked --out directory pointing to the input directory.
+        {
+            let dir = TempDir::new("out-symlink");
+            let real = dir.0.join("real");
+            let out_link = dir.0.join("out_link");
+            fs::create_dir(&real).unwrap();
+            symlink(&real, &out_link).unwrap();
+            fs::write(real.join("vla.txt"), PACK).unwrap();
+            let obs = real.join("a.obs");
+            let stop = real.join("a.run.txt");
+            let sentinel = real.join("a.vision.csv");
+            fs::write(&obs, b"obs").unwrap();
+            fs::write(&stop, b"stop").unwrap();
+            fs::write(&sentinel, b"keep").unwrap();
+            run_expect_clash(
+                &[
+                    "--pack",
+                    real.to_str().unwrap(),
+                    "--graphs",
+                    real.to_str().unwrap(),
+                    "--obs",
+                    obs.to_str().unwrap(),
+                    "--out",
+                    out_link.to_str().unwrap(),
+                    "--stop-file",
+                    stop.to_str().unwrap(),
+                ],
+                &[(&stop, b"stop"), (&sentinel, b"keep")],
+            );
+        }
+    }
+}
