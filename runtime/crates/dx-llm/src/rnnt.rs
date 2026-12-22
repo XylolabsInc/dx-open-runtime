@@ -299,6 +299,24 @@ impl Graph {
         graphs.iter().map(|g| dir.join(format!("{}.dxnn", g.name))).collect()
     }
 
+    fn inspect_residual_grid(path: &Path) -> Result<dxnn::Model> {
+        let (model, grid) = dx_rt::inspect_row_conversion(path).map_err(|e| {
+            Error::new(
+                e.kind,
+                format!("cannot read the INT8 input grid in {} for --planes 2 ({e}). Use --planes 1.", path.display()),
+            )
+        })?;
+        if grid.inv != 127.0 || grid.off.abs() > 0.002 {
+            return Err(Error::invalid(format!(
+                "{} has INT8 input grid inv={} off={}. --planes 2 requires inv=127 and |off| <= 0.002. Use --planes 1.",
+                path.display(),
+                grid.inv,
+                grid.off,
+            )));
+        }
+        Ok(model)
+    }
+
     fn check(&self, model: &dxnn::Model) -> Result<()> {
         if !check_rows(model, self.rows, self.k, self.n) || model.outputs[0].channels != self.n {
             return Err(Error::invalid(format!(
@@ -426,6 +444,9 @@ impl RnntPack {
 
     fn plan(&self, graphs_dir: &Path) -> Result<SessionPlan> {
         let paths = Graph::paths(&self.graphs, graphs_dir);
+        for path in &paths[..self.residual_graphs] {
+            Graph::inspect_residual_grid(path)?;
+        }
         let plan = SessionPlan::open(&paths)?;
         for (graph, model) in self.graphs.iter().zip(plan.models()) {
             graph.check(model)?;
@@ -433,7 +454,7 @@ impl RnntPack {
         Ok(plan)
     }
 
-    /// Validate the pack and graph shapes and plan device memory without opening the device.
+    /// Validate the graph shapes and any residual input grids, and plan device memory without opening the device.
     pub fn plan_check(&self, graphs_dir: &Path) -> Result<(usize, u64, u64)> {
         let mem = self.plan(graphs_dir)?.memory();
         Ok((self.graphs.len(), mem.graph_bytes, mem.device_bytes()))
@@ -447,8 +468,10 @@ impl RnntPack {
 
     pub fn sim_backend(&self, sim: &Path, graphs_dir: &Path, work: &Path) -> Result<SimBackend> {
         let paths = Graph::paths(&self.graphs, graphs_dir);
-        for (graph, path) in self.graphs.iter().zip(&paths) {
-            graph.check(&dxnn::inspect(path)?)?;
+        for (id, (graph, path)) in self.graphs.iter().zip(&paths).enumerate() {
+            let model =
+                if id < self.residual_graphs { Graph::inspect_residual_grid(path)? } else { dxnn::inspect(path)? };
+            graph.check(&model)?;
         }
         SimBackend::with_graph_rows(
             sim,
@@ -1122,15 +1145,66 @@ mod tests {
         assert!(error.contains("unexpected I/O in joint.dxnn"), "{error}");
     }
 
+    fn set_row_grid(path: &Path, inv: f32, off: f32) {
+        let model = dxnn::inspect(path).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        let start = model.rmap.offset as usize + 68;
+        bytes[start..start + 4].copy_from_slice(&inv.to_le_bytes());
+        bytes[start + 4..start + 8].copy_from_slice(&off.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_row_graphs(pack: &RnntPack, dir: &Path) -> Vec<PathBuf> {
+        let paths = Graph::paths(&pack.graphs, dir);
+        for (graph, path) in pack.graphs.iter().zip(&paths) {
+            write_dxnn(path, graph.rows, graph.k, graph.n, &[11; 32], 960);
+            set_row_grid(path, 127.0, 0.0);
+        }
+        paths
+    }
+
+    #[test]
+    fn two_planes_require_a_compatible_grid_in_plan_and_simulator() {
+        let (_, dir, mut pack) = Fixture::load();
+        let paths = write_row_graphs(&pack, &dir.0);
+        set_row_grid(paths.last().unwrap(), 134.2, -0.502);
+        let enc_proj = &paths[paths.len() - 2];
+        let sim = dir.0.join("sim");
+        std::fs::write(&sim, b"").unwrap();
+        let check = |pack: &RnntPack| {
+            [pack.plan_check(&dir.0).map(|_| ()), pack.sim_backend(&sim, &dir.0, &dir.0.join("sim-work")).map(|_| ())]
+        };
+
+        pack.set_activation_planes(2).unwrap();
+        for off in [0.0, -0.001_937_866_2, 0.002, -0.002] {
+            set_row_grid(enc_proj, 127.0, off);
+            for result in check(&pack) {
+                result.unwrap();
+            }
+        }
+        for (inv, off) in [(127.498, -0.502), (134.2, -0.502), (127.0, 0.0021), (127.00001, 0.0)] {
+            set_row_grid(enc_proj, inv, off);
+            pack.set_activation_planes(2).unwrap();
+            for result in check(&pack) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("enc_proj.dxnn"), "{error}");
+                assert!(error.contains(&format!("inv={inv} off={off}")), "{error}");
+                assert!(error.contains("--planes 1"), "{error}");
+            }
+            pack.set_activation_planes(1).unwrap();
+            for result in check(&pack) {
+                result.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn simulator_uses_two_planes_for_encoder_and_one_padded_row_for_joint() {
         use std::os::unix::fs::PermissionsExt;
 
         let (_, dir, mut pack) = Fixture::load();
         pack.set_activation_planes(2).unwrap();
-        for (graph, path) in pack.graphs.iter().zip(Graph::paths(&pack.graphs, &dir.0)) {
-            write_dxnn(&path, graph.rows, graph.k, graph.n, &[11; 32], 960);
-        }
+        write_row_graphs(&pack, &dir.0);
         let sim = dir.0.join("sim");
         let raw_output = dir.0.join("raw-output");
         std::fs::write(
