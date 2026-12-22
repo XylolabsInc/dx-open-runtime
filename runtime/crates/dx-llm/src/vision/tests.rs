@@ -169,6 +169,7 @@ fn clipping_wraps_the_projection() {
     let mut project = Projector {
         backend: &mut Probe,
         pack: &encoder.pack,
+        pool: None,
         clipped: Vec::new(),
         timing: ProjectionTiming::default(),
     };

@@ -162,7 +162,7 @@ impl VisionEncoder {
         let (rows, width, q_width, kv_width, eps) = (d.patches, d.width, d.query_width(), pack.kv_width, d.eps);
         let (cos, sin) = (&pack.host[pack.cos.clone()], &pack.host[pack.sin.clone()]);
         let mut timing = VisionTiming::default();
-        let mut project = Projector { backend, pack, clipped: Vec::new(), timing: ProjectionTiming::default() };
+        let mut project = Projector { backend, pack, pool, clipped: Vec::new(), timing: ProjectionTiming::default() };
 
         let pixels: Vec<f32> = pixels[..rows * PATCH_WIDTH].iter().map(|&x| 2.0 * (x - 0.5)).collect();
         let mut hidden = zeroed(rows, width)?;
@@ -228,6 +228,7 @@ impl VisionEncoder {
 struct Projector<'a, B: ?Sized> {
     backend: &'a mut B,
     pack: &'a Pack,
+    pool: Option<&'a ThreadPool>,
     clipped: Vec<f32>,
     timing: ProjectionTiming,
 }
@@ -238,15 +239,21 @@ impl<B: LinearBackend + ?Sized> Projector<'_, B> {
         let x = measure(pack_time, || {
             let invalid = || Error::invalid(format!("{}: non-finite input", g.name));
             if g.input_clip.bounded() {
-                self.clipped.clear();
-                self.clipped.try_reserve_exact(x.len()).map_err(|_| Error::runtime("cannot allocate clip buffer"))?;
-                for &v in x {
-                    if !v.is_finite() {
+                if self.clipped.len() < x.len() {
+                    self.clipped = zeroed(x.len(), 1)?;
+                }
+                let clipped = &mut self.clipped[..x.len()];
+                each_row(self.pool, clipped, g.input, x.len() / g.input, |r, row| {
+                    let x = &x[r * g.input..(r + 1) * g.input];
+                    if x.iter().any(|v| !v.is_finite()) {
                         return Err(invalid());
                     }
-                    self.clipped.push(g.input_clip.apply(v));
-                }
-                Ok(self.clipped.as_slice())
+                    for (to, &v) in row.iter_mut().zip(x) {
+                        *to = g.input_clip.apply(v);
+                    }
+                    Ok(())
+                })?;
+                Ok(&*clipped)
             } else if x.iter().any(|v| !v.is_finite()) {
                 Err(invalid())
             } else {
@@ -256,14 +263,19 @@ impl<B: LinearBackend + ?Sized> Projector<'_, B> {
         let in_scale = &self.pack.scales[g.scales.start..g.scales.start + g.input];
         let op = ProjectOp { graph_id: id, x, k: g.input, n: g.output, rows: x.len() / g.input, in_scale };
         self.backend.project_profiled(op, out, &mut self.timing)?;
+        let rows = out.len() / g.output;
         measure(pack_time, || {
-            for v in out {
-                if !v.is_finite() {
+            each_row(self.pool, out, g.output, rows, |_, row| {
+                if row.iter().any(|v| !v.is_finite()) {
                     return Err(Error::runtime(format!("{}: non-finite output", g.name)));
                 }
-                *v = g.output_clip.apply(*v);
-            }
-            Ok(())
+                if g.output_clip.bounded() {
+                    for v in row {
+                        *v = g.output_clip.apply(*v);
+                    }
+                }
+                Ok(())
+            })
         })
     }
 }
