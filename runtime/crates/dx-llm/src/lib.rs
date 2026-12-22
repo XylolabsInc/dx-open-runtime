@@ -5,6 +5,7 @@
 //! host kernels around the packed NPU projections.
 
 pub mod build_info;
+pub mod ctc;
 pub mod dense;
 mod down_rotation;
 pub mod driver;

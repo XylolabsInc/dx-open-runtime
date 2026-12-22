@@ -29,6 +29,7 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_vlm` | VLM and hybrid decoders (Qwen3-VL, Qwen3.5, Gemma 4, Nemotron-H) |
 | `dx_open_vla` | SmolVLA and Pi05 action chunks |
 | `dx_open_tts` | Qwen3-TTS codec frames |
+| `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
@@ -51,24 +52,24 @@ The last line checks for [dx-open-driver](https://github.com/XylolabsInc/dx-open
 submission path. `--with-python` below also needs Python 3.11+ and
 `maturin` 1.9 or newer.
 
-Clone the `v0.1.3` release and build with its committed `Cargo.lock`. Run
+Clone the `v0.2.0` release and build with its committed `Cargo.lock`. Run
 Cargo from the repository root so it reads `.cargo/config.toml`. On a shared
 host, run `export CARGO_HOME="$(mktemp -d)"` first so parallel jobs never
 unpack the same crate at once (`File exists (os error 17)`).
 
 ```sh
-git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
 cd dx-open-runtime
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dx-build}" PREFIX="${PREFIX:-$HOME/.local}"
 cargo build --release --locked --manifest-path runtime/Cargo.toml
 ./scripts/install.sh
 ```
 
-`install.sh` reuses that build, copies the seven tools to `$PREFIX/bin` and
+`install.sh` reuses that build, copies the eight tools to `$PREFIX/bin` and
 runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 `dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
-without Rust, `./scripts/install.sh --prebuilt --version v0.1.3` installs the
-v0.1.3 release binaries after checking them against `SHA256SUMS.txt`.
+without Rust, `./scripts/install.sh --prebuilt --version v0.2.0` installs the
+v0.2.0 release binaries after checking them against `SHA256SUMS.txt`.
 
 Smoke test without a card. It profiles a synthetic eight-token decode trace
 and hashes the printed summary (use `shasum -a 256` on macOS):

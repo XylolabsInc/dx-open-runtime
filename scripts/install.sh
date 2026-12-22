@@ -13,7 +13,7 @@ fi
 
 REPO_SLUG="XylolabsInc/dx-open-runtime"
 ARCHIVE="dx-open-runtime-linux-x86_64.tar.gz"
-BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_pack dx_open_prof)
+BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_ctc dx_open_pack dx_open_prof)
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
@@ -100,10 +100,17 @@ if [[ $PREBUILT -eq 1 ]]; then
     (cd "$TMP_DL" && verify_sha256 SHA256SUMS.txt "$ARCHIVE")
     tar -xzf "$TMP_DL/$ARCHIVE" -C "$TMP_DL"
     mkdir -p "$BIN_DIR"
+    installed=()
     for b in "${BINS[@]}"; do
+        # Releases up to v0.2.0 have no dx_open_ctc.
+        if [[ $b == dx_open_ctc && ! -e "$TMP_DL/$b" ]]; then
+            echo "This release has no $b; skipping it."
+            continue
+        fi
         install -m 0755 "$TMP_DL/$b" "$BIN_DIR/$b"
+        installed+=("$b")
     done
-    echo "Installed ${#BINS[@]} prebuilt binaries under $BIN_DIR: ${BINS[*]}"
+    echo "Installed ${#installed[@]} prebuilt binaries under $BIN_DIR: ${installed[*]}"
 else
     if [[ -z "$HERE" || ! -f "$HERE/runtime/Cargo.toml" ]]; then
         echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
