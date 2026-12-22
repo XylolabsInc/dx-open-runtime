@@ -19,6 +19,9 @@ GRID, PATCH, ROWS = 48, 16, 2520
 
 def pixel_rows(image):
     """[2520][768] FP32 rows in [0, 1]: 2,304 patches of 16 x 16 RGB, then zero padding."""
+    if image.mode.startswith(("I", "F")):
+        # Pillow clips these values to 0-255 instead of scaling them. The right range depends on the picture.
+        raise ValueError(f"{image.filename}: more than 8 bits per channel ({image.mode}); convert it to 8 bits first")
     image = ImageOps.exif_transpose(image).convert("RGB")
     side = GRID * PATCH
     image = image.resize((448, 448), Image.Resampling.BICUBIC).resize((side, side), Image.Resampling.BICUBIC)
