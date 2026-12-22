@@ -976,12 +976,14 @@ pub fn arena_tables(m: &Manifest) -> Result<ArenaLayout> {
 
 /// Open a pack on the device: host weights from the manifest's checkpoint, every graph in one
 /// session, the expert tables in its arena, then the rebound calls' I/O and, with `slot_calls`,
-/// the carrier and slot-call regions (see the module docs; keep `slot_calls` off until the
+/// the carrier and slot-call regions. `verify` reads every expert table back from the device after the
+/// upload and refuses a difference (see the module docs; keep `slot_calls` off until the
 /// stale-command canary has passed on silicon).
 pub fn open(
     manifest: &Path,
     spin_us: u32,
     slot_calls: bool,
+    verify: bool,
 ) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
     let m = Manifest::load(manifest)?;
     let m = if slot_calls { m } else { m.without_slots() };
@@ -1021,7 +1023,10 @@ pub fn open(
         None
     };
     let arena = dx_rt::Arena { bytes: end, files: layout.tables, ..Default::default() };
-    let session = plan.with_arena(arena).load(dx_rt::Submission::Fast, spin_us)?;
+    let session = plan.with_arena(arena).with_weight_verification(verify).load(dx_rt::Submission::Fast, spin_us)?;
+    if verify {
+        session.post_load_weight_report()?.check("load")?;
+    }
     let tables = layout.bases.iter().flatten().copied().collect();
     let dev = SessionDevice { session, io: layout.io, trace: None, tables, input: Vec::new(), output: Vec::new() };
     let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;

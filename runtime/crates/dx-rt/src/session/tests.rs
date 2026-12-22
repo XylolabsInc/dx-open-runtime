@@ -646,6 +646,41 @@ fn resident_session_checks_uploads_and_aborts_on_failed_execution() {
 }
 
 #[test]
+fn arena_tables_are_read_back_after_the_upload() {
+    let f = Fixture::new();
+    let files = f.graphs(&[(b"weights", 1)]);
+    // Two and a bit DMA chunks from a file, next to a small table from memory.
+    let table: Vec<u8> = (0..2 * CHUNK_BYTES + 100).map(|i| (i / 7 % 251) as u8).collect();
+    let file = f.0.join("table.bin");
+    std::fs::write(&file, &table).unwrap();
+    let bytes = PAGE + (table.len() as u64).next_multiple_of(PAGE);
+    let arena = Arena { bytes, tables: vec![(64, vec![5; 200])], files: vec![(PAGE, file)] };
+    let card = MockCard::fresh();
+    let plan = SessionPlan::open(&files).unwrap().with_arena(arena).with_weight_verification(true);
+    let s = plan.load(Submission::Fast, 0).unwrap();
+    let base = s.arena.as_ref().unwrap().base;
+    let at = (base + PAGE) as usize;
+    assert_eq!(&card.lock().unwrap().memory[at..at + table.len()], &table[..]);
+    let good = SharedWeightReport { regions: 2, bytes: 200 + table.len() as u64, matches: 2, mismatches: 0 };
+    assert_eq!(s.post_load_weight_report().unwrap(), good);
+    // A byte that changed on the card after the write, in the file table's last chunk.
+    drop(s);
+    let mut sent = ArenaTables::default();
+    for (at, data) in [(base + 64, &[5; 200][..]), (base + PAGE, &table[..])] {
+        let mut hash = sent.hasher();
+        for part in data.chunks(CHUNK_BYTES) {
+            hash.write(part);
+        }
+        sent.push(at as u32, data.len() as u32, hash.finish());
+    }
+    assert_eq!(sent.verify(&mut Device::open().unwrap(), &mut None).unwrap(), good);
+    card.lock().unwrap().memory[at + 2 * CHUNK_BYTES + 50] ^= 1;
+    let report = sent.verify(&mut Device::open().unwrap(), &mut None).unwrap();
+    assert_eq!((report.matches, report.mismatches), (1, 1));
+    assert!(report.check("test").is_err());
+}
+
+#[test]
 fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     let f = Fixture::new();
     let card = MockCard::fresh();

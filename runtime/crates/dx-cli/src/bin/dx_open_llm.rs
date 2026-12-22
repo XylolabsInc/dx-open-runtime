@@ -851,7 +851,7 @@ fn run(args: &[String]) -> Result<()> {
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N]
 dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables]
 dx_open_llm --ling3-plan PACK";
 
 /// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
@@ -969,6 +969,8 @@ fn run_ling3(args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "--sim") {
         return Err(Error::invalid(LING3_USAGE));
     }
+    let verify = args.iter().any(|a| a == "--verify-tables");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--verify-tables").cloned().collect();
     let o = ling3_options(&args[1..], true)?;
     let path = ling3_plan(Path::new(&args[0]))?;
     let start = Instant::now();
@@ -980,7 +982,7 @@ fn run_ling3(args: &[String]) -> Result<()> {
         }
         None => None,
     };
-    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false)?;
+    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false, verify)?;
     npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());

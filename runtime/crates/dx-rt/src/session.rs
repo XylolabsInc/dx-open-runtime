@@ -24,6 +24,7 @@ use crate::{Error, Result, SessionPlan};
 use dx_uapi::{Command, Direction, DmaBuffer, FastGraph, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
 use dxnn::{DType, Model};
 use std::collections::BTreeMap;
+use std::hash::Hasher as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,7 +42,7 @@ use arena::ArenaState;
 pub use arena::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES};
 pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
-use verify::SharedWeights;
+use verify::{ArenaTables, SharedWeights};
 
 /// How graphs are submitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -504,12 +505,13 @@ impl Session {
             None
         };
         upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
-        if let (Some(a), Some(base)) = (&arena, arena_base) {
-            self.upload_arena(a, base)?;
-        }
+        let tables = match (&arena, arena_base) {
+            (Some(a), Some(base)) => self.upload_arena(a, base)?,
+            _ => ArenaTables::default(),
+        };
         self.device.schedule()?;
         if verify_shared_weights {
-            self.post_load_weight_report = Some(self.verify_shared_weights()?);
+            self.post_load_weight_report = Some(self.verify_loaded(&tables)?);
         }
 
         // Compute required coherent window size and gracefully step down on ENOMEM
@@ -665,8 +667,10 @@ impl Session {
         Ok(())
     }
 
-    /// Zero the arena, then write its tables, through one DMA staging buffer.
-    fn upload_arena(&mut self, arena: &Arena, base: u64) -> Result<()> {
+    /// Zero the arena, then write its tables, through one DMA staging buffer. Returns the hash of each
+    /// table as it was sent.
+    fn upload_arena(&mut self, arena: &Arena, base: u64) -> Result<ArenaTables> {
+        let mut sent = ArenaTables::default();
         let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
         let zero = vec![0u8; CHUNK_BYTES];
         let mut send = |at: u64, buf: &[u8]| -> Result<()> {
@@ -681,7 +685,12 @@ impl Session {
             send(at, &zero[..CHUNK_BYTES.min((arena.bytes - at) as usize)])?;
         }
         for (at, data) in &arena.tables {
+            let mut hash = sent.hasher();
+            for part in data.chunks(CHUNK_BYTES) {
+                hash.write(part);
+            }
             send(*at, data)?;
+            sent.push((base + at) as u32, data.len() as u32, hash.finish());
         }
         let mut buf = vec![0u8; CHUNK_BYTES];
         for (at, path) in &arena.files {
@@ -692,13 +701,16 @@ impl Session {
             if at.checked_add(len).is_none_or(|end| end > arena.bytes) {
                 return Err(Error::invalid(format!("{name} no longer fits the arena")));
             }
+            let mut hash = sent.hasher();
             for done in (0..len).step_by(CHUNK_BYTES) {
                 let part = &mut buf[..CHUNK_BYTES.min((len - done) as usize)];
                 std::io::Read::read_exact(&mut file, part).map_err(|e| Error::system(&name, &e))?;
+                hash.write(part);
                 send(at + done, part)?;
             }
+            sent.push((base + at) as u32, len as u32, hash.finish());
         }
-        Ok(())
+        Ok(sent)
     }
 
     fn account_arena(&mut self, end: u64) {

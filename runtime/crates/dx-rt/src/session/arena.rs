@@ -100,12 +100,19 @@ impl Arena {
         if self.bytes == 0 || !self.bytes.is_multiple_of(PAGE) || self.bytes > u64::from(u32::MAX) {
             return Err(Error::invalid("arena size must be a positive multiple of a page"));
         }
+        let mut spans = Vec::new();
         for (at, data) in &self.tables {
             span(*at, data.len() as u64, self.bytes)?;
+            spans.push((*at, data.len() as u64));
         }
         for (at, path) in &self.files {
             let len = std::fs::metadata(path).map_err(|e| Error::system(&path.display().to_string(), &e))?.len();
             span(*at, len, self.bytes)?;
+            spans.push((*at, len));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err(Error::invalid("arena tables overlap"));
         }
         Ok(())
     }
@@ -648,6 +655,9 @@ mod tests {
         assert!(Arena { bytes: 8192, tables: vec![(64, vec![0; 64])], ..Arena::default() }.check().is_ok());
         assert!(Arena { bytes: 8192, tables: vec![(8190, vec![0; 4])], ..Arena::default() }.check().is_err());
         assert!(Arena { bytes: 8192, tables: vec![(4, vec![0; 4])], ..Arena::default() }.check().is_err());
+        let two = |at| Arena { bytes: 8192, tables: vec![(at, vec![0; 64]), (64, vec![0; 65])], ..Arena::default() };
+        assert!(two(0).check().is_ok() && two(192).check().is_ok());
+        assert!(two(128).check().is_err(), "overlapping tables");
         assert!(Arena { bytes: 1000, ..Arena::default() }.check().is_err());
     }
 }

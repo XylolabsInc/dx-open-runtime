@@ -66,7 +66,8 @@ impl SessionPlan {
         Ok(Self { paths, models, weights, verify_shared_weights: false, arena: None })
     }
 
-    /// Read back shared weights after upload and before mapping the execution window.
+    /// Read back shared weights and arena tables after upload and before mapping the execution window;
+    /// [`crate::Session::post_load_weight_report`] holds the result.
     pub fn with_weight_verification(mut self, enabled: bool) -> Self {
         self.verify_shared_weights = enabled;
         self

@@ -38,6 +38,58 @@ struct Region {
     digest: u64,
 }
 
+/// Arena tables as they were sent, for one read-back after the upload.
+#[derive(Debug, Default)]
+pub(super) struct ArenaTables {
+    hasher: RandomState,
+    regions: Vec<Region>,
+}
+
+impl ArenaTables {
+    pub(super) fn hasher(&self) -> impl Hasher + use<> {
+        self.hasher.build_hasher()
+    }
+
+    pub(super) fn push(&mut self, offset: u32, bytes: u32, digest: u64) {
+        self.regions.push(Region { offset, bytes, digest });
+    }
+
+    pub(super) fn verify(&self, device: &mut Device, staging: &mut Option<BufferId>) -> Result<SharedWeightReport> {
+        verify_regions(&self.hasher, &self.regions, device, staging)
+    }
+}
+
+fn verify_regions(
+    hasher: &RandomState,
+    regions: &[Region],
+    device: &mut Device,
+    staging: &mut Option<BufferId>,
+) -> Result<SharedWeightReport> {
+    let id = match *staging {
+        Some(id) => id,
+        None => {
+            let id = device.os.alloc(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
+            *staging = Some(id);
+            id
+        }
+    };
+    let mut report = SharedWeightReport { regions: regions.len(), ..SharedWeightReport::default() };
+    for region in regions {
+        let mut hash = hasher.build_hasher();
+        for (at, len) in chunks(region.bytes) {
+            device.read_mem(Host::Buffer(id, 0), region.offset + at, len as u32)?;
+            hash.write(&device.os.buffer(id)[..len]);
+        }
+        report.bytes += u64::from(region.bytes);
+        if hash.finish() == region.digest {
+            report.matches += 1;
+        } else {
+            report.mismatches += 1;
+        }
+    }
+    Ok(report)
+}
+
 #[derive(Debug)]
 pub(super) struct SharedWeights {
     hasher: RandomState,
@@ -59,33 +111,22 @@ impl SharedWeights {
     }
 
     fn verify(&self, device: &mut Device, staging: &mut Option<BufferId>) -> Result<SharedWeightReport> {
-        let id = match *staging {
-            Some(id) => id,
-            None => {
-                let id = device.os.alloc(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
-                *staging = Some(id);
-                id
-            }
-        };
-        let mut report = SharedWeightReport { regions: self.regions.len(), ..SharedWeightReport::default() };
-        for region in &self.regions {
-            let mut hash = self.hasher.build_hasher();
-            for (at, len) in chunks(region.bytes) {
-                device.read_mem(Host::Buffer(id, 0), region.offset + at, len as u32)?;
-                hash.write(&device.os.buffer(id)[..len]);
-            }
-            report.bytes += u64::from(region.bytes);
-            if hash.finish() == region.digest {
-                report.matches += 1;
-            } else {
-                report.mismatches += 1;
-            }
-        }
-        Ok(report)
+        verify_regions(&self.hasher, &self.regions, device, staging)
     }
 }
 
 impl Session {
+    /// The post-load read-back: every shared weight payload, then every arena table.
+    pub(super) fn verify_loaded(&mut self, tables: &ArenaTables) -> Result<SharedWeightReport> {
+        let (a, b) = (self.verify_shared_weights()?, tables.verify(&mut self.device, &mut self.weight_readback)?);
+        Ok(SharedWeightReport {
+            regions: a.regions + b.regions,
+            bytes: a.bytes + b.bytes,
+            matches: a.matches + b.matches,
+            mismatches: a.mismatches + b.mismatches,
+        })
+    }
+
     /// Return the report captured at load by [`crate::SessionPlan::with_weight_verification`].
     pub fn post_load_weight_report(&self) -> Result<SharedWeightReport> {
         self.post_load_weight_report
