@@ -326,9 +326,7 @@ impl Runner {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) fn tiny_config() -> Config {
-        Config::parse(
-            r#"{"model_type": "bailing_hybrid", "hidden_size": 32, "num_hidden_layers": 4, "vocab_size": 50,
+    pub(crate) const TINY: &str = r#"{"model_type": "bailing_hybrid", "hidden_size": 32, "num_hidden_layers": 4, "vocab_size": 50,
             "num_attention_heads": 2, "head_dim": 8, "short_conv_kernel_size": 4, "kda_lower_bound": -5,
             "kda_safe_gate": true, "no_kda_lora": true, "layer_group_size": 4, "q_lora_rank": 8,
             "kv_lora_rank": 16, "qk_nope_head_dim": 8, "qk_rope_head_dim": 4, "v_head_dim": 8,
@@ -337,9 +335,10 @@ pub(crate) mod tests {
             "first_k_dense_replace": 1, "intermediate_size": 64, "moe_intermediate_size": 16,
             "moe_shared_expert_intermediate_size": 16, "rms_norm_eps": 1e-06, "score_function": "sigmoid",
             "gated_attention_proj_granularity_type": "head_wise", "num_nextn_predict_layers": 0,
-            "use_qkv_bias": false}"#,
-        )
-        .unwrap()
+            "use_qkv_bias": false}"#;
+
+    pub(crate) fn tiny_config() -> Config {
+        Config::parse(TINY).unwrap()
     }
 
     fn values(seed: u32, n: usize, scale: f32) -> Vec<f32> {

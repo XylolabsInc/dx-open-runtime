@@ -1094,9 +1094,11 @@ pub fn open(
     Ok((cfg, w, npu))
 }
 
-/// Check every graph as [`open`] does, then give the device bytes `m` needs without slot calls: `(graphs with their weights and I/O, arena)`. Reads
+/// Check the manifest and every graph as [`open`] does, then give the device bytes `m` needs
+/// without slot calls: `(graphs with their weights and I/O, arena)`. Reads the checkpoint's config,
 /// the graph files and the tables' sizes; no device is opened.
 pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
+    m.check(&Config::load(&m.checkpoint)?.truncated(m.layers.len())?)?;
     crate::check_graphs(m.graphs())?;
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let graphs = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.device_bytes();
@@ -1119,7 +1121,7 @@ pub fn expects(fold: mla::Fold) -> bool {
 mod tests {
     use super::*;
     use crate::ling3::runner::Runner;
-    use crate::ling3::runner::tests::{tiny_config, tiny_weights};
+    use crate::ling3::runner::tests::{TINY, tiny_config, tiny_weights};
 
     fn values(seed: u32, n: usize, scale: f32, offset: f32) -> Vec<f32> {
         let mut s = seed;
@@ -1501,6 +1503,12 @@ mod tests {
         v.as_object_mut().unwrap().remove("mla_q_rows");
         let err = Manifest::parse(&v.to_string(), &dir).unwrap().check(&cfg).unwrap_err();
         assert!(err.message.contains("export the pack again"), "{err}");
+        // The dry run refuses it too, before it reads any graph.
+        std::fs::create_dir_all(dir.join("hf")).unwrap();
+        std::fs::write(dir.join("hf/config.json"), TINY).unwrap();
+        assert!(
+            memory(&Manifest::parse(&v.to_string(), &dir).unwrap()).unwrap_err().message.contains("export the pack")
+        );
         for wrong in [serde_json::json!("heads"), serde_json::json!(1), Value::Null] {
             v["mla_q_rows"] = wrong;
             assert!(Manifest::parse(&v.to_string(), &dir).is_err());
