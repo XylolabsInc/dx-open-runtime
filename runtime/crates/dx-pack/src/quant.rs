@@ -5,7 +5,7 @@
 //!
 //! A command stream (the `rmap` section of a DXNN v9 graph) is a sequence of 240-word commands of
 //! little-endian 32-bit words. A command fetches weights on PE0 when word 130 is `0x4001` and word
-//! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 10:3 of word
+//! 131 is not zero, and on PE1 when word 215 is `0x4001` and word 216 is not zero. Bits 7:3 of word
 //! 125 (PE0) or 210 (PE1) hold the width of that fetch in bits: 8 for INT8, and 7, 6, 5, 4 and 2 for
 //! packed weights; for even widths this equals width / 2 in bits 4-7 (dx-open-compiler `FORMAT.md`
 //! section 3a). Widths 3 and 1 do not decode on DX-M1 and are refused.
@@ -90,6 +90,7 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
             if word(fetch) != FETCH || word(len) == 0 {
                 continue;
             }
+            // Bits 7:3 hold the width. Bits 10:8 are read too, so a graph that sets one is refused.
             let field = (word(ctrl) >> 3) & 0xFF;
             let Some(bits) = WIDTHS.into_iter().find(|&b| u32::from(b) == field) else {
                 return Err(Error::format(format!(
@@ -523,7 +524,7 @@ mod tests {
     }
 
     /// A command with weight tiles `(pe, width in bits, 64-byte units)` written at word 125/210
-    /// bits 10:3: 64 output channels and the input rows that fill the length at that width.
+    /// bits 7:3: 64 output channels and the input rows that fill the length at that width.
     fn command_bits(tiles: &[(usize, u32, u32)]) -> Vec<u8> {
         let mut words = [0u32; COMMAND_WORDS];
         words[0] = 0x2008;
@@ -631,7 +632,7 @@ mod tests {
 
     #[test]
     fn scanner_reads_odd_widths() {
-        // W5 and W7 tiles decode bit-exact on DX-M1 (width in bits at word 125/210 bits 10:3)
+        // W5 and W7 tiles decode bit-exact on DX-M1 (width in bits at word 125/210 bits 7:3)
         let rmap = [command_bits(&[(0, 5, 40), (1, 7, 56)]), command_bits(&[(0, 8, 64), (1, 2, 16)])].concat();
         let tile = |command, pe, bits, units: u32| WeightFetch { command, pe, bits, bytes: units * 64, tile: true };
         let fetches = weight_fetches(&rmap).unwrap();
