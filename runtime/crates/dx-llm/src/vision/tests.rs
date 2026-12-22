@@ -542,7 +542,7 @@ fn changed_graph_files_are_noticed() {
     assert!(same_files(&checked, &models(&checked), &checked));
     assert!(!same_files(&checked, &models(&grid), &grid), "another INT8 grid");
     assert!(!same_files(&checked, &models(&shape), &checked), "another shape in the plan");
-    assert!(!same_files(&checked, &models(&checked)[1..], &checked), "a missing graph");
+    assert!(!same_files(&checked, &models(&checked)[..checked.len() - 1], &checked), "a missing graph");
 }
 
 #[test]
@@ -685,6 +685,22 @@ fn malformed_pack_files_return_errors() {
     assert!(fixture.load(1).unwrap_err().to_string().contains("finite FP32"));
     fixture.write("vit_host.f32", [0; 4]);
     assert!(fixture.load(1).unwrap_err().to_string().contains("expected 480 bytes"));
+}
+
+#[test]
+fn packs_that_need_too_much_memory_are_refused() {
+    let fixture = Fixture::new();
+    // 16 padded rows x 4 buffers of `ffn` values reach the limit of 2^30 at 2^24; below it the short scale file stops it
+    for (ffn, expected) in [(1usize << 23, "scales.f32: expected"), (1 << 24, "4 GiB"), (1 << 50, "4 GiB")] {
+        let graphs = GRAPHS
+            .replace("v00_gate 4 8", &format!("v00_gate 4 {ffn}"))
+            .replace("v00_up 4 8", &format!("v00_up 4 {ffn}"))
+            .replace("v00_down 8", &format!("v00_down {ffn}"));
+        fixture.write("vit_graphs.txt", graphs);
+        fixture.write("g4vit.txt", HOST.replacen("g4vit 1 4 8", &format!("g4vit 1 4 {ffn}"), 1));
+        let err = fixture.load(1).unwrap_err().to_string();
+        assert!(err.contains(expected), "ffn {ffn}: got {err}, expected {expected}");
+    }
 }
 
 #[test]

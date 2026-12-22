@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub(super) const PIXEL_ROWS: usize = 2520;
 pub(super) const PATCH_WIDTH: usize = 768;
+/// Largest working memory of one image in FP32 values (4 GiB). Hosts that overcommit memory grant any request, so a
+/// failed allocation can't be relied on to stop a pack with absurd sizes.
+const MAX_WORKING_FLOATS: usize = 1 << 30;
 
 /// Which projections of a layer share a graph and its input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,26 @@ impl Dims {
 
     pub(super) fn pooled_rows(&self) -> usize {
         self.patches / (self.pool_k * self.pool_k)
+    }
+
+    /// Upper bound of the FP32 values that one image needs at the same time, `None` on overflow.
+    fn working_floats(&self, kv_width: usize, graphs: &[Graph]) -> Option<usize> {
+        let input = graphs.iter().map(|g| g.input).max()?;
+        let output = graphs.iter().map(|g| g.output).max()?;
+        // hidden and norm; q and context; k and v with their panels, padded to 16; gate and up; scores
+        let widths = [
+            (self.width, 2),
+            (self.query_width(), 2),
+            (kv_width, 2),
+            ((kv_width / self.head_dim).checked_mul(self.head_dim.checked_next_multiple_of(16)?)?, 2),
+            (self.ffn, 2),
+            (self.patches, 1),
+            (self.out, 1),
+            (input, 1),
+            (output, 1),
+        ];
+        let row = widths.iter().try_fold(0usize, |sum, &(width, n)| sum.checked_add(width.checked_mul(n)?))?;
+        self.patches.checked_next_multiple_of(16)?.checked_mul(row)
     }
 }
 
@@ -215,6 +238,9 @@ impl Pack {
         };
         let config = config_path(dir, model_config)?;
         check_config(&config, &dims, kv_width, &graphs)?;
+        if dims.working_floats(kv_width, &graphs).is_none_or(|floats| floats > MAX_WORKING_FLOATS) {
+            return Err(line_error(&path, 1, "the vision encoder needs more than 4 GiB of working memory per image"));
+        }
         let host = read_f32(&dir.join("vit_host.f32"), host_count)?;
         let pool_members = pool_members(&dims, &host[cos.clone()], &host[sin.clone()])?;
         let scale_path = dir.join("scales.f32");
