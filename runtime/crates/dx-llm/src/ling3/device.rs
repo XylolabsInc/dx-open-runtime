@@ -237,6 +237,15 @@ impl Manifest {
         Ok(())
     }
 
+    /// Leave the slot graphs out. Each one's file holds its whole layer table as WEIGHT, so a
+    /// session that never calls them must not load them.
+    pub fn without_slots(mut self) -> Self {
+        for e in self.layers.iter_mut().filter_map(|l| l.experts.as_mut()) {
+            e.slots = None;
+        }
+        self
+    }
+
     /// Graph files in session order.
     pub fn graphs(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
@@ -401,10 +410,46 @@ pub trait Device {
     fn run_list(&mut self, graph: usize, cmd: u64, row: u64, at: u64, input: &[f32], out: &mut [f32]) -> Result<()>;
 }
 
+/// Writes each NPU call's whole input and output as `NNNNN-gGGG-<graph>[-at<N>].in` and `.out`:
+/// the call number, the session graph index (the order of [`Manifest::graphs`]), the graph file's
+/// stem and, for a rebound call, the offset in its table file; little-endian FP32. A `dxcc-sim`
+/// run and a device run of one pack and prompt write the same names.
+#[derive(Debug)]
+pub struct Trace {
+    dir: PathBuf,
+    /// Graph file stems in session order.
+    stems: Vec<String>,
+    calls: usize,
+}
+
+impl Trace {
+    pub fn new(dir: &Path, m: &Manifest) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::system(&dir.display().to_string(), &e))?;
+        let stem = |g: &PathBuf| g.file_stem().and_then(|s| s.to_str()).unwrap_or("graph").to_string();
+        Ok(Self { dir: dir.to_path_buf(), stems: m.graphs().iter().map(stem).collect(), calls: 0 })
+    }
+
+    /// Record one call; `at` is a rebound call's offset in its table file.
+    pub fn write(&mut self, graph: usize, at: Option<u64>, input: &[u8], output: &[u8]) -> Result<()> {
+        let stem = self.stems.get(graph).ok_or_else(|| Error::range(format!("graph {graph} out of range")))?;
+        let at = at.map_or(String::new(), |at| format!("-at{at}"));
+        for (ext, data) in [("in", input), ("out", output)] {
+            let p = self.dir.join(format!("{:05}-g{graph:03}-{stem}{at}.{ext}", self.calls));
+            std::fs::write(&p, data).map_err(|e| Error::system(&p.display().to_string(), &e))?;
+        }
+        self.calls += 1;
+        Ok(())
+    }
+}
+
 /// A loaded session; expert calls place their input and output at arena offset `io`.
 pub struct SessionDevice {
     pub session: dx_rt::Session,
     pub io: u64,
+    /// Keep every plain and rebound call's input and output (slot calls are not traced).
+    pub trace: Option<Trace>,
+    /// Table offsets in the arena, ascending.
+    tables: Vec<u64>,
     input: Vec<u8>,
     output: Vec<u8>,
 }
@@ -422,15 +467,29 @@ impl Device for SessionDevice {
     }
 
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()> {
+        let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let (mut sent, mut got) = (Vec::new(), Vec::new());
+        let traced = self.trace.is_some();
         self.session.run_f32_with(
             graph,
             |dst| {
                 dst[..input.len()].copy_from_slice(input);
                 dst[input.len()..].fill(0.0);
+                if traced {
+                    sent = bytes(dst);
+                }
             },
-            |y| out.copy_from_slice(&y[..out.len()]),
+            |y| {
+                out.copy_from_slice(&y[..out.len()]);
+                if traced {
+                    got = bytes(y);
+                }
+            },
         )?;
-        Ok(())
+        match &mut self.trace {
+            Some(t) => t.write(graph, None, &sent, &got),
+            None => Ok(()),
+        }
     }
 
     fn run_rebound(&mut self, graph: usize, row: u64, input: &[f32], out: &mut [f32]) -> Result<()> {
@@ -445,6 +504,10 @@ impl Device for SessionDevice {
         self.session.arena_call(call, Some(&self.input), Some(&mut self.output))?;
         for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
             *v = f32::from_le_bytes(*b);
+        }
+        if let Some(t) = &mut self.trace {
+            let base = self.tables.iter().rev().find(|&&b| b <= row).copied().unwrap_or(0);
+            t.write(graph, Some(row - base), &self.input, &self.output)?;
         }
         Ok(())
     }
@@ -663,6 +726,10 @@ impl<D: Device> DeviceNpu<D> {
         })
     }
 
+    pub fn device_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
     pub fn device(&self) -> &D {
         &self.dev
     }
@@ -875,6 +942,7 @@ pub fn open(
     slot_calls: bool,
 ) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
     let m = Manifest::load(manifest)?;
+    let m = if slot_calls { m } else { m.without_slots() };
     let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
     for g in m.graphs() {
@@ -911,12 +979,27 @@ pub fn open(
     };
     let arena = dx_rt::Arena { bytes: end, tables: layout.tables };
     let session = plan.with_arena(arena).load(dx_rt::Submission::Fast, spin_us)?;
-    let dev = SessionDevice { session, io: layout.io, input: Vec::new(), output: Vec::new() };
+    let tables = layout.bases.iter().flatten().copied().collect();
+    let dev = SessionDevice { session, io: layout.io, trace: None, tables, input: Vec::new(), output: Vec::new() };
     let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;
     if regions.is_some() {
         npu.enable_slot_calls(regions, cfg.num_experts_per_tok)?;
     }
     Ok((cfg, w, npu))
+}
+
+/// Device bytes `m` needs without slot calls: `(graphs with their weights and I/O, arena)`. Reads
+/// graph headers and table sizes only; no device is opened.
+pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
+    let plan = dx_rt::SessionPlan::open(&m.graphs())?;
+    let graphs = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.device_bytes();
+    let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
+    let mut at = 0u64;
+    for e in m.layers.iter().filter_map(|l| l.experts.as_ref()) {
+        let len = std::fs::metadata(&e.table).map_err(|err| Error::system(&e.table.display().to_string(), &err))?.len();
+        at = (at + len).next_multiple_of(ALIGN);
+    }
+    Ok((graphs, at + widest.next_multiple_of(ALIGN)))
 }
 
 /// `true` when `fold` is the layout [`DeviceNpu`] expects of MLA: `W_UK` in `mla_q`, `W_UV` on
@@ -1274,6 +1357,26 @@ mod tests {
         let ga = a.generate(&mut dev, &[5, 9], 5, None, |_, _| {}).unwrap();
         let gb = b.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
         assert_eq!(ga, gb);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slot_graphs_are_left_out_and_traces_name_calls_by_graph() {
+        let dir = scratch("trace");
+        let (m, ..) = pack(&dir, true);
+        let all = m.graphs();
+        let slots: Vec<PathBuf> =
+            m.layers.iter().filter_map(|l| l.experts.as_ref()?.slots.as_ref()).map(|s| s.graph.clone()).collect();
+        assert!(!slots.is_empty());
+        let m = m.without_slots();
+        assert_eq!(m.graphs(), all.into_iter().filter(|g| !slots.contains(g)).collect::<Vec<_>>());
+        let stem = m.graphs()[1].file_stem().unwrap().to_str().unwrap().to_string();
+        let mut t = Trace::new(&dir.join("t"), &m).unwrap();
+        t.write(1, None, b"in", b"out").unwrap();
+        t.write(1, Some(64), b"in", b"out").unwrap();
+        assert!(t.write(m.graphs().len(), None, b"", b"").is_err());
+        assert_eq!(std::fs::read(dir.join(format!("t/00000-g001-{stem}.out"))).unwrap(), b"out");
+        assert_eq!(std::fs::read(dir.join(format!("t/00001-g001-{stem}-at64.in"))).unwrap(), b"in");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

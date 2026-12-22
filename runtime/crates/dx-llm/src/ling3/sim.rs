@@ -6,14 +6,11 @@
 //! encodings and the expert offsets are the device executor's own, so a sim run checks the pack
 //! and the runner together without a device. Slot calls are not simulated.
 //!
-//! With a trace folder each call keeps its input and output there as
-//! `NNNNN-gGGG-<graph>[-at<N>].in` and `.out`: the call number, the session graph index (the
-//! order of [`Manifest::graphs`]), the graph file's stem and, for a rebound call, the offset in
-//! its table file; little-endian FP32, the graph's whole input and output. That is what a
-//! comparison with the pack builder's own emulation needs.
+//! With a trace folder each call keeps its whole input and output there ([`Trace`]), for a
+//! comparison with the pack builder's own emulation or with a device run's trace.
 
 use super::Config;
-use super::device::{Device, DeviceNpu, Manifest};
+use super::device::{Device, DeviceNpu, Manifest, Trace};
 use super::host::load_host_layers;
 use super::runner::HostWeights;
 use crate::{Error, Result};
@@ -38,7 +35,7 @@ struct SimGraph {
 pub struct SimDevice {
     sim: PathBuf,
     work: PathBuf,
-    trace: Option<PathBuf>,
+    trace: Option<Trace>,
     graphs: Vec<SimGraph>,
     /// Every expert table, laid out as [`super::device::arena_tables`] does.
     tables: Vec<SimTable>,
@@ -78,9 +75,6 @@ impl SimDevice {
     /// `sim` is the `dxcc-sim` binary, `work` a scratch folder for the call files.
     pub fn new(m: &Manifest, sim: &Path, work: &Path, trace: Option<&Path>) -> Result<(Self, Vec<Option<u64>>)> {
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
-        if let Some(t) = trace {
-            std::fs::create_dir_all(t).map_err(|e| Error::system(&t.display().to_string(), &e))?;
-        }
         let mut graphs = Vec::new();
         for path in m.graphs() {
             let mut c = dxnn::Container::open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
@@ -96,7 +90,7 @@ impl SimDevice {
         let dev = Self {
             sim: sim.to_path_buf(),
             work: work.to_path_buf(),
-            trace: trace.map(Path::to_path_buf),
+            trace: trace.map(|t| Trace::new(t, m)).transpose()?,
             graphs,
             tables,
             calls: 0,
@@ -145,14 +139,8 @@ impl SimDevice {
         for (o, b) in out.iter_mut().zip(y.as_chunks::<4>().0) {
             *o = f32::from_le_bytes(*b);
         }
-        if let Some(t) = &self.trace {
-            let stem = g.path.file_stem().and_then(|s| s.to_str()).unwrap_or("graph");
-            let at = weights.map_or(String::new(), |(_, at)| format!("-at{at}"));
-            let name = format!("{:05}-g{graph:03}-{stem}{at}", self.calls);
-            for (ext, data) in [("in", &bytes), ("out", &y)] {
-                let p = t.join(format!("{name}.{ext}"));
-                std::fs::write(&p, data).map_err(|e| Error::system(&p.display().to_string(), &e))?;
-            }
+        if let Some(t) = &mut self.trace {
+            t.write(graph, weights.map(|(_, at)| at), &bytes, &y)?;
         }
         self.calls += 1;
         Ok(())
@@ -201,7 +189,7 @@ pub fn open_sim(
     trace: Option<&Path>,
 ) -> Result<(Config, HostWeights, DeviceNpu<SimDevice>)> {
     let path = if manifest.is_dir() { manifest.join("ling3.json") } else { manifest.to_path_buf() };
-    let m = Manifest::load(&path)?;
+    let m = Manifest::load(&path)?.without_slots();
     let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
     let (dev, bases) = SimDevice::new(&m, sim, work, trace)?;

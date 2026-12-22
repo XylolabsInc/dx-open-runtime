@@ -12,7 +12,7 @@ use dx_llm::{
     DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3, moe, npu_attn, resident,
 };
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -617,6 +617,12 @@ fn run(args: &[String]) -> Result<()> {
     if args.len() >= 3 && args[1] == "--ling3-host" {
         return run_ling3_host(&args[2..]);
     }
+    if args.len() >= 3 && args[1] == "--ling3" {
+        return run_ling3(&args[2..]);
+    }
+    if args.len() >= 3 && args[1] == "--ling3-plan" {
+        return ling3_plan(Path::new(&args[2])).map(|_| ());
+    }
     if args.len() >= 3 && args[1] == "--ling3-sim" {
         return run_ling3_sim(&args[2..]);
     }
@@ -662,9 +668,11 @@ fn run(args: &[String]) -> Result<()> {
 
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N]
-dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--trace DIR] [--ctx N]";
+dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--trace DIR] [--ctx N]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N]
+dx_open_llm --ling3-plan PACK";
 
-/// Options of `--ling3-host` and `--ling3-sim`.
+/// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
 struct Ling3Options {
     ids: Vec<PathBuf>,
     max_new: usize,
@@ -759,6 +767,34 @@ fn run_ling3_host(args: &[String]) -> Result<()> {
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
     ling3_prompts("ling3-host", &mut runner, &mut npu, &o)
+}
+
+/// Print the device memory a Ling-3.0 pack needs, without opening a device; returns its manifest path.
+fn ling3_plan(pack: &Path) -> Result<PathBuf> {
+    let path = if pack.is_dir() { pack.join("ling3.json") } else { pack.to_path_buf() };
+    let m = dx_llm::ling3::device::Manifest::load(&path)?.without_slots();
+    let (graphs, arena) = dx_llm::ling3::device::memory(&m)?;
+    println!(
+        "ling3-plan: graphs={} graph_bytes={graphs} arena_bytes={arena} total_bytes={}",
+        m.graphs().len(),
+        graphs + arena
+    );
+    Ok(path)
+}
+
+/// Ling-3.0 from a pack on the device, routed experts as rebound calls.
+fn run_ling3(args: &[String]) -> Result<()> {
+    let o = ling3_options(&args[1..], true)?;
+    let path = ling3_plan(Path::new(&args[0]))?;
+    let start = Instant::now();
+    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false)?;
+    if let Some(dir) = &o.trace {
+        let m = dx_llm::ling3::device::Manifest::load(&path)?.without_slots();
+        npu.device_mut().trace = Some(dx_llm::ling3::device::Trace::new(dir, &m)?);
+    }
+    let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
+    eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
+    ling3_prompts("ling3", &mut runner, &mut npu, &o)
 }
 
 /// Ling-3.0 from a pack, every NPU call run in `dxcc-sim`.
