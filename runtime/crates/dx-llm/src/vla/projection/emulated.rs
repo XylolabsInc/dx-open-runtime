@@ -29,6 +29,11 @@ impl RowGraph {
         if encoder.is_none() {
             return Err(bad("only graphs with host-encoded INT8 inputs can be emulated"));
         }
+        // Packed 2-, 4- or 6-bit weights can keep the section's size, so the size does not show them.
+        let widths = dx_pack::quant::GraphQuant::open(path).map_err(|e| bad(&e.to_string()))?.widths();
+        if widths.iter().ne([&8]) {
+            return Err(bad(&format!("weights of {widths:?} bits; only INT8 weights can be emulated")));
+        }
         let (inputs, outputs) = (model.inputs[0].channels, model.outputs[0].channels);
         let mut data = vec![0; model.weight.size as usize];
         dxnn::Container::open(path)?.read(model.weight, &mut data)?;
@@ -116,5 +121,115 @@ impl RowDevice for EmulatedRows {
             rest = next;
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dxnn::RowGraphFile;
+    use crate::vla::tests::{TestDir, tensor_file};
+
+    struct One([Op; 1]);
+
+    impl RowLayout for One {
+        fn ops(&self) -> &[Op] {
+            &self.0
+        }
+    }
+
+    const ROWS: usize = 4;
+    const K: usize = 128;
+    const N: usize = 192;
+
+    fn weights() -> Vec<i8> {
+        (0..N * K).map(|i| ((i * 37 + i / K * 11) % 255) as i8).collect()
+    }
+
+    /// A pack whose only projection is one or two graphs, and its rows run without a card.
+    fn run(x: &[f32], planes: usize, bits: [u32; 2], swap: bool) -> Result<Vec<f32>> {
+        let dir = TestDir::new();
+        let (w, grid) = (weights(), (f32::from_bits(1_123_942_144), f32::from_bits(3_137_208_064)));
+        let scale: Vec<f32> = (0..N).map(|i| (1.0 + i as f32 / 64.0) / (grid.0 * 127.0)).collect();
+        // Both planes add the bias; it removes the grid's offset.
+        let bias: Vec<f32> = w
+            .as_chunks::<K>()
+            .0
+            .iter()
+            .zip(&scale)
+            .map(|(w, s)| -s * grid.1 * w.iter().map(|&v| f32::from(v)).sum::<f32>())
+            .collect();
+        let mut list = String::new();
+        // 64 outputs in the first graph, 128 in the second
+        for (name, outputs) in [("a", 0..64), ("b", 64..N)] {
+            let n = outputs.len();
+            RowGraphFile {
+                rows: ROWS,
+                inputs: K,
+                outputs: n,
+                planes,
+                bits,
+                weights: &w[outputs.start * K..outputs.end * K],
+                scale: &scale[outputs.clone()],
+                bias: &bias[outputs],
+                grid,
+            }
+            .write(&dir.0.join(format!("{name}.dxnn")));
+            list += &format!("p {name} {ROWS} {K} {n} {n}\n");
+        }
+        if swap {
+            let lines: Vec<_> = list.lines().rev().collect();
+            list = lines.join("\n");
+        }
+        std::fs::write(dir.0.join("prefill.txt"), list).unwrap();
+        std::fs::write(dir.0.join("twoplane.txt"), if planes == 2 { "p" } else { "" }).unwrap();
+        std::fs::write(dir.0.join("scales_prefill.f32"), [1.0f32; K + N].map(f32::to_le_bytes).concat()).unwrap();
+        tensor_file(&dir.0.join("small.f32"), &[]);
+        let op =
+            Op { name: "p".into(), input: K, output: N, rows: ROWS, bias: None, fused: false, host_allowed: false };
+        let layout = One([op]);
+        let mut projections = DeviceProjections::emulated(&dir.0, &dir.0, &layout)?;
+        projections.run(0, &layout.0[0], x, &mut Timing::default())
+    }
+
+    fn relative_error(y: &[f32], x: &[f32]) -> f64 {
+        let w = weights();
+        let (mut error, mut norm) = (0.0f64, 0.0f64);
+        for (y, x) in y.as_chunks::<N>().0.iter().zip(x.as_chunks::<K>().0) {
+            for ((i, y), w) in y.iter().enumerate().zip(w.as_chunks::<K>().0) {
+                let sum: f64 = x.iter().zip(w).map(|(&x, &w)| f64::from(x) * f64::from(w)).sum();
+                let want = sum * f64::from(1.0 + i as f32 / 64.0) / 127.0;
+                error += (f64::from(*y) - want).powi(2);
+                norm += want * want;
+            }
+        }
+        (error / norm).sqrt()
+    }
+
+    #[test]
+    fn graph_files_run_as_the_product_with_one_and_two_planes() {
+        // 6 rows: one full submission and a short one
+        let x: Vec<f32> = (0..6 * K).map(|i| ((i * 73 % 1009) as f32 / 504.5 - 1.0) * (1 + i / K) as f32).collect();
+        let (one, two) = (
+            relative_error(&run(&x, 1, [8, 0], false).unwrap(), &x),
+            relative_error(&run(&x, 2, [8, 0], false).unwrap(), &x),
+        );
+        assert!((1e-4..1e-2).contains(&one), "one plane {one:e}");
+        assert!(two < 1e-4, "two planes {two:e}");
+        // tiles in the wrong order are a wrong result, not an error
+        assert!(relative_error(&run(&x, 1, [8, 0], true).unwrap(), &x) > 0.1);
+    }
+
+    #[test]
+    fn packed_weights_are_refused() {
+        for bits in [[2, 0], [4, 0], [6, 0], [8, 4], [0, 4], [4, 8], [0, 0]] {
+            let err = run(&[1.0; K], 1, bits, false).unwrap_err().to_string();
+            assert!(err.contains("only INT8 weights"), "{bits:?}: {err}");
+        }
+        // The reader takes odd widths for the next lower even one; its length check then fails.
+        for bits in [[5, 0], [7, 0], [8, 5], [8, 7]] {
+            assert!(run(&[1.0; K], 1, bits, false).is_err(), "{bits:?}");
+        }
+        assert!(run(&[1.0; K], 1, [8, 8], false).is_ok());
     }
 }
