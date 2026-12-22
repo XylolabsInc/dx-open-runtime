@@ -80,9 +80,38 @@ impl VisionEncoder {
         Ok(Self { pack: Pack::load(dir, model_config)?, pool: crate::pool(threads)? })
     }
 
-    /// Read all processor rows, including padding, and validate the full file.
-    pub fn read_pixels(path: &Path) -> Result<Vec<f32>> {
-        read_f32(path, PIXEL_ROWS * PATCH_WIDTH)
+    /// Read all processor rows, including padding, and validate the full file. The position tables of
+    /// the pack fit one patch grid only, and the pixels do not show their grid, so `FILE.grid` beside
+    /// `FILE.f32` must name it ("ROWS COLUMNS").
+    pub fn read_pixels(&self, path: &Path) -> Result<Vec<f32>> {
+        let d = &self.pack.dims;
+        let grid_path = path.with_extension("grid");
+        let grid = std::fs::read_to_string(&grid_path).map_err(|e| {
+            Error::invalid(format!(
+                "{}: {e}; make the pixel and grid files with tools/llm/export_gemma4_pixels.py",
+                grid_path.display()
+            ))
+        })?;
+        let sides: Vec<_> = grid.split_whitespace().map(str::parse::<usize>).collect();
+        if sides != [Ok(d.grid_h), Ok(d.grid_w)] {
+            return Err(Error::invalid(format!(
+                "{}: the pack needs a grid of {} x {} patches; resize the picture with tools/llm/export_gemma4_pixels.py",
+                grid_path.display(),
+                d.grid_h,
+                d.grid_w
+            )));
+        }
+        let pixels = read_f32(path, PIXEL_ROWS * PATCH_WIDTH)?;
+        self.check_padding(&pixels).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
+        Ok(pixels)
+    }
+
+    fn check_padding(&self, pixels: &[f32]) -> Result<()> {
+        let rows = self.pack.dims.patches;
+        if pixels[rows * PATCH_WIDTH..].iter().any(|&v| v != 0.0) {
+            return Err(Error::invalid(format!("more than {rows} patches; the picture does not fit the pack's grid")));
+        }
+        Ok(())
     }
 
     pub fn device_backend(
@@ -126,6 +155,7 @@ impl VisionEncoder {
         if pixels.len() != PIXEL_ROWS * PATCH_WIDTH || pixels.iter().any(|v| !v.is_finite()) {
             return Err(Error::invalid("expected 2520 rows of 768 finite pixel values"));
         }
+        self.check_padding(pixels)?;
         let pack = &self.pack;
         let d = &pack.dims;
         let pool = self.pool.as_ref();

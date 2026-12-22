@@ -120,23 +120,42 @@ fn prepare_outputs(dir: &Path, pixels: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// The simulator's folder for its two exchange files. Dropping it removes those files and the folder.
+struct SimWork(Option<PathBuf>);
+
+impl Drop for SimWork {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            for name in ["in.bin", "out.bin"] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
 fn run(o: Options) -> Result<()> {
     dx_llm::build_info::check(TOOL, o.allow_generic_build)?;
     let outputs = prepare_outputs(&o.output, &o.pixels)?;
     let vision = VisionEncoder::load(&o.pack, o.model_config.as_deref(), o.threads)?;
+    // Refuse a bad pixel file before the card is opened or anything is written.
+    for path in &o.pixels {
+        vision.read_pixels(path)?;
+    }
+    let mut work = SimWork(None);
     let mut backend: Box<dyn LinearBackend + '_> = match (&o.fp32, &o.sim, &o.graphs) {
         (Some(dense), _, _) => Box::new(vision.fp32_backend(dense)?),
         (_, Some(sim), Some(graphs)) => {
-            let work = o.output.join(format!("sim-work-{}", std::process::id()));
-            fs::create_dir(&work).map_err(|e| Error::system(&format!("mkdir {}", work.display()), &e))?;
-            Box::new(vision.sim_backend(sim, graphs, &work)?)
+            let dir = o.output.join(format!("sim-work-{}", std::process::id()));
+            fs::create_dir(&dir).map_err(|e| Error::system(&format!("mkdir {}", dir.display()), &e))?;
+            Box::new(vision.sim_backend(sim, graphs, work.0.insert(dir))?)
         }
         (_, _, Some(graphs)) => Box::new(vision.device_backend(graphs, o.submission, o.spin_us)?),
         _ => return Err(Error::invalid(USAGE)),
     };
 
     for (path, output) in o.pixels.iter().zip(&outputs) {
-        let pixels = VisionEncoder::read_pixels(path)?;
+        let pixels = vision.read_pixels(path)?;
         for rep in 1..=o.repeat {
             let (embeddings, timing) = vision.encode_with_backend(&mut *backend, &pixels)?;
             if rep == 1 {

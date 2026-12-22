@@ -56,7 +56,8 @@ impl Fixture {
     }
 
     fn pixels() -> Vec<f32> {
-        let mut data = vec![100.0; PIXEL_ROWS * PATCH_WIDTH];
+        let mut data = vec![0.0; PIXEL_ROWS * PATCH_WIDTH];
+        data[..8 * PATCH_WIDTH].fill(100.0);
         for (r, row) in data.as_chunks_mut::<PATCH_WIDTH>().0.iter_mut().take(8).enumerate() {
             row[..4].copy_from_slice(&[r as f32 / 8.0, 0.5, 0.25, 0.75]);
         }
@@ -334,16 +335,44 @@ fn simulator_validates_every_graph_shape_before_running() {
 }
 
 #[test]
-fn pixels_require_the_full_finite_processor_tensor() {
+fn pixel_files_must_be_complete_and_fit_the_grid() {
     let fixture = Fixture::new();
-    let path = fixture.0.join("pixels.f32");
-    let mut bytes = vec![0; PIXEL_ROWS * PATCH_WIDTH * 4];
-    fixture.write("pixels.f32", &bytes[..bytes.len() - 4]);
-    assert!(VisionEncoder::read_pixels(&path).unwrap_err().to_string().contains("expected"));
-    let pad = &mut bytes[8 * PATCH_WIDTH * 4..][..4];
-    pad.copy_from_slice(&f32::NAN.to_le_bytes());
-    fixture.write("pixels.f32", bytes);
-    assert!(VisionEncoder::read_pixels(&path).unwrap_err().to_string().contains("finite FP32"));
+    let encoder = fixture.load(1).unwrap();
+    let path = fixture.0.join("photo.f32");
+    let error = || encoder.read_pixels(&path).unwrap_err().to_string();
+    let mut values = Fixture::pixels();
+    values[8 * PATCH_WIDTH..].fill(0.0);
+    let write = |v: &[f32]| fixture.write("photo.f32", v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    write(&values);
+    assert!(error().contains("export_gemma4_pixels.py"), "a missing grid file");
+    for (grid, ok) in [("2 4\n", true), ("4 2", false), ("8 1", false), ("2", false), ("2 4 1", false), ("2 x", false)]
+    {
+        fixture.write("photo.grid", grid);
+        assert_eq!(encoder.read_pixels(&path).is_ok(), ok, "{grid}");
+    }
+    assert!(error().contains("grid of 2 x 4 patches"));
+    fixture.write("photo.grid", "2 4\n");
+    // A black last patch is a valid picture, not padding.
+    values[7 * PATCH_WIDTH..].fill(0.0);
+    write(&values);
+    assert_eq!(encoder.read_pixels(&path).unwrap(), values);
+    values[8 * PATCH_WIDTH] = 0.5;
+    write(&values);
+    assert!(error().contains("more than 8 patches"));
+    assert!(encoder.encode_with_backend(&mut Unreachable, &values).unwrap_err().to_string().contains("more than 8"));
+    values[8 * PATCH_WIDTH] = f32::NAN;
+    write(&values);
+    assert!(error().contains("finite FP32"));
+    write(&values[1..]);
+    assert!(error().contains("expected"));
+}
+
+struct Unreachable;
+
+impl LinearBackend for Unreachable {
+    fn project(&mut self, _: ProjectOp<'_>, _: &mut [f32], _: &mut Timing) -> Result<()> {
+        unreachable!("the pixels are refused first")
+    }
 }
 
 fn assert_total(t: VisionTiming) {

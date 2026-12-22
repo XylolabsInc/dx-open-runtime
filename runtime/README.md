@@ -3,7 +3,7 @@
 
 # Runtime
 
-Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
+Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vision`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
 
 ## Build
 
@@ -24,7 +24,7 @@ Run these from the repository root so Cargo picks up [`.cargo/config.toml`](../.
 | `dx-pack` | Zero-copy `.dxpack` (`DXPK` v1), `xylo_ext`, `SharedWeightPlanner`, ABI 4 `ExecChainScheduler`, hybrid DAG. |
 | `dx-profiler` | Perfetto / Chrome Trace exporter and LPDDR5 roofline/hotspot analyzer. |
 | `dx-llm` | Dense, LFM3, VLM, Nemotron-H, SmolVLA, and Qwen3-TTS decoders, host math, sampling. |
-| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_pack`, `dx_open_prof`. |
+| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vision`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`. |
 | `dx-capi` / `dx-python` | C ABI (`libdx_open`) and PyO3 `dx_open` module. |
 
 ## Device
