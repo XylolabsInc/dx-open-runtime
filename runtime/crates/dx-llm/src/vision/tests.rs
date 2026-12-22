@@ -239,6 +239,76 @@ fn tiny_pack_runs_end_to_end_on_mock_and_bf16_backends() {
     assert!(err.to_string().contains("non-finite BF16"));
 }
 
+/// The device path through the production session on a mock card: padded outputs, uneven scales and a
+/// short last block (8 rows in graphs of 3) must give what the CPU path gives with the same weights.
+#[test]
+fn device_backend_on_a_mock_card_matches_the_cpu_path() {
+    use dx_rt_test::{MockCard, SessionPlan as MockPlan, Submission as MockSubmission};
+
+    const SEQ: usize = 3;
+    let fixture = Fixture::new();
+    let scales: Vec<f32> = (0..SCALE_COUNT).map(|i| 0.5 + 0.25 * (i * 7 % 11) as f32).collect();
+    fixture.write("scales.f32", scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let encoder = fixture.load(2).unwrap();
+    // Multiples of 1/16 up to 14/16 are exact in BF16.
+    let weights: Vec<f32> =
+        (0..encoder.pack.weight_count).map(|i| ((i * 37 + 11) % 29) as f32 / 16.0 - 0.875).collect();
+    fixture.write(
+        "dense.bf16",
+        weights.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>(),
+    );
+    let pixels = Fixture::pixels();
+    let mut dense = encoder.fp32_backend(&fixture.0.join("dense.bf16")).unwrap();
+    let (want, _) = encoder.encode_with_backend(&mut dense, &pixels).unwrap();
+
+    let graphs = &encoder.pack.graphs;
+    let paths: Vec<_> = graphs.iter().map(|g| fixture.0.join(format!("{}.dxnn", g.name))).collect();
+    for (g, path) in graphs.iter().zip(&paths) {
+        assert_eq!(g.seq, SEQ);
+        crate::test_dxnn::write_dxnn(path, SEQ, g.input, g.output.next_multiple_of(64), b"w", 960);
+    }
+    let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+    let shapes: Vec<_> = graphs.iter().map(|g| (g.input, g.output, g.weights.clone(), g.scales.clone())).collect();
+    {
+        let mut card = card.lock().unwrap();
+        card.exec_inf_us = Some(10);
+        card.eval = Some(Box::new(move |slot, input, output| {
+            let (k, n, w, s) = &shapes[slot as usize];
+            let (stride, padded) = (k.next_multiple_of(16), n.next_multiple_of(64));
+            for r in 0..SEQ {
+                let x: Vec<f32> = (0..*k)
+                    .map(|i| f32::from_le_bytes(input[(r * stride + i) * 4..][..4].try_into().unwrap()))
+                    .collect();
+                assert!(x.iter().all(|v| v.abs() <= 1.0), "input outside the calibrated grid");
+                for o in 0..padded {
+                    // The graph holds W / (input scale * output scale). Padding channels hold junk.
+                    let y = if o < *n {
+                        let row = &weights[w.start + o * k..][..*k];
+                        x.iter().zip(row).zip(&scales[s.start..]).map(|((x, w), s)| x * w / s).sum::<f32>()
+                            / scales[s.start + k + o]
+                    } else {
+                        1e6
+                    };
+                    output[(r * padded + o) * 4..][..4].copy_from_slice(&y.to_le_bytes());
+                }
+            }
+        }));
+    }
+    let plan = MockPlan::open(&paths).unwrap();
+    encoder.pack.check_models(&paths, plan.models()).unwrap();
+    let session = plan.load(MockSubmission::Fast, 0).unwrap();
+    let mut device = DeviceBackend { session, pack: &encoder.pack, pool: encoder.pool.as_ref(), gain: Vec::new() };
+    let (got, timing) = encoder.encode_with_backend(&mut device, &pixels).unwrap();
+    assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
+    let peak = want.data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    for (g, w) in got.data.iter().zip(&want.data) {
+        assert!((g - w).abs() <= 2e-5 * peak, "device {g}, CPU {w}");
+    }
+    // Eight graphs over 8 rows take three calls each; the last graph has two pooled rows.
+    assert_eq!(timing.calls, 8 * 3 + 1);
+    assert_total(timing);
+}
+
 #[test]
 fn simulator_handles_padded_channels_scales_and_short_tail() {
     use std::os::unix::fs::PermissionsExt;

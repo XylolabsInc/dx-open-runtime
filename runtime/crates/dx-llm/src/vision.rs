@@ -11,7 +11,7 @@ use crate::ctc::{LinearBackend, ProjectOp, ProjectionTiming, SimBackend};
 use crate::host_simd::{dot_bf16_fast, gelu_mul_in_place_fast};
 use crate::multimodal::SoftTokens;
 use crate::pack::Table16;
-use crate::prefill::{PrefillTiming, Rows, each_row, prefill_project};
+use crate::prefill::{PrefillSession, PrefillTiming, Rows, each_row, prefill_project};
 use crate::{Error, Result, Submission, Timing, add_residual};
 use dx_rt::{Session, SessionPlan};
 use math::{Attention, norm_in_place, norm_into, rotary, spatial_pool};
@@ -268,14 +268,14 @@ impl<B: LinearBackend + ?Sized> Projector<'_, B> {
     }
 }
 
-struct DeviceBackend<'a> {
-    session: Session,
+struct DeviceBackend<'a, S = Session> {
+    session: S,
     pack: &'a Pack,
     pool: Option<&'a ThreadPool>,
     gain: Vec<f32>,
 }
 
-impl DeviceBackend<'_> {
+impl<S: PrefillSession> DeviceBackend<'_, S> {
     fn project_timed(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut impl PrefillTiming) -> Result<()> {
         let ProjectOp { graph_id, x, k, n, rows, .. } = op;
         let g = &self.pack.graphs[graph_id];
@@ -301,7 +301,7 @@ impl DeviceBackend<'_> {
     }
 }
 
-impl LinearBackend for DeviceBackend<'_> {
+impl<S: PrefillSession> LinearBackend for DeviceBackend<'_, S> {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()> {
         self.project_timed(op, out, timing)
     }
