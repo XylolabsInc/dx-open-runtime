@@ -20,7 +20,7 @@ use std::time::Instant;
 const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
-            [--plan] [--continuation-only]
+            [--plan] [--embed [--planes 1|2] [--pack-texts]] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
@@ -52,6 +52,9 @@ struct Options {
     npu_attn_layer: bool,
     explicit_context: bool,
     plan: bool,
+    embed: bool,
+    planes: u8,
+    pack_texts: bool,
     trace: bool,
     continuation_only: bool,
     fixed_length: bool,
@@ -99,6 +102,9 @@ fn parse(args: &[String]) -> Result<Options> {
         npu_attn_layer: false,
         explicit_context: false,
         plan: false,
+        embed: false,
+        planes: 1,
+        pack_texts: false,
         trace: false,
         continuation_only: false,
         fixed_length: false,
@@ -144,6 +150,8 @@ fn parse(args: &[String]) -> Result<Options> {
             "--npu-attn-layer" => o.npu_attn_layer = true,
             "--lfm3" => o.lfm3 = true,
             "--plan" => o.plan = true,
+            "--embed" => o.embed = true,
+            "--pack-texts" => o.pack_texts = true,
             "--trace" => o.trace = true,
             "--fixed-length" | "--ignore-eos" => o.fixed_length = true,
             "--prefill" => o.prefill = true,
@@ -182,6 +190,7 @@ fn parse(args: &[String]) -> Result<Options> {
                     "--spin-us" => o.spin_us = number::<u32>(value)?,
                     "--seed" => o.seed = number::<u64>(value)?,
                     "--threads" => o.threads = number::<usize>(value)?,
+                    "--planes" => o.planes = number::<u8>(value)?,
                     "--kv-dtype" => o.kv_dtype = KvDtype::parse(value)?,
                     "--image-embeds" => o.image_embeds = Some(value.into()),
                     "--vis4" => o.vis4 = Some(value.into()),
@@ -269,10 +278,35 @@ fn parse(args: &[String]) -> Result<Options> {
         return Err(Error::invalid("incompatible decoder selection"));
     }
     if o.plan {
-        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() {
+        if o.context < 1 || o.pack.is_none() || o.graphs.is_none() || o.fp32.is_some() || o.prefill_dir.is_some() || o.embed {
             return Err(Error::invalid(USAGE));
         }
         return Ok(o);
+    }
+    if !(1..=2).contains(&o.planes) || (o.planes == 2 && !o.embed) {
+        return Err(Error::invalid("--planes takes 1 or 2, and 2 only with --embed"));
+    }
+    if o.pack_texts && !o.embed {
+        return Err(Error::invalid("--pack-texts needs --embed"));
+    }
+    if o.embed
+        && (o.lfm3
+            || o.hybrid
+            || o.resident_dir.is_some()
+            || o.npu_attn.is_some()
+            || o.fp32.is_some()
+            || o.trace
+            || o.reference.is_some()
+            || o.prefill_dir.is_some()
+            || o.image_embeds.is_some()
+            || o.vis4.is_some()
+            || o.deepstack.is_some()
+            || o.mrope_grid.is_some()
+            || !o.media.embeds.is_empty()
+            || o.media.vision.is_some()
+            || o.media.audio.is_some())
+    {
+        return Err(Error::invalid("--embed is only supported for dense batched-prefill graph packs"));
     }
     let has_model = o.graphs.is_some() != o.fp32.is_some();
     if (!o.lfm3 && o.fp32.is_some())
@@ -563,6 +597,144 @@ fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     run_all(&mut engine, o, &[], start)
 }
 
+/// `--embed --pack-texts`: texts share prefill frames; one longer than a frame runs alone. Writes the
+/// same `<stem>.embed.f32` vectors and one `frames.csv` row per frame.
+fn embed_packed(engine: &mut dense::Decoder, o: &Options, output: &std::path::Path) -> Result<()> {
+    use dx_llm::Timing;
+    let mut texts = Vec::with_capacity(o.ids.len());
+    for ids in &o.ids {
+        let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&ids.display().to_string(), &e))?;
+        let tokens = dx_llm::driver::token_ids(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))?;
+        if tokens.is_empty() || tokens.len() > engine.context() {
+            return Err(Error::range("invalid embedding token count"));
+        }
+        texts.push(tokens);
+    }
+    let rows = engine.prefill_rows();
+    let lens: Vec<usize> = texts.iter().map(Vec::len).collect();
+    let mut frames = dense::pack_frames(&lens, rows);
+    frames.extend((0..texts.len()).filter(|&t| lens[t] > rows).map(|t| vec![t]));
+    let mut csv = String::from("frame,texts,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms\n");
+    let mut total = 0.0;
+    for (i, frame) in frames.iter().enumerate() {
+        let parts: Vec<&[i64]> = frame.iter().map(|&t| texts[t].as_slice()).collect();
+        let tokens: usize = parts.iter().map(|p| p.len()).sum();
+        let mut timing = Timing::default();
+        let t0 = Instant::now();
+        let vectors = if tokens > rows {
+            vec![engine.embed(parts[0], &mut timing)?]
+        } else {
+            engine.embed_frame(&parts, &mut timing)?
+        };
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total += wall_ms;
+        if o.verify_shared_weights && engine.residency().mapped_bytes == 0 {
+            engine.verify_shared_weights()?.check("post_run")?;
+        }
+        for (&t, v) in frame.iter().zip(&vectors) {
+            let stem = o.ids[t].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let path = output.join(format!("{stem}.embed.f32"));
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(&path, &bytes).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+        }
+        let host_ms = (wall_ms - timing.runtime).max(0.0);
+        csv += &format!(
+            "{i},{},{tokens},{wall_ms:.3},{:.3},{:.3},{host_ms:.3}\n",
+            frame.len(),
+            timing.device,
+            timing.runtime
+        );
+        println!("frame={i} texts={} tokens={tokens} wall_ms={wall_ms:.3}", frame.len());
+    }
+    let path = output.join("frames.csv");
+    std::fs::write(&path, csv).map_err(|e| Error::system(&path.display().to_string(), &e))?;
+    println!("packed texts={} frames={} wall_ms={total:.3}", texts.len(), frames.len());
+    Ok(())
+}
+
+fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result<()> {
+    use dx_llm::Timing;
+    engine.set_async_reap(o.async_reap);
+    engine.set_numerics(o.numerics);
+    engine.set_threads(o.threads)?;
+    engine.set_kv_dtype(o.kv_dtype)?;
+    engine.set_activation_planes(o.planes)?;
+    let profiling = o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some();
+    let profiler = if profiling {
+        let model_label = resolve_profile_label(o);
+        let p = Arc::new(Profiler::new(model_label));
+        p.set_peak_bw_gbs(o.peak_bw_gbs);
+        engine.set_profiler(Some(Arc::clone(&p)));
+        Some(p)
+    } else {
+        engine.set_profiler(None);
+        None
+    };
+    let r = engine.residency();
+    println!(
+        "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} prefill_rows={} ctx={} embed_dim={}",
+        start.elapsed().as_secs_f64() * 1000.0,
+        r.graphs,
+        r.device_bytes,
+        r.pinned_buffers,
+        r.dma_buffers,
+        r.mapped_bytes,
+        r.spin_us,
+        engine.prefill_rows(),
+        engine.context(),
+        engine.width()
+    );
+    if o.verify_shared_weights {
+        engine.post_load_weight_report()?.check("post_load")?;
+    }
+    let output = o.output.clone().expect("validated");
+    if o.pack_texts {
+        embed_packed(engine, o, &output)?;
+    }
+    for ids in o.ids.iter().filter(|_| !o.pack_texts) {
+        let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&ids.display().to_string(), &e))?;
+        let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let tokens = dx_llm::driver::token_ids(first_line)?;
+        let t0 = Instant::now();
+        let mut timing = Timing::default();
+        let vec = engine.embed(&tokens, &mut timing)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if o.verify_shared_weights && engine.residency().mapped_bytes == 0 {
+            engine.verify_shared_weights()?.check("post_run")?;
+        }
+        let stem = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let emb_path = output.join(format!("{stem}.embed.f32"));
+        let bytes: Vec<u8> = vec.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&emb_path, &bytes).map_err(|e| Error::system(&emb_path.display().to_string(), &e))?;
+        let tok_per_s = if wall_ms > 0.0 { tokens.len() as f64 / (wall_ms / 1000.0) } else { 0.0 };
+        let host_ms = (wall_ms - timing.runtime).max(0.0);
+        let csv_path = output.join(format!("{stem}.csv"));
+        let csv = format!(
+            "prompt,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms,tok_per_s\n{stem},{},{wall_ms:.3},{:.3},{:.3},{host_ms:.3},{tok_per_s:.2}\n",
+            tokens.len(),
+            timing.device,
+            timing.runtime,
+        );
+        std::fs::write(&csv_path, csv).map_err(|e| Error::system(&csv_path.display().to_string(), &e))?;
+        println!("done={stem} prompt_tokens={} wall_ms={wall_ms:.3} tok_per_s={tok_per_s:.2}", tokens.len());
+    }
+    if let Some(p) = profiler {
+        if let Some(path) = &o.profile_trace {
+            p.write_perfetto_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if let Some(path) = &o.profile_json {
+            p.write_summary_json(path).map_err(|e| Error::runtime(e.to_string()))?;
+        }
+        if o.profile_summary {
+            print!("{}", p.analyze().format_table());
+        }
+    }
+    if o.verify_shared_weights {
+        engine.close_and_verify_shared_weights()?.check("exit")?;
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     if args.len() == 2 && args[1] == "--help" {
         print!("{USAGE}");
@@ -654,6 +826,10 @@ fn run(args: &[String]) -> Result<()> {
         let mut engine =
             lfm3::Lfm3::with_options(&pack, &graphs, o.fp32.as_deref(), context, o.batch, o.prefill, device)?;
         run_all(&mut engine, &o, &splices, start)
+    } else if o.embed {
+        let graphs = o.graphs.clone().expect("validated");
+        let mut engine = dense::Decoder::open_embed(&pack, &graphs, context, device)?;
+        run_embed(&mut engine, &o, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");
         // --prefill-dir names the pXX folder; plain --prefill uses pXX graphs beside the decode ones.
@@ -1105,5 +1281,24 @@ mod tests {
         assert!(parse(&args(&["--profile-label", "node.invalid"])).is_err());
         assert!(parse(&args(&["--profile-label", "a/b"])).is_err());
         assert!(parse(&args(&["--profile-label", ""])).is_err());
+    }
+
+    #[test]
+    fn parses_embed_flag_and_rejects_incompatible_modes() {
+        let emb = parse(&args(&["--embed", "--fast", "--threads", "4"])).unwrap();
+        assert!(emb.embed);
+        assert_eq!(emb.threads, 4);
+        assert!(parse(&args(&["--embed", "--lfm3"])).is_err());
+        assert!(parse(&args(&["--embed", "--trace"])).is_err());
+        assert!(parse(&args(&["--embed", "--ref-topk", "r"])).is_err());
+        assert!(parse(&args(&["--embed", "--plan"])).is_err());
+        assert!(parse(&args(&["--embed", "--prefill-dir", "p"])).is_err());
+        assert_eq!(emb.planes, 1);
+        assert_eq!(parse(&args(&["--embed", "--planes", "2"])).unwrap().planes, 2);
+        assert!(parse(&args(&["--embed", "--planes", "3"])).is_err());
+        assert!(parse(&args(&["--planes", "2"])).is_err());
+        assert!(!emb.pack_texts);
+        assert!(parse(&args(&["--embed", "--pack-texts"])).unwrap().pack_texts);
+        assert!(parse(&args(&["--pack-texts"])).is_err());
     }
 }

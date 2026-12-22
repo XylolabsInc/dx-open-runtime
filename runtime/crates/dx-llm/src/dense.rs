@@ -15,9 +15,10 @@
 //! LM head with decode, swapping banks when combined graphs exceed ~3.82 GiB or need more
 //! slots than execution ABI 3 allows in fast mode.
 
+use crate::down_rotation::DownRot;
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
-    rms_in_place_fast, rotate, swiglu, swiglu_lfm3,
+    rms_in_place_fast, rotate, scaled_absmax, swiglu, swiglu_lfm3,
 };
 use crate::multimodal::PromptPlan;
 use crate::npu_attn::{Attn, Companion, NpuAttention};
@@ -310,7 +311,7 @@ struct LayerGraphs {
     next_qkv: Option<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DecodePlan {
     paths: Vec<PathBuf>,
     layers: Vec<LayerGraphs>,
@@ -532,6 +533,19 @@ impl PrefillPlan {
         }
         if paths.iter().all(|p| p.is_file()) { Self { paths, ffn2 } } else { Self::default() }
     }
+
+    /// Strict batched-prefill plan for embedding packs: requires `pXX_{kind}.dxnn` for every layer
+    /// without falling back to single-token `lXX_*` decode graphs.
+    fn detect_embed(folder: &Path, d: &Dimensions) -> Self {
+        let ffn2 = folder.join("p00_ffn2.dxnn").is_file() && !folder.join("p00_mlp_in.dxnn").is_file();
+        let mut paths = Vec::new();
+        for i in 0..d.layers {
+            for kind in body_kinds(ffn2) {
+                paths.push(folder.join(format!("p{i:02}_{kind}.dxnn")));
+            }
+        }
+        if !paths.is_empty() && paths.iter().all(|p| p.is_file()) { Self { paths, ffn2 } } else { Self::default() }
+    }
 }
 
 /// Offsets always follow the scale file, even when a single graph replaces several projections.
@@ -744,6 +758,49 @@ fn split_outliers(
     }
 }
 
+/// The part of each projection input row that the graph's INT8 input conversion drops. Row `r`
+/// of `x` (stride `xs`, `k` inputs) is scaled by `in_s` and its gain `max |x * s|`, as the
+/// projection packs it, and rounded to 127 levels; `e` (stride `k`) gets `x` minus that value.
+fn rounding_residual(x: &[f32], xs: usize, k: usize, in_s: &[f32], count: usize, e: &mut [f32]) {
+    for r in 0..count {
+        let row = &x[r * xs..r * xs + k];
+        let g = scaled_absmax(row, in_s);
+        let inv = 1.0 / g;
+        for ((d, &v), &s) in e[r * k..(r + 1) * k].iter_mut().zip(row).zip(in_s) {
+            let u = (v * s) * inv * 127.0;
+            *d = if s == 0.0 { 0.0 } else { (u - u.round_ties_even()) * (g / (127.0 * s)) };
+        }
+    }
+}
+
+/// Second INT8 activation plane of one batched projection: the same graph on the rounding
+/// residual of `x`, added to `y`. Together the two planes carry about 15 bits of each input.
+#[allow(clippy::too_many_arguments)]
+fn second_plane(
+    session: &mut Session,
+    pool: Option<&rayon::ThreadPool>,
+    graph: usize,
+    scales: &[f32],
+    gain: &mut [f32],
+    (x, xs, k): (&[f32], usize, usize),
+    (y, ys, n): (&mut [f32], usize, usize),
+    (e, ey): (&mut [f32], &mut [f32]),
+    count: usize,
+    timing: &mut Timing,
+) -> Result<()> {
+    let rows = gain.len();
+    rounding_residual(x, xs, k, &scales[..k], count, e);
+    let io = Rows { x: &e[..rows * k], xs: k, k, y: &mut ey[..rows * n], ys: n, n };
+    prefill_project(session, pool, graph, None, None, None, scales, gain, io, count, timing)?;
+    let ey = &*ey;
+    each_row(pool, y, ys, count, |r, dst| {
+        for (d, &v) in dst[..n].iter_mut().zip(&ey[r * n..(r + 1) * n]) {
+            *d += v;
+        }
+        Ok(())
+    })
+}
+
 #[derive(Debug)]
 struct Layer {
     keys: Vec<f32>,
@@ -772,6 +829,48 @@ struct PrefillBufs {
     gain: Vec<f32>,
     masked: Vec<f32>,
     extra: Vec<f32>,
+    /// INT8 activation planes per projection (1, or 2 to also run the rounding residual).
+    planes: u8,
+    /// Second-plane input and output rows (empty with one plane).
+    res: Vec<f32>,
+    res_y: Vec<f32>,
+    /// Sequence position of each row of a frame that packs several texts (empty: consecutive).
+    positions: Vec<usize>,
+}
+
+/// Sequence position of row `r` in a frame that starts at `first`.
+fn row_position(positions: &[usize], first: usize, r: usize) -> usize {
+    positions.get(r).copied().unwrap_or(first + r)
+}
+
+/// Rows of a frame that holds texts of `lens` tokens one after another: the sequence position of
+/// every row (restarting at 0 per text) and the last row of each text.
+fn frame_layout(lens: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let positions = lens.iter().flat_map(|&n| 0..n).collect();
+    let ends = lens.iter().scan(0, |end, &n| {
+        *end += n;
+        Some(*end - 1)
+    });
+    (positions, ends.collect())
+}
+
+/// Pack texts of `lens` tokens into batched-prefill frames of `rows` rows (first-fit decreasing).
+/// Each frame lists its text indices in row order. Empty texts and texts longer than a frame are
+/// left out.
+pub fn pack_frames(lens: &[usize], rows: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lens.len()).filter(|&t| (1..=rows).contains(&lens[t])).collect();
+    order.sort_by_key(|&t| std::cmp::Reverse(lens[t]));
+    let mut frames: Vec<(usize, Vec<usize>)> = Vec::new();
+    for t in order {
+        match frames.iter_mut().find(|(used, _)| used + lens[t] <= rows) {
+            Some((used, texts)) => {
+                *used += lens[t];
+                texts.push(t);
+            }
+            None => frames.push((lens[t], vec![t])),
+        }
+    }
+    frames.into_iter().map(|(_, texts)| texts).collect()
 }
 
 /// Dense decoder over one resident [`Session`] (or 2-phase bank swap when decode + prefill > 3.82 GiB).
@@ -793,6 +892,8 @@ pub struct Decoder {
     outliers: Option<Outliers>,
     /// The host part of a down projection with outliers.
     extra: Vec<f32>,
+    /// A version-3 pack's on-NPU `down` rotation.
+    down: Option<DownRot>,
     layers: Vec<Layer>,
     hidden: Vec<f32>,
     normalized: Vec<f32>,
@@ -935,6 +1036,16 @@ fn active_ref(session: &Option<Session>) -> Result<&Session> {
 }
 
 /// RMSNorm into `out`, exact or fast.
+/// Open the decode graphs without a device. A down rotation's graphs must have the widths that
+/// `quant.json` gives them, so a mismatch fails here, before the device opens.
+fn open_decode_plan(paths: &[PathBuf], down: Option<&DownRot>) -> Result<SessionPlan> {
+    let plan = SessionPlan::open(paths)?;
+    if let Some(rot) = down {
+        rot.check_graphs(plan.models())?;
+    }
+    Ok(plan)
+}
+
 fn rms_mode(fast: bool, input: &[f32], weight: &[f32], out: &mut [f32], epsilon: f32) {
     if fast { rms_fast(input, weight, out, epsilon) } else { rms(input, weight, out, epsilon) }
 }
@@ -1021,6 +1132,9 @@ impl Decoder {
     ) -> Result<NpuAttnPlan> {
         let d = Dimensions::load(pack, context)?;
         let decode = DecodePlan::detect(graphs, &d);
+        // as at load, refuse a pack whose quant.json does not fit, a down rotation included
+        dx_pack::verify_load(pack, &[graphs], &decode.paths)
+            .map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
         let c = npu_companion(&d, &decode, pack, aux, mode)?;
         let mut paths = decode.paths.clone();
         paths.extend(c.paths.iter().cloned());
@@ -1047,7 +1161,7 @@ impl Decoder {
         npu: Option<(&Path, Attn)>,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
-        let decode = DecodePlan::detect(graphs, &d);
+        let mut decode = DecodePlan::detect(graphs, &d);
         let companion = match npu {
             Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
@@ -1064,7 +1178,37 @@ impl Decoder {
         };
         // Prefill sessions also load the head shards when the decode graphs end in a fused head.
         let heads = if pf.paths.is_empty() { &[][..] } else { &decode.head_paths[..] };
-        crate::check_quant(pack, &quant_dirs(graphs, prefill_dir), decode.paths.iter().chain(&pf.paths).chain(heads))?;
+        let quant = crate::check_quant_file(
+            pack,
+            &quant_dirs(graphs, prefill_dir),
+            decode.paths.iter().chain(&pf.paths).chain(heads),
+        )?;
+        let down = match quant.as_ref().and_then(|q| q.down_rotation.as_ref()) {
+            Some(rotation) => {
+                let per_group = !decode.mega
+                    && !decode.split_mega
+                    && !decode.hybrid_mega
+                    && decode.chains.is_empty()
+                    && pf.paths.is_empty()
+                    && companion.is_none()
+                    && decode.layers.iter().all(|l| !l.fused_ffn && !l.shortconv);
+                if !per_group {
+                    return Err(Error::invalid(
+                        "a pack with an on-NPU down rotation runs only on per-group decode graphs (mlp_in, mlp_out) \
+                         without prefill graphs or NPU attention",
+                    ));
+                }
+                // the rotation graphs go between the last layer's graphs and the LM head
+                let first = decode.head_offset;
+                let rot = DownRot::new(rotation, d.layers, d.ffn, first)?;
+                let files: Vec<PathBuf> = rot.names.iter().map(|n| graphs.join(format!("{n}.dxnn"))).collect();
+                dx_pack::verify_graphs(&files).map_err(|e| Error::new(crate::ErrorKind::Model, e.message))?;
+                decode.paths.splice(first..first, files);
+                decode.head_offset += rot.names.len();
+                Some(rot)
+            }
+            None => None,
+        };
         let (scales, compact) = balanced_scales(pack, &d, &decode, &pf)?;
         let o_file = pack.join("mega_o_scales.f32");
         let mega_o_scales = if (decode.mega || decode.hybrid_mega) && o_file.exists() {
@@ -1097,6 +1241,9 @@ impl Decoder {
         let head_file = pack.join("head_scale.f32");
         let head_scale = if d.zoo || head_file.exists() { positive(&head_file, d.width)? } else { Vec::new() };
         let outliers = load_outliers(pack, &d)?;
+        if down.is_some() && outliers.is_some() {
+            return Err(Error::invalid("a pack with an on-NPU down rotation cannot also carry host outliers"));
+        }
         let mut prefill_bank = Vec::new();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
@@ -1115,7 +1262,7 @@ impl Decoder {
             if let Some(c) = &companion {
                 paths.extend(c.paths.iter().cloned());
             }
-            let plan = SessionPlan::open(&paths)?;
+            let plan = open_decode_plan(&paths, down.as_ref())?;
             plan.memory_for(device.submission, &decode.groups, None)?;
             let plan = match &companion {
                 Some(c) => plan.with_arena(c.arena()),
@@ -1181,6 +1328,10 @@ impl Decoder {
                 gain: vec![0.0; pf_rows],
                 masked: if outliers.is_some() { vec![0.0; pf_rows * d.ffn] } else { Vec::new() },
                 extra: if outliers.is_some() { vec![0.0; pf_rows * d.width] } else { Vec::new() },
+                planes: 1,
+                res: Vec::new(),
+                res_y: Vec::new(),
+                positions: Vec::new(),
             }
         } else {
             PrefillBufs::default()
@@ -1198,6 +1349,7 @@ impl Decoder {
             head_scale,
             extra: if outliers.is_some() { vec![0.0; d.width] } else { Vec::new() },
             outliers,
+            down,
             layers: Vec::with_capacity(d.layers),
             hidden: vec![0.0; d.width],
             normalized: vec![0.0; d.width],
@@ -1240,6 +1392,264 @@ impl Decoder {
         decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_bank()?;
         Ok(decoder)
+    }
+
+    /// Load a batched-prefill-only causal embedding model (`pXX_{qkv,o,mlp_in,mlp_out}.dxnn` or
+    /// `pXX_{qkv,o,ffn2}.dxnn`) with no LM head or single-token decode graphs.
+    pub fn open_embed(pack: &Path, graphs: &Path, context: usize, device: DeviceOptions) -> Result<Self> {
+        let d = Dimensions::load(pack, context)?;
+        let pf = PrefillPlan::detect_embed(graphs, &d);
+        if pf.paths.is_empty() {
+            return Err(Error::invalid(format!("incomplete prefill graphs for embed mode in {}", graphs.display())));
+        }
+        crate::check_quant(pack, &[graphs], pf.paths.iter())?;
+        let compact = pf.ffn2;
+        let scales = positive(&pack.join("balanced.f32"), d.scale_count(compact))?;
+        let embedding = Table16::open(&pack.join("embed_head.f16"), d.vocab, d.width)?;
+        let norms = floats(&pack.join("norms.f32"), d.norm_count())?;
+        let qkv_scales = if d.zoo { Vec::new() } else { positive(&pack.join("qkv_scales.f32"), d.layers * 3)? };
+        let rotary = rotary_table(pack, &d)?;
+        let bias_file = pack.join("qkv_bias.f32");
+        let qkv_bias = if bias_file.exists() {
+            if d.conv_layers() != 0 {
+                return Err(invalid(&bias_file));
+            }
+            floats(&bias_file, d.layers * d.qkv_width())?
+        } else {
+            Vec::new()
+        };
+        let conv_filters = load_conv_filters(pack, &d)?;
+        let outliers = load_outliers(pack, &d)?;
+
+        let plan = SessionPlan::open(&pf.paths)?;
+        plan.memory_for(device.submission, &[], None)?;
+        let pf_rows = plan.models()[0].inputs.first().map_or(0, |t| t.rows);
+        if pf_rows <= 1 {
+            return Err(Error::runtime("embed prefill graph has rows <= 1"));
+        }
+        let session =
+            plan.with_weight_verification(device.verify_shared_weights).load(device.submission, device.spin_us)?;
+        let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
+        let max_out = d.query_width().max(d.width);
+        let pf_scales = prefill_scales(pack, &d, compact)?;
+        let prefill_bank = pf.paths.clone();
+        let prefill = PrefillBufs {
+            rows: pf_rows,
+            first_graph: 0,
+            ffn2: pf.ffn2,
+            paths: pf.paths,
+            scales: pf_scales,
+            h: vec![0.0; pf_rows * d.width],
+            n: vec![0.0; pf_rows * d.width],
+            op: vec![0.0; pf_rows * max_op],
+            attn: vec![0.0; pf_rows * max_out],
+            proj: vec![0.0; pf_rows * d.width],
+            gu: vec![0.0; pf_rows * 2 * d.ffn],
+            pr: vec![0.0; pf_rows * d.ffn],
+            gain: vec![0.0; pf_rows],
+            masked: if outliers.is_some() { vec![0.0; pf_rows * d.ffn] } else { Vec::new() },
+            extra: if outliers.is_some() { vec![0.0; pf_rows * d.width] } else { Vec::new() },
+            planes: 1,
+            res: Vec::new(),
+            res_y: Vec::new(),
+            positions: Vec::new(),
+        };
+
+        let mut decoder = Self {
+            down: None,
+            npu_attn: None,
+            embedding,
+            norms,
+            qkv_scales,
+            scales,
+            rotary,
+            qkv_bias,
+            head_scale: Vec::new(),
+            extra: if outliers.is_some() { vec![0.0; d.width] } else { Vec::new() },
+            outliers,
+            layers: Vec::with_capacity(d.layers),
+            hidden: vec![0.0; d.width],
+            normalized: vec![0.0; d.width],
+            qkv: vec![0.0; max_op],
+            attention: vec![0.0; max_out],
+            projected: vec![0.0; d.width],
+            probabilities: vec![0.0; d.context * d.heads],
+            scaled: vec![0.0; d.width.max(d.query_width()).max(d.ffn)],
+            gate_up: vec![0.0; 2 * d.ffn],
+            product: vec![0.0; d.ffn],
+            logits: Vec::new(),
+            session: Some(session),
+            decode_resident: false,
+            prefill_bank,
+            device,
+            head_offset: usize::MAX,
+            prefill,
+            batch: false,
+            fast: false,
+            kv_dtype: KvDtype::Fp32,
+            async_reap: dx_rt::DEFAULT_ASYNC_REAP,
+            pool: None,
+            spin_kv: None,
+            threads: 1,
+            decode: DecodePlan::default(),
+            mega_o_scales: Vec::new(),
+            mega_host_bias: false,
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
+            dims: d,
+            vision_token: None,
+            vision_embeds: Vec::new(),
+            vision_cursor: 0,
+            deepstack: Vec::new(),
+            mrope: None,
+            rotary_base: Vec::new(),
+            conv_past: Vec::new(),
+        };
+        decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
+        decoder.check_embed_bank()?;
+        Ok(decoder)
+    }
+
+    fn check_embed_bank(&self) -> Result<()> {
+        let d = &self.dims;
+        let rows = self.prefill.rows;
+        let kinds = body_kinds(self.prefill.ffn2);
+        let expected_graphs = d.layers * kinds.len();
+        if self.session()?.residency().graphs != expected_graphs {
+            return Err(Error::runtime(format!(
+                "embed session loaded {} graphs, expected {expected_graphs}",
+                self.session()?.residency().graphs
+            )));
+        }
+        for i in 0..d.layers {
+            let base = i * kinds.len();
+            let op_in = d.operator_in(i);
+            let op_out = d.operator_out(i);
+            self.check_prefill_io(base, rows, d.width, op_in)?;
+            self.check_prefill_io(base + 1, rows, op_out, d.width)?;
+            if self.prefill.ffn2 {
+                self.check_prefill_io(base + 2, rows, d.width, d.width)?;
+            } else {
+                self.check_prefill_io(base + 2, rows, d.width, 2 * d.ffn)?;
+                self.check_prefill_io(base + 3, rows, d.ffn, d.width)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_prefill_io(&self, graph: usize, rows: usize, in_width: usize, out_width: usize) -> Result<()> {
+        let m = self.session()?.model(graph)?;
+        if !crate::prefill::check_rows(m, rows, in_width, out_width) {
+            return Err(Error::runtime(format!("prefill graph {graph} tensor size or row mismatch")));
+        }
+        Ok(())
+    }
+
+    /// Run causal batched prefill over `tokens`, apply the final RMSNorm to the last token's
+    /// hidden state, and return the L2-normalized embedding vector of length `dims.width`.
+    /// INT8 activation planes for batched prefill projections: 1 (default) or 2. Two planes run
+    /// each projection graph a second time on the input's rounding residual, which doubles the
+    /// prefill NPU calls and leaves about 15 bits of activation precision.
+    pub fn set_activation_planes(&mut self, planes: u8) -> Result<()> {
+        if !(1..=2).contains(&planes) {
+            return Err(Error::range("activation planes must be 1 or 2"));
+        }
+        let (d, p) = (&self.dims, &mut self.prefill);
+        if planes == 2 {
+            if p.rows == 0 || p.ffn2 {
+                return Err(Error::runtime("two activation planes need the unfused batched prefill graphs"));
+            }
+            p.res = vec![0.0; p.rows * d.width.max(d.query_width()).max(d.ffn)];
+            let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
+            p.res_y = vec![0.0; p.rows * max_op.max(d.width).max(2 * d.ffn)];
+        } else {
+            p.res = Vec::new();
+            p.res_y = Vec::new();
+        }
+        p.planes = planes;
+        Ok(())
+    }
+
+    pub fn embed(&mut self, tokens: &[i64], timing: &mut Timing) -> Result<Vec<f32>> {
+        if tokens.is_empty() || tokens.len() > self.dims.context {
+            return Err(Error::range("invalid embedding token count"));
+        }
+        if self.prefill.rows == 0 {
+            return Err(Error::runtime("batched prefill unavailable for embedding"));
+        }
+        self.conv_past.fill(0.0);
+        self.prefill_with_plan(tokens, &PromptPlan::empty(), 0, false, timing, None)?;
+        let w = self.dims.width;
+        let final_norm = self.norms.len() - w;
+        self.cur_pos = Some((tokens.len() - 1) as u32);
+        {
+            let _g = Profiler::scope_host(
+                self.profiler.as_deref(),
+                HostOpKind::RmsNorm,
+                "final_rms_norm",
+                None,
+                self.cur_pos,
+            );
+            rms_mode(self.fast, &self.hidden, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+        }
+        Ok(l2_normalize(&self.normalized))
+    }
+
+    /// Embed several texts that together fit one batched-prefill frame, one vector per text.
+    /// Projections work row by row. Attention runs text by text from position 0: each text
+    /// overwrites the layer's KV cache and reads only the positions it has written, so every
+    /// vector equals the one [`Decoder::embed`] returns for that text alone.
+    pub fn embed_frame(&mut self, texts: &[&[i64]], timing: &mut Timing) -> Result<Vec<Vec<f32>>> {
+        let rows = self.prefill.rows;
+        if rows == 0 {
+            return Err(Error::runtime("batched prefill unavailable for embedding"));
+        }
+        let count: usize = texts.iter().map(|t| t.len()).sum();
+        if texts.is_empty() || texts.iter().any(|t| t.is_empty() || t.len() > self.dims.context) || count > rows {
+            return Err(Error::range("packed texts must be non-empty and fit the context and one prefill frame"));
+        }
+        if texts.iter().any(|t| t.iter().any(|&k| k < 0 || k >= self.dims.vocab as i64)) {
+            return Err(Error::range("invalid token"));
+        }
+        if self.spin_kv.is_some() || self.dims.conv_layers() != 0 {
+            return Err(Error::invalid("packed embedding needs attention-only layers and an fp32 or bf16 KV cache"));
+        }
+        if self.decode_resident && !self.prefill_bank.is_empty() {
+            self.swap_bank(false)?;
+        }
+        let last_rows = self.start_frame(texts);
+        let run = (0..self.dims.layers).try_for_each(|i| self.prefill_layer(i, 0, count, timing));
+        self.prefill.positions.clear();
+        run?;
+        Ok(self.frame_vectors(&last_rows))
+    }
+
+    /// Write the token embeddings and row positions of a packed frame; returns each text's last row.
+    fn start_frame(&mut self, texts: &[&[i64]]) -> Vec<usize> {
+        let rows = self.prefill.h.chunks_exact_mut(self.dims.width);
+        for (dst, &token) in rows.zip(texts.iter().copied().flatten()) {
+            for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
+                *h = f16(bits);
+            }
+        }
+        self.cur_pos = Some(0);
+        let (positions, last_rows) = frame_layout(&texts.iter().map(|t| t.len()).collect::<Vec<_>>());
+        self.prefill.positions = positions;
+        last_rows
+    }
+
+    /// Final RMSNorm and L2 normalisation of the given frame rows.
+    fn frame_vectors(&mut self, rows: &[usize]) -> Vec<Vec<f32>> {
+        let w = self.dims.width;
+        let final_norm = self.norms.len() - w;
+        let mut out = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let last = &self.prefill.h[r * w..(r + 1) * w];
+            rms_mode(self.fast, last, &self.norms[final_norm..], &mut self.normalized, self.dims.epsilon);
+            out.push(l2_normalize(&self.normalized));
+        }
+        out
     }
 
     fn session(&self) -> Result<&Session> {
@@ -1432,7 +1842,7 @@ impl Decoder {
         }
         // Aggregate LM-head shard bytes so batched `EXEC_BATCH` head calls report exact DRAM traffic.
         let shards = self.dims.head_shards();
-        if shards > 0 && self.head_offset + shards <= session.residency().graphs {
+        if shards > 0 && self.head_offset.checked_add(shards).is_some_and(|end| end <= session.residency().graphs) {
             let mut meta = GraphMeta {
                 name: "head_batch".into(),
                 is_batch: true,
@@ -1648,7 +2058,19 @@ impl Decoder {
     pub fn dimensions(&self) -> &Dimensions {
         &self.dims
     }
+}
 
+/// L2-normalize a vector in f64 precision; returns zeros if the norm is zero or non-finite.
+pub fn l2_normalize(src: &[f32]) -> Vec<f32> {
+    let norm = src.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    if norm > 0.0 && norm.is_finite() {
+        src.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
+    } else {
+        vec![0.0; src.len()]
+    }
+}
+
+impl Decoder {
     /// Normalise `input` into the graph's transfer area, run the projection, and undo both
     /// scales while reading the output. `timing.runtime` covers this whole call.
     fn linear(&mut self, graph: usize, input: In, output: Out, scale: &mut usize, timing: &mut Timing) -> Result<()> {
@@ -2660,6 +3082,9 @@ impl Decoder {
                 let (gate, up) = self.gate_up.split_at(self.dims.ffn);
                 if self.fast { swiglu_lfm3(gate, up, &mut self.product) } else { swiglu(gate, up, &mut self.product) }
             }
+            if let Some(rot) = self.down.as_mut() {
+                rot.rotate(active(&mut self.session)?, index, &mut self.product, timing)?;
+            }
             if let Some(o) = &self.outliers {
                 let ffn_w = self.dims.ffn;
                 {
@@ -2691,6 +3116,20 @@ impl Decoder {
         }
         add_residual(&mut self.hidden, &self.projected);
         Ok(())
+    }
+
+    /// Host attention of one prefill frame, row by row: `prefill.op` (QKV) to `prefill.attn`.
+    fn attend_rows(&mut self, index: usize, first: usize, count: usize) {
+        let d = &self.dims;
+        let (op_in, op_out) = (d.operator_in(index), d.operator_out(index));
+        let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
+        let max_out = d.query_width().max(d.width);
+        for r in 0..count {
+            let pos = row_position(&self.prefill.positions, first, r);
+            self.qkv[..op_in].copy_from_slice(&self.prefill.op[r * max_op..r * max_op + op_in]);
+            self.attention_layer(index, pos, false);
+            self.prefill.attn[r * max_out..r * max_out + op_out].copy_from_slice(&self.attention[..op_out]);
+        }
     }
 
     fn prefill_layer(&mut self, index: usize, first: usize, count: usize, timing: &mut Timing) -> Result<()> {
@@ -2728,6 +3167,25 @@ impl Decoder {
                 false,
                 timing,
             )?;
+            if p.planes == 2 {
+                let h = &p.h;
+                each_row(pool, &mut p.n, w, count, |r, dst| {
+                    rms_mode(fast, &h[r * w..(r + 1) * w], nw, dst, eps);
+                    Ok(())
+                })?;
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph,
+                    &scales[scale..scale + w + op_in],
+                    &mut p.gain,
+                    (&p.n, w, w),
+                    (&mut p.op, max_op, op_in),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += w + op_in;
         }
         // 2. Host sequence mixer: ShortConv (zero-copy) or Attention (parallel QK-norm/RoPE + SpinKv).
@@ -2811,12 +3269,7 @@ impl Decoder {
                 skv.step_attend(index, first + r, queries, keys, values, out);
             }
         } else {
-            for r in 0..count {
-                let pos = first + r;
-                self.qkv[..op_in].copy_from_slice(&self.prefill.op[r * max_op..r * max_op + op_in]);
-                self.attention_layer(index, pos, false);
-                self.prefill.attn[r * max_out..r * max_out + op_out].copy_from_slice(&self.attention[..op_out]);
-            }
+            self.attend_rows(index, first, count);
         }
         // 3. Operator output projection: accumulate directly into `p.h` (`add_to_y = true`).
         {
@@ -2842,6 +3295,20 @@ impl Decoder {
                 true,
                 timing,
             )?;
+            if p.planes == 2 {
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph + 1,
+                    &scales[scale..scale + op_out + w],
+                    &mut p.gain,
+                    (&p.attn, max_out, op_out),
+                    (&mut p.h, w, w),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += op_out + w;
         }
         // 4. FFN: if fused prefill_ffn2, fuse post-norm RMS + in_scale into DMA input and residual into p.h!
@@ -2908,6 +3375,20 @@ impl Decoder {
                 count,
                 timing,
             )?;
+            if p.planes == 2 {
+                second_plane(
+                    session,
+                    pool,
+                    pf_graph + 2,
+                    &scales[scale..scale + w + 2 * ffn],
+                    &mut p.gain,
+                    (&p.n, w, w),
+                    (&mut p.gu, 2 * ffn, 2 * ffn),
+                    (&mut p.res, &mut p.res_y),
+                    count,
+                    timing,
+                )?;
+            }
             scale += w + 2 * ffn;
         }
         {
@@ -2993,6 +3474,24 @@ impl Decoder {
                 &scales[scale..scale + ffn + w],
                 &mut p.gain,
                 io,
+                count,
+                timing,
+            )?;
+        }
+        if self.prefill.planes == 2 {
+            let session = active(&mut self.session)?;
+            let p = &mut self.prefill;
+            let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let x = if self.outliers.is_some() { &p.masked } else { &p.pr };
+            second_plane(
+                session,
+                self.pool.as_ref(),
+                pf_graph + 3,
+                &scales[scale..scale + ffn + w],
+                &mut p.gain,
+                (x, ffn, ffn),
+                (&mut p.proj, w, w),
+                (&mut p.res, &mut p.res_y),
                 count,
                 timing,
             )?;
@@ -3570,10 +4069,12 @@ impl Engine for Decoder {
                     self.predict_hidden(&mut Timing::default())?;
                     cb(c0 + r, self.output())?;
                 }
-            } else if predict_last && c0 + count == n {
+            } else if c0 + count == n {
                 let last = count - 1;
                 self.hidden.copy_from_slice(&self.prefill.h[last * w..(last + 1) * w]);
-                self.predict_hidden(timing)?;
+                if predict_last {
+                    self.predict_hidden(timing)?;
+                }
             }
         }
         Ok(())
@@ -4257,6 +4758,34 @@ mod tests {
     }
 
     #[test]
+    fn decode_plan_refuses_rotation_graphs_of_the_wrong_width() {
+        let p = TestPack::new("rotation-width");
+        let rotation = dx_pack::DownRotation {
+            version: 1,
+            planes: 2,
+            plane_scale: 256.0,
+            inv: 127.498046875,
+            off: -0.5019378662109375,
+            graph_widths: [("rot32_b0032".to_owned(), 32)].into(),
+            layers: vec![dx_pack::DownRotationLayer { block: 32, graphs: vec!["rot32_b0032".into(); 2] }],
+        };
+        let paths = ["l00_mlp_out.dxnn", "rot32_b0032.dxnn"].map(|n| p.0.join(n));
+        write_dxnn(&paths[0], 1, 64, 16, &[1; 64], 960);
+        let rot = DownRot::new(&rotation, 1, 64, 1).unwrap();
+        for (rows, inputs, outputs, fits) in
+            [(1, 32, 32, true), (1, 64, 32, false), (1, 32, 64, false), (1, 16, 16, false), (2, 32, 32, false)]
+        {
+            write_dxnn(&paths[1], rows, inputs, outputs, &[2; 64], 960);
+            // no device here: only the graph files are read
+            match open_decode_plan(&paths, Some(&rot)) {
+                Ok(plan) => assert!(fits && plan.models().len() == 2, "{rows} x {inputs} -> {outputs}"),
+                Err(e) => assert!(!fits && e.message.contains("rot32_b0032"), "{e}"),
+            }
+        }
+        assert!(open_decode_plan(&paths, None).is_ok());
+    }
+
+    #[test]
     fn fast_prefill_rejects_an_oversized_individual_bank() {
         let (p, d) = bank_pack("oversized-bank", 128, 513);
         let prefill = prefill_paths(&p.0, &d);
@@ -4470,6 +4999,83 @@ mod tests {
         assert_eq!(masked, [0.0, 2.0, 1.0, 1.0]);
     }
 
+    fn host_decoder(p: &TestPack, d: &Dimensions, mega: bool, hybrid_mega: bool) -> Decoder {
+        Decoder {
+            down: None,
+            npu_attn: None,
+            dims: d.clone(),
+            decode: DecodePlan {
+                paths: Vec::new(),
+                layers: vec![
+                    LayerGraphs {
+                        first: 0,
+                        shortconv: false,
+                        fused_ffn: false,
+                        qkv_shards: 1,
+                        o_shards: 1,
+                        ffn_shards: 1,
+                        next_qkv: None,
+                    };
+                    d.layers
+                ],
+                groups: Vec::new(),
+                head_offset: 0,
+                ffn2: false,
+                mega,
+                split_mega: false,
+                hybrid_mega,
+                fused_head: false,
+                head_paths: Vec::new(),
+                chains: Vec::new(),
+            },
+            mega_o_scales: Vec::new(),
+            mega_host_bias: false,
+            embedding: Table16::open(&p.0.join("emb.f16"), d.vocab, d.width).unwrap(),
+            norms: vec![1.0; d.norm_count()],
+            qkv_scales: vec![1.0; d.layers * 3],
+            scales: vec![1.0; d.scale_count(false)],
+            rotary: vec![0.0; d.context * d.head_dim],
+            qkv_bias: Vec::new(),
+            head_scale: Vec::new(),
+            outliers: None,
+            extra: Vec::new(),
+            layers: build_layers(d, &[], false),
+            hidden: vec![0.0; d.width],
+            normalized: vec![0.0; d.width],
+            qkv: vec![0.0; d.qkv_width()],
+            attention: vec![0.0; d.query_width()],
+            projected: vec![0.0; d.width],
+            probabilities: vec![0.0; d.context],
+            scaled: vec![0.0; d.width],
+            gate_up: Vec::new(),
+            product: Vec::new(),
+            logits: vec![0.0; d.vocab],
+            session: None,
+            prefill_bank: Vec::new(),
+            device: DeviceOptions { submission: Submission::Automatic, spin_us: 0, verify_shared_weights: false },
+            decode_resident: true,
+            head_offset: 0,
+            prefill: PrefillBufs::default(),
+            batch: false,
+            fast: false,
+            kv_dtype: KvDtype::Fp32,
+            async_reap: false,
+            pool: None,
+            spin_kv: None,
+            threads: 1,
+            vision_token: None,
+            vision_embeds: Vec::new(),
+            vision_cursor: 0,
+            deepstack: Vec::new(),
+            mrope: None,
+            rotary_base: Vec::new(),
+            conv_past: Vec::new(),
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
+        }
+    }
+
     #[test]
     fn legacy_greedy_and_forward_enforce_deepstack_residuals() {
         let (p, mut d) = tiny_pack("legacy-ds-greedy");
@@ -4479,85 +5085,10 @@ mod tests {
         d.context = 8;
         d.convolution = vec![false; 3];
         p.write("emb.f16", vec![0u8; d.vocab * d.width * 2]);
-        let make_decoder = |mega: bool, hybrid_mega: bool| -> Decoder {
-            Decoder {
-                npu_attn: None,
-                dims: d.clone(),
-                decode: DecodePlan {
-                    paths: Vec::new(),
-                    layers: vec![
-                        LayerGraphs {
-                            first: 0,
-                            shortconv: false,
-                            fused_ffn: false,
-                            qkv_shards: 1,
-                            o_shards: 1,
-                            ffn_shards: 1,
-                            next_qkv: None,
-                        };
-                        d.layers
-                    ],
-                    groups: Vec::new(),
-                    head_offset: 0,
-                    ffn2: false,
-                    mega,
-                    split_mega: false,
-                    hybrid_mega,
-                    fused_head: false,
-                    head_paths: Vec::new(),
-                    chains: Vec::new(),
-                },
-                mega_o_scales: Vec::new(),
-                mega_host_bias: false,
-                embedding: Table16::open(&p.0.join("emb.f16"), d.vocab, d.width).unwrap(),
-                norms: vec![1.0; d.norm_count()],
-                qkv_scales: vec![1.0; d.layers * 3],
-                scales: vec![1.0; d.scale_count(false)],
-                rotary: vec![0.0; d.context * d.head_dim],
-                qkv_bias: Vec::new(),
-                head_scale: Vec::new(),
-                outliers: None,
-                extra: Vec::new(),
-                layers: build_layers(&d, &[], false),
-                hidden: vec![0.0; d.width],
-                normalized: vec![0.0; d.width],
-                qkv: vec![0.0; d.qkv_width()],
-                attention: vec![0.0; d.query_width()],
-                projected: vec![0.0; d.width],
-                probabilities: vec![0.0; d.context],
-                scaled: vec![0.0; d.width],
-                gate_up: Vec::new(),
-                product: Vec::new(),
-                logits: vec![0.0; d.vocab],
-                session: None,
-                prefill_bank: Vec::new(),
-                device: DeviceOptions { submission: Submission::Automatic, spin_us: 0, verify_shared_weights: false },
-                decode_resident: true,
-                head_offset: 0,
-                prefill: PrefillBufs::default(),
-                batch: false,
-                fast: false,
-                kv_dtype: KvDtype::Fp32,
-                async_reap: false,
-                pool: None,
-                spin_kv: None,
-                threads: 1,
-                vision_token: None,
-                vision_embeds: Vec::new(),
-                vision_cursor: 0,
-                deepstack: Vec::new(),
-                mrope: None,
-                rotary_base: Vec::new(),
-                conv_past: Vec::new(),
-                profiler: None,
-                graph_names: Vec::new(),
-                cur_pos: None,
-            }
-        };
 
         // 1. Both mega and hybrid_mega must reject legacy --deepstack in BOTH greedy (T=0) and forward (T>0).
         for (mega, hybrid_mega) in [(true, false), (false, true)] {
-            let mut dec = make_decoder(mega, hybrid_mega);
+            let mut dec = host_decoder(&p, &d, mega, hybrid_mega);
             dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
             dec.set_deepstack(vec![vec![0.75; 4], vec![1.25; 4], vec![2.0; 4]]).unwrap();
 
@@ -4583,7 +5114,7 @@ mod tests {
         }
 
         // 2. Layer-wise path loads vision row and applies all 3 legacy DeepStack layers identically.
-        let mut dec = make_decoder(false, false);
+        let mut dec = host_decoder(&p, &d, false, false);
         dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
         dec.set_deepstack(vec![vec![0.75; 4], vec![1.25; 4], vec![2.0; 4]]).unwrap();
         let vi = dec.load_token_hidden(5);
@@ -4595,7 +5126,7 @@ mod tests {
         assert_eq!(dec.hidden, vec![5.0, 6.0, 7.0, 8.0]);
 
         // 3. Split-mega DeepStack admission: layers with `next_qkv` allow DeepStack; missing boundary rejects.
-        let mut split_dec = make_decoder(true, false);
+        let mut split_dec = host_decoder(&p, &d, true, false);
         split_dec.decode.layers[0].next_qkv = Some(2);
         split_dec.decode.layers[1].next_qkv = Some(4);
         split_dec.set_vision_embeds(5, vec![1.0, 2.0, 3.0, 4.0]).unwrap();
@@ -4660,5 +5191,185 @@ mod tests {
         let pf = PrefillPlan { paths: vec![p.0.join("l00_qkv.dxnn")], ffn2: false };
         assert!(balanced_scales(&p.0, &d, &plan, &pf).is_err());
         assert!(balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).is_err());
+    }
+
+    #[test]
+    fn rounding_residual_is_what_the_int8_input_drops() {
+        let (k, xs) = (5, 7);
+        let x = [0.3f32, -1.7, 0.02, 2.5, -0.9, 9.0, 9.0, 1.0, 0.0, -0.25, 0.125, 0.6, 9.0, 9.0];
+        let s = [1.0f32, 0.5, 2.0, 1.0, 0.0];
+        let mut e = vec![f32::NAN; 2 * k];
+        rounding_residual(&x, xs, k, &s, 2, &mut e);
+        for r in 0..2 {
+            let row = &x[r * xs..r * xs + k];
+            let g = scaled_absmax(row, &s);
+            for j in 0..k {
+                let (v, d) = (row[j], e[r * k + j]);
+                if s[j] == 0.0 {
+                    assert_eq!(d, 0.0);
+                    continue;
+                }
+                let kept = (v - d) * s[j] / g * 127.0;
+                assert!((kept - kept.round()).abs() < 1e-3, "row {r} input {j}: {kept}");
+                assert!((d * s[j]).abs() <= 0.5 * g / 127.0 * (1.0 + 1e-5));
+            }
+        }
+        // The largest input of each row is exactly representable, so it leaves nothing.
+        assert_eq!(e[3], 0.0);
+    }
+
+    #[test]
+    fn l2_normalize_unit_length_and_zero_vector() {
+        let v = l2_normalize(&[3.0, 4.0, 0.0]);
+        assert!((v[0] - 0.6).abs() < 1e-6);
+        assert!((v[1] - 0.8).abs() < 1e-6);
+        assert_eq!(v[2], 0.0);
+        let n: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        assert!((n - 1.0).abs() < 1e-6);
+        assert_eq!(l2_normalize(&[0.0, 0.0]), vec![0.0, 0.0]);
+        assert_eq!(l2_normalize(&[f32::NAN, 1.0]), vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn prefill_plan_detect_embed_requires_p_prefix_graphs() {
+        let (p, mut d) = tiny_pack("embed-plan");
+        d.layers = 2;
+        d.width = 4;
+        d.ffn = 8;
+        d.heads = 2;
+        d.kv_heads = 1;
+        d.head_dim = 2;
+        d.convolution = vec![false; 2];
+        // Decode-only lXX_* graphs must not satisfy strict embed detection.
+        for i in 0..2 {
+            for k in ["qkv", "o", "mlp_in", "mlp_out"] {
+                write_dxnn(&p.0.join(format!("l{i:02}_{k}.dxnn")), 1, 4, 4, b"x", 960);
+            }
+        }
+        assert!(PrefillPlan::detect_embed(&p.0, &d).paths.is_empty());
+
+        // Complete pXX_* graphs (rows=16) satisfy detect_embed cleanly with ffn2=false.
+        for i in 0..2 {
+            for k in ["qkv", "o", "mlp_in", "mlp_out"] {
+                write_dxnn(&p.0.join(format!("p{i:02}_{k}.dxnn")), 16, 4, 4, b"p", 960);
+            }
+        }
+        let pf = PrefillPlan::detect_embed(&p.0, &d);
+        assert!(!pf.ffn2);
+        assert_eq!(pf.paths.len(), 8);
+        assert!(pf.paths.iter().all(|path| path.file_name().unwrap().to_string_lossy().starts_with('p')));
+    }
+
+    #[test]
+    fn pack_frames_places_every_short_text_once() {
+        let lens = [
+            32, 51, 68, 30, 23, 36, 33, 34, 29, 33, 36, 63, 54, 64, 54, 28, 31, 30, 40, 30, 27, 31, 29, 30, 28, 29, 31,
+            46, 39, 41, 36, 34,
+        ];
+        let frames = pack_frames(&lens, 128);
+        assert_eq!(frames.len(), 10);
+        assert!(frames.iter().all(|f| f.iter().map(|&t| lens[t]).sum::<usize>() <= 128));
+        let mut seen: Vec<usize> = frames.concat();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..lens.len()).collect::<Vec<_>>());
+        // Empty and over-long texts are left out; a full-length text gets its own frame.
+        assert_eq!(pack_frames(&[0, 129, 128, 1], 128), vec![vec![2], vec![3]]);
+        assert!(pack_frames(&[], 128).is_empty());
+    }
+
+    #[test]
+    fn row_positions_restart_per_packed_text() {
+        assert_eq!((0..3).map(|r| row_position(&[], 128, r)).collect::<Vec<_>>(), [128, 129, 130]);
+        let (positions, last_rows) = frame_layout(&[3, 1, 2]);
+        assert_eq!((0..6).map(|r| row_position(&positions, 0, r)).collect::<Vec<_>>(), [0, 1, 2, 0, 0, 1]);
+        assert_eq!(last_rows, [2, 3, 5]);
+    }
+
+    #[test]
+    fn packed_texts_attend_like_texts_alone() {
+        let (p, mut d) = tiny_pack("packed-attention");
+        (d.layers, d.width, d.vocab, d.context) = (1, 8, 8, 128);
+        (d.heads, d.kv_heads, d.head_dim) = (4, 2, 4);
+        d.convolution = vec![false];
+        p.write("emb.f16", vec![0u8; d.vocab * d.width * 2]);
+        let lens = [70usize, 3, 41, 1];
+        let (count, qkv_w, out_w) = (lens.iter().sum::<usize>(), d.qkv_width(), d.query_width().max(d.width));
+        let op: Vec<f32> = (0..count * qkv_w).map(|i| ((i * 7919 + 13) % 1009) as f32 / 504.5 - 1.0).collect();
+        let run = |rows: std::ops::Range<usize>, positions: Vec<usize>, threads: bool, bf16: bool| {
+            let mut dec = host_decoder(&p, &d, false, false);
+            dec.rotary = (0..d.context)
+                .flat_map(|t| {
+                    let a = [t as f32 * 0.3, t as f32 * 0.07];
+                    [a[0].cos(), a[1].cos(), a[0].sin(), a[1].sin()]
+                })
+                .collect();
+            dec.probabilities = vec![0.0; d.context * d.heads];
+            if threads {
+                dec.pool = Some(rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap());
+            }
+            dec.fast = threads;
+            dec.kv_dtype = if bf16 { KvDtype::Bf16 } else { KvDtype::Fp32 };
+            dec.rebuild_spin_kv().unwrap();
+            assert!(dec.spin_kv.is_none());
+            let n = rows.len();
+            dec.prefill.op = op[rows.start * qkv_w..rows.end * qkv_w].to_vec();
+            dec.prefill.attn = vec![f32::NAN; n * out_w];
+            dec.prefill.positions = positions;
+            dec.attend_rows(0, 0, n);
+            dec.prefill.attn.iter().map(|x| x.to_bits()).collect::<Vec<u32>>()
+        };
+        for (threads, bf16) in [(false, false), (true, false), (false, true)] {
+            let packed = run(0..count, frame_layout(&lens).0, threads, bf16);
+            let mut at = 0;
+            for n in lens {
+                let alone = run(at..at + n, Vec::new(), threads, bf16);
+                assert!(packed[at * out_w..(at + n) * out_w] == alone[..], "text of {n} rows at {at}");
+                at += n;
+            }
+            // Without the restarted positions the later texts would see the earlier ones.
+            assert!(packed != run(0..count, Vec::new(), threads, bf16));
+        }
+    }
+
+    #[test]
+    fn embed_frame_checks_its_texts_and_clears_positions_after_an_error() {
+        let (p, mut d) = tiny_pack("embed-frame");
+        (d.layers, d.width, d.vocab, d.context) = (1, 8, 8, 6);
+        (d.heads, d.kv_heads, d.head_dim) = (4, 2, 4);
+        d.convolution = vec![false];
+        // Token t embeds as the constant row t + 1.
+        let halves = [0x3c00u16, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800];
+        let rows: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes().repeat(d.width)).collect();
+        p.write("emb.f16", rows);
+        let mut dec = host_decoder(&p, &d, false, false);
+        dec.decode_resident = false;
+        let mut t = Timing::default();
+        assert!(dec.embed_frame(&[&[1]], &mut t).unwrap_err().to_string().contains("batched prefill unavailable"));
+        dec.prefill.rows = 8;
+        dec.prefill.h = vec![9.0; 8 * d.width];
+        let bad: [&[&[i64]]; 6] = [
+            &[],
+            &[&[1], &[]],
+            &[&[1; 7]],          // longer than the context
+            &[&[1; 5], &[1; 4]], // more rows than the frame
+            &[&[1], &[8]],       // token outside the vocabulary
+            &[&[-1]],
+        ];
+        for texts in bad {
+            assert!(dec.embed_frame(texts, &mut t).is_err(), "{texts:?}");
+            assert!(dec.prefill.h.iter().all(|&x| x == 9.0), "a refused call must not touch the frame");
+        }
+        // A valid frame fills its rows in text order, then fails without a session and leaves no positions behind.
+        let e = dec.embed_frame(&[&[2, 0, 5], &[7]], &mut t).unwrap_err();
+        assert!(e.to_string().contains("no device session"), "{e}");
+        let first: Vec<f32> = dec.prefill.h.chunks_exact(d.width).map(|r| r[0]).collect();
+        assert_eq!(first, [3.0, 1.0, 6.0, 8.0, 9.0, 9.0, 9.0, 9.0]);
+        assert!(dec.prefill.positions.is_empty());
+        // Positions restart per text, and each vector is read from its own text's last row: row r is one-hot at r.
+        let last_rows = dec.start_frame(&[&[2, 0, 5], &[7], &[1, 1]]);
+        assert_eq!(dec.prefill.positions, [0, 1, 2, 0, 0, 1]);
+        dec.prefill.h = (0..8 * d.width).map(|i| if i / d.width == i % d.width { 1.0 } else { 0.0 }).collect();
+        let hot: Vec<_> = dec.frame_vectors(&last_rows).iter().map(|v| v.iter().position(|&x| x == 1.0)).collect();
+        assert_eq!(hot, [Some(2), Some(3), Some(5)]);
     }
 }

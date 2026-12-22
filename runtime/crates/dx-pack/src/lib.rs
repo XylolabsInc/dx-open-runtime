@@ -36,8 +36,8 @@ pub use model_config::{DeclarativeModelConfig, WorkloadClass};
 pub use planner::{DEFAULT_DXM1_LPDDR5_BYTES, GraphMemoryBinding, MemoryPlan, PoolBinding, SharedWeightPlanner};
 pub use prepost::{Detection, LetterboxTransform, PrePostProcessor};
 pub use quant::{
-    GraphQuant, QUANT_FILE, QuantFile, QuantSummary, WeightFetch, group_graphs, tile_widths, verify_graphs,
-    verify_load, verify_quant, weight_fetches,
+    DownRotation, DownRotationLayer, GraphQuant, QUANT_FILE, QuantFile, QuantSummary, WeightFetch, group_graphs,
+    tile_widths, verify_graphs, verify_load, verify_load_file, verify_quant, weight_fetches,
 };
 pub use scheduler::{
     ABI4_MAX_CHAIN, ChainGroup, ExecChainScheduler, LoweredAlias, PLAN_FLAG_SKIP_IN, PLAN_FLAG_SKIP_OUT,

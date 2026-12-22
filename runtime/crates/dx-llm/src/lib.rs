@@ -6,6 +6,7 @@
 
 pub mod build_info;
 pub mod dense;
+mod down_rotation;
 pub mod driver;
 pub mod host_simd;
 pub mod kernels;
@@ -189,6 +190,23 @@ where
             Ok(())
         }
         Ok(None) => Ok(()),
+        Err(e) => Err(Error::new(ErrorKind::Model, e.message)),
+    }
+}
+
+/// [`check_quant`] for the dense decoder, which runs a version-3 pack's on-NPU `down` rotation:
+/// returns the parsed `quant.json` when the pack has one.
+pub(crate) fn check_quant_file<I>(pack: &Path, graph_dirs: &[&Path], graphs: I) -> Result<Option<dx_pack::QuantFile>>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    match dx_pack::verify_load_file(pack, graph_dirs, graphs) {
+        Ok(Some((summary, file))) => {
+            eprintln!("{summary}");
+            Ok(Some(file))
+        }
+        Ok(None) => Ok(None),
         Err(e) => Err(Error::new(ErrorKind::Model, e.message)),
     }
 }

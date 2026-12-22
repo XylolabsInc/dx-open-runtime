@@ -13,8 +13,8 @@ mod block;
 #[path = "quant/avx2.rs"]
 mod block;
 
-const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
-const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
+pub(crate) const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
+pub(crate) const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375
 const FP24_F64_SHIFT: i32 = 37;
 const FP24_F64_MASK: u64 = (1u64 << FP24_F64_SHIFT) - 1;
 
