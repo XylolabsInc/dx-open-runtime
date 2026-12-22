@@ -143,13 +143,14 @@ mod tests {
     const N: usize = 192;
 
     fn weights() -> Vec<i8> {
-        (0..N * K).map(|i| ((i * 37 + i / K * 11) % 255) as i8).collect()
+        // mostly one sign, so that a bias left out shows
+        (0..N * K).map(|i| ((i * 37 + i / K * 11) % 160) as i32 - 33).map(|w| w as i8).collect()
     }
 
     /// A pack whose only projection is one or two graphs, and its rows run without a card.
     fn run(x: &[f32], planes: usize, bits: [u32; 2], swap: bool) -> Result<Vec<f32>> {
         let dir = TestDir::new();
-        let (w, grid) = (weights(), (f32::from_bits(1_123_942_144), f32::from_bits(3_137_208_064)));
+        let (w, grid) = (weights(), (127.0f32, -1.0f32));
         let scale: Vec<f32> = (0..N).map(|i| (1.0 + i as f32 / 64.0) / (grid.0 * 127.0)).collect();
         // Both planes add the bias; it removes the grid's offset.
         let bias: Vec<f32> = w
