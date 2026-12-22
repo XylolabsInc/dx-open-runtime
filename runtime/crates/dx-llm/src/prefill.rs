@@ -1152,6 +1152,13 @@ mod tests {
         assert!(fp32[..COUNT * N].iter().any(|v| v.abs() > 1.0), "a reference of zeros proves nothing");
         assert_eq!(fp32, int8);
         assert_eq!(t.calls, 2);
+        let before = t.pack;
+        let io = Rows { x: &x, xs: K, k: K, y: &mut int8, ys: N, n: N };
+        prefill_project_encoded(
+            s, None, 1, None, None, None, &encoding, &mut band, &scales, &mut gain, io, COUNT, false, &mut t,
+        )
+        .unwrap();
+        assert!(t.pack > before, "INT8 encoding and output scaling count as packing");
 
         let mut bad = x.clone();
         bad[3] = f32::INFINITY;

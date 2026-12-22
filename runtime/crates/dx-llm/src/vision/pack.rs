@@ -92,7 +92,10 @@ impl Graph {
         };
         let inputs = match encoding {
             None => check_rows(model, self.seq, self.input, padded) && model.inputs.iter().all(shape),
-            Some(VlaRowInput::Single(_)) => check_encoded_rows(model, 1, self.seq, self.input, padded),
+            // rows are scaled to a peak of 1, so the grid must hold [-1, 1] with nearly all codes
+            Some(VlaRowInput::Single(grid)) => {
+                grid.radius >= 1.0 && grid.inv >= 126.0 && check_encoded_rows(model, 1, self.seq, self.input, padded)
+            }
             Some(VlaRowInput::Projection2 { .. }) => false,
         };
         if !inputs || model.outputs[0].channels != padded || !model.outputs.iter().all(shape) {
@@ -226,21 +229,22 @@ impl Pack {
             .collect()
     }
 
-    /// Check every graph file against the pack. Returns the row encoder of each INT8 input graph.
-    pub(super) fn check_models(&self, paths: &[PathBuf]) -> Result<Vec<Option<VlaRowInput>>> {
+    /// Check every graph file against the pack. Returns each model and the row encoder of an INT8 input.
+    pub(super) fn check_models(&self, paths: &[PathBuf]) -> Result<Vec<(Model, Option<VlaRowInput>)>> {
         self.graphs
             .iter()
             .zip(paths)
             .map(|(graph, path)| {
-                let (model, encoding) = dx_rt::inspect_vla_row(path, graph.input)?;
+                let (model, encoding) = dx_rt::inspect_vla_row(path, graph.input)
+                    .map_err(|e| Error::new(e.kind, format!("{}: {e}", path.display())))?;
                 graph.check_shape(path, &model, encoding.as_ref())?;
-                Ok(encoding)
+                Ok((model, encoding))
             })
             .collect()
     }
 }
 
-fn read_graphs(path: &Path, d: &Dims) -> Result<(Layout, Vec<Graph>, usize, usize)> {
+pub(super) fn read_graphs(path: &Path, d: &Dims) -> Result<(Layout, Vec<Graph>, usize, usize)> {
     let text = read_text(path)?;
     let lines = text.lines().count();
     let count = |layout: Layout| d.depth.checked_mul(layout.layer_graphs()).and_then(|n| n.checked_add(2));

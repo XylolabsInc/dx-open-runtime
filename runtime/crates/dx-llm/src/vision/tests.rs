@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+use super::pack::read_graphs;
 use super::*;
+use crate::test_dxnn::{write_dxnn, write_vla_row_dxnn};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -263,6 +265,13 @@ fn shared_graphs_match_separate_ones() {
         lines[to] = set_input(&lines[to], &lines[from].clone());
     }
     fixture.write("vit_graphs.txt", lines.join("\n") + "\n");
+    let loose = run(&fixture.load(2).unwrap());
+    // different and tight output bounds: a part with the bounds of its neighbour would show
+    for (line, bound) in [(1, "0.2"), (2, "0.1"), (3, "0.15"), (5, "0.3"), (6, "0.05")] {
+        let words: Vec<_> = lines[line].split_whitespace().take(6).map(str::to_owned).collect();
+        lines[line] = format!("{} -{bound} {bound}", words.join(" "));
+    }
+    fixture.write("vit_graphs.txt", lines.join("\n") + "\n");
     let want = run(&fixture.load(2).unwrap());
     let merge = |name: &str, ids: &[usize]| {
         let words: Vec<Vec<&str>> = ids.iter().map(|&i| lines[i].split_whitespace().collect()).collect();
@@ -287,6 +296,7 @@ fn shared_graphs_match_separate_ones() {
     let got = run(&encoder);
     assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
     assert_eq!(got, want);
+    assert_ne!(want, loose, "the output bounds must act");
 
     let good = shared.join("\n") + "\n";
     for (from, to) in [("v00_qkv", "v00_q"), (" 0.25 3 4 ", " 0.25 2 4 "), ("v00_down", "v00_up")] {
@@ -295,66 +305,13 @@ fn shared_graphs_match_separate_ones() {
     }
 }
 
-/// The device path through the production session on a mock card: padded outputs, uneven scales and a
-/// short last block (8 rows in graphs of 3) must give what the CPU path gives with the same weights.
+/// The CPU path and a mock card with FP32 graphs, on the same weights.
 #[test]
 fn device_backend_on_a_mock_card_matches_the_cpu_path() {
-    use dx_rt_test::{MockCard, SessionPlan as MockPlan, Submission as MockSubmission};
-
-    const SEQ: usize = 3;
-    let fixture = Fixture::new();
-    let scales: Vec<f32> = (0..SCALE_COUNT).map(|i| 0.5 + 0.25 * (i * 7 % 11) as f32).collect();
-    fixture.write("scales.f32", scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-    let encoder = fixture.load(2).unwrap();
-    // Multiples of 1/16 up to 14/16 are exact in BF16.
-    let weights: Vec<f32> =
-        (0..encoder.pack.weight_count).map(|i| ((i * 37 + 11) % 29) as f32 / 16.0 - 0.875).collect();
-    fixture.write(
-        "dense.bf16",
-        weights.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>(),
-    );
-    let pixels = Fixture::pixels();
-    let mut dense = encoder.fp32_backend(&fixture.0.join("dense.bf16")).unwrap();
-    let (want, _) = encoder.encode_with_backend(&mut dense, &pixels).unwrap();
-
-    let graphs = &encoder.pack.graphs;
-    let paths: Vec<_> = graphs.iter().map(|g| fixture.0.join(format!("{}.dxnn", g.name))).collect();
-    for (g, path) in graphs.iter().zip(&paths) {
-        assert_eq!(g.seq, SEQ);
-        crate::test_dxnn::write_dxnn(path, SEQ, g.input, g.output.next_multiple_of(64), b"w", 960);
-    }
-    let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
-    let shapes: Vec<_> = graphs.iter().map(|g| (g.input, g.output, g.weights.clone(), g.scales.clone())).collect();
-    {
-        let mut card = card.lock().unwrap();
-        card.exec_inf_us = Some(10);
-        card.eval = Some(Box::new(move |slot, input, output| {
-            let (k, n, w, s) = &shapes[slot as usize];
-            let (stride, padded) = (k.next_multiple_of(16), n.next_multiple_of(64));
-            for r in 0..SEQ {
-                let x: Vec<f32> = (0..*k)
-                    .map(|i| f32::from_le_bytes(input[(r * stride + i) * 4..][..4].try_into().unwrap()))
-                    .collect();
-                assert!(x.iter().all(|v| v.abs() <= 1.0), "input outside the calibrated grid");
-                for o in 0..padded {
-                    // The graph holds W / (input scale * output scale). Padding channels hold junk.
-                    let y = if o < *n {
-                        let row = &weights[w.start + o * k..][..*k];
-                        x.iter().zip(row).zip(&scales[s.start..]).map(|((x, w), s)| x * w / s).sum::<f32>()
-                            / scales[s.start + k + o]
-                    } else {
-                        1e6
-                    };
-                    output[(r * padded + o) * 4..][..4].copy_from_slice(&y.to_le_bytes());
-                }
-            }
-        }));
-    }
-    let plan = MockPlan::open(&paths).unwrap();
-    let encodings = encoder.pack.check_models(&paths).unwrap();
-    let session = plan.load(MockSubmission::Fast, 0).unwrap();
-    let mut device = DeviceBackend::new(session, &encoder.pack, encoder.pool.as_ref(), encodings);
-    let (got, timing) = encoder.encode_with_backend(&mut device, &pixels).unwrap();
+    let fixture = CardFixture::new(GRAPHS, SCALE_COUNT);
+    let mut dense = fixture.encoder.fp32_backend(&fixture.files.0.join("dense.bf16")).unwrap();
+    let (want, _) = fixture.encoder.encode_with_backend(&mut dense, &Fixture::pixels()).unwrap();
+    let (got, timing) = fixture.run(&[], false);
     assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
     let peak = want.data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     for (g, w) in got.data.iter().zip(&want.data) {
@@ -363,6 +320,244 @@ fn device_backend_on_a_mock_card_matches_the_cpu_path() {
     // Eight graphs over 8 rows take three calls each; the last graph has two pooled rows.
     assert_eq!(timing.calls, 8 * 3 + 1);
     assert_total(timing);
+}
+
+/// INT8 rows from the host against the same codes made on the card from FP32 rows, in a pack with shared graphs.
+#[test]
+fn int8_rows_give_what_the_card_makes_of_fp32_rows() {
+    let fixture = CardFixture::new(SHARED_GRAPHS, SCALE_COUNT - 3 * 4);
+    let (want, timing) = fixture.run(&[], true);
+    assert_eq!(timing.calls, 5 * 3 + 1);
+    assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
+    for int8 in [&[0, 1, 2, 3, 4, 5][..], &[1, 3]] {
+        let (got, timing) = fixture.run(int8, true);
+        assert_eq!(got, want, "INT8 graphs {int8:?}");
+        assert_total(timing);
+    }
+}
+
+const SHARED_GRAPHS: &str = "patch 768 4 3 -1e30 1e30 1 4 -1e30 1e30\n\
+    v00_qkv 4 12 3 -2 2 3 4 -1 1 4 -0.5 0.5 4 -0.75 0.75\nv00_o 4 4 3 -1e30 1e30 1 4 -1e30 1e30\n\
+    v00_mlp_in 4 16 3 -1e30 1e30 2 8 -1 1 8 -0.5 0.5\nv00_down 8 4 3 -1e30 1e30 1 4 -1e30 1e30\n\
+    embed_proj 4 3 3 -1e30 1e30 1 3 -1e30 1e30\n";
+
+/// A pack with uneven scales and weights that are exact in BF16, for the production session on a mock card.
+struct CardFixture {
+    files: Fixture,
+    encoder: VisionEncoder,
+    weights: Vec<f32>,
+}
+
+impl CardFixture {
+    const SEQ: usize = 3;
+
+    fn new(graphs: &str, scale_count: usize) -> Self {
+        let files = Fixture::new();
+        files.write("vit_graphs.txt", graphs);
+        let scales: Vec<f32> = (0..scale_count).map(|i| 0.5 + 0.25 * (i * 7 % 11) as f32).collect();
+        files.write("scales.f32", scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        let encoder = files.load(2).unwrap();
+        // Multiples of 1/16 up to 14/16 are exact in BF16.
+        let weights: Vec<f32> =
+            (0..encoder.pack.weight_count).map(|i| ((i * 37 + 11) % 29) as f32 / 16.0 - 0.875).collect();
+        let bf16 = weights.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes());
+        files.write("dense.bf16", bf16.collect::<Vec<_>>());
+        Self { files, encoder, weights }
+    }
+
+    /// Encode with the graphs in `int8` taking INT8 rows. `quantize`: the card rounds FP32 rows to the INT8 grid.
+    /// Padded outputs hold junk, and the last block is short (8 rows in graphs of 3).
+    fn run(&self, int8: &[usize], quantize: bool) -> (SoftTokens, VisionTiming) {
+        use dx_rt_test::{MockCard, SessionPlan as MockPlan, Submission as MockSubmission};
+
+        const SEQ: usize = CardFixture::SEQ;
+        let graphs = &self.encoder.pack.graphs;
+        let dir = self.files.0.join(format!("graphs-{}", int8.len()));
+        fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<_> = graphs.iter().map(|g| dir.join(format!("{}.dxnn", g.name))).collect();
+        for (i, (g, path)) in graphs.iter().zip(&paths).enumerate() {
+            assert_eq!(g.seq, SEQ);
+            let padded = g.output.next_multiple_of(64);
+            if int8.contains(&i) {
+                write_vla_row_dxnn(path, SEQ, g.input, padded, "single", 127.0, 0.0, 0.0, b"w", 960);
+            } else {
+                write_dxnn(path, SEQ, g.input, padded, b"w", 960);
+            }
+        }
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let shapes: Vec<_> = graphs.iter().map(|g| (g.input, g.output, g.weights.clone(), g.scales.clone())).collect();
+        let (weights, scales, int8) = (self.weights.clone(), self.encoder.pack.scales.clone(), int8.to_vec());
+        let grid = dx_rt::RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 };
+        {
+            let mut card = card.lock().unwrap();
+            card.exec_inf_us = Some(10);
+            card.eval = Some(Box::new(move |slot, input, output| {
+                let (k, n, w, s) = &shapes[slot as usize];
+                let (stride, padded) = (k.next_multiple_of(16), n.next_multiple_of(64));
+                for r in 0..SEQ {
+                    let value = |i: usize| {
+                        if int8.contains(&(slot as usize)) {
+                            return f32::from(input[(i / 64 * SEQ + r) * 64 + i % 64] as i8) / 127.0;
+                        }
+                        let v = f32::from_le_bytes(input[(r * stride + i) * 4..][..4].try_into().unwrap());
+                        if quantize {
+                            f32::from(crate::quant::device_input_q_on_grid(v, grid) as i8) / 127.0
+                        } else {
+                            v
+                        }
+                    };
+                    let x: Vec<f32> = (0..*k).map(value).collect();
+                    assert!(x.iter().all(|v| v.abs() <= 1.0), "input outside the calibrated grid");
+                    for o in 0..padded {
+                        // The graph holds W / (input scale * output scale). Padding channels hold junk.
+                        let y = if o < *n {
+                            let row = &weights[w.start + o * k..][..*k];
+                            x.iter().zip(row).zip(&scales[s.start..]).map(|((x, w), s)| x * w / s).sum::<f32>()
+                                / scales[s.start + k + o]
+                        } else {
+                            1e6
+                        };
+                        output[(r * padded + o) * 4..][..4].copy_from_slice(&y.to_le_bytes());
+                    }
+                }
+            }));
+        }
+        let checked = self.encoder.pack.check_models(&paths).unwrap();
+        let session = MockPlan::open(&paths).unwrap().load(MockSubmission::Fast, 0).unwrap();
+        let encodings = checked.into_iter().map(|(_, encoding)| encoding).collect();
+        let mut device = DeviceBackend::new(session, &self.encoder.pack, self.encoder.pool.as_ref(), encodings);
+        self.encoder.encode_with_backend(&mut device, &Fixture::pixels()).unwrap()
+    }
+}
+
+/// The simulator must get the bytes that the device gets, and be told their order.
+#[test]
+fn simulator_gets_int8_rows_in_device_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Fixture::new();
+    dir.write(
+        "fake-sim",
+        "#!/bin/sh\necho \"$*\" > \"$0.args\"\nfor last; do :; done\nhead -c 1024 /dev/zero > \"$last\"\n",
+    );
+    let sim = dir.0.join("fake-sim");
+    fs::set_permissions(&sim, fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.0.join("work");
+    let encoding = VlaRowInput::Single(dx_rt::RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 });
+    let mut backend = SimBackend::new(&sim, vec![dir.0.join("unused.dxnn")], 2, &work)
+        .unwrap()
+        .with_padded_outputs(vec![vec![1.0]])
+        .with_encodings(vec![Some(encoding)]);
+    // 3 rows of 66 channels in frames of 2 rows: blocks of 64 channels, then rows
+    let x: Vec<f32> = (0..3 * 66).map(|i| if i % 66 == 0 { 2.0 } else { (i % 66) as f32 / 64.0 - 0.5 }).collect();
+    let op = ProjectOp { graph_id: 0, x: &x, k: 66, n: 1, rows: 3, in_scale: &[1.0; 66] };
+    backend.project_profiled(op, &mut [1.0; 3], &mut ProjectionTiming::default()).unwrap();
+    let args = fs::read_to_string(dir.0.join("fake-sim.args")).unwrap();
+    assert!(args.starts_with("run --frames 2 --input-order blocked "), "{args}");
+    let bytes = fs::read(work.join("in.bin")).unwrap();
+    assert_eq!(bytes.len(), 2 * 2 * 128);
+    for frame in 0..2 {
+        for r in 0..2 {
+            for c in 0..128 {
+                let row = frame * 2 + r;
+                let v = if row < 3 && c < 66 { x[row * 66 + c] / 2.0 } else { 0.0 };
+                let got = bytes[frame * 256 + (c / 64 * 2 + r) * 64 + c % 64] as i8;
+                assert_eq!(got, (v * 127.0).round_ties_even() as i8, "frame {frame} row {r} channel {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_graph_lists_are_checked() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("vit_graphs.txt");
+    let mut dims = fixture.load(1).unwrap().pack.dims;
+    dims.depth = 2;
+    let lines: Vec<&str> = SHARED_GRAPHS.lines().collect();
+    let second: Vec<_> = lines[1..5].iter().map(|l| l.replace("v00", "v01")).collect();
+    let good =
+        [&lines[..5], &second.iter().map(String::as_str).collect::<Vec<_>>(), &lines[5..]].concat().join("\n") + "\n";
+    fixture.write("vit_graphs.txt", &good);
+    let (layout, graphs, _, weights) = read_graphs(&path, &dims).unwrap();
+    assert_eq!((layout, graphs.len(), graphs[5].parts.len()), (Layout::Shared, 10, 3));
+    assert_eq!(weights, graphs.iter().map(|g| g.input * g.output).sum::<usize>());
+    for (from, to) in [
+        ("v01_qkv 4 12 3 -2 2 3 4 -1 1 4 -0.5 0.5 4", "v01_qkv 4 10 3 -2 2 3 4 -1 1 3 -0.5 0.5 3"),
+        ("v00_qkv 4 12 3 -2 2 3 4 -1 1 4 -0.5 0.5 4", "v00_qkv 4 10 3 -2 2 3 4 -1 1 3 -0.5 0.5 3"),
+        ("v00_mlp_in 4 16 3 -1e30 1e30 2 8", "v00_mlp_in 4 16 3 -1e30 1e30 2 9"),
+        ("v00_mlp_in 4 16 3 -1e30 1e30 2", "v00_mlp_in 4 16 3 -1e30 1e30 3"),
+        ("v00_mlp_in 4 16 3 -1e30 1e30 2", "v00_mlp_in 4 16 3 -1e30 1e30 18446744073709551615"),
+        ("v01_down", "v00_down"),
+        ("8 -0.5 0.5\nv00_down", "8 0.5 -0.5\nv00_down"),
+        ("8 -0.5 0.5\nv00_down", "8 nan 0.5\nv00_down"),
+    ] {
+        assert!(good.contains(from), "{from}");
+        fixture.write("vit_graphs.txt", good.replacen(from, to, 1));
+        assert!(read_graphs(&path, &dims).is_err(), "{from} -> {to}");
+    }
+}
+
+#[test]
+fn int8_graph_files_are_checked() {
+    let fixture = Fixture::new();
+    let encoder = fixture.load(1).unwrap();
+    let graphs = fixture.0.join("graphs");
+    for g in &encoder.pack.graphs {
+        write_dxnn(&graphs.join(format!("{}.dxnn", g.name)), g.seq, g.input, 64, b"w", 960);
+    }
+    let paths = encoder.pack.graph_paths(&graphs).unwrap();
+    let q = graphs.join("v00_q.dxnn");
+    write_vla_row_dxnn(&q, 3, 4, 64, "single", 127.0, 0.0, 0.0, b"w", 960);
+    assert!(encoder.pack.check_models(&paths).unwrap()[1].1.is_some());
+    for (rows, input, output, kind, inv) in [
+        (4, 4, 64, "single", 127.0),      // rows
+        (3, 5, 64, "single", 127.0),      // inputs
+        (3, 4, 128, "single", 127.0),     // outputs
+        (3, 4, 64, "single", 254.0),      // the grid ends at 0.5
+        (3, 4, 64, "single", 1.0),        // three codes
+        (3, 4, 64, "projection2", 127.0), // two planes
+    ] {
+        let low_gain = if kind == "single" { 0.0 } else { 33.0 / 8192.0 };
+        write_vla_row_dxnn(&q, rows, input, output, kind, inv, 0.0, low_gain, b"w", 960);
+        let err = encoder.pack.check_models(&paths).unwrap_err().to_string();
+        assert!(err.contains("v00_q.dxnn"), "{rows} {input} {output} {kind} {inv}: {err}");
+    }
+}
+
+#[test]
+fn non_finite_rows_stop_every_projection() {
+    struct Probe(f32);
+    impl LinearBackend for Probe {
+        fn project(&mut self, _: ProjectOp<'_>, out: &mut [f32], _: &mut Timing) -> Result<()> {
+            out.fill(0.25);
+            *out.last_mut().unwrap() = self.0;
+            Ok(())
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.write("vit_graphs.txt", SHARED_GRAPHS);
+    fixture.write("scales.f32", 1.25f32.to_le_bytes().repeat(SCALE_COUNT - 3 * 4));
+    let encoder = fixture.load(2).unwrap();
+    for pool in [None, encoder.pool.as_ref()] {
+        // graph 1 has bounds and three parts, graph 2 neither
+        for (id, widths) in [(1, &[4usize, 4, 4][..]), (2, &[4])] {
+            let run = |x: &[f32], last: f32| {
+                let mut outs: Vec<_> = widths.iter().map(|w| vec![0.0f32; 2 * w]).collect();
+                let mut outs: Vec<_> = outs.iter_mut().map(Vec::as_mut_slice).collect();
+                let mut probe = Probe(last);
+                let mut project = Projector::new(&mut probe, &encoder.pack, pool);
+                project.run(id, x, &mut outs, &mut Duration::default()).map_err(|e| e.to_string())
+            };
+            run(&[0.5; 8], 0.25).unwrap();
+            for bad in [f32::NAN, f32::INFINITY] {
+                let mut x = [0.5; 8];
+                x[7] = bad;
+                assert!(run(&x, 0.25).unwrap_err().contains("non-finite input"), "graph {id}");
+                assert!(run(&[0.5; 8], bad).unwrap_err().contains("non-finite output"), "graph {id}");
+            }
+        }
+    }
 }
 
 #[test]

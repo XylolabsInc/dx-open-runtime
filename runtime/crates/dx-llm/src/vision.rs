@@ -17,6 +17,7 @@ use dx_rt::{Session, SessionPlan, VlaRowInput};
 use math::{Attention, norm_in_place, norm_into, rotary, spatial_pool};
 use pack::{Layout, PATCH_WIDTH, PIXEL_ROWS, Pack, check_size, read_f32};
 use rayon::ThreadPool;
+use rayon::prelude::*;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -121,14 +122,20 @@ impl VisionEncoder {
         spin_us: u32,
     ) -> Result<impl LinearBackend + '_> {
         let paths = self.pack.graph_paths(graphs)?;
-        let encodings = self.pack.check_models(&paths)?;
-        let session = SessionPlan::open(&paths)?.load(submission, spin_us)?;
+        let checked = self.pack.check_models(&paths)?;
+        let plan = SessionPlan::open(&paths)?;
+        // the plan opens the files again: they must still be the ones that were checked
+        if !checked.iter().map(|(model, _)| model).eq(plan.models()) || self.pack.check_models(&paths)? != checked {
+            return Err(Error::invalid(format!("{}: graph files changed while loading", graphs.display())));
+        }
+        let session = plan.load(submission, spin_us)?;
+        let encodings = checked.into_iter().map(|(_, encoding)| encoding).collect();
         Ok(DeviceBackend::new(session, &self.pack, self.pool.as_ref(), encodings))
     }
 
     pub fn sim_backend(&self, sim: &Path, graphs: &Path, work: &Path) -> Result<SimBackend> {
         let paths = self.pack.graph_paths(graphs)?;
-        let encodings = self.pack.check_models(&paths)?;
+        let encodings = self.pack.check_models(&paths)?.into_iter().map(|(_, encoding)| encoding).collect();
         let rows = self.pack.graphs.iter().map(|g| g.seq).collect();
         let scales = self.pack.graphs.iter().map(|g| self.pack.scales[g.scales.start + g.input..g.scales.end].to_vec());
         let sim = SimBackend::with_graph_rows(sim, paths, rows, 0, work)?;
@@ -277,10 +284,13 @@ impl<'a, B: LinearBackend + ?Sized> Projector<'a, B> {
                     Ok(())
                 })?;
                 Ok(&*clipped)
-            } else if x.iter().any(|v| !v.is_finite()) {
-                Err(invalid())
             } else {
-                Ok(x)
+                let finite = |row: &[f32]| row.iter().all(|v| v.is_finite());
+                let all = match self.pool {
+                    Some(pool) => pool.install(|| x.par_chunks(g.input).all(finite)),
+                    None => finite(x),
+                };
+                if all { Ok(x) } else { Err(invalid()) }
             }
         })?;
         let in_scale = &self.pack.scales[g.scales.start..g.scales.start + g.input];
