@@ -56,7 +56,7 @@
 //!   holds those records patched to each table section, `[slot][section][P][record_bytes]`.
 //!
 //! The session loads, in order, each layer's projections (`kda_in`, `mla_a`, `mla_q`, `out`,
-//! `dense`), its expert graph and its slot graph, then the head shards. The arena holds every
+//! `dense`), its expert graph and, with slot calls only, its slot graph, then the head shards. The arena holds every
 //! table at a 4 KiB boundary, then the expert calls' input and output.
 //!
 //! # Slot calls (off by default)
@@ -427,6 +427,10 @@ pub struct Trace {
 impl Trace {
     pub fn new(dir: &Path, m: &Manifest) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| Error::system(&dir.display().to_string(), &e))?;
+        // Files of an earlier run would spoil a comparison.
+        if std::fs::read_dir(dir).map_err(|e| Error::system(&dir.display().to_string(), &e))?.next().is_some() {
+            return Err(bad(format!("the trace folder {} is not empty", dir.display())));
+        }
         let stem = |g: &PathBuf| g.file_stem().and_then(|s| s.to_str()).unwrap_or("graph").to_string();
         Ok(Self { dir: dir.to_path_buf(), stems: m.graphs().iter().map(stem).collect(), calls: 0 })
     }
@@ -441,6 +445,18 @@ impl Trace {
         }
         self.calls += 1;
         Ok(())
+    }
+}
+
+/// The first `out.len()` values of an arena call's output. The session fills the output window with
+/// ones (NaN) before such a call, so a value that is not finite means the call did not write it.
+fn finite(graph: usize, bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    for (v, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *v = f32::from_le_bytes(*b);
+    }
+    match out.iter().position(|v| !v.is_finite()) {
+        None => Ok(()),
+        Some(i) => Err(Error::runtime(format!("graph {graph} left output {i} unwritten or not finite"))),
     }
 }
 
@@ -509,9 +525,7 @@ impl Device for SessionDevice {
         }
         let call = dx_rt::ArenaCall { graph, input: self.io, row: Some(row) };
         self.session.arena_call(call, Some(&self.input), Some(&mut self.output))?;
-        for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
-            *v = f32::from_le_bytes(*b);
-        }
+        finite(graph, &self.output, out)?;
         if let Some(t) = &mut self.trace {
             let base = self.tables.iter().rev().find(|&&b| b <= row).copied().unwrap_or(0);
             t.write(graph, Some(row - base), &self.input, &self.output)?;
@@ -531,10 +545,7 @@ impl Device for SessionDevice {
         let call = dx_rt::ArenaCall { graph, input: at, row: Some(row) };
         let carried = dx_rt::ArenaBinding { input_bytes: Some(input_bytes), ..Default::default() };
         self.session.arena_call_bound(call, carried, Some(upload), Some(&mut self.output))?;
-        for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
-            *v = f32::from_le_bytes(*b);
-        }
-        Ok(())
+        finite(graph, &self.output, out)
     }
 
     fn run_list(&mut self, graph: usize, cmd: u64, row: u64, at: u64, input: &[f32], out: &mut [f32]) -> Result<()> {
@@ -548,10 +559,7 @@ impl Device for SessionDevice {
         let call = dx_rt::ArenaCall { graph, input: at, row: Some(row) };
         let listed = dx_rt::ArenaBinding { cmds: Some(cmd), ..Default::default() };
         self.session.arena_call_bound(call, listed, Some(&self.input), Some(&mut self.output))?;
-        for (v, b) in out.iter_mut().zip(self.output.as_chunks::<4>().0) {
-            *v = f32::from_le_bytes(*b);
-        }
-        Ok(())
+        finite(graph, &self.output, out)
     }
 }
 
@@ -938,8 +946,8 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
 /// Where the expert tables sit in the arena.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArenaLayout {
-    /// `(offset, bytes)` of each table, as [`dx_rt::Arena::tables`] takes them.
-    pub tables: Vec<(u64, Vec<u8>)>,
+    /// `(offset, file)` of each table, as [`dx_rt::Arena::files`] takes them.
+    pub tables: Vec<(u64, PathBuf)>,
     /// Each layer's table offset (`None` for dense layers).
     pub bases: Vec<Option<u64>>,
     /// The first byte after the tables: the expert calls' input and output.
@@ -947,18 +955,18 @@ pub struct ArenaLayout {
 }
 
 /// The arena for `m`'s expert tables, every table and the I/O region at a 4 KiB boundary.
-/// Reads each table file.
+/// Reads the table files' sizes only.
 pub fn arena_tables(m: &Manifest) -> Result<ArenaLayout> {
     let (mut tables, mut bases, mut at) = (Vec::new(), Vec::new(), 0u64);
     for l in &m.layers {
         match &l.experts {
             None => bases.push(None),
             Some(e) => {
-                let bytes =
-                    std::fs::read(&e.table).map_err(|err| Error::system(&e.table.display().to_string(), &err))?;
+                let len = std::fs::metadata(&e.table)
+                    .map_err(|err| Error::system(&e.table.display().to_string(), &err))?
+                    .len();
                 bases.push(Some(at));
-                let len = bytes.len() as u64;
-                tables.push((at, bytes));
+                tables.push((at, e.table.clone()));
                 at = (at + len).next_multiple_of(ALIGN);
             }
         }
@@ -1011,7 +1019,7 @@ pub fn open(
     } else {
         None
     };
-    let arena = dx_rt::Arena { bytes: end, tables: layout.tables };
+    let arena = dx_rt::Arena { bytes: end, files: layout.tables, ..Default::default() };
     let session = plan.with_arena(arena).load(dx_rt::Submission::Fast, spin_us)?;
     let tables = layout.bases.iter().flatten().copied().collect();
     let dev = SessionDevice { session, io: layout.io, trace: None, tables, input: Vec::new(), output: Vec::new() };
@@ -1023,7 +1031,7 @@ pub fn open(
 }
 
 /// Device bytes `m` needs without slot calls: `(graphs with their weights and I/O, arena)`. Reads
-/// graph headers and table sizes only; no device is opened.
+/// the graph files and the tables' sizes; no device is opened.
 pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let graphs = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.device_bytes();
@@ -1404,6 +1412,18 @@ mod tests {
     }
 
     #[test]
+    fn unwritten_outputs_are_refused() {
+        let mut out = [0.0; 2];
+        let good: Vec<u8> = [1.5f32, -2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        finite(3, &good, &mut out).unwrap();
+        assert_eq!(out, [1.5, -2.0]);
+        let mut part = good;
+        part[4..].fill(0xFF);
+        let err = finite(3, &part, &mut out).unwrap_err();
+        assert!(err.message.contains("graph 3 left output 1"), "{err}");
+    }
+
+    #[test]
     fn slot_graphs_are_left_out_and_traces_name_calls_by_graph() {
         let dir = scratch("trace");
         let (m, ..) = pack(&dir, true);
@@ -1420,6 +1440,7 @@ mod tests {
         assert!(t.write(m.graphs().len(), None, b"", b"").is_err());
         assert_eq!(std::fs::read(dir.join(format!("t/00000-g001-{stem}.out"))).unwrap(), b"out");
         assert_eq!(std::fs::read(dir.join(format!("t/00001-g001-{stem}-at64.in"))).unwrap(), b"in");
+        assert!(Trace::new(&dir.join("t"), &m).is_err(), "a used trace folder");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1473,7 +1494,7 @@ mod tests {
         let ArenaLayout { tables, bases, io } = arena_tables(&m).unwrap();
         assert_eq!(bases, [None, Some(0), Some(8192), Some(16384)]);
         assert_eq!(
-            tables.iter().map(|(o, b)| (*o, b.len())).collect::<Vec<_>>(),
+            tables.iter().map(|(o, f)| (*o, std::fs::metadata(f).unwrap().len())).collect::<Vec<_>>(),
             [(0, 5001), (8192, 5002), (16384, 5003)]
         );
         assert_eq!(io, 24576);

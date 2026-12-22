@@ -620,7 +620,7 @@ fn run(args: &[String]) -> Result<()> {
     if args.len() >= 3 && args[1] == "--ling3" {
         return run_ling3(&args[2..]);
     }
-    if args.len() >= 3 && args[1] == "--ling3-plan" {
+    if args.len() == 3 && args[1] == "--ling3-plan" {
         return ling3_plan(Path::new(&args[2])).map(|_| ());
     }
     if args.len() >= 3 && args[1] == "--ling3-sim" {
@@ -668,7 +668,7 @@ fn run(args: &[String]) -> Result<()> {
 
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N]
-dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--trace DIR] [--ctx N]
+dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
 dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N]
 dx_open_llm --ling3-plan PACK";
 
@@ -784,6 +784,9 @@ fn ling3_plan(pack: &Path) -> Result<PathBuf> {
 
 /// Ling-3.0 from a pack on the device, routed experts as rebound calls.
 fn run_ling3(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--sim") {
+        return Err(Error::invalid(LING3_USAGE));
+    }
     let o = ling3_options(&args[1..], true)?;
     let path = ling3_plan(Path::new(&args[0]))?;
     let start = Instant::now();
@@ -794,6 +797,9 @@ fn run_ling3(args: &[String]) -> Result<()> {
     }
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
+    if !npu.has_head() {
+        eprintln!("ling3: the pack has no head; logits are zero and the tokens mean nothing");
+    }
     ling3_prompts("ling3", &mut runner, &mut npu, &o)
 }
 
