@@ -1079,6 +1079,36 @@ mod tests {
     }
 
     #[test]
+    fn fp32_encoder_matches_hf_with_window_57() {
+        let (mut fixture, _dir, mut pack) = Fixture::load();
+        let weights: Vec<_> = pack.graphs.iter().map(|_| fixture.f32s()).collect();
+        fixture.trace(pack.dims()); // Skip trace_a.
+        let trace_b = fixture.trace(pack.dims());
+        let mel_frames = 521;
+        let features: Vec<_> = trace_b.features.into_iter().cycle().take(mel_frames * pack.dims.mel_bins).collect();
+        let frames = subsampled(mel_frames);
+        assert_eq!(frames, 66);
+
+        // Hugging Face's FP32 encoder with SDPA, using trace_b repeated to 521 mel frames.
+        // The first two buffers extend the relative-key tables from offsets 12 through 59.
+        let mut reference = Fixture(include_bytes!("../tests/fixtures/rnnt-tiny-window57.bin"));
+        pack.dims.sliding_window = 57;
+        for layer in &mut pack.layers {
+            layer.relative_keys.extend(reference.f32s());
+            assert_eq!(layer.relative_keys.len(), pack.dims.relative_rows() * pack.dims.width);
+        }
+
+        let mut backend = Fp32Backend::new(&pack, &weights);
+        let mut forward = Forward { pack: &pack, backend: &mut backend, timing: Timing::default() };
+        let mut hidden = forward.subsample(&features, mel_frames).unwrap();
+        for layer in 0..pack.dims.layers {
+            hidden = forward.encoder_layer(layer, hidden, frames).unwrap();
+        }
+        close("window 57 encoder output", &hidden, &reference.f32s());
+        assert!(reference.0.is_empty());
+    }
+
+    #[test]
     fn dry_run_rejects_unpadded_joint_graph() {
         let (_, dir, pack) = Fixture::load();
         let paths = Graph::paths(&pack.graphs, &dir.0);
