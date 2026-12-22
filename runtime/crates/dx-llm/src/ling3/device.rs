@@ -398,6 +398,8 @@ pub struct SlotRegions {
 pub trait Device {
     /// `(input, output)` bytes of a graph.
     fn io_bytes(&self, graph: usize) -> Result<(usize, usize)>;
+    /// A graph's command records and the bytes of WEIGHT it reads.
+    fn commands_and_weight(&self, graph: usize) -> Result<(usize, u64)>;
     /// One input row; `out` receives the first `out.len()` output values.
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()>;
     /// The same with the graph's WEIGHT region rebound to the arena row at `row`.
@@ -464,6 +466,11 @@ impl Device for SessionDevice {
     fn io_bytes(&self, graph: usize) -> Result<(usize, usize)> {
         let m = self.session.model(graph)?;
         Ok((m.input_bytes as usize, m.output_bytes as usize))
+    }
+
+    fn commands_and_weight(&self, graph: usize) -> Result<(usize, u64)> {
+        let m = self.session.model(graph)?;
+        Ok((m.commands as usize, u64::from(m.weight.size)))
     }
 
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()> {
@@ -675,6 +682,18 @@ impl<D: Device> DeviceNpu<D> {
                     let (rows, shared) = expert_offsets(&index, cfg.num_experts)?;
                     let e = Enc::TwoPlane { inv_x: x.inv_x, k: x.k };
                     check(&dev, next, &e, (h, h), &format!("layer {li} experts"))?;
+                    let table = std::fs::metadata(&x.table)
+                        .map_err(|e| Error::system(&x.table.display().to_string(), &e))?
+                        .len();
+                    // A rebound call reads the graph's whole WEIGHT from the expert's offset.
+                    let weight = dev.commands_and_weight(next)?.1;
+                    if let Some(at) =
+                        rows.iter().chain([&shared]).find(|&&r| r.checked_add(weight).is_none_or(|end| end > table))
+                    {
+                        return Err(bad(format!(
+                            "layer {li}: expert offset {at} and {weight} WEIGHT bytes pass the table's {table}"
+                        )));
+                    }
                     next += 1;
                     let slots = match &x.slots {
                         None => None,
@@ -694,6 +713,21 @@ impl<D: Device> DeviceNpu<D> {
                             let (i, o) = dev.io_bytes(next)?;
                             if i != 8 * h || o < 4 * h * spec.slots {
                                 return Err(bad(format!("{at}: graph I/O {i} -> {o} bytes for {} slots", spec.slots)));
+                            }
+                            let (commands, weight) = dev.commands_and_weight(next)?;
+                            if commands != spec.commands {
+                                return Err(bad(format!(
+                                    "{at}: the spec lists {} commands, the slot graph runs {commands}",
+                                    spec.commands
+                                )));
+                            }
+                            // The slot graph's sources span the whole table, so all three sizes agree.
+                            if weight != table || spec.stride.checked_mul(spec.entries as u64) != Some(table) {
+                                return Err(bad(format!(
+                                    "{at}: the slot graph reads {weight} bytes and the spec has {} sections of {}, \
+                                     for a table of {table}",
+                                    spec.entries, spec.stride
+                                )));
                             }
                             let g = Slots { graph: next, spec: std::sync::Arc::new(spec), sections };
                             next += 1;
@@ -1112,6 +1146,8 @@ mod tests {
         carried: Option<(u64, Vec<u8>)>,
         carries: usize,
         list_calls: usize,
+        /// Command records of the slot graphs, if not the spec's.
+        slot_commands: Option<usize>,
     }
 
     fn overlap((a, al): (u64, u64), (b, bl): (u64, u64)) -> bool {
@@ -1126,6 +1162,12 @@ mod tests {
     impl Device for Fake {
         fn io_bytes(&self, graph: usize) -> Result<(usize, usize)> {
             Ok(self.graphs[graph].io)
+        }
+        fn commands_and_weight(&self, graph: usize) -> Result<(usize, u64)> {
+            Ok(match self.slot_graphs.contains_key(&graph) {
+                true => (self.slot_commands.unwrap_or(RECORDS), self.tables[0].1),
+                false => (29, STRIDE),
+            })
         }
         fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()> {
             let FakeGraph { op, k, .. } = &self.graphs[graph];
@@ -1277,6 +1319,7 @@ mod tests {
                 let entries = cfg.num_experts + 1;
                 fake.tables.push((base, entries as u64 * STRIDE));
                 let g = format!("l{i}_experts");
+                std::fs::File::create(dir.join(format!("{g}.bin"))).unwrap().set_len(entries as u64 * STRIDE).unwrap();
                 let mut e = serde_json::json!({"graph": format!("{g}.dxnn"), "table": format!("{g}.bin"),
                     "index": format!("l{i}_index.json"), "inv_x": inv_x, "k": k, "bits": 4});
                 if slots {
@@ -1396,7 +1439,12 @@ mod tests {
         let err = DeviceNpu::new(&m, &cfg, small, &bases).unwrap_err();
         assert!(err.message.contains("layer 1 experts"), "{err}");
         // A missing table base.
-        assert!(DeviceNpu::new(&m, &cfg, fake, &[None; 4]).is_err());
+        assert!(DeviceNpu::new(&m, &cfg, fake.clone(), &[None; 4]).is_err());
+        // A table one section short.
+        let table = &m.layers[1].experts.as_ref().unwrap().table;
+        std::fs::File::options().write(true).open(table).unwrap().set_len(fake.tables[0].1 - STRIDE).unwrap();
+        let err = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap_err();
+        assert!(err.message.contains("pass the table's"), "{err}");
         assert!(Manifest::parse(r#"{"version": 2}"#, &dir).is_err());
         // No head: refused for the whole model, allowed for its first layers.
         let mut headless = m.clone();
@@ -1478,6 +1526,32 @@ mod tests {
         slotted.enable_slot_calls(None, 4).unwrap();
         b.step(&mut slotted, 7).unwrap();
         assert_eq!(slotted.device().rebound, 3 * 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slot_specs_must_list_the_slot_graphs_commands() {
+        // The Ling-3.0-tiny slot graph runs 87 records; a list of 86 would make the device read
+        // one record past it. The spec itself is consistent, so only the graph can show it.
+        let dir = scratch("commands");
+        let (m, mut fake, _, bases) = pack(&dir, true);
+        let cfg = tiny_config();
+        for l in m.layers.iter().filter_map(|l| l.experts.as_ref()) {
+            let path = &l.slots.as_ref().unwrap().spec;
+            let mut spec: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            spec["commands"] = 86.into();
+            std::fs::write(path, spec.to_string()).unwrap();
+            std::fs::write(dir.join(spec["list"].as_str().unwrap()), vec![0; 86 * RB]).unwrap();
+        }
+        fake.slot_commands = Some(87);
+        let err = DeviceNpu::new(&m, &cfg, fake.clone(), &bases).unwrap_err();
+        assert!(err.message.contains("lists 86 commands, the slot graph runs 87"), "{err}");
+        fake.slot_commands = Some(86);
+        assert!(DeviceNpu::new(&m, &cfg, fake.clone(), &bases).is_ok());
+        // A slot graph over a table one section longer than the file.
+        fake.tables[0].1 += STRIDE;
+        let err = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap_err();
+        assert!(err.message.contains("sections of"), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -634,11 +634,15 @@ fn resident_session_checks_uploads_and_aborts_on_failed_execution() {
     }
     let call = ResidentCall { graph: 0, input: 0, row: Some(512), return_word: true };
     assert_eq!(session.execute(call).unwrap(), (12, Some(42)));
+    // A call that completes without writing its word returns the poison, not the earlier 42.
+    let eval = card.lock().unwrap().eval.take();
+    assert_eq!(session.execute(call).unwrap(), (12, Some(u32::MAX)));
+    card.lock().unwrap().eval = eval;
     card.lock().unwrap().exec_inf_us = None;
     assert!(session.execute(call).is_err());
     card.lock().unwrap().exec_inf_us = Some(12);
     assert!(session.execute(call).is_err());
-    assert_eq!(card.lock().unwrap().executed_slots, [0]);
+    assert_eq!(card.lock().unwrap().executed_slots, [0, 0]);
 }
 
 #[test]

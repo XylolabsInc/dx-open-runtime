@@ -175,6 +175,11 @@ fn schedule_places_rows_and_masks_stale_positions() {
         };
         assert!(replay(&c, attend) < 1e-5);
     }
+    // A staging output region of more than its one row would reach the mask and the K rows.
+    let mut stage = dx_rt::inspect(&aux.0.join("stage-1024.dxnn")).unwrap();
+    assert!(check_stage(&stage).is_ok());
+    stage.output_arena += 64;
+    assert!(check_stage(&stage).is_err());
     // Capacity below the context, a dims mismatch, or a missing graph fail before any device.
     assert!(Companion::open(&aux.0, &p.0, &Dimensions::load(&p.0, CAP + 1).unwrap(), Attn::Head).is_err());
     aux.write("npu-attn.txt", format!("QWEN3-A1 {CAP} 3 128"));
