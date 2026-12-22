@@ -210,9 +210,10 @@ impl Session {
     /// `upload` replaces the graph's input and `read` receives its output;
     /// without them the input stays as stored and the output stays on the
     /// device. Before a call that reads its output, the window's output
-    /// bytes are set to all ones (NaN), so a call that returns without
-    /// writing them never hands back an earlier call's output. A failed
-    /// call poisons later arena calls.
+    /// bytes are set to all ones (NaN), which shows an output that was not
+    /// copied back. It does not show a graph that reports success without
+    /// writing its output: the copy then returns what an earlier call left
+    /// in device memory. A failed call poisons later arena calls.
     pub fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
         self.arena_call_bound(call, ArenaBinding::default(), upload, read)
     }

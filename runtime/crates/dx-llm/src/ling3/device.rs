@@ -527,7 +527,8 @@ impl Trace {
 }
 
 /// The first `out.len()` values of an arena call's output. The session fills the output window with
-/// ones (NaN) before such a call, so a value that is not finite means the call did not write it.
+/// ones (NaN) before such a call, so a value that is not finite was not copied back. A graph that reports
+/// success without writing its output is not noticed: an earlier call's values are finite too.
 fn finite(graph: usize, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     for (v, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
         *v = f32::from_le_bytes(*b);
