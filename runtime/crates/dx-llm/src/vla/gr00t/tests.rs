@@ -4,8 +4,13 @@
 use super::super::tests::{TestDir, tensor_file};
 use super::pack::{Config, Layout};
 use super::{Gr00t, Gr00tObservation};
+use crate::vla::pack::{Op, OpId};
+use crate::vla::projection::{Matrices, Projections};
 use crate::vla::{InferenceOptions, Stage, Weights, seeded_noise};
+use crate::{Result, Timing};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TINY: &str = "\
 vla 1
@@ -175,4 +180,98 @@ fn several_wide_images_are_seen_one_by_one() {
     let (patches, grid) = model.patches(&pixels, [8, 16]).unwrap();
     assert_eq!((patches.len(), grid), (8 * 96, [2, 4]));
     assert!(model.patches(&pixels, [16, 9]).is_err());
+}
+
+/// Puts one bad value into the output of one projection.
+#[derive(Debug)]
+struct Fault {
+    inner: Box<dyn Projections>,
+    at: OpId,
+    value: f32,
+    hits: Arc<AtomicUsize>,
+}
+
+impl Projections for Fault {
+    fn fused(&self, id: OpId) -> bool {
+        self.inner.fused(id)
+    }
+
+    fn run(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
+        let mut y = self.inner.run(id, op, x, timing)?;
+        if id == self.at {
+            *y.last_mut().unwrap() = self.value;
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(y)
+    }
+}
+
+#[test]
+fn a_bad_layer_output_always_stops_the_policy() {
+    let dir = TestDir::new();
+    let layout = pack(&dir.0, true, None);
+    let run = |at: OpId, value: f32| {
+        let mut model = Gr00t::open(&dir.0, Weights::HostFp32(&dir.0.join("linear.f32"))).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let none = Box::new(Matrices::open(Path::new(""), &[], |_, _| false).unwrap());
+        let inner = std::mem::replace(&mut model.projections, none);
+        model.projections = Box::new(Fault { inner, at, value, hits: hits.clone() });
+        let result = model.infer(&observation(2, None), InferenceOptions::default());
+        (hits.load(Ordering::Relaxed), result.map(|chunk| chunk.actions))
+    };
+    let mut layers = 0;
+    for (id, op) in layout.ops.iter().enumerate().filter(|(_, op)| !op.name.starts_with("e07")) {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30] {
+            let (hits, result) = run(id, value);
+            assert_eq!(hits, 1, "{} must run once and stop the policy", op.name);
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(&format!("output of {} ", op.name)), "{value} in {}: {err}", op.name);
+        }
+        layers += 1;
+    }
+    assert!(layers >= 38, "{layers}");
+    let (hits, clean) = run(layout.ops.len(), 0.0);
+    assert!(hits == 0 && clean.is_ok());
+}
+
+#[test]
+fn a_nan_never_becomes_finite_actions() {
+    let dir = TestDir::new();
+    let layout = pack(&dir.0, true, None);
+    let host = std::fs::read(dir.0.join("host.f32")).unwrap();
+    let linear = std::fs::read(dir.0.join("linear.f32")).unwrap();
+    // Both files hold their values, in layout order, after the header.
+    let with_nan = |file: &str, bytes: &[u8], sizes: &[usize], index: usize| {
+        let values: usize = sizes.iter().sum();
+        let at = bytes.len() - 4 * values + 4 * sizes[..index].iter().sum::<usize>();
+        let mut bad = bytes.to_vec();
+        bad[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(dir.0.join(file), bad).unwrap();
+        let linear = dir.0.join("linear.f32");
+        let run = Gr00t::open(&dir.0, Weights::HostFp32(&linear))
+            .and_then(|mut m| m.infer(&observation(2, None), InferenceOptions::default()));
+        std::fs::write(dir.0.join(file), bytes).unwrap();
+        run.map(|chunk| chunk.actions)
+    };
+    // Tensors of the other embodiment and unused token rows do not take part.
+    let used = |name: &str| !name.starts_with("e07") && name != "l.embed_tokens";
+    let sizes: Vec<_> = layout.ops.iter().map(|op| op.input * op.output).collect();
+    for (i, op) in layout.ops.iter().enumerate().filter(|(_, op)| used(&op.name)) {
+        assert!(with_nan("linear.f32", &linear, &sizes, i).is_err(), "{}", op.name);
+    }
+    let sizes: Vec<_> = layout.host.iter().map(|(_, n)| *n).collect();
+    for (i, (name, _)) in layout.host.iter().enumerate().filter(|(_, (name, _))| used(name)) {
+        assert!(with_nan("host.f32", &host, &sizes, i).is_err(), "{name}");
+    }
+    let table = vec![0x3f80u16; 64 * 16];
+    let write = |t: &[u16]| {
+        std::fs::write(dir.0.join("token_embed.bf16"), t.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+    };
+    for bad in [0x7fc0, 0xff80] {
+        let mut t = table.clone();
+        t[700] = bad;
+        write(&t).unwrap();
+        let err = Gr00t::open(&dir.0, Weights::HostFp32(&dir.0.join("linear.f32"))).unwrap_err().to_string();
+        assert!(err.contains("not finite"), "{err}");
+    }
 }

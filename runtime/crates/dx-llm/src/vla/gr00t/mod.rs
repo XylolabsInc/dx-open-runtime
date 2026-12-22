@@ -86,6 +86,10 @@ impl Gr00t {
         let bf16_path = pack.join("token_embed.bf16");
         let token_embed =
             bf16_path.exists().then(|| Table16::open(&bf16_path, config.vocab, config.text_width)).transpose()?;
+        // BF16 with all exponent bits set is an infinity or NaN.
+        if token_embed.as_ref().is_some_and(|t| t.all().par_iter().any(|&v| v & 0x7f80 == 0x7f80)) {
+            return Err(Error::invalid(format!("{}: a token embedding is not finite", bf16_path.display())));
+        }
         let host = Tensors::open(
             &pack.join("host.f32"),
             layout.host.iter().enumerate().map(|(i, (name, count))| {
@@ -198,7 +202,7 @@ impl Gr00t {
             t.wall = ms(stage);
             timings.push(StageTiming { stage: Stage::Denoise(step + 1), time: t });
         }
-        if x.iter().any(|x| !x.is_finite()) {
+        if !sound(&x) {
             return Err(Error::runtime("non-finite action chunk"));
         }
         let time = Timing {
@@ -235,6 +239,17 @@ fn map(x: &mut [f32], f: impl Fn(f32) -> f32 + Sync) {
     x.par_iter_mut().for_each(|v| *v = f(*v));
 }
 
+/// Keeps NaN, unlike `max(0.0)`.
+fn relu(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+/// Whether every value has a finite square. NaN, infinities and values such as 1e30 fail: norms and
+/// softmax would turn them into ordinary numbers.
+fn sound(x: &[f32]) -> bool {
+    x.par_iter().all(|v| (v * v).is_finite())
+}
+
 /// `x * (1 + scale) + shift` on every `width` row.
 fn modulate(x: &mut [f32], width: usize, scale: &[f32], shift: &[f32]) {
     x.par_chunks_exact_mut(width).for_each(|row| {
@@ -248,10 +263,16 @@ impl Runner<'_> {
     fn project(&mut self, id: OpId, x: &[f32], t: &mut Timing) -> Result<Vec<f32>> {
         let op = &self.layout.ops[id];
         debug_assert!(!x.is_empty() && x.len().is_multiple_of(op.input));
+        if !sound(x) {
+            return Err(Error::runtime(format!("the input of {} is not finite or overflows", op.name)));
+        }
         let mut y = self.projections.run(id, op, x, t)?;
         if let Some(b) = op.bias {
             let b = &self.host[b];
             y.par_chunks_exact_mut(b.len()).for_each(|row| row.iter_mut().zip(b).for_each(|(v, &b)| *v += b));
+        }
+        if !sound(&y) {
+            return Err(Error::runtime(format!("the output of {} is not finite or overflows", op.name)));
         }
         Ok(y)
     }
@@ -424,7 +445,7 @@ impl Runner<'_> {
     fn state(&mut self, embodiment: usize, state: &[f32], t: &mut Timing) -> Result<Vec<f32>> {
         let e = &self.layout.embodiments[embodiment];
         let mut h = self.project(e.state1, state, t)?;
-        map(&mut h, |v| v.max(0.0));
+        map(&mut h, relu);
         self.project(e.state2, &h, t)
     }
 
@@ -490,7 +511,7 @@ impl Runner<'_> {
         modulate(&mut x, e, &m[e..], &m[..e]);
         let out = self.project(layout.proj_out, &x, t)?;
         let mut h = self.project(heads.decode1, &out, t)?;
-        map(&mut h, |v| v.max(0.0));
+        map(&mut h, relu);
         let pred = self.project(heads.decode2, &h, t)?;
         Ok(pred[pred.len() - c.horizon * c.action..].to_vec())
     }

@@ -218,11 +218,22 @@ pub(super) fn attention(
             let qh = q.head(i, h, dim);
             let kvh = h / group;
             let mut max = f32::NEG_INFINITY;
+            let mut allowed = false;
             for (j, s) in scores.iter_mut().enumerate() {
-                *s = if allow(i, j) { dot(qh, k.head(j, kvh, dim)) * scale } else { f32::NEG_INFINITY };
-                max = max.max(*s);
+                if !allow(i, j) {
+                    *s = f32::NEG_INFINITY;
+                    continue;
+                }
+                allowed = true;
+                *s = dot(qh, k.head(j, kvh, dim)) * scale;
+                // An overflowed score is an error, not a masked key; `f32::max` would drop a NaN.
+                if !s.is_finite() {
+                    max = f32::NAN;
+                } else if *s > max {
+                    max = *s;
+                }
             }
-            if max == f32::NEG_INFINITY {
+            if !allowed {
                 continue;
             }
             let mut sum = 0.0f32;
@@ -244,13 +255,20 @@ pub(super) fn attention(
     out
 }
 
+/// `1 / sqrt(x)`, or NaN when `x` overflowed: a gain of 0 would turn a broken row into ordinary
+/// numbers.
+fn norm_gain(x: f32) -> f32 {
+    let gain = x.sqrt().recip();
+    if gain > 0.0 && gain.is_finite() { gain } else { f32::NAN }
+}
+
 /// Layer norm of each `width` row with optional affine parameters.
 pub(super) fn layer_norm(x: &mut [f32], width: usize, affine: Option<(&[f32], &[f32])>, eps: f32) {
     x.par_chunks_exact_mut(width).for_each(|row| {
         let n = row.len() as f32;
         let mean = row.iter().sum::<f32>() / n;
         let var = row.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n;
-        let gain = (var + eps).sqrt().recip();
+        let gain = norm_gain(var + eps);
         match affine {
             Some((w, b)) => {
                 for ((v, &w), &b) in row.iter_mut().zip(w).zip(b) {
@@ -265,7 +283,7 @@ pub(super) fn layer_norm(x: &mut [f32], width: usize, affine: Option<(&[f32], &[
 /// RMS norm of one row with a weight.
 pub(super) fn rms_row(row: &mut [f32], weight: &[f32], eps: f32) {
     let ms = row.iter().map(|&v| v * v).sum::<f32>() / row.len() as f32;
-    let gain = (ms + eps).sqrt().recip();
+    let gain = norm_gain(ms + eps);
     for (v, &w) in row.iter_mut().zip(weight) {
         *v = w * (*v * gain);
     }
@@ -324,6 +342,10 @@ pub(super) fn action_time(time: f32, width: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn op(data: &[f32]) -> Operand<'_> {
+        Operand { data, stride: 2, offset: 0 }
+    }
 
     #[test]
     fn erf_matches_reference_values() {
@@ -395,11 +417,35 @@ mod tests {
         let q = [1.0, 0.0, 0.5, 0.5];
         let k = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
         let v = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let op = |data| Operand { data, stride: 2, offset: 0 };
         let out = attention(op(&q), op(&k), op(&v), (1, 1, 2), |_, j| j != 1);
         let s = 2f32.sqrt().recip();
         assert!((out[0] - 3.0).abs() < 1e-6 && (out[1] - 4.0).abs() < 1e-6, "{out:?}");
         let (a, b) = ((0.5 * s).exp(), s.exp());
         assert!((out[2] - (a + 5.0 * b) / (a + b)).abs() < 1e-6, "{out:?}");
+        for at in [0, 3] {
+            let mut bad = q;
+            bad[at] = f32::NAN;
+            let out = attention(op(&bad), op(&k), op(&v), (1, 1, 2), |_, j| j != 1);
+            assert!(out[at / 2 * 2..][..2].iter().all(|v| v.is_nan()), "a NaN query must not give {out:?}");
+        }
+    }
+
+    #[test]
+    fn overflow_in_norms_and_scores_becomes_nan() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30] {
+            let mut row = [1.0, bad, -2.0, 0.5];
+            layer_norm(&mut row, 4, None, 1e-6);
+            assert!(row.iter().any(|v| v.is_nan()), "layer norm of {bad}: {row:?}");
+            let mut row = [1.0, bad, -2.0, 0.5];
+            rms_row(&mut row, &[1.0; 4], 1e-6);
+            assert!(row.iter().any(|v| v.is_nan()), "RMS norm of {bad}: {row:?}");
+        }
+        let (k, v) = ([1e30, 0.0, 1.0, 1.0], [1.0, 2.0, 3.0, 4.0]);
+        for q in [[1e30, 0.0], [-1e30, 0.0]] {
+            let out = attention(op(&q), op(&k), op(&v), (1, 1, 2), |_, _| true);
+            assert!(out.iter().all(|v| v.is_nan()), "{q:?}: {out:?}");
+        }
+        // a query without an allowed key still returns zeros
+        assert_eq!(attention(op(&[1.0, 0.0]), op(&k), op(&v), (1, 1, 2), |_, _| false), [0.0; 2]);
     }
 }

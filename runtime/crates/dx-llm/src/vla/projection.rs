@@ -265,6 +265,13 @@ impl Manifest {
             let twoplane = self.twoplane.contains(&id);
             for tile in &g.tiles {
                 let (model, encoder) = dx_rt::inspect_vla_row(&tile.path, g.input)?;
+                if encoder.is_none() && g.tiles.len() > MAX_GROUP {
+                    return Err(Error::invalid(format!(
+                        "{} has {} output tiles with FP32 inputs; more than {MAX_GROUP} need host-encoded inputs",
+                        op.name,
+                        g.tiles.len()
+                    )));
+                }
                 let model = if twoplane && encoder.is_none() {
                     let (model, conversion) = dx_rt::inspect_row_conversion(&tile.path).map_err(|e| {
                         Error::new(e.kind, format!("twoplane.txt op {} ({}): {e}", op.name, tile.path.display()))
@@ -1448,5 +1455,33 @@ mod tests {
         let nine: String = (0..9).map(|i| format!("l00.down d{i} 128 6144 1 64\n")).collect();
         assert!(Manifest::parse(&layout, dir, &nine, "", "", "").unwrap_err().to_string().contains("line 9"));
         assert!(Manifest::parse(&layout, dir, &text, "", "", "l00.up\n").is_err());
+    }
+
+    #[test]
+    fn many_tiles_with_fp32_inputs_are_refused_at_load() {
+        let op = Op {
+            name: "wide".into(),
+            input: 64,
+            output: 256,
+            rows: 128,
+            bias: None,
+            fused: false,
+            host_allowed: false,
+        };
+        let layout = Wide(vec![op]);
+        let dir = TestDir::new();
+        for tiles in [3, 4] {
+            let width = [86, 64][tiles - 3];
+            let mut text = String::new();
+            for i in 0..tiles {
+                let output = width.min(256 - i * width);
+                writeln!(text, "wide w{tiles}_{i} 128 64 {output} {output}").unwrap();
+                let path = dir.0.join(format!("w{tiles}_{i}.dxnn"));
+                crate::test_dxnn::write_dxnn(&path, 128, 64, output, b"w", 960);
+            }
+            let err =
+                Manifest::parse(&layout, &dir.0, &text, "", "", "").unwrap().load(&layout).unwrap_err().to_string();
+            assert_eq!(err.contains("need host-encoded inputs"), tiles == 4, "{err}");
+        }
     }
 }
