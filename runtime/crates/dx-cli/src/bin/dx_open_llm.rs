@@ -628,6 +628,9 @@ fn embed_packed(engine: &mut dense::Decoder, o: &Options, output: &std::path::Pa
         };
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         total += wall_ms;
+        if o.verify_shared_weights && engine.residency().mapped_bytes == 0 {
+            engine.verify_shared_weights()?.check("post_run")?;
+        }
         for (&t, v) in frame.iter().zip(&vectors) {
             let stem = o.ids[t].file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let path = output.join(format!("{stem}.embed.f32"));

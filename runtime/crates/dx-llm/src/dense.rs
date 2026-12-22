@@ -1604,6 +1604,9 @@ impl Decoder {
         if self.spin_kv.is_some() || self.dims.conv_layers() != 0 {
             return Err(Error::invalid("packed embedding needs attention-only layers and an fp32 or bf16 KV cache"));
         }
+        if self.decode_resident && !self.prefill_bank.is_empty() {
+            self.swap_bank(false)?;
+        }
         for (dst, &token) in self.prefill.h.chunks_exact_mut(w).zip(texts.iter().copied().flatten()) {
             for (h, &bits) in dst.iter_mut().zip(self.embedding.row(token as usize)) {
                 *h = f16(bits);
@@ -5301,5 +5304,41 @@ mod tests {
             // Without the restarted positions the later texts would see the earlier ones.
             assert!(packed != run(0..count, Vec::new(), threads, bf16));
         }
+    }
+
+    #[test]
+    fn embed_frame_checks_its_texts_and_clears_positions_after_an_error() {
+        let (p, mut d) = tiny_pack("embed-frame");
+        (d.layers, d.width, d.vocab, d.context) = (1, 8, 8, 6);
+        (d.heads, d.kv_heads, d.head_dim) = (4, 2, 4);
+        d.convolution = vec![false];
+        // Token t embeds as the constant row t + 1.
+        let halves = [0x3c00u16, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800];
+        let rows: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes().repeat(d.width)).collect();
+        p.write("emb.f16", rows);
+        let mut dec = host_decoder(&p, &d, false, false);
+        dec.decode_resident = false;
+        let mut t = Timing::default();
+        assert!(dec.embed_frame(&[&[1]], &mut t).unwrap_err().to_string().contains("batched prefill unavailable"));
+        dec.prefill.rows = 8;
+        dec.prefill.h = vec![9.0; 8 * d.width];
+        let bad: [&[&[i64]]; 6] = [
+            &[],
+            &[&[1], &[]],
+            &[&[1; 7]],          // longer than the context
+            &[&[1; 5], &[1; 4]], // more rows than the frame
+            &[&[1], &[8]],       // token outside the vocabulary
+            &[&[-1]],
+        ];
+        for texts in bad {
+            assert!(dec.embed_frame(texts, &mut t).is_err(), "{texts:?}");
+            assert!(dec.prefill.h.iter().all(|&x| x == 9.0), "a refused call must not touch the frame");
+        }
+        // A valid frame fills its rows in text order, then fails without a session and leaves no positions behind.
+        let e = dec.embed_frame(&[&[2, 0, 5], &[7]], &mut t).unwrap_err();
+        assert!(e.to_string().contains("no device session"), "{e}");
+        let first: Vec<f32> = dec.prefill.h.chunks_exact(d.width).map(|r| r[0]).collect();
+        assert_eq!(first, [3.0, 1.0, 6.0, 8.0, 9.0, 9.0, 9.0, 9.0]);
+        assert!(dec.prefill.positions.is_empty());
     }
 }
