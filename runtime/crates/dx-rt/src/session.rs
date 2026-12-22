@@ -683,6 +683,21 @@ impl Session {
         for (at, data) in &arena.tables {
             send(*at, data)?;
         }
+        let mut buf = vec![0u8; CHUNK_BYTES];
+        for (at, path) in &arena.files {
+            let name = path.display().to_string();
+            let mut file = std::fs::File::open(path).map_err(|e| Error::system(&name, &e))?;
+            let len = file.metadata().map_err(|e| Error::system(&name, &e))?.len();
+            // Checked again here: the file may have changed since the plan was checked.
+            if at.checked_add(len).is_none_or(|end| end > arena.bytes) {
+                return Err(Error::invalid(format!("{name} no longer fits the arena")));
+            }
+            for done in (0..len).step_by(CHUNK_BYTES) {
+                let part = &mut buf[..CHUNK_BYTES.min((len - done) as usize)];
+                std::io::Read::read_exact(&mut file, part).map_err(|e| Error::system(&name, &e))?;
+                send(at + done, part)?;
+            }
+        }
         Ok(())
     }
 

@@ -17,6 +17,8 @@ use crate::device::Host;
 pub struct Arena {
     pub bytes: u64,
     pub tables: Vec<(u64, Vec<u8>)>,
+    /// Tables streamed from files, so large ones never sit in host memory.
+    pub files: Vec<(u64, std::path::PathBuf)>,
 }
 
 /// Offsets are arena-relative bytes. The driver places OUTPUT right after INPUT.
@@ -100,6 +102,10 @@ impl Arena {
         }
         for (at, data) in &self.tables {
             span(*at, data.len() as u64, self.bytes)?;
+        }
+        for (at, path) in &self.files {
+            let len = std::fs::metadata(path).map_err(|e| Error::system(&path.display().to_string(), &e))?.len();
+            span(*at, len, self.bytes)?;
         }
         Ok(())
     }
@@ -639,9 +645,9 @@ mod tests {
 
     #[test]
     fn arena_tables_stay_inside_and_aligned() {
-        assert!(Arena { bytes: 8192, tables: vec![(64, vec![0; 64])] }.check().is_ok());
-        assert!(Arena { bytes: 8192, tables: vec![(8190, vec![0; 4])] }.check().is_err());
-        assert!(Arena { bytes: 8192, tables: vec![(4, vec![0; 4])] }.check().is_err());
-        assert!(Arena { bytes: 1000, tables: vec![] }.check().is_err());
+        assert!(Arena { bytes: 8192, tables: vec![(64, vec![0; 64])], ..Arena::default() }.check().is_ok());
+        assert!(Arena { bytes: 8192, tables: vec![(8190, vec![0; 4])], ..Arena::default() }.check().is_err());
+        assert!(Arena { bytes: 8192, tables: vec![(4, vec![0; 4])], ..Arena::default() }.check().is_err());
+        assert!(Arena { bytes: 1000, ..Arena::default() }.check().is_err());
     }
 }

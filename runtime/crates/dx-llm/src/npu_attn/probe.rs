@@ -60,7 +60,7 @@ pub fn run(dir: &Path, spin_us: u32) -> Result<Report> {
             return Err(Error::invalid("probe frame does not match attention.dxnn"));
         }
     }
-    let mut s = plan.with_arena(Arena { bytes: BYTES, tables }).load(Submission::Fast, spin_us)?;
+    let mut s = plan.with_arena(Arena { bytes: BYTES, tables, ..Arena::default() }).load(Submission::Fast, spin_us)?;
     let (mut lines, mut pass) = (Vec::new(), true);
     let mut out = vec![0f32; 128];
     let want = table();

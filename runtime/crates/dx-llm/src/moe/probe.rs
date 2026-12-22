@@ -262,7 +262,7 @@ pub fn run(
             drive(&fx, &mut outputs, replayed, emit)
         }
         None => {
-            let arena = Arena { bytes, tables: vec![(TABLE, table)] };
+            let arena = Arena { bytes, tables: vec![(TABLE, table)], ..Arena::default() };
             let mut s = plan.with_arena(arena).load(Submission::Fast, spin_us)?;
             let device = |offset: u64, upload: Option<&[u8]>, out: &mut [u8]| {
                 s.arena_call(ArenaCall { graph: 0, input: IO, row: Some(offset) }, upload, Some(out))

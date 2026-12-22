@@ -651,7 +651,9 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     let card = MockCard::fresh();
     card.lock().unwrap().exec_inf_us = Some(5);
     let files = f.graphs(&[(b"first weights", 1), (b"second weights", 1)]);
-    let arena = Arena { bytes: 2 * PAGE, tables: vec![(64, vec![1, 2, 3, 4])] };
+    let file = f.0.join("table.bin");
+    std::fs::write(&file, [7; 100]).unwrap();
+    let arena = Arena { bytes: 2 * PAGE, tables: vec![(64, vec![1, 2, 3, 4])], files: vec![(PAGE, file)] };
     assert!(SessionPlan::open(&files).unwrap().with_arena(arena.clone()).load(Submission::Combined, 0).is_err());
     let card = MockCard::fresh();
     card.lock().unwrap().exec_inf_us = Some(5);
@@ -665,6 +667,7 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     {
         let c = card.lock().unwrap();
         assert_eq!(&c.memory[base as usize + 64..base as usize + 68], &[1, 2, 3, 4]);
+        assert_eq!(&c.memory[base as usize + PAGE as usize..][..100], &[7; 100]);
         assert!(c.memory[base as usize..base as usize + 64].iter().all(|&b| b == 0));
         let map = c.calls.iter().position(|&x| x == Call::Map).unwrap();
         let last_write = c.calls.iter().rposition(|&x| x == Call::Message(Command::WriteMem, 0)).unwrap();

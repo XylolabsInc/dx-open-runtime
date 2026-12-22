@@ -309,7 +309,7 @@ pub fn run(
             if saved.is_some() {
                 drive_stale(want, spec.slots, iterations, &mut outputs, |_, _, out| replayed(out), emit)
             } else {
-                let arena = Arena { bytes, tables: vec![(CMDS, lists[0].clone())] };
+                let arena = Arena { bytes, tables: vec![(CMDS, lists[0].clone())], ..Arena::default() };
                 let mut s = plan.with_arena(arena).load(Submission::Fast, spin_us)?;
                 let bound = ArenaBinding { cmds: Some(CMDS), ..ArenaBinding::default() };
                 let step = |which: usize, first_call: bool, out: &mut [u8]| {
@@ -344,7 +344,8 @@ pub fn run(
                     let s = (i as u64 * stride) as usize;
                     tables.push((TABLE + id * stride, sections[s..s + stride as usize].to_vec()));
                 }
-                let mut s = plan.with_arena(Arena { bytes, tables }).load(Submission::Fast, spin_us)?;
+                let mut s =
+                    plan.with_arena(Arena { bytes, tables, ..Arena::default() }).load(Submission::Fast, spin_us)?;
                 let bound = ArenaBinding { cmds: Some(CMDS), weight_bytes: Some(span), ..ArenaBinding::default() };
                 let step = |first_call: bool, out: &mut [u8]| {
                     let call = ArenaCall { graph: 0, input: IO, row: Some(TABLE) };

@@ -232,7 +232,7 @@ impl Companion {
     }
 
     pub fn arena(&self) -> Arena {
-        Arena { bytes: self.arena_bytes(), tables: vec![(bytes(self.causal), self.mask.clone())] }
+        Arena { bytes: self.arena_bytes(), tables: vec![(bytes(self.causal), self.mask.clone())], ..Arena::default() }
     }
 
     /// Calls per decoded token (attention only; projections and head are extra).
