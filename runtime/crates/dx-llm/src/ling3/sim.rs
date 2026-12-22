@@ -82,6 +82,9 @@ fn table_bases(m: &Manifest) -> Result<(Vec<Option<u64>>, Vec<SimTable>)> {
 /// the failure's text.
 fn ask(sim: &Path, args: &[OsString]) -> std::io::Result<Option<String>> {
     if std::fs::metadata(sim).is_ok_and(|m| m.file_type().is_socket()) {
+        if args.iter().any(|a| a.as_encoded_bytes().iter().any(|b| matches!(b, b'\t' | b'\n'))) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a tab or newline in a path"));
+        }
         let mut line = args.join(OsStr::new("\t"));
         line.push("\n");
         let mut s = UnixStream::connect(sim)?;
@@ -155,6 +158,12 @@ impl SimDevice {
             vec!["run".into(), (&g.path).into(), (&inp).into(), (&outp).into(), "--frames".into(), "1".into()];
         if let Some((file, at)) = weights {
             args.extend(["--weights".into(), file.into(), "--weights-offset".into(), at.to_string().into()]);
+        }
+        // The last call's output must not pass for this one's.
+        if let Err(e) = std::fs::remove_file(&outp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(Error::system(&outp.display().to_string(), &e));
         }
         let start = Instant::now();
         let failed = ask(&self.sim, &args).map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
@@ -254,6 +263,9 @@ mod tests {
         assert_eq!(ask(&path, &args).unwrap(), None);
         assert_eq!(ask(&path, &args).unwrap().as_deref(), Some("no such graph\n"));
         assert_eq!(answers.join().unwrap(), ["run\ta b.dxnn\tin\n"; 2]);
+        for path_with in ["a\tb", "a\nb"] {
+            assert!(ask(&path, &["run".into(), path_with.into()]).is_err());
+        }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(ask(Path::new("true"), &args).unwrap(), None);
         assert!(ask(Path::new("false"), &args).unwrap().is_some());
