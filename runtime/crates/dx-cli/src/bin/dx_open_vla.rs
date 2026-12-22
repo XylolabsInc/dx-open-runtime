@@ -17,6 +17,8 @@ dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] 
 dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
 
+const OUTPUTS: [&str; 4] = ["actions.f32", "run.txt", "timings.csv", "vision.csv"];
+
 #[derive(Default)]
 struct Args {
     pack: Option<PathBuf>,
@@ -80,7 +82,12 @@ impl Args {
 }
 
 fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    std::fs::write(path, bytes).map_err(|e| Error::system(&format!("write {}", path.display()), &e))
+    // A reader never sees half a file, and an interrupted write leaves nothing under the final name.
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    std::fs::write(&partial, bytes)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|e| Error::system(&format!("write {}", path.display()), &e))
 }
 
 fn score(reference: &Path, produced: &Path) -> Result<bool> {
@@ -162,6 +169,15 @@ fn run() -> Result<bool> {
             Ok(stem)
         })
         .collect::<Result<_>>()?;
+    // Clear earlier outputs first, so that a refused run leaves no old actions behind.
+    for file in inputs.iter().flat_map(|stem| OUTPUTS.map(|kind| output.join(format!("{stem}.{kind}")))) {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::system(&format!("remove {}", file.display()), &e));
+            }
+            _ => {}
+        }
+    }
     Vla::check_observations(&pack, &a.observations, a.steps)?;
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
@@ -204,9 +220,10 @@ fn run() -> Result<bool> {
             )
             .unwrap();
         }
-        write_file(&output.join(format!("{stem}.actions.f32")), &actions)?;
         write_file(&output.join(format!("{stem}.timings.csv")), csv)?;
         write_file(&output.join(format!("{stem}.run.txt")), identity.sidecar(&actions))?;
+        // The actions come last: when they are there, the observation is complete.
+        write_file(&output.join(format!("{stem}.actions.f32")), &actions)?;
     }
     Ok(true)
 }

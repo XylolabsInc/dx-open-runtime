@@ -95,7 +95,9 @@ fn layer_norm_stats(row: &[f32], eps: f32) -> (f32, f32) {
         squares += (x - mean) * (x - mean);
     }
     let variance = squares / n;
-    (mean, (variance + eps).sqrt().recip())
+    let gain = (variance + eps).sqrt().recip();
+    // A gain of zero means the FP32 sum overflowed. NaN keeps the row from turning into its bias.
+    (mean, if gain > 0.0 { gain } else { f32::NAN })
 }
 
 fn bilinear_axis(output: usize, from: usize, to: usize) -> (usize, usize, f32) {

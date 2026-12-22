@@ -139,6 +139,21 @@ mod tests {
     }
 
     #[test]
+    fn all_finite_reads_every_value_of_short_and_long_arrays() {
+        for n in [1, FINITE_JOB, FINITE_JOB + 1, 3 * FINITE_JOB + 7] {
+            let mut x = vec![f32::MAX; n];
+            assert!(all_finite(&x));
+            for at in [0, n / 2, n - 1] {
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    x[at] = bad;
+                    assert!(!all_finite(&x), "{bad} at {at} of {n}");
+                }
+                x[at] = 0.0;
+            }
+        }
+    }
+
+    #[test]
     fn exp_tanh_gelu_error_budget() {
         let (mut exp_err, mut tanh_err, mut gelu_rel, mut gelu_abs) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
         for i in (0..=1_048_576).step_by(LANES) {

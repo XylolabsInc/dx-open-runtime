@@ -1498,6 +1498,17 @@ mod tests {
             model.config.text_gain = bad;
             assert!(error(&mut model).contains("non-finite input to prefix_00_qkv"));
         }
+        // A finite but absurd weight overflows the FP32 sum of squares in LayerNorm.
+        let mut model = coded_policy(&dir.0, &clean, None).unwrap();
+        let mut host: Vec<_> = (model.layout.host.iter().enumerate())
+            .map(|(i, (name, _))| (name.clone(), model.host[i].to_vec()))
+            .collect();
+        host[model.layout.vision_pos].1[0] = 3.0e19;
+        tensor_file(&dir.0.join("overflow.f32"), &host);
+        model.host =
+            Tensors::open(&dir.0.join("overflow.f32"), host.iter().map(|(n, v)| (n.as_str(), v.len()))).unwrap();
+        let e = error(&mut model);
+        assert!(e.contains("non-finite input to vision_00_"), "{e}");
         // So is a graph that returns NaN, at the graph itself.
         for name in ["vision_patch", "prefix_01_qkv", "action_out"] {
             let mut model = coded_policy(&dir.0, &clean, Some(name)).unwrap();
