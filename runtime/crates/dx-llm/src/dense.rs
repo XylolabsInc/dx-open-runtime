@@ -534,12 +534,15 @@ impl DecodePlan {
                 numbers.sort_unstable();
                 let expected = if kind == "ffn2" { count.max(parts) } else { count };
                 if count < 2 || count != expected || !numbers.iter().copied().eq(0..count) {
-                    let names: Vec<_> = numbers.iter().map(|s| format!("{stem}_s{s}.dxnn")).collect();
+                    let expected = expected.max(numbers.last().map_or(0, |s| s.saturating_add(1))).max(2);
+                    let names = |numbers: &mut dyn Iterator<Item = usize>| {
+                        numbers.map(|s| format!("{stem}_s{s}.dxnn")).collect::<Vec<_>>().join(", ")
+                    };
                     return Err(Error::invalid(format!(
-                        "incomplete decode group in {}: found {}, expected {} parts",
+                        "incomplete decode group in {}: found {}, missing {} (expected {expected} parts); compare the files with MANIFEST.json",
                         folder.display(),
-                        names.join(", "),
-                        expected.max(numbers.last().map_or(0, |s| s.saturating_add(1))).max(2)
+                        names(&mut numbers.iter().copied()),
+                        names(&mut (0..expected.min(dx_uapi::MAX_OPS)).filter(|s| !numbers.contains(s))),
                     )));
                 }
             }
@@ -5225,7 +5228,10 @@ mod tests {
             fs::rename(shard(layer, missing), &hidden).unwrap();
             let err = load().unwrap_err();
             assert!(err.message.contains("incomplete decode group") && err.message.contains(found), "{err}");
-            assert!(err.message.contains("expected 4 parts"), "{err}");
+            assert!(
+                err.message.contains(&format!("missing l{layer:02}_ffn2_s{missing}.dxnn (expected 4 parts)")),
+                "{err}"
+            );
             fs::rename(&hidden, shard(layer, missing)).unwrap();
         }
         drop(load().unwrap());
@@ -5240,7 +5246,7 @@ mod tests {
         fs::remove_file(shard(1, 1)).unwrap();
         write_dxnn(&pack.0.join("l01_ffn2.dxnn"), 1, d.width, d.width, b"w", 960);
         let err = load().unwrap_err();
-        assert!(err.message.contains("found l01_ffn2_s0.dxnn, expected 2 parts"), "{err}");
+        assert!(err.message.contains("found l01_ffn2_s0.dxnn, missing l01_ffn2_s1.dxnn (expected 2 parts)"), "{err}");
         write_dxnn(&shard(1, 1), 1, d.width, d.width, &[1], 960);
 
         // Files that open by name count even if the folder can't be listed.
