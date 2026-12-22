@@ -830,6 +830,7 @@ fn argmax(logits: &[f32]) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::test_dxnn::write_dxnn;
+    use serde_json::Value;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -859,6 +860,16 @@ mod tests {
     // generated IDs without the start, and selected module outputs and projection inputs.
     struct Fixture(&'static [u8]);
 
+    struct Trace {
+        features: Vec<f32>,
+        tokens: Vec<usize>,
+        subsampled: Vec<f32>,
+        blocks: Vec<Vec<f32>>,
+        inputs: BTreeMap<usize, Vec<f32>>,
+        projected: Vec<f32>,
+        joint_inputs: Vec<Vec<f32>>,
+    }
+
     impl Fixture {
         fn load() -> (Self, TempPack, RnntPack) {
             let mut reader = Self(FIXTURE);
@@ -879,6 +890,27 @@ mod tests {
 
         fn f32s(&mut self) -> Vec<f32> {
             self.take().as_chunks::<4>().0.iter().map(|&x| f32::from_le_bytes(x)).collect()
+        }
+
+        fn trace(&mut self, dims: &RnntDims) -> Trace {
+            let features = self.f32s();
+            let tokens = self.take().iter().copied().map(usize::from).collect();
+            let subsampled = self.f32s();
+            let blocks = (0..dims.layers).map(|_| self.f32s()).collect();
+            let prompt = dims.layer_graph(dims.layers);
+            let inputs = BTreeMap::from([
+                (0, self.f32s()),
+                (1, self.f32s()),
+                (dims.layer_graph(0) + ATTN_OUT, self.f32s()),
+                (dims.layer_graph(0) + POINTWISE_OUT, self.f32s()),
+                (dims.layer_graph(1) + ATTN_OUT, self.f32s()),
+                (dims.layer_graph(1) + POINTWISE_OUT, self.f32s()),
+                (prompt + 1, self.f32s()),
+                (prompt + 2, self.f32s()),
+            ]);
+            let projected = self.f32s();
+            let joint_inputs = (0..6).map(|_| self.f32s()).collect();
+            Trace { features, tokens, subsampled, blocks, inputs, projected, joint_inputs }
         }
     }
 
@@ -936,28 +968,12 @@ mod tests {
         let (mut fixture, _dir, mut pack) = Fixture::load();
         let dims = pack.dims();
         let weights: Vec<_> = pack.graphs.iter().map(|_| fixture.f32s()).collect();
-        let prompt = dims.layer_graph(dims.layers);
         let features = [(61, 9), (233, 30)].map(|(input_frames, frames)| {
-            let features = fixture.f32s();
-            let expected_tokens: Vec<_> = fixture.take().iter().copied().map(usize::from).collect();
-            let sub = fixture.f32s();
-            let blocks: Vec<_> = pack.layers.iter().map(|_| fixture.f32s()).collect();
-            let inputs = BTreeMap::from([
-                (0, fixture.f32s()),
-                (1, fixture.f32s()),
-                (dims.layer_graph(0) + ATTN_OUT, fixture.f32s()),
-                (dims.layer_graph(0) + POINTWISE_OUT, fixture.f32s()),
-                (dims.layer_graph(1) + ATTN_OUT, fixture.f32s()),
-                (dims.layer_graph(1) + POINTWISE_OUT, fixture.f32s()),
-                (prompt + 1, fixture.f32s()),
-                (prompt + 2, fixture.f32s()),
-            ]);
-            let projected = fixture.f32s();
-            let joint_inputs = (0..6).map(|_| fixture.f32s()).collect();
+            let Trace { features, tokens, subsampled, blocks, inputs, projected, joint_inputs } = fixture.trace(dims);
             let mut backend = Fp32Backend { inputs, joint_inputs, ..Fp32Backend::new(&pack, &weights) };
             let mut forward = Forward { pack: &pack, backend: &mut backend, timing: Timing::default() };
             let mut hidden = forward.subsample(&features, input_frames).unwrap();
-            close("subsampling", &hidden, &sub);
+            close("subsampling", &hidden, &subsampled);
             for (i, want) in blocks.iter().enumerate() {
                 hidden = forward.encoder_layer(i, hidden, frames).unwrap();
                 close("encoder block", &hidden, want);
@@ -969,7 +985,7 @@ mod tests {
             );
             let result = transcribe_with_backend(&pack, &mut backend, &features, None).unwrap();
             assert_eq!(result.frames, frames);
-            assert_eq!(result.tokens, expected_tokens);
+            assert_eq!(result.tokens, tokens);
             // Each frame reaches the non-blank cap until the default length limit stops generation.
             assert_eq!(result.tokens.len(), 10 * frames - 1);
             assert!(!result.tokens.contains(&dims.blank));
@@ -995,6 +1011,34 @@ mod tests {
             }
         }
         assert!(refs.is_empty());
+    }
+
+    #[test]
+    fn trimmed_features_match_masked_generate() {
+        let (mut fixture, _dir, mut pack) = Fixture::load();
+        let weights: Vec<_> = pack.graphs.iter().map(|_| fixture.f32s()).collect();
+        fixture.trace(pack.dims()); // Skip trace_a.
+        let trace_b = fixture.trace(pack.dims());
+        let refs: Value = serde_json::from_str(include_str!("../tests/fixtures/rnnt-tiny-masked.json")).unwrap();
+        pack.projections.last_mut().unwrap().bias[pack.dims.blank] = refs["blank_bias"].as_f64().unwrap() as f32;
+        let prompt = Some(refs["prompt"].as_u64().unwrap() as usize);
+        let mut backend = Fp32Backend::new(&pack, &weights);
+
+        for case in refs["cases"].as_object().unwrap().values() {
+            let frames = case["valid_frames"].as_u64().unwrap() as usize;
+            let ids = |key: &str| {
+                case[key].as_array().unwrap().iter().map(|id| id.as_u64().unwrap() as usize).collect::<Vec<_>>()
+            };
+            let features = &trace_b.features[..frames * pack.dims.mel_bins];
+            let trimmed = transcribe_with_backend(&pack, &mut backend, features, prompt).unwrap();
+            assert_eq!(trimmed.tokens, ids("ids"), "{frames} valid mel frames");
+
+            let mut untrimmed = features.to_vec();
+            untrimmed.resize(untrimmed.len() + pack.dims.mel_bins, 0.0);
+            let untrimmed = transcribe_with_backend(&pack, &mut backend, &untrimmed, prompt).unwrap();
+            assert_eq!(untrimmed.tokens, ids("ids_if_not_cut"), "{frames} valid mel frames plus padding");
+            assert_ne!(trimmed.tokens, untrimmed.tokens, "{frames} valid mel frames must require trimming");
+        }
     }
 
     #[test]
