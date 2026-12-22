@@ -879,6 +879,12 @@ mod tests {
         joint_calls: usize,
     }
 
+    impl<'a> Fp32Backend<'a> {
+        fn new(pack: &'a RnntPack, weights: &'a [Vec<f32>]) -> Self {
+            Self { pack, weights, inputs: BTreeMap::new(), joint_inputs: Vec::new(), joint_calls: 0 }
+        }
+    }
+
     impl LinearBackend for Fp32Backend<'_> {
         fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], _: &mut Timing) -> Result<()> {
             let ProjectOp { graph_id: id, x, k, n, rows, .. } = op;
@@ -909,11 +915,11 @@ mod tests {
 
     #[test]
     fn fp32_traces_match_encoder_and_generate() {
-        let (mut fixture, _dir, pack) = Fixture::load();
+        let (mut fixture, _dir, mut pack) = Fixture::load();
         let dims = pack.dims();
         let weights: Vec<_> = pack.graphs.iter().map(|_| fixture.f32s()).collect();
         let prompt = dims.layer_graph(dims.layers);
-        for (input_frames, frames) in [(61, 9), (233, 30)] {
+        let features = [(61, 9), (233, 30)].map(|(input_frames, frames)| {
             let features = fixture.f32s();
             let expected_tokens: Vec<_> = fixture.take().iter().copied().map(usize::from).collect();
             let sub = fixture.f32s();
@@ -930,7 +936,7 @@ mod tests {
             ]);
             let projected = fixture.f32s();
             let joint_inputs = (0..6).map(|_| fixture.f32s()).collect();
-            let mut backend = Fp32Backend { pack: &pack, weights: &weights, inputs, joint_inputs, joint_calls: 0 };
+            let mut backend = Fp32Backend { inputs, joint_inputs, ..Fp32Backend::new(&pack, &weights) };
             let mut forward = Forward { pack: &pack, backend: &mut backend, timing: Timing::default() };
             let mut hidden = forward.subsample(&features, input_frames).unwrap();
             close("subsampling", &hidden, &sub);
@@ -949,21 +955,35 @@ mod tests {
             // Each frame reaches the non-blank cap until the default length limit stops generation.
             assert_eq!(result.tokens.len(), 10 * frames - 1);
             assert!(!result.tokens.contains(&dims.blank));
-        }
+            features
+        });
         assert!(fixture.0.is_empty());
+
+        // Each record in blank_refs.json order holds a one-byte length followed by the emitted IDs.
+        let mut refs: &[u8] = include_bytes!("../tests/fixtures/rnnt-tiny-blank.bin");
+        assert_eq!(pack.dims.blank, 39);
+        for bias in [6.0, 8.0, 10.0] {
+            pack.projections.last_mut().unwrap().bias[39] = bias;
+            for (trace, features) in ['a', 'b'].into_iter().zip(&features) {
+                for prompt in [101, 7] {
+                    let (&len, ids) = refs.split_first().unwrap();
+                    let (ids, rest) = ids.split_at(usize::from(len));
+                    refs = rest;
+                    let expected: Vec<_> = ids.iter().copied().map(usize::from).collect();
+                    let mut backend = Fp32Backend::new(&pack, &weights);
+                    let result = transcribe_with_backend(&pack, &mut backend, features, Some(prompt)).unwrap();
+                    assert_eq!(result.tokens, expected, "{trace}|bias={bias:.1}|prompt={prompt}");
+                }
+            }
+        }
+        assert!(refs.is_empty());
     }
 
     #[test]
     fn rejects_empty_or_partial_mel_frames() {
         let (mut fixture, _dir, pack) = Fixture::load();
         let weights: Vec<_> = pack.graphs.iter().map(|_| fixture.f32s()).collect();
-        let mut backend = Fp32Backend {
-            pack: &pack,
-            weights: &weights,
-            inputs: BTreeMap::new(),
-            joint_inputs: Vec::new(),
-            joint_calls: 0,
-        };
+        let mut backend = Fp32Backend::new(&pack, &weights);
         let mels = pack.dims.mel_bins;
         assert!(transcribe_with_backend(&pack, &mut backend, &[], None).is_err());
         assert!(transcribe_with_backend(&pack, &mut backend, &vec![0.0; mels - 1], None).is_err());
