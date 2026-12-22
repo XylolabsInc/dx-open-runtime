@@ -510,8 +510,9 @@ impl DecodePlan {
         }
         const KINDS: [&str; 3] = ["qkv", "o", "ffn2"];
         let mut found = BTreeMap::<String, Vec<usize>>::new();
-        if folder.read_dir().is_ok() {
-            for (stem, number, _) in shard_files(folder, 'l') {
+        let listing = folder.read_dir().and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>());
+        if let Ok(entries) = listing {
+            for (stem, number, _) in entries.iter().filter_map(|entry| shard_file(entry, 'l')) {
                 found.entry(stem).or_default().push(number);
             }
         } else {
@@ -526,6 +527,9 @@ impl DecodePlan {
         let parts = self.layers.iter().map(|l| l.ffn_shards).max().unwrap_or(1);
         for (i, l) in self.layers.iter().enumerate() {
             for (kind, count) in KINDS.into_iter().zip([l.qkv_shards, l.o_shards, l.ffn_shards]) {
+                if l.shortconv && kind != "ffn2" {
+                    continue; // l{i}_shortconv.dxnn replaces both projections
+                }
                 let stem = format!("l{i:02}_{kind}");
                 let numbers = found.entry(stem.clone()).or_default();
                 if count < 2 && numbers.is_empty() {
@@ -851,20 +855,22 @@ fn mega_input(dst: &mut [f32], attention: &[f32], scale: &[f32], hidden: &[f32])
 
 // Enumerate all numbered files so a shard after a gap still reaches validation.
 fn shard_files(folder: &Path, prefix: char) -> impl Iterator<Item = (String, usize, PathBuf)> {
-    folder.read_dir().into_iter().flatten().filter_map(move |entry| {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let (stem, shard) = name.to_str()?.strip_suffix(".dxnn")?.rsplit_once("_s")?;
-        let (layer, _) = stem.strip_prefix(prefix)?.split_once('_')?;
-        if layer.len() < 2 || !layer.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if shard.is_empty() || !shard.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let path = entry.path();
-        path.is_file().then(|| (stem.to_owned(), shard.parse().unwrap_or(usize::MAX), path))
-    })
+    folder.read_dir().into_iter().flatten().filter_map(move |entry| shard_file(&entry.ok()?, prefix))
+}
+
+/// Stem, number and path of a split graph file such as `p00_qkv_s1.dxnn`.
+fn shard_file(entry: &std::fs::DirEntry, prefix: char) -> Option<(String, usize, PathBuf)> {
+    let name = entry.file_name();
+    let (stem, shard) = name.to_str()?.strip_suffix(".dxnn")?.rsplit_once("_s")?;
+    let (layer, _) = stem.strip_prefix(prefix)?.split_once('_')?;
+    if layer.len() < 2 || !layer.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if shard.is_empty() || !shard.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let path = entry.path();
+    path.is_file().then(|| (stem.to_owned(), shard.parse().unwrap_or(usize::MAX), path))
 }
 
 /// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn` or split prompt graph files).
@@ -5248,6 +5254,18 @@ mod tests {
         let err = load().unwrap_err();
         assert!(err.message.contains("found l01_ffn2_s0.dxnn, missing l01_ffn2_s1.dxnn (expected 2 parts)"), "{err}");
         write_dxnn(&shard(1, 1), 1, d.width, d.width, &[1], 960);
+
+        // A ShortConv layer doesn't use the projections, so their parts may lie beside its graph.
+        for s in 0..2 {
+            write_dxnn(&pack.0.join(format!("l00_qkv_s{s}.dxnn")), 1, d.width, 24, b"c", 960);
+        }
+        let mut plan = DecodePlan::detect(&pack.0, &d);
+        plan.check_shards(&pack.0).unwrap();
+        plan.layers[0].shortconv = true;
+        plan.layers[0].qkv_shards = 1;
+        plan.check_shards(&pack.0).unwrap();
+        plan.layers[0].shortconv = false;
+        assert!(plan.check_shards(&pack.0).unwrap_err().message.contains("l00_qkv_s0.dxnn, l00_qkv_s1.dxnn"));
 
         // Files that open by name count even if the folder can't be listed.
         #[cfg(unix)]
