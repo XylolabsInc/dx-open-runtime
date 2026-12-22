@@ -684,9 +684,9 @@ impl RowScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vla::Runner;
     use crate::vla::pack::Config;
     use crate::vla::tests::{TINY, TestDir, tensor_file};
+    use crate::vla::{CHUNK_ROWS, Image, InferenceOptions, Observation, Runner, Vla, Weights, seeded_noise};
     use std::fmt::Write as _;
 
     #[derive(Debug, Default)]
@@ -1376,5 +1376,132 @@ mod tests {
         assert_eq!((combined, auto), (3_757_830_144, 3_758_354_432));
         assert!(check_residency(combined).is_ok());
         assert!(check_residency(auto).unwrap_err().to_string().contains("3.5 GiB residency limit"));
+    }
+
+    /// A row device behind the runtime's own INT8 encoding: it decodes the codes and multiplies in FP32.
+    #[derive(Debug)]
+    struct CodedRows {
+        grid: RowInputConversion,
+        weights: Vec<(usize, Vec<f32>)>,
+    }
+
+    impl RowDevice for CodedRows {
+        fn rows(&mut self, _: &Graph, _: Option<usize>, _: &[f32], _: &mut [f32]) -> Result<u64> {
+            unreachable!("every graph takes INT8 codes")
+        }
+
+        fn encoded_rows(&mut self, graph: &Graph, _: Option<usize>, codes: &[u8], output: &mut [f32]) -> Result<u64> {
+            let (width, weights) = &self.weights[graph.first];
+            for (r, out) in output.chunks_exact_mut(graph.tiles[0].padded).enumerate() {
+                let row: Vec<f32> = (0..*width)
+                    .map(|i| {
+                        let code = codes[(i / 64 * graph.rows + r) * 64 + i % 64] as i8;
+                        (f32::from(code) - self.grid.off) / self.grid.inv
+                    })
+                    .collect();
+                for (y, w) in out.iter_mut().zip(weights.chunks_exact(*width)) {
+                    *y = kernels::dot(&row, w);
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    /// The tiny policy with every projection behind INT8 row graphs and a BF16 token table.
+    fn coded_policy(dir: &Path, token_bits: &[u16], damaged: Option<&str>) -> Result<Vla> {
+        let config = Config::parse(TINY).unwrap();
+        let layout = Layout::new(&config);
+        let host: Vec<_> = (layout.host.iter().enumerate())
+            .map(|(i, (name, len))| {
+                let one = name.ends_with("_weight") || name == "state_divisor" || name == "action_scale";
+                (name.clone(), vec![f32::from(u8::from(one)); if i == layout.token_embed { 0 } else { *len }])
+            })
+            .collect();
+        tensor_file(&dir.join("host.f32"), &host);
+        std::fs::write(dir.join("vla.txt"), TINY).unwrap();
+        std::fs::write(dir.join("token_embed.bf16"), bytemuck::cast_slice::<u16, u8>(token_bits)).unwrap();
+        let blocks: Vec<_> = layout
+            .ops
+            .iter()
+            .filter(|op| !op.fused)
+            .map(|op| (op.name.clone(), vec![0.0; op.input * op.output]))
+            .collect();
+        tensor_file(&dir.join("linear.f32"), &blocks);
+        let mut model = Vla::open(dir, Weights::HostFp32(&dir.join("linear.f32")))?;
+        let grid = conversion(f32::from_bits(0x42fd_ff00), f32::from_bits(0xbafd_ff00));
+        let (mut weights, mut scales) = (Vec::new(), Vec::new());
+        let graphs = (layout.ops.iter().enumerate())
+            .map(|(id, op)| {
+                if op.fused {
+                    return Graph::default();
+                }
+                let graph = Graph {
+                    first: weights.len(),
+                    rows: op.rows,
+                    tiles: vec![Tile { path: PathBuf::new(), output: op.output, padded: op.output }],
+                    scale_at: Some(scales.len()),
+                    encoded: vec![VlaRowInput::Single(grid)],
+                    ..Graph::default()
+                };
+                scales.resize(scales.len() + op.input + op.output, 1.0);
+                let noise = seeded_noise(100 + id as u64, op.input * op.output);
+                let mut matrix: Vec<f32> = noise.into_iter().map(|v| v * 0.25).collect();
+                if damaged == Some(op.name.as_str()) {
+                    matrix[0] = f32::NAN;
+                }
+                weights.push((op.input, matrix));
+                graph
+            })
+            .collect();
+        let small = Matrices::open(Path::new(""), &layout, |_, _| false).unwrap();
+        model.projections = Box::new(DeviceProjections {
+            device: CodedRows { grid, weights },
+            graphs,
+            scales,
+            small,
+            scratch: RowScratch::default(),
+        });
+        Ok(model)
+    }
+
+    #[test]
+    fn non_finite_values_never_become_actions() {
+        let config = Config::parse(TINY).unwrap();
+        let width = config.prefix.width;
+        let clean: Vec<u16> =
+            seeded_noise(7, config.vocab * width).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let obs = Observation {
+            cameras: vec![Image { height: 4, width: 4, pixels: (0..48).map(|i| i * 5).collect() }],
+            tokens: vec![3, 4],
+            state: vec![0.25, -0.5],
+            noise: Some(seeded_noise(1, 4 * CHUNK_ROWS)),
+        };
+        let dir = TestDir::new();
+        let error = |model: &mut Vla| model.infer(&obs, InferenceOptions::default()).unwrap_err().to_string();
+        assert_eq!(
+            coded_policy(&dir.0, &clean, None).unwrap().infer(&obs, Default::default()).unwrap().actions.len(),
+            100
+        );
+
+        // A damaged table is refused on load, in the rows of this prompt and in any other row.
+        for bad in [0x7fc0, 0x7f80, 0xff80] {
+            for at in [3 * width, 4 * width + 1, 0, clean.len() - 1] {
+                let mut bits = clean.clone();
+                bits[at] = bad;
+                let e = coded_policy(&dir.0, &bits, None).unwrap_err().to_string();
+                assert!(e.contains("non-finite value in") && e.contains("token_embed.bf16"), "{e}");
+            }
+        }
+        // Host math that goes wrong is caught before the INT8 encoding hides it.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut model = coded_policy(&dir.0, &clean, None).unwrap();
+            model.config.text_gain = bad;
+            assert!(error(&mut model).contains("non-finite input to prefix_00_qkv"));
+        }
+        // So is a graph that returns NaN, at the graph itself.
+        for name in ["vision_patch", "prefix_01_qkv", "action_out"] {
+            let mut model = coded_policy(&dir.0, &clean, Some(name)).unwrap();
+            assert!(error(&mut model).contains(&format!("non-finite output of {name}")));
+        }
     }
 }

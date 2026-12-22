@@ -162,6 +162,7 @@ fn run() -> Result<bool> {
             Ok(stem)
         })
         .collect::<Result<_>>()?;
+    Vla::check_observations(&pack, &a.observations, a.steps)?;
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
     let mut model = Vla::open(&pack, weights)?;

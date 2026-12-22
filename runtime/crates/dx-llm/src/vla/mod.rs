@@ -28,7 +28,7 @@ use pack::{Config, ExpertAttention, ExpertNorm, Ffn, Heads, Layer, Layout, Model
 use profile::{Measure, Off, Phase};
 use projection::{DeviceProjections, Matrices, Projections};
 use rayon::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub use math::seeded_noise;
@@ -96,6 +96,12 @@ impl Vla {
         let bf16_path = pack.join("token_embed.bf16");
         let token_embed =
             bf16_path.exists().then(|| Table16::open(&bf16_path, config.vocab, config.prefix.width)).transpose()?;
+        if token_embed
+            .as_ref()
+            .is_some_and(|t| t.all().par_chunks(1 << 20).any(|x| x.iter().any(|&v| !bf16(v).is_finite())))
+        {
+            return Err(Error::invalid(format!("non-finite value in {}", bf16_path.display())));
+        }
         let host = Tensors::open(
             &pack.join("host.f32"),
             layout.host.iter().enumerate().map(|(i, (name, count))| {
@@ -119,8 +125,18 @@ impl Vla {
         self.exact_host_math = exact;
     }
 
-    fn validate(&self, obs: &Observation, steps: usize) -> Result<()> {
-        let c = &self.config;
+    /// Read every observation file and check it against the pack, without its weights and without a device.
+    pub fn check_observations(pack: &Path, files: &[PathBuf], steps: Option<usize>) -> Result<()> {
+        let config = Config::open(&pack.join("vla.txt"))?;
+        for file in files {
+            let (obs, _) = Observation::open(file)?;
+            Self::validate(&config, &obs, steps.unwrap_or(config.steps))
+                .map_err(|e| Error::new(e.kind, format!("{}: {e}", file.display())))?;
+        }
+        Ok(())
+    }
+
+    fn validate(c: &Config, obs: &Observation, steps: usize) -> Result<()> {
         if !(1..=MAX_STEPS).contains(&steps) {
             return Err(Error::invalid(format!("steps must be in 1..={MAX_STEPS}")));
         }
@@ -165,7 +181,7 @@ impl Vla {
     ) -> Result<ActionChunk> {
         let c = &self.config;
         let steps = options.steps.unwrap_or(c.steps);
-        self.validate(obs, steps)?;
+        Self::validate(c, obs, steps)?;
         let start = Instant::now();
         let mut t = Timing::default();
         let mut timings = Vec::with_capacity(steps + 3);
@@ -239,7 +255,14 @@ impl Runner<'_> {
     fn project_with(&mut self, id: OpId, x: &[f32], timing: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
         let op = &self.layout.ops[id];
         debug_assert!(!x.is_empty() && x.len().is_multiple_of(op.input));
+        // INT8 encoding turns NaN into an ordinary code, so it has to stop here and not at the final actions.
+        if !vector::all_finite(x) {
+            return Err(Error::runtime(format!("non-finite input to {}", op.name)));
+        }
         let mut output = p.project(self.projections, id, op, x, timing)?;
+        if !vector::all_finite(&output) {
+            return Err(Error::runtime(format!("non-finite output of {}", op.name)));
+        }
         // Unfused row graphs are bias-free on both passes. Add the host bias once to the combined result.
         if let Some(id) = op.bias {
             p.measure(Phase::Copy, || add_rows(&mut output, &self.host[id]));

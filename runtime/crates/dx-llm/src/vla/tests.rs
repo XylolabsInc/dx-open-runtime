@@ -364,6 +364,45 @@ fn bf16_token_embedding_matches_the_same_values_in_fp32() {
 }
 
 #[test]
+fn observations_are_checked_without_weights_or_a_device() {
+    let dir = TestDir::new();
+    std::fs::write(dir.0.join("vla.txt"), TINY).unwrap(); // No weights and no graphs in this pack.
+    let encode = |cameras: u32, tokens: &[u32], state: &[f32], noise: usize| {
+        let mut bytes = b"DXVLAOB1".to_vec();
+        for word in [cameras, tokens.len() as u32, state.len() as u32, noise as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for _ in 0..cameras {
+            bytes.extend([4u32, 4].iter().flat_map(|v| v.to_le_bytes()));
+            bytes.extend([7; 48]);
+        }
+        bytes.extend(tokens.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.extend(state.iter().copied().chain(vec![0.5; noise]).flat_map(|v| v.to_le_bytes()));
+        bytes
+    };
+    let good = dir.0.join("good.obs");
+    std::fs::write(&good, encode(1, &[3, 4], &[0.25, -0.5], 4 * CHUNK_ROWS)).unwrap();
+    let check = |files: &[PathBuf], steps| Vla::check_observations(&dir.0, files, steps);
+    check(std::slice::from_ref(&good), None).unwrap();
+    assert!(check(std::slice::from_ref(&good), Some(0)).is_err());
+    assert!(check(std::slice::from_ref(&good), Some(MAX_STEPS + 1)).is_err());
+    for (name, bytes) in [
+        ("cameras", encode(3, &[3], &[0.25, -0.5], 0)),
+        ("token", encode(1, &[9999], &[0.25, -0.5], 0)),
+        ("joints", encode(1, &[3], &[0.25], 0)),
+        ("nan", encode(1, &[3], &[f32::NAN, 0.0], 0)),
+        ("noise", encode(1, &[3], &[0.25, -0.5], 7)),
+        ("short", encode(1, &[3], &[0.25, -0.5], 0)[..60].to_vec()),
+    ] {
+        let bad = dir.0.join(name);
+        std::fs::write(&bad, bytes).unwrap();
+        // The bad file is the second one: a run must not start and stop halfway.
+        let e = check(&[good.clone(), bad], None).unwrap_err().to_string();
+        assert!(e.contains(name), "{e}");
+    }
+}
+
+#[test]
 fn score_checks_normalized_error_dimension_maxima_and_first_k() {
     let mut y = vec![1.0f32; 2 * CHUNK_ROWS];
     let reference = y.clone();

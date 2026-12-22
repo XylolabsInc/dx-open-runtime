@@ -6,6 +6,7 @@ use crate::vlm::math::gelu_tanh;
 use rayon::prelude::*;
 
 const LANES: usize = 8;
+const FINITE_JOB: usize = 64 * 1024;
 
 pub(super) fn softmax(scores: &mut [f32], exact: bool) {
     let (peak, low) = bounds(scores);
@@ -54,6 +55,12 @@ fn bounds(scores: &[f32]) -> (f32, f32) {
         .chain(tail.iter().map(|&v| if v.is_nan() { f32::NEG_INFINITY } else { v }))
         .fold(f32::INFINITY, f32::min);
     (high, low)
+}
+
+/// True when no value is NaN or infinite.
+pub(super) fn all_finite(x: &[f32]) -> bool {
+    let block = |x: &[f32]| x.iter().fold(true, |ok, v| ok & v.is_finite());
+    if x.len() <= FINITE_JOB { block(x) } else { x.par_chunks(FINITE_JOB).all(block) }
 }
 
 pub(super) fn gelu(x: &mut [f32], exact: bool) {
