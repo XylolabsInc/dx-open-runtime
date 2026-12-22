@@ -157,6 +157,7 @@ struct InstalledSlot {
     input_bytes: usize,
     output: Host,
     output_bytes: usize,
+    count: usize,
 }
 
 /// A file on the mock card. Card memory persists across file lifetimes.
@@ -321,10 +322,13 @@ impl MockDevice {
                 Host::Window(plan.input_offset as usize + plan.input_bytes as usize),
             ),
         };
-        let out_bytes = if plan.count > 0 { plan.graph[0].output_bytes as usize } else { 0 };
+        let count = plan.count as usize;
+        let out_bytes = plan.graph[..count].split_last().map_or(0, |(last, leading)| {
+            leading.iter().map(|g| g.output_arena as usize).sum::<usize>() + last.output_bytes as usize
+        });
         self.installed.insert(
             plan.slot,
-            InstalledSlot { input, input_bytes: plan.input_bytes as usize, output, output_bytes: out_bytes },
+            InstalledSlot { input, input_bytes: plan.input_bytes as usize, output, output_bytes: out_bytes, count },
         );
         Ok(())
     }
@@ -362,17 +366,21 @@ impl MockDevice {
         }
     }
 
-    fn write_mock_response(&mut self, inf_us: u32) {
+    fn write_mock_response(&mut self, slot: u32, inf_us: u32) {
+        let count = self.installed.get(&slot).map_or(1, |spec| spec.count);
         let size = std::mem::size_of::<Response>();
-        if self.window.len() >= size {
-            self.window[..size].fill(0);
-            self.window[0..4].copy_from_slice(&1u32.to_ne_bytes());
-            self.window[4..8].copy_from_slice(&inf_us.to_ne_bytes());
-            self.window[20..24].copy_from_slice(&std::process::id().to_ne_bytes());
+        for (i, response) in self.window.chunks_exact_mut(size).take(count).enumerate() {
+            response.fill(0);
+            response[0..4].copy_from_slice(&(i as u32 + 1).to_ne_bytes());
+            response[4..8].copy_from_slice(&inf_us.to_ne_bytes());
+            response[20..24].copy_from_slice(&std::process::id().to_ne_bytes());
         }
     }
 
-    pub fn exec(&mut self, slot: u32, _batch: bool) -> io::Result<()> {
+    pub fn exec(&mut self, slot: u32, batch: bool) -> io::Result<()> {
+        if let Some(spec) = self.installed.get(&slot) {
+            assert_eq!(batch, spec.count > 1, "slot {slot} with {} graphs", spec.count);
+        }
         let inf = {
             let mut card = self.card.lock().unwrap();
             card.calls.push(Call::Exec);
@@ -383,7 +391,7 @@ impl MockDevice {
                 return Err(busy());
             }
             self.run_mock_eval(slot);
-            self.write_mock_response(inf_us);
+            self.write_mock_response(slot, inf_us);
             Ok(())
         } else {
             Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -432,7 +440,7 @@ impl MockDevice {
         }
         self.run_mock_eval(slot);
         self.in_flight = None;
-        self.write_mock_response(inf_us);
+        self.write_mock_response(slot, inf_us);
         Ok(())
     }
 

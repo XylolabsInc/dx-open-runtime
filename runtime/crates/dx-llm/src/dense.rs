@@ -24,8 +24,9 @@ use crate::multimodal::PromptPlan;
 use crate::npu_attn::{Attn, Companion, NpuAttention};
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{
-    PrefillSession, Rows, check_projection2_encoding, check_projection2_rows, each_row, prefill_fused_ffn_rms,
-    prefill_project, prefill_project_encoded, prefill_project_fused, rounding_residual,
+    PrefillSession, Rows, check_group_rows, check_projection2_encoding, check_projection2_rows, check_rows, each_row,
+    prefill_fused_ffn_rms, prefill_project, prefill_project_encoded, prefill_project_fused, prefill_sharded,
+    rounding_residual,
 };
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::spinkv::SpinKvPool;
@@ -37,6 +38,7 @@ use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission, VlaRowInput};
 use rayon::prelude::*;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -520,10 +522,24 @@ pub fn graph_paths(folder: &Path, d: &Dimensions) -> Vec<PathBuf> {
 struct PrefillPlan {
     paths: Vec<PathBuf>,
     ffn2: bool,
+    layers: Vec<PrefillLayer>,
+    groups: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PrefillLayer {
+    first: usize,
+    qkv_shards: usize,
+    o_shards: usize,
+    ffn_shards: usize,
 }
 
 impl PrefillPlan {
-    fn detect(folder: &Path, d: &Dimensions) -> Self {
+    fn detect(folder: &Path, d: &Dimensions) -> Result<Self> {
+        let mut shards = prefill_shards(folder).peekable();
+        if shards.peek().is_some() {
+            return Self::build(folder, d, shards);
+        }
         // In a shared directory, pXX_mlp_in takes precedence over a decode-only lXX_ffn2.
         let ffn2 = folder.join("p00_ffn2.dxnn").is_file()
             || (!folder.join("p00_mlp_in.dxnn").is_file() && folder.join("l00_ffn2.dxnn").is_file());
@@ -534,12 +550,15 @@ impl PrefillPlan {
                 paths.push(if p.is_file() { p } else { folder.join(format!("l{i:02}_{kind}.dxnn")) });
             }
         }
-        if paths.iter().all(|p| p.is_file()) { Self { paths, ffn2 } } else { Self::default() }
+        Ok(if paths.iter().all(|p| p.is_file()) { Self { paths, ffn2, ..Self::default() } } else { Self::default() })
     }
 
     /// Strict batched-prefill plan for embedding packs: requires `pXX_{kind}.dxnn` for every layer
     /// without falling back to single-token `lXX_*` decode graphs.
-    fn detect_embed(folder: &Path, d: &Dimensions) -> Self {
+    fn detect_embed(folder: &Path, d: &Dimensions) -> Result<Self> {
+        if let Some((_, _, path)) = prefill_shards(folder).next() {
+            return Err(Error::invalid(format!("--embed does not support split prefill graph {}", path.display())));
+        }
         let ffn2 = folder.join("p00_ffn2.dxnn").is_file() && !folder.join("p00_mlp_in.dxnn").is_file();
         let mut paths = Vec::new();
         for i in 0..d.layers {
@@ -547,7 +566,183 @@ impl PrefillPlan {
                 paths.push(folder.join(format!("p{i:02}_{kind}.dxnn")));
             }
         }
-        if !paths.is_empty() && paths.iter().all(|p| p.is_file()) { Self { paths, ffn2 } } else { Self::default() }
+        Ok(if !paths.is_empty() && paths.iter().all(|p| p.is_file()) {
+            Self { paths, ffn2, ..Self::default() }
+        } else {
+            Self::default()
+        })
+    }
+
+    fn build(folder: &Path, d: &Dimensions, shards: impl Iterator<Item = (String, usize, PathBuf)>) -> Result<Self> {
+        let mut projections = BTreeMap::<_, Vec<_>>::new();
+        for (stem, number, path) in shards {
+            if !stem.split_once('_').is_some_and(|(_, kind)| matches!(kind, "qkv" | "o" | "ffn2")) {
+                return Err(Error::invalid(format!("unsupported split prefill graph {}", path.display())));
+            }
+            projections.entry(stem).or_default().push((number, path));
+        }
+        for (stem, shards) in &mut projections {
+            shards.sort_unstable();
+            let whole = folder.join(format!("{stem}.dxnn"));
+            if whole.is_file() {
+                return Err(Error::invalid(format!(
+                    "split prefill graph {} conflicts with whole graph {}",
+                    shards[0].1.display(),
+                    whole.display()
+                )));
+            }
+            for (expected, (number, path)) in shards.iter().enumerate() {
+                if *number != expected {
+                    return Err(Error::invalid(format!(
+                        "non-contiguous prefill shards at {}: expected {stem}_s{expected}.dxnn",
+                        path.display()
+                    )));
+                }
+                if expected == dx_uapi::MAX_OPS {
+                    return Err(Error::invalid(format!("too many prefill shards at {}", path.display())));
+                }
+            }
+            if shards.len() == 1 {
+                return Err(Error::invalid(format!(
+                    "split prefill requires at least two shards: {}",
+                    shards[0].1.display()
+                )));
+            }
+        }
+
+        let p_mlp = folder.join("p00_mlp_in.dxnn").is_file();
+        // In a shared directory pXX_mlp_in takes precedence over a decode-only lXX_ffn2.
+        let ffn2 = folder.join("p00_ffn2.dxnn").is_file()
+            || (!p_mlp && (projections.contains_key("p00_ffn2") || folder.join("l00_ffn2.dxnn").is_file()));
+        let mut plan = Self { ffn2, ..Self::default() };
+        for i in 0..d.layers {
+            let first = plan.paths.len();
+            let mut counts = [1; 4];
+            for (j, kind) in body_kinds(ffn2).iter().enumerate() {
+                let stem = format!("p{i:02}_{kind}");
+                let whole = folder.join(format!("{stem}.dxnn"));
+                if let Some(shards) = projections.remove(&stem) {
+                    counts[j] = shards.len();
+                    plan.groups.push((plan.paths.len(), shards.len()));
+                    plan.paths.extend(shards.into_iter().map(|(_, path)| path));
+                } else {
+                    plan.paths.push(if whole.is_file() { whole } else { folder.join(format!("l{i:02}_{kind}.dxnn")) });
+                }
+            }
+            let [qkv_shards, o_shards, ffn_shards, _] = counts;
+            plan.layers.push(PrefillLayer { first, qkv_shards, o_shards, ffn_shards });
+        }
+        if let Some(shards) = projections.values().next() {
+            return Err(Error::invalid(format!(
+                "split prefill graph {} does not match the pack's layer or FFN layout",
+                shards[0].1.display()
+            )));
+        }
+        if let Some(path) = plan.paths.iter().find(|p| !p.is_file()) {
+            return Err(Error::invalid(format!("missing prefill graph {}", path.display())));
+        }
+        Ok(plan)
+    }
+
+    /// QKV and O shards are complete when their widths add up, which [`Self::rows`] checks. FFN2
+    /// partials all have the full width, so a missing last one would only make the sum wrong. The
+    /// decode group is the only proof of their number, and without it the split graphs are refused.
+    fn check_decode_groups(&self, decode: &DecodePlan) -> Result<()> {
+        for (p, d) in self.layers.iter().zip(&decode.layers) {
+            let ffn = p.first + p.qkv_shards + p.o_shards;
+            if p.ffn_shards > 1 && p.ffn_shards != d.ffn_shards {
+                return Err(Error::invalid(if d.ffn_shards == 1 {
+                    format!(
+                        "split prefill graph {} requires a matching split decode FFN2 group",
+                        self.paths[ffn].display()
+                    )
+                } else {
+                    format!(
+                        "split prefill group at {} has {} shards, expected {} to match decode",
+                        self.paths[ffn].display(),
+                        p.ffn_shards,
+                        d.ffn_shards
+                    )
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_quant_groups(&self, quant: &dx_pack::QuantFile, dirs: &[&Path]) -> Result<()> {
+        for &(first, _) in &self.groups {
+            let path = &self.paths[first];
+            // The manifest resolver supports whole files and head00-style suffixes, not _sN.
+            let (name, _) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once("_s")).unwrap();
+            // The key may still name a whole graph in the other folder.
+            if quant.bits.contains_key(name) && dx_pack::group_graphs(dirs, name).is_err() {
+                return Err(Error::new(
+                    crate::ErrorKind::Model,
+                    format!(
+                        "quant.json group {name} names split prefill graph {}. Use each shard's file stem as a group name",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn open_session_plan(&self, paths: &[PathBuf]) -> Result<SessionPlan> {
+        let plan = SessionPlan::open(paths);
+        if self.groups.is_empty() {
+            return plan;
+        }
+        plan.map_err(|err| {
+            // Model parsing can fail before `rows` has the tensor metadata to validate.
+            self.paths
+                .iter()
+                .find_map(|path| {
+                    dxnn::inspect(path)
+                        .err()
+                        .map(|source| Error::new(crate::ErrorKind::Model, format!("{}: {source}", path.display())))
+                })
+                .unwrap_or(err)
+        })
+    }
+
+    fn rows(&self, models: &[dx_rt::Model], d: &Dimensions) -> Result<usize> {
+        for (path, model) in self.paths.iter().zip(models) {
+            if model.inputs.iter().any(|t| t.dtype == DType::I8) {
+                return Err(Error::invalid(format!(
+                    "encoded INT8 input is unsupported with split prefill graphs: {}",
+                    path.display()
+                )));
+            }
+        }
+        let rows = models[0].inputs.first().map_or(0, |t| t.rows);
+        if rows <= 1 {
+            return Err(Error::runtime(format!("prefill graph {} has rows <= 1", self.paths[0].display())));
+        }
+        let mismatch = |graph: usize| {
+            Error::runtime(format!("prefill tensor size or type mismatch in {}", self.paths[graph].display()))
+        };
+        let check = |first: usize, shards: usize, k, n, sum| {
+            check_group_rows(&models[first..first + shards], rows, k, n, sum && shards > 1)
+                .map_err(|shard| mismatch(first + shard))
+        };
+        for (i, &PrefillLayer { first, qkv_shards, o_shards, ffn_shards }) in self.layers.iter().enumerate() {
+            let o = first + qkv_shards;
+            let ffn = o + o_shards;
+            check(first, qkv_shards, d.width, d.operator_in(i), false)?;
+            check(o, o_shards, d.operator_out(i), d.width, false)?;
+            if self.ffn2 {
+                check(ffn, ffn_shards, d.width, d.width, true)?;
+            } else {
+                // Whole MLP graphs run through `prefill_project`, which packs inputs of several tensors.
+                for (graph, k, n) in [(ffn, d.width, 2 * d.ffn), (ffn + 1, d.ffn, d.width)] {
+                    if !check_rows(&models[graph], rows, k, n) {
+                        return Err(mismatch(graph));
+                    }
+                }
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -593,9 +788,27 @@ fn mega_input(dst: &mut [f32], attention: &[f32], scale: &[f32], hidden: &[f32])
     residual.copy_from_slice(hidden);
 }
 
-/// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn`).
+// Enumerate all numbered files so a shard after a gap still reaches validation.
+fn prefill_shards(folder: &Path) -> impl Iterator<Item = (String, usize, PathBuf)> {
+    folder.read_dir().into_iter().flatten().filter_map(|entry| {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let (stem, shard) = name.to_str()?.strip_suffix(".dxnn")?.rsplit_once("_s")?;
+        let (layer, _) = stem.strip_prefix('p')?.split_once('_')?;
+        if layer.len() < 2 || !layer.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if shard.is_empty() || !shard.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let path = entry.path();
+        path.is_file().then(|| (stem.to_owned(), shard.parse().unwrap_or(usize::MAX), path))
+    })
+}
+
+/// Whether `folder` holds batched prefill graphs (`p00_qkv.dxnn` or split prompt graph files).
 pub fn has_prefill(folder: &Path) -> bool {
-    folder.join("p00_qkv.dxnn").is_file()
+    folder.join("p00_qkv.dxnn").is_file() || prefill_shards(folder).next().is_some()
 }
 
 /// Prefill graph files in session order: `pXX_{qkv,o,mlp_in,mlp_out}` for every layer.
@@ -810,6 +1023,8 @@ struct PrefillBufs {
     first_graph: usize,
     ffn2: bool,
     paths: Vec<PathBuf>,
+    layers: Vec<PrefillLayer>,
+    groups: Vec<(usize, usize)>,
     scales: Option<Vec<f32>>,
     h: Vec<f32>,
     n: Vec<f32>,
@@ -1275,9 +1490,9 @@ impl Decoder {
             Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
         };
-        let pf = match prefill_dir {
+        let mut pf = match prefill_dir {
             Some(dir) => {
-                let detected = PrefillPlan::detect(dir, &d);
+                let detected = PrefillPlan::detect(dir, &d)?;
                 if detected.paths.is_empty() {
                     return Err(Error::invalid(format!("incomplete prefill graphs in {}", dir.display())));
                 }
@@ -1285,12 +1500,18 @@ impl Decoder {
             }
             None => PrefillPlan::default(),
         };
+        let split = !pf.groups.is_empty();
+        if split {
+            pf.check_decode_groups(&decode)?;
+        }
         // Prefill sessions also load the head shards when the decode graphs end in a fused head.
         let heads = if pf.paths.is_empty() { &[][..] } else { &decode.head_paths[..] };
+        let dirs = quant_dirs(graphs, prefill_dir);
         let quant = crate::check_quant_file(
             pack,
-            &quant_dirs(graphs, prefill_dir),
+            &dirs,
             decode.paths.iter().chain(&pf.paths).chain(heads),
+            split.then_some(|quant: &dx_pack::QuantFile| pf.check_quant_groups(quant, &dirs)),
         )?;
         let down = match quant.as_ref().and_then(|q| q.down_rotation.as_ref()) {
             Some(rotation) => {
@@ -1384,36 +1605,59 @@ impl Decoder {
             if decode.fused_head {
                 combined.extend_from_slice(&decode.head_paths);
             }
+            let combined_groups;
+            let groups = if split {
+                combined_groups = decode
+                    .groups
+                    .iter()
+                    .copied()
+                    .chain(pf.groups.iter().map(|&(first, count)| (decode.paths.len() + first, count)))
+                    .collect::<Vec<_>>();
+                &combined_groups
+            } else {
+                &decode.groups
+            };
             let mut co_plan = None;
-            let plan_slots = combined.len() + if decode.groups.is_empty() { 0 } else { decode.groups.len() + 2 };
-            if device.submission != Submission::Fast || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
-                let plan = SessionPlan::open(&combined)?;
-                if co_resident(plan.memory_for(device.submission, &decode.groups, None)?) {
+            let plan_slots = combined.len() + if groups.is_empty() { 0 } else { groups.len() + 2 };
+            if (device.submission != Submission::Fast && !split) || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
+                let plan = pf.open_session_plan(&combined)?;
+                if split {
+                    pf_rows = pf.rows(&plan.models()[decode.paths.len()..], &d)?;
+                }
+                if co_resident(plan.memory_for(device.submission, groups, None)?) {
                     co_plan = Some(plan);
                 }
             }
             if let Some(plan) = co_plan {
-                pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
-                if pf_rows <= 1 {
-                    return Err(Error::runtime("prefill graph has rows <= 1"));
+                if !split {
+                    pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
+                    if pf_rows <= 1 {
+                        return Err(Error::runtime("prefill graph has rows <= 1"));
+                    }
                 }
                 pf_first = decode.paths.len();
                 if decode.fused_head {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
                 pf_paths = pf.paths;
-                load(plan, &decode.groups)?
+                load(plan, groups)?
             } else {
                 SessionPlan::open(&decode.paths)?.memory_for(device.submission, &decode.groups, None)?;
                 head_offset = pf.paths.len();
-                prefill_bank = decode.prefill_bank(pf.paths);
-                let plan = SessionPlan::open(&prefill_bank)?;
-                plan.memory_for(device.submission, &[], None)?;
-                pf_rows = plan.models()[0].inputs.first().map_or(0, |t| t.rows);
-                if pf_rows <= 1 {
-                    return Err(Error::runtime("prefill graph has rows <= 1"));
+                let paths = if split { pf.paths.clone() } else { std::mem::take(&mut pf.paths) };
+                prefill_bank = decode.prefill_bank(paths);
+                let plan = pf.open_session_plan(&prefill_bank)?;
+                if split {
+                    pf_rows = pf.rows(plan.models(), &d)?;
                 }
-                load(plan, &[])?
+                plan.memory_for(device.submission, &pf.groups, None)?;
+                if !split {
+                    pf_rows = plan.models()[0].inputs.first().map_or(0, |t| t.rows);
+                    if pf_rows <= 1 {
+                        return Err(Error::runtime("prefill graph has rows <= 1"));
+                    }
+                }
+                load(plan, &pf.groups)?
             }
         };
 
@@ -1426,6 +1670,8 @@ impl Decoder {
                 first_graph: pf_first,
                 ffn2: pf.ffn2,
                 paths: pf_paths,
+                layers: pf.layers,
+                groups: pf.groups,
                 scales: pf_scales,
                 h: vec![0.0; pf_rows * d.width],
                 n: vec![0.0; pf_rows * d.width],
@@ -1534,7 +1780,7 @@ impl Decoder {
         device: DeviceOptions,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
-        let pf = PrefillPlan::detect_embed(graphs, &d);
+        let pf = PrefillPlan::detect_embed(graphs, &d)?;
         if pf.paths.is_empty() {
             return Err(Error::invalid(format!("incomplete prefill graphs for embed mode in {}", graphs.display())));
         }
@@ -1574,6 +1820,8 @@ impl Decoder {
             first_graph: 0,
             ffn2: pf.ffn2,
             paths: pf.paths,
+            layers: pf.layers,
+            groups: pf.groups,
             scales: pf_scales,
             h: vec![0.0; pf_rows * d.width],
             n: vec![0.0; pf_rows * d.width],
@@ -1694,6 +1942,9 @@ impl Decoder {
         }
         let (d, p) = (&self.dims, &mut self.prefill);
         if planes == 2 {
+            if !p.groups.is_empty() {
+                return Err(Error::runtime("two activation planes are unsupported with split prefill graphs"));
+            }
             if p.rows == 0 || p.ffn2 {
                 return Err(Error::runtime("two activation planes need the unfused batched prefill graphs"));
             }
@@ -1865,7 +2116,10 @@ impl Decoder {
         let has_attn = d.layers > d.conv_layers();
         match self.kv_dtype {
             KvDtype::Fp32 => {
-                let use_spin = self.threads >= 2 && self.prefill.rows == 0 && has_attn && d.head_dim.is_multiple_of(4);
+                let use_spin = self.threads >= 2
+                    && (self.prefill.rows == 0 || !self.prefill.groups.is_empty())
+                    && has_attn
+                    && d.head_dim.is_multiple_of(4);
                 self.spin_kv = if use_spin {
                     let qk_norms = self.gather_qk_norms();
                     let o_scales = self.gather_mega_o_scales();
@@ -2161,8 +2415,20 @@ impl Decoder {
             session.close_and_verify_shared_weights()?.check("exit")?;
         }
         let paths = if decode { &self.decode.paths } else { &self.prefill_bank };
-        let groups: &[(usize, usize)] = if decode { &self.decode.groups } else { &[] };
+        let groups = if decode { &self.decode.groups } else { &self.prefill.groups };
         let plan = SessionPlan::open(paths)?;
+        if !decode && !groups.is_empty() {
+            // The files may have changed since the first load: repeat its check of the split graphs.
+            let body = PrefillPlan {
+                paths: paths[..paths.len() - self.dims.head_shards()].to_vec(),
+                ffn2: self.prefill.ffn2,
+                layers: self.prefill.layers.clone(),
+                groups: groups.clone(),
+            };
+            if body.rows(plan.models(), &self.dims)? != self.prefill.rows {
+                return Err(Error::runtime(format!("prefill graph {} changed its rows", paths[0].display())));
+            }
+        }
         plan.memory_for(self.device.submission, groups, None)?;
         let plan = plan.with_weight_verification(self.device.verify_shared_weights);
         let mut session = if groups.is_empty() {
@@ -3306,12 +3572,43 @@ impl Decoder {
         let max_op = d.qkv_width().max(if d.filter > 0 { 3 * w } else { 0 });
         let max_out = d.query_width().max(w);
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
-        let pf_graph = self.prefill.first_graph + index * body_kinds(self.prefill.ffn2).len();
+        let (pf_graph, qkv_shards, o_shards, ffn_shards) = match self.prefill.layers.get(index) {
+            Some(&PrefillLayer { first, qkv_shards, o_shards, ffn_shards }) => {
+                (self.prefill.first_graph + first, qkv_shards, o_shards, ffn_shards)
+            }
+            None => (self.prefill.first_graph + index * body_kinds(self.prefill.ffn2).len(), 1, 1, 1),
+        };
+        let o_graph = pf_graph + qkv_shards;
+        let ffn_graph = o_graph + o_shards;
 
         // 1. Operator input projection:
+        //    - Split FP32: finish RMSNorm, then pack one shared input for the group.
         //    - Projection2 INT8: RMSNorm into p.n, pack both planes once, skip second_plane.
         //    - FP32: fuse RMSNorm(h) + scaled_absmax + DMA pack in one pass, plus second_plane if planes == 2.
-        {
+        if qkv_shards > 1 {
+            let pool = self.pool.as_ref();
+            let profile = self.profiler.as_deref().map(|p| (p, self.graph_names.as_slice(), first as u32));
+            let p = &mut self.prefill;
+            let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let nw = &self.norms[norm..norm + w];
+            let h = &p.h;
+            each_row(pool, &mut p.n, w, count, |r, dst| {
+                rms_mode(fast, &h[r * w..(r + 1) * w], nw, dst, eps);
+                Ok(())
+            })?;
+            let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.op, ys: max_op, n: op_in };
+            prefill_sharded(
+                session,
+                pool,
+                pf_graph,
+                profile,
+                &scales[scale..scale + w + op_in],
+                &mut p.gain,
+                io,
+                count,
+                timing,
+            )?;
+        } else {
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph).map(String::as_str);
             let prof = self.profiler.as_deref();
@@ -3378,8 +3675,8 @@ impl Decoder {
                     )?;
                 }
             }
-            scale += w + op_in;
         }
+        scale += w + op_in;
         // 2. Host sequence mixer: ShortConv (zero-copy) or Attention (parallel QK-norm/RoPE + SpinKv).
         if self.dims.convolution[index] {
             let _g = Profiler::scope_host(
@@ -3391,7 +3688,7 @@ impl Decoder {
             );
             let conv = self.layers[index].conv.as_mut().expect("convolution layer");
             conv.prefill(first, count, &self.prefill.op, max_op, &mut self.prefill.attn, max_out);
-        } else if self.kv_dtype == KvDtype::Int8 && self.spin_kv.is_some() {
+        } else if self.prefill.groups.is_empty() && self.kv_dtype == KvDtype::Int8 && self.spin_kv.is_some() {
             let _g = Profiler::scope_host(
                 self.profiler.as_deref(),
                 HostOpKind::Attention,
@@ -3463,20 +3760,37 @@ impl Decoder {
         } else {
             self.attend_rows(index, first, count);
         }
-        // 3. Operator output projection: accumulate directly into `p.h` (`add_to_y = true`).
-        {
+        // 3. Operator output projection and residual.
+        if o_shards > 1 {
+            let profile = self.profiler.as_deref().map(|p| (p, self.graph_names.as_slice(), first as u32));
+            let p = &mut self.prefill;
+            let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let io = Rows { x: &p.attn, xs: max_out, k: op_out, y: &mut p.proj, ys: w, n: w };
+            prefill_sharded(
+                session,
+                self.pool.as_ref(),
+                o_graph,
+                profile,
+                &scales[scale..scale + op_out + w],
+                &mut p.gain,
+                io,
+                count,
+                timing,
+            )?;
+            add_residual(&mut p.h[..count * w], &p.proj[..count * w]);
+        } else {
             let pool = self.pool.as_ref();
-            let gname = self.graph_names.get(pf_graph + 1).map(String::as_str);
+            let gname = self.graph_names.get(o_graph).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
-            let encoding = p.graph_encoding(pf_graph + 1);
+            let encoding = p.graph_encoding(o_graph);
             let io = Rows { x: &p.attn, xs: max_out, k: op_out, y: &mut p.h, ys: w, n: w };
             if let Some(enc) = encoding {
                 prefill_project_encoded(
                     session,
                     pool,
-                    pf_graph + 1,
+                    o_graph,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3493,7 +3807,7 @@ impl Decoder {
                 prefill_project_fused(
                     session,
                     pool,
-                    pf_graph + 1,
+                    o_graph,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3509,7 +3823,7 @@ impl Decoder {
                     second_plane(
                         session,
                         pool,
-                        pf_graph + 1,
+                        o_graph,
                         &scales[scale..scale + op_out + w],
                         &mut p.gain,
                         (&p.attn, max_out, op_out),
@@ -3520,19 +3834,19 @@ impl Decoder {
                     )?;
                 }
             }
-            scale += op_out + w;
         }
-        // 4. FFN: if fused prefill_ffn2, fuse post-norm RMS + in_scale into DMA input and residual into p.h!
-        if self.prefill.ffn2 {
+        scale += op_out + w;
+        // 4. A single fused FFN graph can fuse post-norm RMS, input scaling and the residual.
+        if self.prefill.ffn2 && ffn_shards == 1 {
             let pool = self.pool.as_ref();
-            let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
+            let gname = self.graph_names.get(ffn_graph).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             prefill_fused_ffn_rms(
                 session,
                 pool,
-                pf_graph + 2,
+                ffn_graph,
                 gname,
                 prof,
                 Some(first as u32),
@@ -3564,19 +3878,38 @@ impl Decoder {
                 Ok(())
             })?;
         }
+        if ffn_shards > 1 {
+            let profile = self.profiler.as_deref().map(|p| (p, self.graph_names.as_slice(), first as u32));
+            let p = &mut self.prefill;
+            let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.proj, ys: w, n: w };
+            prefill_sharded(
+                session,
+                self.pool.as_ref(),
+                ffn_graph,
+                profile,
+                &scales[scale..scale + w],
+                &mut p.gain,
+                io,
+                count,
+                timing,
+            )?;
+            add_residual(&mut p.h[..count * w], &p.proj[..count * w]);
+            return Ok(());
+        }
         {
             let pool = self.pool.as_ref();
-            let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
+            let gname = self.graph_names.get(ffn_graph).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
-            let encoding = p.graph_encoding(pf_graph + 2);
+            let encoding = p.graph_encoding(ffn_graph);
             let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
             if let Some(enc) = encoding {
                 prefill_project_encoded(
                     session,
                     pool,
-                    pf_graph + 2,
+                    ffn_graph,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3593,7 +3926,7 @@ impl Decoder {
                 prefill_project(
                     session,
                     pool,
-                    pf_graph + 2,
+                    ffn_graph,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3607,7 +3940,7 @@ impl Decoder {
                     second_plane(
                         session,
                         pool,
-                        pf_graph + 2,
+                        ffn_graph,
                         &scales[scale..scale + w + 2 * ffn],
                         &mut p.gain,
                         (&p.n, w, w),
@@ -3639,10 +3972,10 @@ impl Decoder {
                 Ok(())
             })?;
         }
-        let down_enc = self.prefill.graph_encoding(pf_graph + 3);
+        let down_enc = self.prefill.graph_encoding(ffn_graph + 1);
         if let Some(o) = &self.outliers {
             let pool = self.pool.as_ref();
-            let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
+            let gname = self.graph_names.get(ffn_graph + 1).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
@@ -3673,7 +4006,7 @@ impl Decoder {
                 prefill_project_encoded(
                     session,
                     pool,
-                    pf_graph + 3,
+                    ffn_graph + 1,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3690,7 +4023,7 @@ impl Decoder {
                 prefill_project(
                     session,
                     pool,
-                    pf_graph + 3,
+                    ffn_graph + 1,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3706,7 +4039,7 @@ impl Decoder {
             }
         } else {
             let pool = self.pool.as_ref();
-            let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
+            let gname = self.graph_names.get(ffn_graph + 1).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
@@ -3715,7 +4048,7 @@ impl Decoder {
                 prefill_project_encoded(
                     session,
                     pool,
-                    pf_graph + 3,
+                    ffn_graph + 1,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3732,7 +4065,7 @@ impl Decoder {
                 prefill_project(
                     session,
                     pool,
-                    pf_graph + 3,
+                    ffn_graph + 1,
                     gname,
                     prof,
                     Some(first as u32),
@@ -3751,7 +4084,7 @@ impl Decoder {
             second_plane(
                 session,
                 self.pool.as_ref(),
-                pf_graph + 3,
+                ffn_graph + 1,
                 &scales[scale..scale + ffn + w],
                 &mut p.gain,
                 (x, ffn, ffn),
@@ -4706,6 +5039,508 @@ mod tests {
     }
 
     #[test]
+    fn sharded_prefill_plan_uses_contiguous_groups_and_validates_rows() {
+        let p = tiny_zoo_pack("sharded-prefill-plan");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        for i in 0..d.layers {
+            for (kind, k, outputs) in [
+                ("qkv", d.width, [d.operator_in(i) - 32, 16, 16]),
+                ("o", d.operator_out(i), [d.width - 32, 16, 16]),
+                ("ffn2", d.width, [d.width; 3]),
+            ] {
+                for (s, n) in outputs.into_iter().enumerate() {
+                    write_dxnn(&p.0.join(format!("p{i:02}_{kind}_s{s}.dxnn")), 16, k, n, &[s as u8], 960);
+                }
+            }
+        }
+        assert!(has_prefill(&p.0));
+        let pf = PrefillPlan::detect(&p.0, &d).unwrap();
+        assert!(pf.ffn2);
+        assert_eq!(pf.groups, [(0, 3), (3, 3), (6, 3), (9, 3), (12, 3), (15, 3)]);
+        assert_eq!(pf.layers[1].first, 9);
+        let names: Vec<_> = pf.paths[..9].iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        let order = ["qkv", "o", "ffn2"].map(|kind| [0, 1, 2].map(|s| format!("p00_{kind}_s{s}.dxnn")));
+        assert_eq!(names, order.concat());
+        let session = SessionPlan::open(&pf.paths).unwrap();
+        assert_eq!(pf.rows(session.models(), &d).unwrap(), 16);
+        assert!(session.memory_for(Submission::Fast, &pf.groups, None).is_ok());
+
+        write_dxnn(&p.0.join("p01_ffn2_s2.dxnn"), 8, d.width, d.width, &[2], 960);
+        let session = SessionPlan::open(&pf.paths).unwrap();
+        assert!(pf.rows(session.models(), &d).unwrap_err().to_string().contains("p01_ffn2_s2.dxnn"));
+
+        // The same projection cannot have both forms. Whole graphs still work on their own.
+        for i in 0..d.layers {
+            for kind in ["qkv", "o", "ffn2"] {
+                p.write(&format!("p{i:02}_{kind}.dxnn"), []);
+            }
+        }
+        let err = PrefillPlan::detect(&p.0, &d).unwrap_err().to_string();
+        assert!(err.contains("p00_ffn2_s0.dxnn") && err.contains("p00_ffn2.dxnn"), "{err}");
+        for path in &pf.paths {
+            fs::remove_file(path).unwrap();
+        }
+        for pf in [PrefillPlan::detect(&p.0, &d).unwrap(), PrefillPlan::detect_embed(&p.0, &d).unwrap()] {
+            assert!(pf.ffn2 && pf.groups.is_empty() && pf.layers.is_empty());
+            assert_eq!(pf.paths[0], p.0.join("p00_qkv.dxnn"));
+            assert_eq!(pf.paths.len(), 3 * d.layers);
+        }
+    }
+
+    #[test]
+    fn decode_only_pack_keeps_main_order_and_memory_plan() {
+        let (pack, d) = bank_pack("decode-only", 1, 1);
+        for path in prefill_paths(&pack.0, &d) {
+            fs::remove_file(path).unwrap();
+        }
+        assert!(!has_prefill(&pack.0));
+        let decode = DecodePlan::detect(&pack.0, &d);
+        let names = ["l00_qkv.dxnn", "l00_o.dxnn", "l00_mlp_in.dxnn", "l00_mlp_out.dxnn", "head00.dxnn"];
+        assert_eq!(decode.paths, names.map(|name| pack.0.join(name)));
+        assert!(decode.groups.is_empty());
+        assert_eq!(decode.head_offset, 4);
+        let memory =
+            SessionPlan::open(&decode.paths).unwrap().memory_for(Submission::Fast, &decode.groups, None).unwrap();
+        assert_eq!(
+            memory,
+            SessionMemory { graph_bytes: 10 * dx_uapi::PAGE, io_bytes: dx_uapi::PAGE, shared_weight_bytes: 0 }
+        );
+
+        // The loader opens the same order and keeps the decode groups. Larger weight sections
+        // tell the graphs of equal shape apart.
+        for (name, weights) in [("l00_mlp_out.dxnn", 9000), ("head00.dxnn", 18000)] {
+            fs::remove_file(pack.0.join(name)).unwrap();
+            write_dxnn(&pack.0.join(name), 1, 16, 16, &vec![7; weights], 960);
+        }
+        for shards in [1, 3] {
+            if shards > 1 {
+                fs::remove_file(pack.0.join("l00_qkv.dxnn")).unwrap();
+                for s in 0..shards {
+                    write_dxnn(&pack.0.join(format!("l00_qkv_s{s}.dxnn")), 1, d.width, 16, b"d", 960);
+                }
+            }
+            let expected = DecodePlan::detect(&pack.0, &d);
+            let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+            let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            let dec = Decoder::build(&pack.0, &pack.0, None, 16, false, device, None).unwrap();
+            let files = SessionPlan::open(&expected.paths).unwrap();
+            for (i, file) in files.models().iter().enumerate() {
+                let loaded = dec.session().unwrap().model(i).unwrap();
+                assert!(loaded.inputs == file.inputs && loaded.outputs == file.outputs, "graph {i}");
+                assert_eq!(loaded.weight.size, file.weight.size, "graph {i}");
+            }
+            assert!(dec.session().unwrap().model(files.models().len()).is_err());
+            assert_eq!(dec.head_offset, 3 + shards);
+            assert_eq!(dec.session().unwrap().group_of(0), (shards > 1).then_some(0));
+        }
+    }
+
+    #[test]
+    fn split_prefill_refuses_encoded_input_before_group_planning() {
+        use crate::test_dxnn::write_projection2_dxnn;
+
+        let (pack, d) = bank_pack("split-prefill-encoded", 1, 1);
+        fs::remove_file(pack.0.join("p00_qkv.dxnn")).unwrap();
+        write_dxnn(&pack.0.join("p00_qkv_s0.dxnn"), 2, d.width, 16, b"a", 960);
+        let encoded = pack.0.join("p00_qkv_s1.dxnn");
+        write_projection2_dxnn(&encoded, 2, d.width, d.qkv_width() - 16, 127.0, 0.0, b"b", 960);
+
+        let err =
+            Decoder::new_with_prefill(&pack.0, &pack.0, None, 16, Submission::Fast, 0, false).unwrap_err().to_string();
+        assert!(err.contains("encoded INT8 input") && err.contains("p00_qkv_s1.dxnn"), "{err}");
+    }
+
+    #[test]
+    fn embed_refuses_split_prefill_with_the_filename() {
+        let (pack, d) = bank_pack("embed-split-prefill", 1, 1);
+        fs::remove_file(pack.0.join("p00_o.dxnn")).unwrap();
+        for s in 0..2 {
+            write_dxnn(&pack.0.join(format!("p00_o_s{s}.dxnn")), 2, d.query_width(), d.width / 2, &[s as u8], 960);
+        }
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        for planes in [1, 2] {
+            let err = Decoder::open_embed_with_planes(&pack.0, &pack.0, 16, planes, device).unwrap_err().to_string();
+            assert!(err.contains("--embed does not support split prefill") && err.contains("p00_o_s"), "{err}");
+        }
+    }
+
+    #[test]
+    fn malformed_split_prefill_errors_name_the_file() {
+        let (pack, d) = bank_pack("malformed-split-prefill", 1, 1);
+        for path in prefill_paths(&pack.0, &d) {
+            fs::remove_file(path).unwrap();
+        }
+        for (files, offending, detail) in [
+            (&["p00_qkv_s0.dxnn"][..], "p00_qkv_s0.dxnn", "at least two shards"),
+            (&["p00_qkv_s2.dxnn"][..], "p00_qkv_s2.dxnn", "expected p00_qkv_s0.dxnn"),
+            (
+                &["p00_qkv_s0.dxnn", "p00_qkv_s1.dxnn", "p00_qkv_s3.dxnn"][..],
+                "p00_qkv_s3.dxnn",
+                "expected p00_qkv_s2.dxnn",
+            ),
+            (
+                &["p00_qkv.dxnn", "p00_qkv_s0.dxnn", "p00_qkv_s1.dxnn"][..],
+                "p00_qkv_s0.dxnn",
+                "conflicts with whole graph",
+            ),
+            (&["p00_mlp_in_s0.dxnn"][..], "p00_mlp_in_s0.dxnn", "unsupported split prefill"),
+            (&["p00_ffn_s0.dxnn"][..], "p00_ffn_s0.dxnn", "unsupported split prefill"),
+            (&["p00_mlp_out.dxnn", "p00_mlp_out_s0.dxnn"][..], "p00_mlp_out_s0.dxnn", "unsupported split prefill"),
+        ] {
+            for file in files {
+                pack.write(file, []);
+            }
+            assert!(has_prefill(&pack.0));
+            let err = Decoder::new_with_prefill(&pack.0, &pack.0, None, 16, Submission::Fast, 0, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(offending) && err.contains(detail), "{err}");
+            for file in files {
+                fs::remove_file(pack.0.join(file)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_split_prefill_rejects_invalid_whole_graph_io() {
+        use crate::test_dxnn::write_dxnn_tensors;
+        use dx_rt_test::MockCard;
+
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let (card, _guard) = MockCard::install(1 << 20, 0);
+        for (kind, split_kind, inputs, outputs, split_width) in [
+            ("qkv", "o", &[8, 8][..], &[48][..], 8),
+            ("o", "qkv", &[8, 8], &[16], 24),
+            ("qkv", "o", &[8], &[48], 8),
+            ("qkv", "o", &[16], &[24, 24], 8),
+            ("qkv", "o", &[], &[48], 8),
+            ("qkv", "o", &[16], &[], 8),
+        ] {
+            let (pack, _) = bank_pack("mixed-split-prefill", 1, 1);
+            let whole = pack.0.join(format!("p00_{kind}.dxnn"));
+            fs::remove_file(pack.0.join(format!("p00_{split_kind}.dxnn"))).unwrap();
+            write_dxnn_tensors(&whole, 2, inputs, outputs, b"w", 960);
+            for s in 0..2 {
+                write_dxnn(&pack.0.join(format!("p00_{split_kind}_s{s}.dxnn")), 2, 16, split_width, b"s", 960);
+            }
+            let err = Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None).unwrap_err();
+            let detail = if inputs.is_empty() || outputs.is_empty() {
+                "graph tensor count"
+            } else {
+                "prefill tensor size or type mismatch"
+            };
+            assert!(err.message.contains(detail) && err.message.contains(whole.to_str().unwrap()), "{err}");
+        }
+        assert!(card.lock().unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn whole_mlp_graphs_beside_split_prefill_may_have_several_inputs() {
+        use crate::test_dxnn::write_dxnn_tensors;
+
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        for (kind, output) in [("mlp_in", 32), ("mlp_out", 16)] {
+            let (pack, d) = bank_pack("mixed-split-mlp", 1, 1);
+            fs::remove_file(pack.0.join("p00_qkv.dxnn")).unwrap();
+            for s in 0..2 {
+                write_dxnn(&pack.0.join(format!("p00_qkv_s{s}.dxnn")), 2, d.width, 24, b"s", 960);
+            }
+            let whole = pack.0.join(format!("p00_{kind}.dxnn"));
+            let load = || Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None);
+            let (card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            card.lock().unwrap().exec_inf_us = Some(1000);
+            fs::remove_file(&whole).unwrap();
+            write_dxnn_tensors(&whole, 2, &[8, 8], &[output], b"w", 960);
+            let mut dec = load().unwrap();
+            assert_eq!(dec.prefill.rows, 2);
+            dec.prefill(&[0, 1, 2], 0, false, &mut Timing::default(), None).unwrap();
+            let err = dec.set_activation_planes(2).unwrap_err();
+            assert!(err.message.contains("unsupported with split prefill graphs"), "{err}");
+            fs::remove_file(&whole).unwrap();
+            write_dxnn_tensors(&whole, 2, &[8, 4], &[output], b"w", 960);
+            let err = load().unwrap_err();
+            assert!(err.message.contains(whole.to_str().unwrap()), "{err}");
+        }
+    }
+
+    #[test]
+    fn split_prefill_quant_manifest_requires_shard_stems() {
+        let (pack, d) = bank_pack("split-prefill-quant", 1, 1);
+        for prefix in ['l', 'p'] {
+            fs::remove_file(pack.0.join(format!("{prefix}00_qkv.dxnn"))).unwrap();
+            for s in 0..2 {
+                let rows = if prefix == 'l' { 1 } else { 2 };
+                write_dxnn(&pack.0.join(format!("{prefix}00_qkv_s{s}.dxnn")), rows, d.width, 24, b"w", 960);
+            }
+        }
+        let err = dx_pack::group_graphs(&[&pack.0], "l00_qkv").unwrap_err();
+        assert!(err.message.contains("neither l00_qkv.dxnn nor l00_qkv00.dxnn"), "{err}");
+        assert_eq!(dx_pack::group_graphs(&[&pack.0], "p00_qkv_s1").unwrap(), [pack.0.join("p00_qkv_s1.dxnn")]);
+        pack.write("quant.json", r#"{"version":1,"bits":{"p00_qkv":8}}"#);
+        let err = Decoder::new_with_prefill(&pack.0, &pack.0, None, 16, Submission::Fast, 0, false).unwrap_err();
+        assert!(err.message.contains("quant.json group p00_qkv") && err.message.contains("p00_qkv_s0.dxnn"), "{err}");
+        assert!(err.message.contains("Use each shard's file stem"), "{err}");
+        // A shard's stem passes the guard and reaches the check of that file.
+        pack.write("quant.json", r#"{"version":1,"bits":{"p00_qkv_s1":8}}"#);
+        let err = Decoder::new_with_prefill(&pack.0, &pack.0, None, 16, Submission::Fast, 0, false).unwrap_err();
+        let shard = pack.0.join("p00_qkv_s1.dxnn");
+        assert!(err.message.contains(&format!("{}: has no weight tiles", shard.display())), "{err}");
+        pack.write("quant.json", r#"{"version":1,"bits":{"p00_qkv":8}}"#);
+
+        // With separate folders the key may name a whole graph beside the decode graphs.
+        let prefill = TestPack::new("split-prefill-quant-dir");
+        for path in prefill_paths(&pack.0, &d).into_iter().skip(1) {
+            fs::rename(&path, prefill.0.join(path.file_name().unwrap())).unwrap();
+        }
+        for name in ["p00_qkv_s0.dxnn", "p00_qkv_s1.dxnn"] {
+            fs::rename(pack.0.join(name), prefill.0.join(name)).unwrap();
+        }
+        let whole = pack.0.join("p00_qkv.dxnn");
+        write_dxnn(&whole, 2, d.width, d.qkv_width(), b"w", 960);
+        let err =
+            Decoder::new_with_prefill(&pack.0, &pack.0, Some(&prefill.0), 16, Submission::Fast, 0, false).unwrap_err();
+        assert!(err.message.contains(&format!("{}: has no weight tiles", whole.display())), "{err}");
+    }
+
+    #[test]
+    fn split_prefill_checks_decode_shard_counts() {
+        for (kind, width) in [("qkv", 48), ("o", 16), ("ffn2", 16)] {
+            let (pack, _) = bank_pack("split-prefill-counts", 1, 1);
+            if kind == "ffn2" {
+                fs::remove_file(pack.0.join("p00_mlp_in.dxnn")).unwrap();
+                fs::remove_file(pack.0.join("p00_mlp_out.dxnn")).unwrap();
+            } else {
+                fs::remove_file(pack.0.join(format!("p00_{kind}.dxnn"))).unwrap();
+            }
+            let decode_shard = |s| pack.0.join(format!("l00_{kind}_s{s}.dxnn"));
+            let prompt_shard = |s| pack.0.join(format!("p00_{kind}_s{s}.dxnn"));
+            let width_for = |s, parts| if kind == "ffn2" { width } else { width * (s + 1) / parts - width * s / parts };
+            for s in 0..3 {
+                write_dxnn(&decode_shard(s), 1, 16, width_for(s, 3), b"d", 960);
+            }
+            for s in 0..2 {
+                write_dxnn(&prompt_shard(s), 2, 16, width_for(s, 2), b"p", 960);
+            }
+            let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            let load = || Decoder::new_with_prefill(&pack.0, &pack.0, None, 16, Submission::Fast, 0, false);
+            if kind != "ffn2" {
+                // Both groups cover the projection, so their counts may differ.
+                drop(load().unwrap());
+                write_dxnn(&prompt_shard(1), 2, 16, width / 2 - 1, b"p", 960);
+                let err = load().unwrap_err();
+                assert!(err.message.contains(prompt_shard(0).to_str().unwrap()), "{err}");
+                assert!(err.message.contains("prefill tensor size or type mismatch"), "{err}");
+            } else {
+                let err = load().unwrap_err();
+                assert!(err.message.contains(prompt_shard(0).to_str().unwrap()), "{err}");
+                assert!(err.message.contains("has 2 shards, expected 3 to match decode"), "{err}");
+                for s in 0..3 {
+                    fs::remove_file(decode_shard(s)).unwrap();
+                }
+                write_dxnn(&pack.0.join("l00_ffn2.dxnn"), 1, 16, width, b"d", 960);
+                let err = load().unwrap_err();
+                assert!(err.message.contains(prompt_shard(0).to_str().unwrap()), "{err}");
+                assert!(err.message.contains("requires a matching split decode FFN2 group"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_and_whole_prefill_match_bit_for_bit_on_the_mock_card() {
+        use dx_rt_test::{Call, MockCard};
+
+        const ROWS: usize = 4;
+        const W: usize = 16;
+        const TOKENS: [i64; 10] = [2, 5, 9, 3, 1, 0, 7, 8, 4, 6];
+        const LAYERS: usize = 2;
+        const DECODE_BODY: usize = 7 * LAYERS;
+        const DECODE_GROUPS: usize = 3 * LAYERS;
+        let specs = [("qkv", &[32, 16][..], 48), ("o", &[8, 8][..], W), ("ffn2", &[16, 16, 16][..], W)];
+        let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+
+        // `split[i]` is the form of projection `i % 3` in layer `i / 3`.
+        let run = |pack: &TestPack, split: [bool; 3 * LAYERS], head_shards, swap: bool| {
+            let folder = TestPack::new("prefill-parity-graphs");
+            let first_graph = if swap { 0 } else { DECODE_BODY + head_shards };
+            let first_group = if swap { 0 } else { DECODE_GROUPS };
+            let mut prompt_graphs = 0;
+            let mut groups = Vec::new();
+            let slots = std::array::from_fn::<_, { 3 * LAYERS }, _>(|i| {
+                let (kind, parts, full_width) = specs[i % 3];
+                let widths = if split[i] { parts } else { std::slice::from_ref(&full_width) };
+                for (s, &width) in widths.iter().enumerate() {
+                    let shard = if split[i] { format!("_s{s}") } else { String::new() };
+                    let path = folder.0.join(format!("p{:02}_{kind}{shard}.dxnn", i / 3));
+                    write_dxnn(&path, ROWS, W, width, &[(4 * i + s) as u8], 960);
+                }
+                let graph = first_graph + prompt_graphs;
+                prompt_graphs += widths.len();
+                if split[i] {
+                    groups.push(graph);
+                    dx_uapi::FAST_MAX_PLANS - (first_group + groups.len()) as u32
+                } else {
+                    graph as u32
+                }
+            });
+            let head = if swap { prompt_graphs } else { DECODE_BODY };
+            let head_slots = head as u32..(head + head_shards) as u32;
+            let expected_calls: Vec<_> = TOKENS
+                .chunks(ROWS)
+                .flat_map(|chunk| slots.into_iter().chain(chunk.iter().flat_map(|_| head_slots.clone())))
+                .collect();
+            let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            {
+                let head_slots = head_slots.clone();
+                let mut state = card.lock().unwrap();
+                state.exec_inf_us = Some(1000);
+                state.eval = Some(Box::new(move |slot, inp, out| {
+                    let input = |row, channel| {
+                        let at = (row * W + channel) * 4;
+                        f32::from_le_bytes(inp[at..at + 4].try_into().unwrap())
+                    };
+                    let Some(index) = slots.iter().position(|&s| s == slot) else {
+                        assert!(head_slots.contains(&slot), "unexpected head slot {slot}");
+                        let shard = (slot - head_slots.start) as f32;
+                        for (c, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            dst.copy_from_slice(&(input(0, (c * 5) % W) + shard).to_le_bytes());
+                        }
+                        return;
+                    };
+                    let (projection, split) = (index % 3, split[index]);
+                    let (_, parts, full_width) = &specs[projection];
+                    let widths = if split { *parts } else { std::slice::from_ref(full_width) };
+                    let mut arena = 0;
+                    let mut column = 0;
+                    out.fill(0xff);
+                    for (shard, &width) in widths.iter().enumerate() {
+                        let stride = width.next_multiple_of(16) * 4;
+                        for row in 0..ROWS {
+                            for c in 0..width {
+                                let channel = column + c;
+                                let x = input(row, (channel * 7 + index) % W);
+                                let y = if projection == 2 {
+                                    // Cancel large partials before adding the small partial or the residual.
+                                    let partials = [x * 1e20, x * -1e20, x * 0.25];
+                                    if split { partials[shard] } else { (partials[0] + partials[1]) + partials[2] }
+                                } else {
+                                    x * (1 + (channel + index) % 5) as f32 * 0.125
+                                };
+                                let dst = arena + row * stride + c * 4;
+                                out[dst..dst + 4].copy_from_slice(&y.to_le_bytes());
+                            }
+                        }
+                        arena += ROWS * stride;
+                        if projection != 2 {
+                            column += width;
+                        }
+                    }
+                }));
+            }
+            let mut dec = Decoder::build(&pack.0, &pack.0, Some(&folder.0), 16, false, device, None).unwrap();
+            assert_eq!(dec.prefill.rows, ROWS);
+            assert_eq!(dec.prefill.first_graph, first_graph);
+            assert_eq!(dec.decode_resident, !swap);
+            let assert_prefill_bank = |dec: &Decoder| {
+                assert_eq!(dec.head_offset, head);
+                let session = dec.session().unwrap();
+                for (i, &graph) in groups.iter().enumerate() {
+                    assert_eq!(session.group_of(graph), Some(first_group + i));
+                }
+            };
+            assert_prefill_bank(&dec);
+            if !groups.is_empty() {
+                let err = dec.set_activation_planes(2).unwrap_err();
+                assert!(err.message.contains("unsupported with split prefill graphs"), "{err}");
+            }
+            let prompt = |dec: &mut Decoder, chunk_size| {
+                let mut logits = Vec::new();
+                let mut timing = Timing::default();
+                for (i, chunk) in TOKENS.chunks(chunk_size).enumerate() {
+                    let first = i * chunk_size;
+                    dec.prefill(
+                        chunk,
+                        first,
+                        false,
+                        &mut timing,
+                        Some(&mut |row, values| {
+                            assert_eq!(logits.len(), (first + row) * head_shards * W);
+                            logits.extend(values.iter().map(|v| v.to_bits()));
+                            Ok(())
+                        }),
+                    )
+                    .unwrap();
+                }
+                assert_eq!(logits.len(), TOKENS.len() * head_shards * W);
+                assert_eq!(timing.device, (TOKENS.len().div_ceil(ROWS) * prompt_graphs) as f64);
+                assert_eq!(std::mem::take(&mut card.lock().unwrap().executed_slots), expected_calls);
+                logits
+            };
+            let logits = prompt(&mut dec, TOKENS.len());
+            if groups.is_empty() {
+                // Supplying each frame's position independently checks the multi-frame loop.
+                assert_eq!(logits, prompt(&mut dec, ROWS));
+            }
+            dec.after_prefill().unwrap();
+            assert!(dec.decode_resident);
+            assert_eq!(dec.head_offset, DECODE_BODY);
+            for i in 0..DECODE_GROUPS {
+                assert_eq!(dec.session().unwrap().group_of(7 * (i / 3) + 2 * (i % 3)), Some(i));
+            }
+            if swap {
+                assert_eq!(logits, prompt(&mut dec, TOKENS.len()));
+                assert!(!dec.decode_resident);
+                assert_prefill_bank(&dec);
+            }
+            assert_eq!(
+                card.lock().unwrap().calls.iter().filter(|&&call| call == Call::Open).count(),
+                if swap { 3 } else { 1 }
+            );
+            if swap && split[0] {
+                // Graphs that no longer fit the pack are refused when their bank is loaded again.
+                dec.after_prefill().unwrap();
+                let shard = folder.0.join("p00_qkv_s1.dxnn");
+                fs::remove_file(&shard).unwrap();
+                write_dxnn(&shard, ROWS, W, 8, &[1], 960);
+                let err = dec.prefill(&TOKENS, 0, false, &mut Timing::default(), None).unwrap_err();
+                assert!(err.message.contains("prefill tensor size or type mismatch"), "{err}");
+            }
+            logits
+        };
+
+        // The large head leaves room for either bank alone and exceeds the plan limit for both.
+        for (swap, head_shards) in
+            [(false, 2), (true, dx_uapi::FAST_MAX_PLANS as usize - DECODE_BODY - DECODE_GROUPS - 2)]
+        {
+            let (pack, d) = bank_pack("prefill-parity", LAYERS, head_shards);
+            let embeddings: Vec<u16> =
+                (0..d.vocab * W).map(|i| [0x3800, 0xb800, 0x3c00, 0x4000, 0xbc00, 0x3400][(i + i / W) % 6]).collect();
+            pack.write("embed_head.f16", bytemuck::cast_slice(&embeddings));
+            let scales: Vec<f32> = (0..d.scale_count(true)).map(|i| [0.5, 1.0, 2.0][i % 3]).collect();
+            pack.write("balanced.f32", bytemuck::cast_slice(&scales));
+            let mut rotary = vec![0.0f32; d.rotary_rows * W];
+            for (pos, row) in rotary.as_chunks_mut::<W>().0.iter_mut().enumerate() {
+                let (sin, cos) = (pos as f32 * 0.125).sin_cos();
+                row[..W / 2].fill(cos);
+                row[W / 2..].fill(sin);
+            }
+            pack.write("rotary.f32", bytemuck::cast_slice(&rotary));
+            for i in 0..3 * LAYERS {
+                let (kind, widths, _) = specs[i % 3];
+                for (s, &width) in widths.iter().enumerate() {
+                    let path = pack.0.join(format!("l{:02}_{kind}_s{s}.dxnn", i / 3));
+                    write_dxnn(&path, 1, W, width, &[(4 * i + s) as u8], 960);
+                }
+            }
+            let whole = run(&pack, [false; 3 * LAYERS], head_shards, swap);
+            for split in
+                [[true; 3 * LAYERS], [true, false, true, false, true, false], [false, false, false, true, true, true]]
+            {
+                assert_eq!(whole, run(&pack, split, head_shards, swap), "{split:?}");
+            }
+        }
+    }
+
+    #[test]
     fn mega_graph_order_and_head_offsets_in_both_banks() {
         let (p, d) = tiny_pack("mega-order");
         let decode = DecodePlan::build(&p.0, &d, true, true);
@@ -4722,7 +5557,7 @@ mod tests {
                     dir.write(&format!("l{i:02}_{op}.dxnn"), []);
                 }
             }
-            let pf = PrefillPlan::detect(&dir.0, &d);
+            let pf = PrefillPlan::detect(&dir.0, &d).unwrap();
             assert_eq!(pf.ffn2, ffn2);
             let pf_len = if ffn2 { 9 } else { 12 };
             assert_eq!(pf.paths.len(), pf_len);
@@ -4742,7 +5577,7 @@ mod tests {
         let (p, d) = tiny_pack("mega-scales");
         let decode = DecodePlan::build(&p.0, &d, true, true);
         let none = PrefillPlan::default();
-        let mut pf = PrefillPlan { paths: vec![p.0.join("p00_qkv.dxnn")], ffn2: false };
+        let mut pf = PrefillPlan { paths: vec![p.0.join("p00_qkv.dxnn")], ..PrefillPlan::default() };
         let write = |n: usize| p.write("balanced.f32", 2.0f32.to_le_bytes().repeat(n));
         let qkv = d.width + d.qkv_width();
         write(qkv);
@@ -5004,11 +5839,10 @@ mod tests {
         assert_eq!(plan.memory().shared_weight_bytes > 0, share);
         drop(plan);
 
-        #[cfg(target_os = "macos")]
-        {
-            let error = Decoder::with_prefill(&p.0, &p.0, Some(&p.0), 16, Submission::Fast, 0, false).unwrap_err();
-            assert!(error.to_string().contains("the DX-M1 driver requires Linux"), "{error}");
-        }
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let decoder = Decoder::with_prefill(&p.0, &p.0, Some(&p.0), 16, Submission::Fast, 0, false).unwrap();
+        assert!(!decoder.decode_resident);
+        assert_eq!(decoder.prefill_bank, bank);
     }
 
     #[test]
@@ -5453,7 +6287,7 @@ mod tests {
         // Full-table / --prefill scales with standalone next_qkv must be rejected explicitly.
         let full_bytes: Vec<u8> = vec![1.0f32; d.scale_count(false)].into_iter().flat_map(f32::to_le_bytes).collect();
         p.write("balanced.f32", full_bytes);
-        let pf = PrefillPlan { paths: vec![p.0.join("l00_qkv.dxnn")], ffn2: false };
+        let pf = PrefillPlan { paths: vec![p.0.join("l00_qkv.dxnn")], ..PrefillPlan::default() };
         assert!(balanced_scales(&p.0, &d, &plan, &pf).is_err());
         assert!(balanced_scales(&p.0, &d, &plan, &PrefillPlan::default()).is_err());
     }
@@ -5508,7 +6342,7 @@ mod tests {
                 write_dxnn(&p.0.join(format!("l{i:02}_{k}.dxnn")), 1, 4, 4, b"x", 960);
             }
         }
-        assert!(PrefillPlan::detect_embed(&p.0, &d).paths.is_empty());
+        assert!(PrefillPlan::detect_embed(&p.0, &d).unwrap().paths.is_empty());
 
         // Complete pXX_* graphs (rows=16) satisfy detect_embed cleanly with ffn2=false.
         for i in 0..2 {
@@ -5516,7 +6350,7 @@ mod tests {
                 write_dxnn(&p.0.join(format!("p{i:02}_{k}.dxnn")), 16, 4, 4, b"p", 960);
             }
         }
-        let pf = PrefillPlan::detect_embed(&p.0, &d);
+        let pf = PrefillPlan::detect_embed(&p.0, &d).unwrap();
         assert!(!pf.ffn2);
         assert_eq!(pf.paths.len(), 8);
         assert!(pf.paths.iter().all(|path| path.file_name().unwrap().to_string_lossy().starts_with('p')));
@@ -5662,7 +6496,7 @@ mod tests {
         write_projection2_dxnn(&p.0.join("p01_mlp_in.dxnn"), ROWS, d.width, 2 * d.ffn, 127.0, 0.0, b"w", 960);
         write_projection2_dxnn(&p.0.join("p01_mlp_out.dxnn"), ROWS, d.ffn, d.width, 127.0, 0.0, b"w", 960);
 
-        let pf = PrefillPlan::detect_embed(&p.0, &d);
+        let pf = PrefillPlan::detect_embed(&p.0, &d).unwrap();
         assert!(!pf.ffn2);
         assert_eq!(pf.paths.len(), 8);
 
@@ -5720,7 +6554,7 @@ mod tests {
         write_dxnn(&ps.0.join("p00_o.dxnn"), ROWS, ds.query_width(), ds.width, b"w", 960);
         write_dxnn(&ps.0.join("p00_mlp_in.dxnn"), ROWS, ds.width, 2 * ds.ffn, b"w", 960);
         write_dxnn(&ps.0.join("p00_mlp_out.dxnn"), ROWS, ds.ffn, ds.width, b"w", 960);
-        let pfs = PrefillPlan::detect_embed(&ps.0, &ds);
+        let pfs = PrefillPlan::detect_embed(&ps.0, &ds).unwrap();
         let err_single = inspect_embed_graphs(&pfs.paths, &ds, false, Some(2)).unwrap_err();
         assert!(err_single.to_string().contains("p00_qkv.dxnn"), "{err_single}");
 
@@ -5729,7 +6563,7 @@ mod tests {
         write_dxnn(&pf2.0.join("p00_qkv.dxnn"), ROWS, ds.width, ds.qkv_width(), b"w", 960);
         write_dxnn(&pf2.0.join("p00_o.dxnn"), ROWS, ds.query_width(), ds.width, b"w", 960);
         write_projection2_dxnn(&pf2.0.join("p00_ffn2.dxnn"), ROWS, ds.width, ds.width, 127.0, 0.0, b"w", 960);
-        let pff = PrefillPlan::detect_embed(&pf2.0, &ds);
+        let pff = PrefillPlan::detect_embed(&pf2.0, &ds).unwrap();
         assert!(pff.ffn2);
         let err_ffn2 = inspect_embed_graphs(&pff.paths, &ds, true, None).unwrap_err();
         assert!(err_ffn2.to_string().contains("p00_ffn2.dxnn"), "{err_ffn2}");
@@ -5790,7 +6624,9 @@ mod tests {
         let grid = dx_rt::RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 };
         let low_gain = 33.0 / 8192.0f32;
         let run_dir = |graph_dir: &Path, texts: &[&[i64]], planes: u8| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
-            let pf = PrefillPlan::detect_embed(graph_dir, &d);
+            let pf = PrefillPlan::detect_embed(graph_dir, &d)?;
+            assert_eq!(pf.paths, names.map(|name| graph_dir.join(name)));
+            assert!(pf.layers.is_empty() && pf.groups.is_empty());
             let (rows, encoded) = inspect_embed_graphs(&pf.paths, &d, false, None)?;
             assert_eq!(rows, ROWS);
 
@@ -5859,6 +6695,8 @@ mod tests {
                 first_graph: 0,
                 ffn2: false,
                 paths: pf.paths,
+                layers: pf.layers,
+                groups: pf.groups,
                 scales: None,
                 h: vec![0.0; ROWS * W],
                 n: vec![0.0; ROWS * W],
@@ -5895,6 +6733,7 @@ mod tests {
         let (v_proj2, slots_proj2) = run_dir(&dir_p2.0, &[&[1, 2, 3]], 2).unwrap();
         let (v_mixed, slots_mixed) = run_dir(&dir_mixed.0, &[&[1, 2, 3]], 2).unwrap();
 
+        // The submission sequences on main (b4bcc9f).
         assert_eq!(slots_p1, vec![0, 1, 2, 3]);
         assert_eq!(slots_p2, vec![0, 0, 1, 1, 2, 2, 3, 3]);
         assert_eq!(slots_proj2, vec![0, 1, 2, 3]);

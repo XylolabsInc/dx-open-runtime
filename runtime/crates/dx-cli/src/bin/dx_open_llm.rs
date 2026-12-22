@@ -808,6 +808,30 @@ fn run(args: &[String]) -> Result<()> {
         return run_ling3_sim(&args[2..]);
     }
     let o = parse(args)?;
+    if o.embed {
+        let graphs = o.graphs.as_deref().expect("validated");
+        // Reject before selecting the default resident decoder, which bypasses the embed loader.
+        for entry in graphs.read_dir().into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some((stem, shard)) = name.to_str().and_then(|s| s.strip_suffix(".dxnn")?.rsplit_once("_s")) else {
+                continue;
+            };
+            let Some((layer, _)) = stem.strip_prefix('p').and_then(|s| s.split_once('_')) else {
+                continue;
+            };
+            if layer.len() >= 2
+                && layer.bytes().all(|b| b.is_ascii_digit())
+                && !shard.is_empty()
+                && shard.bytes().all(|b| b.is_ascii_digit())
+                && entry.path().is_file()
+            {
+                return Err(Error::invalid(format!(
+                    "--embed does not support split prefill graph {}",
+                    entry.path().display()
+                )));
+            }
+        }
+    }
     let pack = o.pack.clone().expect("validated");
     let start = Instant::now();
     if o.npu_attn.is_some() {
@@ -1114,6 +1138,39 @@ mod tests {
         std::fs::write(pack.join("dims.txt"), "28 1024 3072 16 8 128 151936 8192 2048 1 1e-06 2 151645 151643\n")
             .unwrap();
         assert!(!default_resident(&options(&[])).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn embed_rejects_split_prefill_before_dispatch_with_or_without_resident() {
+        let dir = std::env::temp_dir().join(format!("dx-open-llm-embed-split-{}", std::process::id()));
+        let (pack, graphs, output) = (dir.join("pack"), dir.join("graphs"), dir.join("out"));
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(graphs.join("resident")).unwrap();
+        std::fs::write(pack.join("dims.txt"), "36 2560 9728 32 8 128 151936 8192 256 1 1e-6 1 151645").unwrap();
+        std::fs::write(pack.join("zoo.txt"), "0 ".repeat(37)).unwrap();
+        for (resident, name) in [(false, "p00_o_s1.dxnn"), (false, "p00_ffn_s0.dxnn"), (true, "p00_o_s1.dxnn")] {
+            let split_file = graphs.join(name);
+            std::fs::write(&split_file, []).unwrap();
+            if resident {
+                std::fs::write(graphs.join("resident/resident.txt"), "QWEN3-R1 256").unwrap();
+            }
+            for (planes, pack_texts) in [("1", false), ("2", false), ("1", true), ("2", true)] {
+                let mut a = args(&["--embed", "--planes", planes]);
+                if pack_texts {
+                    a.push("--pack-texts".to_owned());
+                }
+                a[2] = pack.display().to_string();
+                a[4] = graphs.display().to_string();
+                a[6] = output.display().to_string();
+                assert_eq!(default_resident(&parse(&a).unwrap()).unwrap(), resident);
+                let err = run(&a).unwrap_err();
+                assert!(err.message.contains("--embed does not support split prefill graph"), "{err}");
+                assert!(err.message.contains(split_file.to_str().unwrap()), "{err}");
+                assert!(!output.exists());
+            }
+            std::fs::remove_file(&split_file).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

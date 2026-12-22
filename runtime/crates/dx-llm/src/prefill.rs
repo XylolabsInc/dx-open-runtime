@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Token-major helpers for batched prefill, shared by the decoders.
 
-use crate::kernels::{rms, rms_fast, scaled_absmax};
+use crate::kernels::{normalize, rms, rms_fast, scaled_absmax};
 use crate::quant::{EncodeParallel, encode_vla_rows};
-use crate::{Error, Result, Timing, ms};
+use crate::{Error, Result, Timing, ms, scaled_input};
 use dx_profiler::Profiler;
 use dx_rt::{DType, ExecTiming, Model, Response, RowInputConversion, Session, VlaRowInput};
 use rayon::prelude::*;
@@ -12,8 +12,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-/// Minimal session interface used by batched prefill projections, allowing unit tests to run
-/// the production packing and execution paths against `dx-rt-test`'s mock `Session`.
+/// Session calls used by batched prefill projections.
 pub(crate) trait PrefillSession {
     fn model(&self, graph: usize) -> Result<&Model>;
     fn run_raw_with<R>(
@@ -22,6 +21,13 @@ pub(crate) trait PrefillSession {
         fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
         read: impl FnOnce(&Model, &[u8]) -> Result<R>,
     ) -> Result<(Response, R)>;
+    fn group_of(&self, first: usize) -> Option<usize>;
+    fn run_group_with<R>(
+        &mut self,
+        group: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&[&Model], &[u8], &[usize]) -> Result<R>,
+    ) -> Result<(u64, R)>;
     fn last_exec(&self) -> Option<&ExecTiming>;
 }
 
@@ -39,58 +45,21 @@ impl PrefillSession for Session {
         Session::run_raw_with(self, graph, fill, read)
     }
 
+    fn group_of(&self, first: usize) -> Option<usize> {
+        Session::group_of(self, first)
+    }
+
+    fn run_group_with<R>(
+        &mut self,
+        group: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&[&Model], &[u8], &[usize]) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        Session::run_group_with(self, group, fill, read)
+    }
+
     fn last_exec(&self) -> Option<&ExecTiming> {
         Session::last_exec(self)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn from_mock_err(e: dx_rt_test::Error) -> Error {
-    let kind = match e.kind {
-        dx_rt_test::ErrorKind::InvalidArgument => crate::ErrorKind::InvalidArgument,
-        dx_rt_test::ErrorKind::OutOfRange => crate::ErrorKind::OutOfRange,
-        dx_rt_test::ErrorKind::Model => crate::ErrorKind::Model,
-        dx_rt_test::ErrorKind::System(n) => crate::ErrorKind::System(n),
-        dx_rt_test::ErrorKind::Runtime => crate::ErrorKind::Runtime,
-    };
-    Error::new(kind, e.message)
-}
-
-#[cfg(test)]
-fn to_mock_err(e: Error) -> dx_rt_test::Error {
-    let kind = match e.kind {
-        crate::ErrorKind::InvalidArgument => dx_rt_test::ErrorKind::InvalidArgument,
-        crate::ErrorKind::OutOfRange => dx_rt_test::ErrorKind::OutOfRange,
-        crate::ErrorKind::Model => dx_rt_test::ErrorKind::Model,
-        crate::ErrorKind::System(n) => dx_rt_test::ErrorKind::System(n),
-        crate::ErrorKind::Runtime => dx_rt_test::ErrorKind::Runtime,
-    };
-    dx_rt_test::Error::new(kind, e.message)
-}
-
-#[cfg(test)]
-impl PrefillSession for dx_rt_test::Session {
-    fn model(&self, graph: usize) -> Result<&Model> {
-        dx_rt_test::Session::model(self, graph).map_err(from_mock_err)
-    }
-
-    fn run_raw_with<R>(
-        &mut self,
-        graph: usize,
-        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
-        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
-    ) -> Result<(Response, R)> {
-        dx_rt_test::Session::run_raw_with(
-            self,
-            graph,
-            |m, buf| fill(m, buf).map_err(to_mock_err),
-            |m, buf| read(m, buf).map_err(to_mock_err),
-        )
-        .map_err(from_mock_err)
-    }
-
-    fn last_exec(&self) -> Option<&ExecTiming> {
-        None
     }
 }
 
@@ -150,6 +119,193 @@ pub(crate) fn check_rows(m: &Model, rows: usize, k: usize, n: usize) -> bool {
         o.dtype == DType::F32 && o.batch == 1 && o.rows == rows && o.channels >= n && o.stride >= n * 4
     };
     inputs_ok && output_ok
+}
+
+/// Validate the single-input FP32 layouts and report the index of the offending member.
+pub(crate) fn check_group_rows(
+    models: &[Model],
+    rows: usize,
+    k: usize,
+    n: usize,
+    sum: bool,
+) -> std::result::Result<(), usize> {
+    let mut remaining = n;
+    let first = &models[0];
+    for (index, m) in models.iter().enumerate() {
+        let channels = m.outputs.first().map_or(0, |o| o.channels);
+        let take = if sum { n } else { remaining.min(channels) };
+        if take == 0
+            || m.inputs.len() != 1
+            || (sum && channels != n)
+            || !check_rows(m, rows, k, take)
+            || m.input_bytes != first.input_bytes
+            || m.inputs != first.inputs
+        {
+            return Err(index);
+        }
+        if !sum {
+            remaining -= take;
+        }
+    }
+    if sum || remaining == 0 { Ok(()) } else { Err(0) }
+}
+
+fn pack_sharded_rows(
+    pool: Option<&rayon::ThreadPool>,
+    (x, xs): (&[f32], usize),
+    (dst, stride): (&mut [f32], usize),
+    scales: &[f32],
+    gains: &mut [f32],
+    dynamic: bool,
+    count: usize,
+) {
+    let k = scales.len();
+    let pack = |(row, (dst, gain)): (usize, (&mut [f32], &mut f32))| {
+        if row >= count {
+            dst.fill(0.0);
+            *gain = 1.0;
+            return;
+        }
+        let x = &x[row * xs..row * xs + k];
+        let (dst, padding) = dst.split_at_mut(k);
+        *gain = if dynamic {
+            normalize(x, scales, dst)
+        } else {
+            scaled_input(dst, x, scales);
+            1.0
+        };
+        padding.fill(0.0);
+    };
+    match pool {
+        Some(pool) if count > 1 => {
+            pool.install(|| dst.par_chunks_exact_mut(stride).zip(gains).enumerate().for_each(pack))
+        }
+        _ => dst.chunks_exact_mut(stride).zip(gains).enumerate().for_each(pack),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_sharded_rows(
+    pool: Option<&rayon::ThreadPool>,
+    models: &[&Model],
+    buf: &[u8],
+    offsets: &[usize],
+    gains: &[f32],
+    scales: &[f32],
+    (y, ys, n): (&mut [f32], usize, usize),
+    count: usize,
+    #[cfg(test)] on_partial: impl Fn(usize, usize) + Sync,
+) -> Result<()> {
+    let sum = scales.is_empty();
+    let bad = || Error::runtime("unexpected sharded prefill output");
+    each_row(pool, y, ys, count, |row, dst| {
+        let mut pos = 0;
+        if sum {
+            dst[..n].fill(0.0);
+        }
+        for (m, &base) in models.iter().zip(offsets) {
+            let o = &m.outputs[0];
+            let take = if sum { n } else { o.channels.min(n - pos) };
+            let at = base + o.offset as usize + row * o.stride;
+            let src: &[f32] =
+                bytemuck::try_cast_slice(buf.get(at..at + take * 4).ok_or_else(bad)?).map_err(|_| bad())?;
+            if sum {
+                #[cfg(test)]
+                on_partial(row, at);
+                for (d, &v) in dst[..n].iter_mut().zip(src) {
+                    *d += v;
+                }
+            } else {
+                for ((d, &v), &s) in dst[pos..pos + take].iter_mut().zip(src).zip(&scales[pos..pos + take]) {
+                    *d = v * (s * gains[row]);
+                }
+                pos += take;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Submit one shared FP32 input to all shards. Linear shards concatenate with one gain per row;
+/// an FFN consumes only input scales and sums its shard outputs in decode order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_sharded<S: PrefillSession>(
+    session: &mut S,
+    pool: Option<&rayon::ThreadPool>,
+    first: usize,
+    profile: Option<(&Profiler, &[String], u32)>,
+    scales: &[f32],
+    gains: &mut [f32],
+    io: Rows<'_>,
+    count: usize,
+    time: &mut Timing,
+) -> Result<()> {
+    let group = session.group_of(first).ok_or_else(|| Error::runtime(format!("missing prefill group at {first}")))?;
+    let Rows { x, xs, k, y, ys, n } = io;
+    let (in_s, out_s) = scales.split_at(k);
+    let rows = gains.len();
+    let gains = RefCell::new(gains);
+    let start = Instant::now();
+    let (us, bytes) = session.run_group_with(
+        group,
+        |m, buf| {
+            let t = &m.inputs[0];
+            let start = t.offset as usize;
+            let bad = || Error::runtime("unexpected sharded prefill input");
+            if t.channels != k || t.rows != rows || t.stride < k * 4 {
+                return Err(bad()); // the files changed since the loader checked them
+            }
+            let buf = buf.get_mut(start..start + rows * t.stride).ok_or_else(bad)?;
+            let dst = bytemuck::try_cast_slice_mut(buf).map_err(|_| bad())?;
+            pack_sharded_rows(
+                pool,
+                (x, xs),
+                (dst, t.stride / 4),
+                in_s,
+                &mut gains.borrow_mut(),
+                !out_s.is_empty(),
+                count,
+            );
+            Ok(())
+        },
+        |models, buf, offsets| {
+            read_sharded_rows(
+                pool,
+                models,
+                buf,
+                offsets,
+                &gains.borrow(),
+                out_s,
+                (y, ys, n),
+                count,
+                #[cfg(test)]
+                |_, _| {},
+            )?;
+            Ok(profile.map(|_| {
+                models.iter().fold((0, 0, u64::from(models[0].input_bytes)), |(w, r, io), m| {
+                    (w + u64::from(m.weight.size), r + u64::from(m.rmap.size), io + u64::from(m.output_bytes))
+                })
+            }))
+        },
+    )?;
+    let wall_ms = ms(start);
+    time.runtime += wall_ms;
+    time.device += us as f64 / 1000.0;
+    if let Some((prof, names, pos)) = profile {
+        let name = names.get(first).map_or("prefill_sharded", String::as_str);
+        crate::record_exec_timing(
+            prof,
+            session.last_exec(),
+            name,
+            bytes,
+            names,
+            name,
+            wall_ms * 1000.0,
+            us as f64,
+            Some(pos),
+        );
+    }
+    Ok(())
 }
 
 /// Validate that a `VlaRowInput` is a two-plane `Projection2` grid that
@@ -1206,5 +1362,87 @@ mod tests {
                 assert_eq!(y_add[r * YS + o], 1.25);
             }
         }
+    }
+
+    #[test]
+    fn sharded_prefill_packs_decode_gains_and_zeros_tail() {
+        let x = [0.17, -0.63, 999.0, 6.13, 0.21, 999.0, 42.0, 42.0, 42.0];
+        let scales = [1.31, 0.83];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for (i, dynamic) in [true, false].into_iter().enumerate() {
+            let mut gains = [f32::NAN; 3];
+            let mut packed = [f32::NAN; 12];
+            let pool = (i == 0).then_some(&pool);
+            pack_sharded_rows(pool, (&x, 3), (&mut packed, 4), &scales, &mut gains, dynamic, 2);
+            for r in 0..2 {
+                let mut expected = [0.0; 4];
+                let src = &x[r * 3..r * 3 + 2];
+                let gain = if dynamic {
+                    normalize(src, &scales, &mut expected[..2])
+                } else {
+                    scaled_input(&mut expected[..2], src, &scales);
+                    1.0
+                };
+                assert_eq!(gains[r].to_bits(), gain.to_bits());
+                let actual = std::array::from_fn::<_, 4, _>(|c| packed[r * 4 + c].to_bits());
+                assert_eq!(actual, expected.map(f32::to_bits));
+            }
+            assert_eq!(&packed[8..], &[0.0; 4]);
+            assert_eq!(gains[2], 1.0);
+        }
+    }
+
+    #[test]
+    fn sharded_prefill_reads_strided_rows_in_decode_order() {
+        let model = |channels| Model { outputs: vec![tensor(4, 3, channels, 16)], ..Model::default() };
+        let (a, b) = (model(1), model(3));
+        let mut encoded = [f32::NAN; 32];
+        encoded[1] = 0.19;
+        encoded[5] = -0.27;
+        encoded[17..20].copy_from_slice(&[0.41, 0.97, 42.0]);
+        encoded[21..24].copy_from_slice(&[0.53, 0.69, 42.0]);
+        let scale = [0.67, 1.21, 0.57];
+        let gain = [0.79, 5.14, f32::NAN];
+        let mut y = [17.0; 12];
+        read_sharded_rows(
+            None,
+            &[&a, &b],
+            bytemuck::cast_slice(&encoded),
+            &[0, 64],
+            &gain,
+            &scale,
+            (&mut y, 4, 3),
+            2,
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        for (r, values) in [[0.19f32, 0.41, 0.97], [-0.27, 0.53, 0.69]].into_iter().enumerate() {
+            let expected = std::array::from_fn::<_, 3, _>(|c| (values[c] * (scale[c] * gain[r])).to_bits());
+            assert_eq!(y[r * 4..r * 4 + 3].iter().map(|v| v.to_bits()).collect::<Vec<_>>(), expected);
+            assert_eq!(y[r * 4 + 3], 17.0);
+        }
+        assert_eq!(&y[8..], &[17.0; 4]);
+
+        let mut encoded = [f32::NAN; 48];
+        for (shard, (first, second)) in [(1e20, 1e20), (-1e20, 0.125), (0.125, -1e20)].into_iter().enumerate() {
+            encoded[16 * shard + 1] = first;
+            encoded[16 * shard + 5] = second;
+        }
+        // Swapping the first two finite addends preserves their sum, so check the reads as well.
+        let reads = std::sync::Mutex::new(Vec::new());
+        read_sharded_rows(
+            None,
+            &[&a, &a, &a],
+            bytemuck::cast_slice(&encoded),
+            &[0, 64, 128],
+            &gain,
+            &[],
+            (&mut y, 1, 1),
+            2,
+            |row, at| reads.lock().unwrap().push((row, at)),
+        )
+        .unwrap();
+        assert_eq!(&y[..2], &[0.125, 0.0]);
+        assert_eq!(reads.into_inner().unwrap(), [(0, 4), (0, 68), (0, 132), (1, 20), (1, 84), (1, 148)]);
     }
 }

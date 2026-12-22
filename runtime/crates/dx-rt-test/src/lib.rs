@@ -23,7 +23,25 @@ mod session;
 mod session_plan;
 
 pub use dx_uapi::Response;
+pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result};
 pub use mock::{Call, DropEvent, MockCard, MockGuard};
-pub use session::{DEFAULT_SPIN_US, Residency, Session, Submission};
+pub use session::{
+    Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming,
+    Residency, ResidentCall, ResidentSession, Session, SharedWeightReport, SingleExec, Submission,
+};
 pub use session_plan::{SessionMemory, SessionPlan};
+
+use std::path::Path;
+
+pub fn inspect(model: &Path) -> Result<Model> {
+    Ok(dxnn::inspect(model)?)
+}
+
+pub fn inspect_row_conversion(model: &Path) -> Result<(Model, RowInputConversion)> {
+    Ok(dxnn::inspect_row_conversion(model)?)
+}
+
+pub fn inspect_vla_row(model: &Path, logical_input: usize) -> Result<(Model, Option<VlaRowInput>)> {
+    Ok(dxnn::inspect_vla_row(model, logical_input)?)
+}

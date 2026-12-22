@@ -4,6 +4,10 @@
 //! attention, KV and token selection on device. Hybrid engines use
 //! host kernels around the packed NPU projections.
 
+// Drive the same session loading and bank swaps in unit tests with the mock device.
+#[cfg(test)]
+extern crate dx_rt_test as dx_rt;
+
 pub mod build_info;
 pub mod ctc;
 pub mod dense;
@@ -199,18 +203,34 @@ where
 
 /// [`check_quant`] for the dense decoder, which runs a version-3 pack's on-NPU `down` rotation:
 /// returns the parsed `quant.json` when the pack has one.
-pub(crate) fn check_quant_file<I>(pack: &Path, graph_dirs: &[&Path], graphs: I) -> Result<Option<dx_pack::QuantFile>>
+pub(crate) fn check_quant_file<I>(
+    pack: &Path,
+    graph_dirs: &[&Path],
+    graphs: I,
+    check_groups: Option<impl FnOnce(&dx_pack::QuantFile) -> Result<()>>,
+) -> Result<Option<dx_pack::QuantFile>>
 where
     I: IntoIterator,
     I::Item: AsRef<Path>,
 {
-    match dx_pack::verify_load_file(pack, graph_dirs, graphs) {
-        Ok(Some((summary, file))) => {
-            eprintln!("{summary}");
-            Ok(Some(file))
+    let model_error = |e: dx_pack::Error| Error::new(ErrorKind::Model, e.message);
+    let loaded = if let Some(check_groups) = check_groups {
+        check_graphs(graphs)?;
+        let file = pack.join(dx_pack::QUANT_FILE);
+        if !file.is_file() {
+            return Ok(None);
         }
-        Ok(None) => Ok(None),
-        Err(e) => Err(Error::new(ErrorKind::Model, e.message)),
+        let quant = dx_pack::QuantFile::read(&file).map_err(model_error)?;
+        check_groups(&quant)?;
+        Some((quant.verify(graph_dirs).map_err(model_error)?, quant))
+    } else {
+        dx_pack::verify_load_file(pack, graph_dirs, graphs).map_err(model_error)?
+    };
+    if let Some((summary, quant)) = loaded {
+        eprintln!("{summary}");
+        Ok(Some(quant))
+    } else {
+        Ok(None)
     }
 }
 

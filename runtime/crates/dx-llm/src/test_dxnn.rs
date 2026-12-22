@@ -6,24 +6,49 @@ use std::path::Path;
 
 /// Synthetic DXNN metadata and weight bytes with a sparse command section.
 pub(crate) fn write_dxnn(path: &Path, rows: usize, inputs: usize, outputs: usize, weights: &[u8], command_bytes: u32) {
-    let memory = |region: &str, bytes| format!(r#"{{"name":"{region}","type":"DRAM","offset":0,"size":{bytes}}}"#);
+    write_dxnn_tensors(path, rows, &[inputs], &[outputs], weights, command_bytes);
+}
+
+pub(crate) fn write_dxnn_tensors(
+    path: &Path,
+    rows: usize,
+    inputs: &[usize],
+    outputs: &[usize],
+    weights: &[u8],
+    command_bytes: u32,
+) {
+    let memory = |region: &str, offset, bytes| {
+        format!(r#"{{"name":"{region}","type":"DRAM","offset":{offset},"size":{bytes}}}"#)
+    };
     let tensor = |name: &str, channels, memory: &str| {
         format!(
             r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{memory},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
         )
     };
-    let input = memory("INPUT", 4 * rows * inputs.next_multiple_of(16));
-    let output = memory("OUTPUT", 4 * rows * outputs.next_multiple_of(16));
-    let rmap = memory("RMAP", command_bytes as usize);
-    let weight = memory("WEIGHT", weights.len());
-    let temp = memory("TEMP", 0);
-    let graph =
-        r#"{"graphs":[{"name":"linear","device":"NPU"}],"toposort_order":["linear"],"inputs":["x"],"outputs":["y"]}"#;
+    let tensors = |prefix: &str, region, widths: &[usize]| {
+        let mut offset = 0;
+        let mut names = Vec::new();
+        let mut list = Vec::new();
+        for (i, &width) in widths.iter().enumerate() {
+            let name = if widths.len() == 1 { prefix.to_owned() } else { format!("{prefix}{i}") };
+            let bytes = rows * width.next_multiple_of(16) * 4;
+            names.push(format!("\"{name}\""));
+            list.push(tensor(&name, width, &memory(region, offset, bytes)));
+            offset += bytes;
+        }
+        (names.join(","), list.join(","), memory(region, 0, offset))
+    };
+    let (input_names, inputs, input) = tensors("x", "INPUT", inputs);
+    let (output_names, outputs, output) = tensors("y", "OUTPUT", outputs);
+    let rmap = memory("RMAP", 0, command_bytes as usize);
+    let weight = memory("WEIGHT", 0, weights.len());
+    let temp = memory("TEMP", 0, 0);
+    let graph = format!(
+        r#"{{"graphs":[{{"name":"linear","device":"NPU"}}],"toposort_order":["linear"],"inputs":[{input_names}],"outputs":[{output_names}]}}"#
+    );
     let info = format!(
-        r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":{}}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{}],"outputs":[{}]}}"#,
-        command_bytes / 960,
-        tensor("x", inputs, &input),
-        tensor("y", outputs, &output)
+        r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":{}}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{inputs}],"outputs":[{outputs}]}}"#,
+        command_bytes / 960
     );
     let mut payload_size = 0;
     let mut section = |kind: &str, size| {

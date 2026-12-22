@@ -1744,87 +1744,15 @@ mod tests {
     use super::*;
     use crate::test_dxnn::write_dxnn;
     use dx_rt::ErrorKind;
-    use dx_rt_test::{Call, DropEvent, MockCard, Session as MockRtSession, SessionPlan as MockSessionPlan};
+    use dx_rt_test::{Call, DropEvent, MockCard};
     use dx_uapi::{Command, PAGE};
     use std::io::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    fn map_mock_err(e: dx_rt_test::Error) -> Error {
-        let kind = match e.kind {
-            dx_rt_test::ErrorKind::InvalidArgument => ErrorKind::InvalidArgument,
-            dx_rt_test::ErrorKind::OutOfRange => ErrorKind::OutOfRange,
-            dx_rt_test::ErrorKind::Model => ErrorKind::Model,
-            dx_rt_test::ErrorKind::System(code) => ErrorKind::System(code),
-            dx_rt_test::ErrorKind::Runtime => ErrorKind::Runtime,
-        };
-        Error::new(kind, e.message)
-    }
-
-    impl TtsSession for MockRtSession {
-        fn residency(&self) -> Residency {
-            let r = MockRtSession::residency(self);
-            Residency {
-                graphs: r.graphs,
-                device_bytes: r.device_bytes,
-                dma_buffers: r.dma_buffers,
-                pinned_buffers: r.pinned_buffers,
-                mapped_bytes: r.mapped_bytes,
-                spin_us: r.spin_us,
-                batch_capacity: r.batch_capacity,
-            }
-        }
-
-        fn is_in_flight(&self) -> bool {
-            MockRtSession::is_in_flight(self)
-        }
-
-        fn set_async_reap(&mut self, enabled: bool) {
-            MockRtSession::set_async_reap(self, enabled);
-        }
-
-        fn direct_input_f32_mut(&mut self, graph: usize) -> Option<&mut [f32]> {
-            MockRtSession::direct_input_f32_mut(self, graph)
-        }
-
-        fn submit_direct(&mut self, graph: usize) -> Result<Response> {
-            MockRtSession::submit_direct(self, graph).map_err(map_mock_err)
-        }
-
-        fn direct_output_f32(&self, graph: usize) -> Option<&[f32]> {
-            MockRtSession::direct_output_f32(self, graph)
-        }
-
-        fn run_f32_with<R>(
-            &mut self,
-            graph: usize,
-            fill: impl FnOnce(&mut [f32]),
-            read: impl FnOnce(&[f32]) -> R,
-        ) -> Result<(Response, R)> {
-            MockRtSession::run_f32_with(self, graph, fill, read).map_err(map_mock_err)
-        }
-    }
-
-    fn open_mock(pack_dir: &Path, graphs_dir: &Path, opts: TtsOptions) -> Result<TtsDecoder<MockRtSession>> {
-        TtsDecoder::<MockRtSession>::open_with_session(pack_dir, graphs_dir, opts, |_sp, paths, manifest| {
-            let sp = MockSessionPlan::open(paths).map_err(map_mock_err)?;
-            let mut session = sp.load_checked_fast(opts.spin_us).map_err(map_mock_err)?;
-            if session.fast_count() != manifest.len()
-                || session.residency().mapped_bytes == 0
-                || !session.async_supported()
-            {
-                return Err(Error::runtime(format!(
-                    "Qwen3-TTS requires dxm1-open 3.2+ ABI 4 fast execution for all {} graphs (installed {}, mapped {} B, async_supported={})",
-                    manifest.len(),
-                    session.fast_count(),
-                    session.residency().mapped_bytes,
-                    session.async_supported(),
-                )));
-            }
-            session.set_async_reap(opts.async_reap);
-            Ok(session)
-        })
+    fn open_mock(pack_dir: &Path, graphs_dir: &Path, opts: TtsOptions) -> Result<TtsDecoder> {
+        TtsDecoder::open(pack_dir, graphs_dir, opts)
     }
 
     struct AllocFailGuard;
