@@ -8,8 +8,7 @@
 //! continuation from inclusionAI/Ling-3.0-tiny (revision 9a98e35f) in PyTorch. The pack reads the
 //! prompt and then the FP32 tokens, and has to rank each next FP32 token first; quantization may
 //! flip a close call, so [`AGREE`] of them must. `dxcc-sim` needs hours for this;
-//! `ling3_emulate.py serve` in dx-open-compiler gives the same bits in minutes, and `DXCC_SIM` may
-//! be its socket.
+//! `DXCC_SIM` may also be the socket of a faster server that takes its arguments.
 //!
 //! ```sh
 //! LING3_PACK=/path/to/pack DXCC_SIM=/path/to/dxcc-sim cargo test --release -p dx-llm --test ling3_pack -- --ignored --nocapture
