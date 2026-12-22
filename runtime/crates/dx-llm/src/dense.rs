@@ -502,32 +502,44 @@ impl DecodePlan {
 
     /// FFN2 partials all have the full width, so a missing part would only make their sum wrong. The
     /// numbers of a group must run from 0 without a gap, and all split FFN2 layers must have the same
-    /// number of parts: that also shows a missing last file, unless every layer lacks it.
+    /// number of parts: that also shows a missing last file, unless every layer lacks it. Without `s0`
+    /// or `s1` the plan falls back to a whole graph, so leftover parts are refused as well.
     fn check_shards(&self, folder: &Path) -> Result<()> {
-        if self.groups.is_empty() {
+        if self.mega || self.hybrid_mega || !self.chains.is_empty() {
             return Ok(());
         }
+        const KINDS: [&str; 3] = ["qkv", "o", "ffn2"];
         let mut found = BTreeMap::<String, Vec<usize>>::new();
-        for (stem, number, _) in shard_files(folder, 'l') {
-            found.entry(stem).or_default().push(number);
+        if folder.read_dir().is_ok() {
+            for (stem, number, _) in shard_files(folder, 'l') {
+                found.entry(stem).or_default().push(number);
+            }
+        } else {
+            // The folder can't be listed, but its files may still open by name.
+            for (i, kind) in (0..self.layers.len()).flat_map(|i| KINDS.map(|kind| (i, kind))) {
+                let stem = format!("l{i:02}_{kind}");
+                let numbers: Vec<_> =
+                    (0..dx_uapi::MAX_OPS).filter(|s| folder.join(format!("{stem}_s{s}.dxnn")).is_file()).collect();
+                found.insert(stem, numbers);
+            }
         }
         let parts = self.layers.iter().map(|l| l.ffn_shards).max().unwrap_or(1);
         for (i, l) in self.layers.iter().enumerate() {
-            for (kind, count) in [("qkv", l.qkv_shards), ("o", l.o_shards), ("ffn2", l.ffn_shards)] {
-                if count < 2 {
-                    continue;
-                }
+            for (kind, count) in KINDS.into_iter().zip([l.qkv_shards, l.o_shards, l.ffn_shards]) {
                 let stem = format!("l{i:02}_{kind}");
                 let numbers = found.entry(stem.clone()).or_default();
+                if count < 2 && numbers.is_empty() {
+                    continue;
+                }
                 numbers.sort_unstable();
-                let expected = if kind == "ffn2" { parts } else { count };
-                if count != expected || !numbers.iter().copied().eq(0..count) {
+                let expected = if kind == "ffn2" { count.max(parts) } else { count };
+                if count < 2 || count != expected || !numbers.iter().copied().eq(0..count) {
                     let names: Vec<_> = numbers.iter().map(|s| format!("{stem}_s{s}.dxnn")).collect();
                     return Err(Error::invalid(format!(
                         "incomplete decode group in {}: found {}, expected {} parts",
                         folder.display(),
                         names.join(", "),
-                        expected.max(numbers.last().map_or(0, |s| s.saturating_add(1)))
+                        expected.max(numbers.last().map_or(0, |s| s.saturating_add(1))).max(2)
                     )));
                 }
             }
@@ -787,19 +799,19 @@ fn balanced_scales(pack: &Path, d: &Dimensions, decode: &DecodePlan, pf: &Prefil
 /// Open `paths`; with `named`, a graph that can't be parsed is reported with its file name.
 fn open_plan(paths: &[PathBuf], named: bool) -> Result<SessionPlan> {
     let plan = SessionPlan::open(paths);
-    if !named {
-        return plan;
-    }
-    plan.map_err(|err| {
-        paths
-            .iter()
-            .find_map(|path| {
-                dxnn::inspect(path)
-                    .err()
-                    .map(|source| Error::new(crate::ErrorKind::Model, format!("{}: {source}", path.display())))
-            })
-            .unwrap_or(err)
-    })
+    if named { plan.map_err(|err| name_unreadable(paths, err)) } else { plan }
+}
+
+/// `err` with the name of the first graph that can't be parsed, or unchanged if all can.
+fn name_unreadable(paths: &[PathBuf], err: Error) -> Error {
+    paths
+        .iter()
+        .find_map(|path| {
+            dxnn::inspect(path)
+                .err()
+                .map(|source| Error::new(crate::ErrorKind::Model, format!("{}: {source}", path.display())))
+        })
+        .unwrap_or(err)
 }
 
 /// Refuse graphs whose tensors differ from those of the first load of the same bank.
@@ -1693,10 +1705,13 @@ impl Decoder {
                 pf_paths = pf.paths;
                 load(plan, groups)?
             } else {
-                let plan = SessionPlan::open(&decode.paths)?;
-                plan.memory_for(device.submission, &decode.groups, None)?;
-                if !decode.groups.is_empty() {
-                    loaded[1] = plan.models().to_vec();
+                {
+                    // Dropped before the next plan opens: both may hold a copy of the shared weights.
+                    let plan = SessionPlan::open(&decode.paths)?;
+                    plan.memory_for(device.submission, &decode.groups, None)?;
+                    if !decode.groups.is_empty() {
+                        loaded[1] = plan.models().to_vec();
+                    }
                 }
                 head_offset = pf.paths.len();
                 let paths = if split { pf.paths.clone() } else { std::mem::take(&mut pf.paths) };
@@ -2482,7 +2497,8 @@ impl Decoder {
         let mut session = if groups.is_empty() {
             plan.load(self.device.submission, self.device.spin_us)?
         } else {
-            plan.load_with_groups(self.device.submission, self.device.spin_us, groups)?
+            plan.load_with_groups(self.device.submission, self.device.spin_us, groups)
+                .map_err(|err| name_unreadable(paths, err))?
         };
         if self.device.verify_shared_weights {
             session.post_load_weight_report()?.check("post_load")?;
@@ -5197,15 +5213,46 @@ mod tests {
         let load = || Decoder::build(&pack.0, &pack.0, None, 16, false, device, None);
         drop(load().unwrap());
         // One part missing in the middle, then the last one: without it the numbering has no gap.
-        for (missing, found) in [(2, "l01_ffn2_s0.dxnn, l01_ffn2_s1.dxnn, l01_ffn2_s3.dxnn"), (3, "l01_ffn2_s2.dxnn")] {
+        // Without the first or second part, whole graphs would take the group's place.
+        for (layer, missing, found) in [
+            (1, 2, "l01_ffn2_s0.dxnn, l01_ffn2_s1.dxnn, l01_ffn2_s3.dxnn"),
+            (1, 3, "l01_ffn2_s2.dxnn"),
+            (0, 0, "l00_ffn2_s1.dxnn"),
+            (0, 1, "l00_ffn2_s0.dxnn, l00_ffn2_s2.dxnn"),
+            (1, 1, "l01_ffn2_s0.dxnn, l01_ffn2_s2.dxnn"),
+        ] {
             let hidden = pack.0.join("hidden");
-            fs::rename(shard(1, missing), &hidden).unwrap();
+            fs::rename(shard(layer, missing), &hidden).unwrap();
             let err = load().unwrap_err();
             assert!(err.message.contains("incomplete decode group") && err.message.contains(found), "{err}");
             assert!(err.message.contains("expected 4 parts"), "{err}");
-            fs::rename(&hidden, shard(1, missing)).unwrap();
+            fs::rename(&hidden, shard(layer, missing)).unwrap();
         }
         drop(load().unwrap());
+
+        // A two-part group that lost its last part.
+        for i in 0..d.layers {
+            for s in [2, 3] {
+                fs::remove_file(shard(i, s)).unwrap();
+            }
+        }
+        drop(load().unwrap());
+        fs::remove_file(shard(1, 1)).unwrap();
+        write_dxnn(&pack.0.join("l01_ffn2.dxnn"), 1, d.width, d.width, b"w", 960);
+        let err = load().unwrap_err();
+        assert!(err.message.contains("found l01_ffn2_s0.dxnn, expected 2 parts"), "{err}");
+        write_dxnn(&shard(1, 1), 1, d.width, d.width, &[1], 960);
+
+        // Files that open by name count even if the folder can't be listed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |bits| fs::set_permissions(&pack.0, fs::Permissions::from_mode(bits)).unwrap();
+            mode(0o300);
+            let result = load().map(drop);
+            mode(0o700);
+            result.unwrap();
+        }
     }
 
     #[test]
@@ -5579,6 +5626,17 @@ mod tests {
                 card.lock().unwrap().calls.iter().filter(|&&call| call == Call::Open).count(),
                 if swap { 3 } else { 1 }
             );
+            if swap && split[1] {
+                // The decode bank is compared with its first load too.
+                assert!(!dec.decode_resident);
+                let shard = pack.0.join("l00_o_s0.dxnn");
+                let old = fs::read(&shard).unwrap();
+                fs::remove_file(&shard).unwrap();
+                write_dxnn(&shard, 1, W, 12, &[4], 960);
+                let err = dec.after_prefill().unwrap_err();
+                assert!(err.message.contains("l00_o_s0.dxnn has other inputs or outputs"), "{err}");
+                fs::write(&shard, old).unwrap();
+            }
             if swap && split[0] {
                 // Graphs that no longer fit the pack are refused when their bank is loaded again.
                 dec.after_prefill().unwrap();
