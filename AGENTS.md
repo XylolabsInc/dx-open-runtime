@@ -8,10 +8,10 @@ Guide for automated agents working in `dx-open-runtime`.
 ## Repository map
 
 - `runtime/Cargo.toml`: Rust workspace (`dx-uapi`, `dxnn`, `dx-rt`, `dx-pack`, `dx-profiler`, `dx-llm`, `dx-cli`, `dx-capi`, `dx-python`).
-- `runtime/crates/dx-cli/src/bin/`: `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`.
+- `runtime/crates/dx-cli/src/bin/`: `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vision`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`.
 - `scripts/install.sh`, `scripts/run-llm.sh`: one-command build/install to `~/.local/bin` and HF download/tokenize/run/decode wrapper.
 - `examples/`, `tools/`: Python helpers (`generate.py`, `vision.py`, `openpilot.py`, `dx_profile_report.py`).
-- `docs/`: [README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md), [performance.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md), [troubleshooting.md](docs/troubleshooting.md).
+- `docs/`: [README.md](docs/README.md), [performance.md](docs/performance.md), [troubleshooting.md](docs/troubleshooting.md).
 
 ## Standard commands
 
