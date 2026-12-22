@@ -13,6 +13,7 @@ use crate::{Engine, Error, Result, Timing, ms};
 use dx_profiler::{HostOpKind, Profiler};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -462,6 +463,86 @@ pub fn generate<E: Engine + ?Sized>(
     Ok(generated)
 }
 
+/// Options of [`generate_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct GenerateOptions {
+    /// Most IDs to select, a stop ID included. The prompt plus all but the last must fit the context.
+    pub max_new: usize,
+    /// 0 selects the most likely ID. Above 0, IDs are sampled from the logits with `rng`.
+    pub temperature: f32,
+    /// End the run at an end-of-sequence ID.
+    pub stop_at_eos: bool,
+    /// Run the prompt through the decoder's batched prefill when it has one.
+    pub prefill: bool,
+}
+
+/// Generate from `prompt` without writing files, in the step order of [`run_prompt`], so the IDs
+/// equal its `.tokens` file. Returns the IDs so far.
+///
+/// `on_token` receives each selected ID, a stop ID included. It runs between two steps, with no
+/// device call in flight, so it may take its time. `Break` ends the run after that ID, and the
+/// engine is ready for the next prompt after that, or after a panic in `on_token`.
+///
+/// A resident engine built with a sampling table draws its noise from that table and ignores
+/// `rng`. Each sampled ID uses one row, over all prompts: an export compiled with `--draws 16`
+/// fails after 16 of them.
+pub fn generate_with<E: Engine + ?Sized>(
+    engine: &mut E,
+    prompt: &[i64],
+    options: GenerateOptions,
+    rng: &mut Mt19937_64,
+    on_token: &mut dyn FnMut(u32) -> ControlFlow<()>,
+) -> Result<Vec<u32>> {
+    let GenerateOptions { max_new, temperature, stop_at_eos, prefill } = options;
+    if prompt.is_empty() || max_new == 0 || !temperature.is_finite() || temperature < 0.0 {
+        return Err(Error::invalid("generate needs a prompt, max_new >= 1 and a finite temperature >= 0"));
+    }
+    if prompt.len().checked_add(max_new - 1).is_none_or(|n| n > engine.context()) {
+        return Err(Error::invalid("prompt and generation exceed the context"));
+    }
+    if prompt.iter().any(|&t| t < 0 || t >= engine.vocab() as i64) {
+        return Err(Error::invalid("prompt token outside the vocabulary"));
+    }
+    let mut timing = Timing::default();
+    let mut predict = |engine: &mut E, rng: &mut Mt19937_64, token: i64, position: i64| -> Result<u32> {
+        if temperature == 0.0 {
+            return Ok(engine.forward_greedy(token, position, &mut timing)? as u32);
+        }
+        if let Some(id) = engine.forward_sampled(token, position, temperature, &mut timing) {
+            return Ok(id? as u32);
+        }
+        engine.forward(token, position, true, &mut timing)?;
+        Ok(sample(engine.output(), temperature, rng) as u32)
+    };
+    engine.prepare_prompt(prompt)?;
+    let last = prompt.len() - 1;
+    let batched = prefill && engine.prefill_rows() > 0;
+    let mut next = if batched {
+        let mut timing = Timing::default();
+        engine.prefill(prompt, 0, true, &mut timing, None)?;
+        sample(engine.output(), temperature, rng) as u32
+    } else {
+        let mut timing = Timing::default();
+        for (i, &token) in prompt[..last].iter().enumerate() {
+            engine.forward(token, i as i64, false, &mut timing)?;
+        }
+        predict(engine, rng, prompt[last], last as i64)?
+    };
+    let mut generated = Vec::new();
+    for i in 0..max_new {
+        generated.push(next);
+        if on_token(next).is_break() || (stop_at_eos && engine.stop(next)) || i + 1 == max_new {
+            break;
+        }
+        // The first ID goes out before a decoder swaps its graph banks.
+        if batched && i == 0 {
+            engine.after_prefill()?;
+        }
+        next = predict(engine, rng, i64::from(next), (prompt.len() + i) as i64)?;
+    }
+    Ok(generated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{general17, half_to_f64};
@@ -669,5 +750,163 @@ mod tests {
         assert!(err.to_string().contains("--prefill"), "unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Records every engine call, so two drivers can be compared call by call.
+    struct Recorder {
+        rows: usize,
+        logits: Vec<f32>,
+        calls: Vec<String>,
+    }
+
+    impl Recorder {
+        fn new(rows: usize) -> Self {
+            Self { rows, logits: vec![0.0; 32], calls: Vec::new() }
+        }
+        fn select(&mut self, token: i64, position: i64) {
+            for (i, x) in self.logits.iter_mut().enumerate() {
+                *x = ((i as i64 * 7 + token * 5 + position * 3) % 31) as f32 / 8.0;
+            }
+        }
+    }
+
+    impl crate::Engine for Recorder {
+        fn context(&self) -> usize {
+            16
+        }
+        fn vocab(&self) -> usize {
+            32
+        }
+        fn stop(&self, token: u32) -> bool {
+            token == 9
+        }
+        fn output(&self) -> &[f32] {
+            &self.logits
+        }
+        fn residency(&self) -> crate::Residency {
+            crate::Residency::default()
+        }
+        fn kv_bytes(&self) -> u64 {
+            0
+        }
+        fn head_shards(&self) -> usize {
+            0
+        }
+        fn head_batched(&self) -> bool {
+            false
+        }
+        fn prefill_rows(&self) -> usize {
+            self.rows
+        }
+        fn prepare_prompt(&mut self, prompt: &[i64]) -> crate::Result<()> {
+            self.calls.push(format!("prepare {prompt:?}"));
+            Ok(())
+        }
+        fn after_prefill(&mut self) -> crate::Result<()> {
+            self.calls.push("after_prefill".into());
+            Ok(())
+        }
+        fn prefill(
+            &mut self,
+            tokens: &[i64],
+            start: usize,
+            predict_last: bool,
+            _t: &mut crate::Timing,
+            on_row: Option<crate::RowSink<'_>>,
+        ) -> crate::Result<()> {
+            self.calls.push(format!("prefill {tokens:?} {start} {predict_last} {}", on_row.is_some()));
+            self.select(tokens[tokens.len() - 1], tokens.len() as i64);
+            Ok(())
+        }
+        fn forward(&mut self, token: i64, position: i64, predict: bool, _t: &mut crate::Timing) -> crate::Result<()> {
+            self.calls.push(format!("forward {token}@{position} {predict}"));
+            self.select(token, position);
+            Ok(())
+        }
+        fn forward_greedy(&mut self, token: i64, position: i64, _t: &mut crate::Timing) -> crate::Result<usize> {
+            self.calls.push(format!("greedy {token}@{position}"));
+            self.select(token, position);
+            Ok(crate::kernels::argmax(&self.logits))
+        }
+    }
+
+    #[test]
+    fn generate_with_makes_the_calls_of_run_prompt() {
+        use super::{GenerateOptions, Options, generate_with, run_prompt};
+        use crate::sample::Mt19937_64;
+        use std::ops::ControlFlow;
+
+        let dir = std::env::temp_dir().join(format!("dx-llm-generate-with-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = dir.join("p.ids");
+        let mut stopped = 0;
+        for prompt in [vec![1i64], vec![4, 2, 8], vec![3, 3, 3, 30, 12]] {
+            let text: Vec<String> = prompt.iter().map(i64::to_string).collect();
+            std::fs::write(&ids, text.join(" ") + "\n").unwrap();
+            for (rows, prefill) in [(0, false), (4, true), (4, false), (0, true)] {
+                for (max_new, temperature) in [(1, 0.0), (8, 0.0), (8, 0.8)] {
+                    for stop_at_eos in [true, false] {
+                        let options = Options {
+                            output: dir.clone(),
+                            max_new,
+                            temperature,
+                            trace: false,
+                            continuation_only: false,
+                            fixed_length: !stop_at_eos,
+                            prefill,
+                            reference: None,
+                            profiler: None,
+                        };
+                        let mut want = Recorder::new(rows);
+                        let file = run_prompt(&mut want, &options, &ids, &mut Mt19937_64::new(5)).unwrap().generated;
+                        let (mut got, mut seen) = (Recorder::new(rows), Vec::new());
+                        let options = GenerateOptions { max_new, temperature, stop_at_eos, prefill };
+                        let out = generate_with(&mut got, &prompt, options, &mut Mt19937_64::new(5), &mut |id| {
+                            seen.push(id);
+                            ControlFlow::Continue(())
+                        })
+                        .unwrap();
+                        assert_eq!(out, file);
+                        assert_eq!(seen, file);
+                        // `run_prompt` prepares the decode graphs even when the first ID ends the run.
+                        if file.len() == 1 && want.calls.last().is_some_and(|c| c == "after_prefill") {
+                            want.calls.pop();
+                        }
+                        assert_eq!(got.calls, want.calls);
+                        stopped += usize::from(out.len() < max_new);
+                        // Break on the first ID, then reuse the engine.
+                        let mut first = Recorder::new(rows);
+                        let mut rng = Mt19937_64::new(5);
+                        let one =
+                            generate_with(&mut first, &prompt, options, &mut rng, &mut |_| ControlFlow::Break(()));
+                        assert_eq!(one.unwrap(), file[..1]);
+                        assert_eq!(first.calls, want.calls[..first.calls.len()]);
+                        assert!(!first.calls.contains(&"after_prefill".to_owned()));
+                        first.calls.clear();
+                        let mut go = |_| ControlFlow::Continue(());
+                        let again = generate_with(&mut first, &prompt, options, &mut Mt19937_64::new(5), &mut go);
+                        assert_eq!((again.unwrap(), &first.calls), (file.clone(), &want.calls));
+                        if file.len() > 2 {
+                            let (mut cut, mut n) = (Recorder::new(rows), 0);
+                            let out = generate_with(&mut cut, &prompt, options, &mut Mt19937_64::new(5), &mut |_| {
+                                n += 1;
+                                if n == 2 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                            })
+                            .unwrap();
+                            assert_eq!(out, file[..2]);
+                            assert_eq!(cut.calls, want.calls[..cut.calls.len()]);
+                            assert!(cut.calls.len() < want.calls.len());
+                        }
+                    }
+                }
+            }
+        }
+        let huge = GenerateOptions { max_new: usize::MAX, temperature: 0.0, stop_at_eos: true, prefill: false };
+        let mut engine = Recorder::new(0);
+        let refused =
+            generate_with(&mut engine, &[1, 2], huge, &mut Mt19937_64::new(5), &mut |_| ControlFlow::Continue(()));
+        assert!(refused.is_err() && engine.calls.is_empty());
+        assert!(stopped > 0, "no case stopped at an end-of-sequence token");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
