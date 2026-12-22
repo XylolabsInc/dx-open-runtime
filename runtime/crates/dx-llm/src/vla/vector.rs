@@ -10,7 +10,12 @@ const FINITE_JOB: usize = 64 * 1024;
 
 pub(super) fn softmax(scores: &mut [f32], exact: bool) {
     let (peak, low) = bounds(scores);
-    // Outside the normal FP32 exp range use libm, including for NaNs.
+    // Any non-finite score poisons the row so overflows in Q*K cannot vanish as weight 0.
+    if !peak.is_finite() || !low.is_finite() {
+        scores.fill(f32::NAN);
+        return;
+    }
+    // Outside the normal FP32 exp range use libm.
     let mut sum = 0.0f64;
     if !exact && peak - low <= 87.0 {
         let (blocks, tail) = scores.as_chunks_mut::<LANES>();
@@ -178,16 +183,47 @@ mod tests {
     }
 
     #[test]
-    fn extreme_softmax_rows_use_scalar_exp() {
-        for x in [[-102.0, 0.0, -50.0, -99.0], [f32::NEG_INFINITY, 2.0, 0.0, -90.0]] {
-            let (mut fast, mut exact) = (x, x);
+    fn extreme_finite_softmax_rows_use_scalar_exp_and_keep_exact_bits() {
+        let wide = [-102.0f32, 0.0, -50.0, -99.0];
+        let huge = [1.0e38f32, -1.0e38, 0.0, 1.0e38];
+        let mut long = [-1.0f32; LANES * 2 + 3];
+        long[0] = 0.0;
+        long[LANES + 2] = -95.0;
+        for row in [&wide[..], &huge[..], &long[..]] {
+            let mut fast = row.to_vec();
+            let mut exact = row.to_vec();
             softmax(&mut fast, false);
             softmax(&mut exact, true);
-            assert_eq!(fast, exact);
+            assert!(fast.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                fast.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                exact.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut want: Vec<f32> = row.iter().map(|&s| (s - peak).exp()).collect();
+            let gain = want.iter().map(|&v| f64::from(v)).sum::<f64>().recip() as f32;
+            want.iter_mut().for_each(|v| *v *= gain);
+            assert_eq!(
+                exact.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
         }
-        let mut x = [0.0; LANES * 3];
-        x[LANES + 1] = f32::NAN;
-        softmax(&mut x, false);
-        assert!(x.iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn non_finite_softmax_scores_poison_the_row_for_both_modes() {
+        for len in [1, 4, LANES * 2 + 3] {
+            let spots: Vec<usize> = if len == 1 { vec![0] } else { vec![0, len / 2, len - 1] };
+            for at in spots {
+                for bad in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
+                    for exact in [false, true] {
+                        let mut x = vec![0.25f32; len];
+                        x[at] = bad;
+                        softmax(&mut x, exact);
+                        assert!(x.iter().all(|v| v.is_nan()), "len={len} at={at} bad={bad} exact={exact}");
+                    }
+                }
+            }
+        }
     }
 }

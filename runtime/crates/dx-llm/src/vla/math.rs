@@ -352,17 +352,11 @@ fn attend_reference(q: &[f32], heads: Heads, prefix: Option<&Kv>, kv: &Kv, mask:
                 }
                 qk += p.elapsed(start);
                 let start = p.start();
-                let peak = probabilities.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut total = 0.0f64;
-                for p in &mut *probabilities {
-                    *p = (*p - peak).exp();
-                    total += f64::from(*p);
-                }
-                let gain = total.recip() as f32;
+                super::vector::softmax(probabilities, true);
                 softmax += p.elapsed(start);
                 let start = p.start();
-                for (&p, v) in probabilities.iter().zip(pv.chunks_exact(dim).chain(sv.chunks_exact(dim))) {
-                    axpy(p * gain, v, out);
+                for (&w, v) in probabilities.iter().zip(pv.chunks_exact(dim).chain(sv.chunks_exact(dim))) {
+                    axpy(w, v, out);
                 }
                 av += p.elapsed(start);
             }
@@ -439,6 +433,79 @@ mod tests {
         check_attention(h, 13, 0, 97, Mask::Full);
         check_attention(h, 13, 71, 13, Mask::Causal);
         check_attention(Heads { dim: 256, ..h }, 23, 65, 23, Mask::Full);
+    }
+
+    #[test]
+    fn non_finite_scores_poison_vision_and_packed_attention_outputs() {
+        // Test both reference (dim=8, e.g. Pi05 vision) and packed (dim=64, dim=256) paths.
+        for dim in [8, 64, 256] {
+            let heads = Heads { q: 2, kv: 2, dim };
+            let width = heads.query();
+            let stride = 3 * width;
+            let rows = 19;
+            // (query value, key value) pairs producing -inf (via finite overflow or direct), +inf, and NaN.
+            let cases = [
+                (1.0e30f32, -1.0e30f32),
+                (1.0e30f32, 1.0e30f32),
+                (1.0, f32::NEG_INFINITY),
+                (1.0, f32::INFINITY),
+                (1.0, f32::NAN),
+                (f32::NEG_INFINITY, 1.0),
+                (f32::INFINITY, 1.0),
+                (f32::NAN, 1.0),
+            ];
+            for (qv, kv_val) in cases {
+                for exact in [false, true] {
+                    // Key 0 stays finite so peak is finite when key 3 produces -inf.
+                    let mut qkv = seeded_noise(3, rows * stride);
+                    let row = 5;
+                    let key_row = 3;
+                    qkv[row * stride + dim] = qv;
+                    qkv[key_row * stride + width + dim] = kv_val;
+                    // Zero the rest of head 1 in those two rows so the product is exact.
+                    qkv[row * stride + dim + 1..row * stride + 2 * dim].fill(0.0);
+                    qkv[key_row * stride + width + dim + 1..key_row * stride + width + 2 * dim].fill(0.0);
+                    // Zero key 0 on head 1 so score(row, 0) = 0.0 (finite).
+                    qkv[width + dim..width + 2 * dim].fill(0.0);
+
+                    let vis = attend_vision(&qkv, heads, exact, &Off);
+                    let vis_head = &vis[row * width + dim..row * width + 2 * dim];
+                    assert!(
+                        vis_head.iter().all(|v| v.is_nan()),
+                        "vision dim={dim} q={qv} k={kv_val} exact={exact}: {vis_head:?}"
+                    );
+
+                    let (q, k, v) = split_qkv(&qkv, heads);
+                    let kv = Kv::new(&k, &v, heads);
+                    let packed = attend(&q, heads, None, &kv, Mask::Full, exact);
+                    let packed_head = &packed[row * width + dim..row * width + 2 * dim];
+                    assert!(
+                        packed_head.iter().all(|v| v.is_nan()),
+                        "packed dim={dim} q={qv} k={kv_val} exact={exact}: {packed_head:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finite_vision_attention_matches_scalar_reference() {
+        for dim in [8, 64] {
+            let heads = Heads { q: 2, kv: 2, dim };
+            let width = heads.query();
+            let stride = 3 * width;
+            let rows = 17;
+            let qkv = seeded_noise(19, rows * stride);
+            let (q, k, v) = split_qkv(&qkv, heads);
+            let kv = Kv::rows(&k, &v, heads);
+            let want = attend_reference(&q, heads, None, &kv, Mask::Full, &Off);
+            let exact = attend_vision(&qkv, heads, true, &Off);
+            assert!(bits_equal(&exact, &want), "vision dim={dim} exact changed");
+            let fast = attend_vision(&qkv, heads, false, &Off);
+            assert!(fast.iter().all(|x| x.is_finite()));
+            let max = fast.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max <= 2.0e-6, "vision dim={dim} fast max_abs={max}");
+        }
     }
 
     #[test]
