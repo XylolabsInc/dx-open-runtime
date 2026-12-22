@@ -849,9 +849,9 @@ fn run(args: &[String]) -> Result<()> {
 }
 
 const LING3_USAGE: &str =
-    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N]
+    "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
 dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--ignore-eos]
 dx_open_llm --ling3-plan PACK";
 
 /// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
@@ -864,6 +864,8 @@ struct Ling3Options {
     trace: Option<PathBuf>,
     /// Run only the model's first layers (`--ling3-host`).
     layers: Option<usize>,
+    /// Keep decoding past the end-of-text token, for timing.
+    ignore_eos: bool,
 }
 
 fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
@@ -875,9 +877,14 @@ fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
         sim: std::env::var_os("DXCC_SIM").map_or_else(|| "dxcc-sim".into(), PathBuf::from),
         trace: None,
         layers: None,
+        ignore_eos: false,
     };
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
+        if flag == "--ignore-eos" {
+            o.ignore_eos = true;
+            continue;
+        }
         let value = rest.next().ok_or_else(|| Error::invalid(LING3_USAGE))?;
         match (flag.as_str(), sim) {
             ("--ids", _) => o.ids.push(PathBuf::from(value)),
@@ -903,7 +910,7 @@ fn ling3_prompts(
     npu: &mut dyn dx_llm::ling3::runner::Ling3Npu,
     o: &Ling3Options,
 ) -> Result<()> {
-    let eos = runner.config().eos_token_id;
+    let eos = runner.config().eos_token_id.filter(|_| !o.ignore_eos);
     for path in &o.ids {
         let text = std::fs::read_to_string(path).map_err(|e| Error::system(&path.display().to_string(), &e))?;
         let prompt: Vec<u32> = dx_llm::driver::token_ids(text.lines().next().unwrap_or(""))?
@@ -918,23 +925,25 @@ fn ling3_prompts(
             )));
         }
         runner.reset();
-        let (mut ms, mut npu_ms) = (0.0, 0.0);
+        // The first token ends the prompt; the ones after it are decode steps.
+        let (mut first, mut npu_ms) = (None, 0.0);
         let t = Instant::now();
-        let out = runner.generate(npu, &prompt, o.max_new, eos, |_, s| {
-            ms += s.total;
-            npu_ms += s.npu;
+        let out = runner.generate(npu, &prompt, o.max_new, eos, |_, s| match first {
+            None => first = Some(t.elapsed().as_secs_f64() * 1000.0),
+            Some(_) => npu_ms += s.npu,
         })?;
         let wall = t.elapsed().as_secs_f64() * 1000.0;
-        let n = out.len().max(1) as f64;
+        let ttft = first.unwrap_or(wall);
+        let n = out.len().saturating_sub(1).max(1) as f64;
         let line: Vec<String> = out.iter().map(u32::to_string).collect();
         println!("{}: {}", path.display(), line.join(" "));
         eprintln!(
-            "{tag}: {} prompt tokens, {} generated, {:.1} ms/token decode ({:.1} in NPU calls), {:.0} ms wall",
+            "{tag}: {} prompt tokens, {} generated, TTFT {ttft:.1} ms, {:.2} ms/token decode ({:.2} in NPU calls), \
+             {wall:.0} ms wall",
             prompt.len(),
             out.len(),
-            ms / n,
+            (wall - ttft) / n,
             npu_ms / n,
-            wall
         );
     }
     Ok(())
@@ -971,8 +980,9 @@ fn run_ling3(args: &[String]) -> Result<()> {
     }
     let verify = args.iter().any(|a| a == "--verify-tables");
     let args: Vec<String> = args.iter().filter(|a| *a != "--verify-tables").cloned().collect();
-    let o = ling3_options(&args[1..], true)?;
-    let path = ling3_plan(Path::new(&args[0]))?;
+    let [pack, rest @ ..] = &args[..] else { return Err(Error::invalid(LING3_USAGE)) };
+    let o = ling3_options(rest, true)?;
+    let path = ling3_plan(Path::new(pack))?;
     let start = Instant::now();
     // Made before the load, so a used folder is refused at once.
     let trace = match &o.trace {
