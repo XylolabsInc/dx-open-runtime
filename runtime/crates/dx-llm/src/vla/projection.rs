@@ -1516,7 +1516,8 @@ mod tests {
     }
 
     /// Needs a real pack: DX_GR00T_PACK, DX_GR00T_GRAPHS and DX_GR00T_REF with, for each projection,
-    /// rows `x`, INT8 `codes`, row `gain` and graph outputs `y` from the reference emulator.
+    /// rows `x`, INT8 `codes` (one plane after the other in each row), row `gain` and graph outputs
+    /// `y` from the reference emulator.
     #[test]
     #[ignore = "needs a GR00T pack, its graphs and reference rows"]
     fn emulated_gr00t_projections_match_the_reference_rows() {
@@ -1526,7 +1527,7 @@ mod tests {
         let mut p = DeviceProjections::emulated(&pack, &dir("DX_GR00T_GRAPHS"), &layout).unwrap();
         let read = |op: &Op, what: &str| std::fs::read(reference.join(format!("{}.{what}", op.name))).unwrap();
         let floats = |b: Vec<u8>| b.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect::<Vec<_>>();
-        let (mut rows_seen, mut codes_seen, mut worst) = (0usize, 0usize, 0.0f32);
+        let (mut rows_seen, mut codes_seen, mut two_planes, mut worst) = (0usize, 0usize, 0usize, 0.0f32);
         let (mut bad_codes, mut bad_gains, mut bad_outputs, mut bad_ops) = (0usize, 0usize, 0usize, Vec::new());
         for (id, op) in layout.ops().iter().enumerate() {
             let x = floats(read(op, "x"));
@@ -1537,7 +1538,14 @@ mod tests {
             // the scratch still holds the last submission: all rows of the op
             assert!(live <= 128, "one submission per op");
             let rows = p.graphs[id].rows;
-            let code = |r: usize, c: usize| p.scratch.encoded[(c / 64) * rows * 64 + r * 64 + c % 64];
+            let input = op.input.next_multiple_of(64);
+            let planes = p.graphs[id].encoded[0].planes();
+            assert_eq!(padded, planes * input, "{}", op.name);
+            two_planes += usize::from(planes == 2);
+            let code = |r: usize, c: usize| {
+                let (plane, c) = (c / input, c % input);
+                p.scratch.encoded[((c / 64 * planes + plane) * rows + r) * 64 + c % 64]
+            };
             let before = (bad_codes, bad_outputs);
             for r in 0..live {
                 bad_codes += (0..padded).filter(|&c| code(r, c) != codes[r * padded + c]).count();
@@ -1557,7 +1565,7 @@ mod tests {
             codes_seen += live * padded;
         }
         println!(
-            "{} projections, {rows_seen} rows, {codes_seen} codes: {bad_codes} codes, {bad_gains} gains, {bad_outputs} \
+            "{} projections, {two_planes} with two planes, {rows_seen} rows, {codes_seen} codes: {bad_codes} codes, {bad_gains} gains, {bad_outputs} \
              outputs differ, largest {worst:e} of the row gain, in {} projections {:?}",
             layout.ops().len(),
             bad_ops.len(),
