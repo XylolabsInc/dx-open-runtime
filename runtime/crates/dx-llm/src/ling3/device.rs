@@ -28,9 +28,13 @@
 //!   then runs those, on the whole model's mixer schedule (`config.json` keeps the model's
 //!   `num_hidden_layers`; the checkpoint needs only those layers' tensors). `kda_in` is `q | k | v | f | g | b` (hidden -> `5 * 2048 +
 //!   16`), `mla_a` is `q_a | kv_a | g` (hidden -> `256 + 576 + 16`), `mla_q` is `q_b` with `W_UK`
-//!   folded in (`256 -> 16 x (512 + 64)`, per head the 512 latent rows then the 64 rope rows),
+//!   folded in (`256 -> 16 x (512 + 64)`, rows in the order `mla_q_rows` names),
 //!   `out` is `o_proj` or `dense`. KDA layers have `kda_in`, MLA layers `mla_a` and `mla_q`, every
 //!   layer `out`. Dense layers have `dense`; MoE layers have `experts`.
+//! - `mla_q_rows`: the row order of every `mla_q` output. `"latents_then_rope"` is all heads' 512
+//!   latent rows, then all heads' 64 rope rows (what `ling3_plus.py` builds); `"per_head"` is each
+//!   head's latent rows followed by its rope rows. A pack with an MLA layer must name it: nothing
+//!   in the graphs tells the two apart, and the wrong one gives fluent, wrong text.
 //! - `head`: the LM head's row shards, outputs in vocabulary order. A truncated pack may leave it
 //!   empty; the runner then sees zero logits, so only its NPU calls are meaningful. Any projection may likewise
 //!   be an array of row shards (each a `P`), for graphs that cap their output width.
@@ -127,9 +131,37 @@ pub struct LayerEntry {
     pub experts: Option<ExpertEntry>,
 }
 
+/// Row order of the folded `q_b` output (`mla_q_rows`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QRows {
+    /// Each head's latent rows followed by its rope rows, the order [`mla::step`] reads.
+    PerHead,
+    /// All heads' latent rows, then all heads' rope rows.
+    LatentsThenRope,
+}
+
+impl QRows {
+    /// Copy one output row `y` into the per-head order.
+    fn to_per_head(self, s: &mla::Shape, y: &[f32], out: &mut [f32]) {
+        let (r, rope) = (s.kv_rank, s.rope);
+        match self {
+            Self::PerHead => out.copy_from_slice(y),
+            Self::LatentsThenRope => {
+                let (lat, pe) = y.split_at(s.heads * r);
+                for ((o, l), p) in out.chunks_exact_mut(r + rope).zip(lat.chunks_exact(r)).zip(pe.chunks_exact(rope)) {
+                    o[..r].copy_from_slice(l);
+                    o[r..].copy_from_slice(p);
+                }
+            }
+        }
+    }
+}
+
 /// A parsed `ling3.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
+    /// `None` when the pack does not name it, which only a pack without MLA layers may do.
+    pub mla_q_rows: Option<QRows>,
     pub dir: PathBuf,
     pub checkpoint: PathBuf,
     pub layers: Vec<LayerEntry>,
@@ -212,7 +244,13 @@ impl Manifest {
             .enumerate()
             .map(|(i, g)| graph(g, &format!("head shard {i}")))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { dir: dir.to_path_buf(), checkpoint: path(&v, "checkpoint", "manifest")?, layers, head })
+        let mla_q_rows = match v.get("mla_q_rows").map(|x| x.as_str()) {
+            None => None,
+            Some(Some("per_head")) => Some(QRows::PerHead),
+            Some(Some("latents_then_rope")) => Some(QRows::LatentsThenRope),
+            Some(_) => return Err(bad("mla_q_rows must be \"per_head\" or \"latents_then_rope\"")),
+        };
+        Ok(Self { mla_q_rows, dir: dir.to_path_buf(), checkpoint: path(&v, "checkpoint", "manifest")?, layers, head })
     }
 
     /// Refuse a manifest whose layers do not follow `cfg`'s schedule.
@@ -232,6 +270,12 @@ impl Manifest {
             let ffn_ok = if cfg.is_moe(i) { l.experts.is_some() && !has(Proj::Dense) } else { has(Proj::Dense) };
             if !(mixer_ok && has(Proj::Out) && ffn_ok) {
                 return Err(bad(format!("layer {i} does not match the {:?} schedule", cfg.mixer(i))));
+            }
+            if cfg.mixer(i) == Mixer::Mla && self.mla_q_rows.is_none() {
+                return Err(bad(
+                    "mla_q_rows is missing, so the attention rows could be read in the wrong order; export the pack \
+                     again with ling3_plus.py from dx-open-compiler v0.2.0 or newer",
+                ));
             }
         }
         Ok(())
@@ -600,6 +644,9 @@ pub struct DeviceNpu<D> {
     proj: Vec<HashMap<Proj, Vec<(Bound, usize)>>>,
     tables: Vec<Option<Table>>,
     head: Vec<(Bound, usize)>,
+    mla: mla::Shape,
+    q_rows: QRows,
+    qrow: Vec<f32>,
     xin: Vec<f32>,
     yout: Vec<f32>,
     slot_calls: Option<SlotRegions>,
@@ -760,6 +807,9 @@ impl<D: Device> DeviceNpu<D> {
             proj,
             tables,
             head,
+            mla: cfg.mla_shape(),
+            q_rows: m.mla_q_rows.unwrap_or(QRows::PerHead),
+            qrow: Vec::new(),
             xin: Vec::new(),
             yout: Vec::new(),
             slot_calls: None,
@@ -909,11 +959,19 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
         }
         let shards = self.proj.get(layer).and_then(|m| m.get(&p)).cloned();
         let shards = shards.ok_or_else(|| bad(format!("layer {layer} has no {p:?} graph")))?;
+        let reorder = p == Proj::MlaQ && self.q_rows != QRows::PerHead;
+        let mut row = std::mem::take(&mut self.qrow);
+        row.resize(if reorder { out.len() } else { 0 }, 0.0);
+        let y = if reorder { &mut row[..] } else { &mut *out };
         let mut at = 0;
         for (b, n) in shards {
-            self.call(b, None, x, &mut out[at..at + n])?;
+            self.call(b, None, x, &mut y[at..at + n])?;
             at += n;
         }
+        if reorder {
+            self.q_rows.to_per_head(&self.mla, &row, out);
+        }
+        self.qrow = row;
         Ok(())
     }
 
@@ -1305,7 +1363,20 @@ mod tests {
                     });
                     l.insert(key.into(), Value::Array(parts.into()));
                 } else {
-                    l.insert(key.into(), plus(format!("l{i}_{key}"), &op, (kk, n), s, &mut fake));
+                    // The pack's q_b graph gives all heads' latent rows, then all rope rows; `op`,
+                    // the reference, is per head.
+                    let built = match &op {
+                        Op::Lin { k, w } if p == Proj::MlaQ => {
+                            let m = cfg.mla_shape();
+                            let (r, wide) = (m.kv_rank, m.kv_rank + m.rope);
+                            let rows = (0..m.heads)
+                                .flat_map(|h| (0..r).map(move |c| h * wide + c))
+                                .chain((0..m.heads).flat_map(|h| (r..wide).map(move |c| h * wide + c)));
+                            Op::Lin { k: *k, w: rows.flat_map(|x| w[x * k..(x + 1) * k].to_vec()).collect() }
+                        }
+                        _ => op.clone(),
+                    };
+                    l.insert(key.into(), plus(format!("l{i}_{key}"), &built, (kk, n), s, &mut fake));
                 }
                 direct.proj.insert((i, p), op);
             }
@@ -1378,7 +1449,8 @@ mod tests {
             let shard = Op::Lin { k: *hk, w: w[s * hk..(s + rows) * hk].to_vec() };
             head.push(plus(format!("head{s}"), &shard, (h, rows), 77 + s as u32, &mut fake));
         }
-        let manifest = serde_json::json!({"version": 1, "checkpoint": "hf", "layers": layers, "head": head});
+        let manifest = serde_json::json!({"version": 1, "checkpoint": "hf", "mla_q_rows": "latents_then_rope",
+            "layers": layers, "head": head});
         std::fs::write(dir.join("ling3.json"), manifest.to_string()).unwrap();
         (Manifest::load(&dir.join("ling3.json")).unwrap(), fake, direct, bases)
     }
@@ -1416,6 +1488,41 @@ mod tests {
         let gb = b.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
         assert_eq!(ga, gb);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_q_b_row_order_must_be_named() {
+        let dir = scratch("q-rows");
+        let (m, ..) = pack(&dir, false);
+        let cfg = tiny_config();
+        m.check(&cfg).unwrap();
+        let text = std::fs::read_to_string(dir.join("ling3.json")).unwrap();
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        v.as_object_mut().unwrap().remove("mla_q_rows");
+        let err = Manifest::parse(&v.to_string(), &dir).unwrap().check(&cfg).unwrap_err();
+        assert!(err.message.contains("export the pack again"), "{err}");
+        for wrong in [serde_json::json!("heads"), serde_json::json!(1), Value::Null] {
+            v["mla_q_rows"] = wrong;
+            assert!(Manifest::parse(&v.to_string(), &dir).is_err());
+        }
+        v["mla_q_rows"] = "per_head".into();
+        let m = Manifest::parse(&v.to_string(), &dir).unwrap();
+        m.check(&cfg).unwrap();
+        assert_eq!(m.mla_q_rows, Some(QRows::PerHead));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn q_b_rows_reach_the_per_head_order() {
+        let s = mla::Shape { heads: 2, q_rank: 1, kv_rank: 3, nope: 1, rope: 2, v_dim: 1, theta: 1e4, eps: 1e-6 };
+        let mut out = [0.0; 10];
+        // Head h, latent c is 10 h + c; its rope row c is 10 h + 5 + c.
+        let split = [0.0, 1.0, 2.0, 10.0, 11.0, 12.0, 5.0, 6.0, 15.0, 16.0];
+        let per_head = [0.0, 1.0, 2.0, 5.0, 6.0, 10.0, 11.0, 12.0, 15.0, 16.0];
+        QRows::LatentsThenRope.to_per_head(&s, &split, &mut out);
+        assert_eq!(out, per_head);
+        QRows::PerHead.to_per_head(&s, &per_head, &mut out);
+        assert_eq!(out, per_head);
     }
 
     #[test]
