@@ -346,6 +346,11 @@ pub(crate) fn check_projection2_encoding(encoding: &VlaRowInput) -> Result<(RowI
 /// `[1, k.next_multiple_of(64), 2, rows]` and one FP32 output of `rows` rows with at least `n`
 /// channels.
 pub(crate) fn check_projection2_rows(m: &Model, rows: usize, k: usize, n: usize) -> bool {
+    check_encoded_rows(m, 2, rows, k, n)
+}
+
+/// As [`check_projection2_rows`], for an input of `planes` INT8 planes.
+pub(crate) fn check_encoded_rows(m: &Model, planes: usize, rows: usize, k: usize, n: usize) -> bool {
     let padded = k.next_multiple_of(64);
     let input_ok = m.inputs.len() == 1 && {
         let t = &m.inputs[0];
@@ -354,12 +359,12 @@ pub(crate) fn check_projection2_rows(m: &Model, rows: usize, k: usize, n: usize)
             && t.transpose
             && t.batch == 1
             && t.channels == padded
-            && t.shape == [1, padded as u32, 2, rows as u32]
-            && t.rows == 2 * rows
+            && t.shape == [1, padded as u32, planes as u32, rows as u32]
+            && t.rows == planes * rows
             && t.stride == padded
             && t.offset == 0
             && t.bytes == m.input_bytes
-            && t.bytes as usize == 2 * rows * padded
+            && t.bytes as usize == planes * rows * padded
     };
     let output_ok = m.outputs.len() == 1 && {
         let o = &m.outputs[0];
@@ -538,12 +543,12 @@ pub(crate) fn prefill_project<S: PrefillSession, T: PrefillTiming>(
     Ok(())
 }
 
-/// Run one batched two-plane FORMATTED INT8 (`Projection2`) prefill projection over `count` rows
-/// of `io` (graph rows = `gain.len()`). Encodes both planes with [`encode_vla_rows`] directly into
+/// Run one batched FORMATTED INT8 prefill projection (one plane or `Projection2`) over `count` rows
+/// of `io` (graph rows = `gain.len()`). Encodes the planes with [`encode_vla_rows`] directly into
 /// the graph's DMA input buffer, submits once, and multiplies the FP32 output by
 /// `out_scale * row_gain` (accumulating into `y` when `add_to_y` is true).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_project_encoded<S: PrefillSession>(
+pub(crate) fn prefill_project_encoded<S: PrefillSession, T: PrefillTiming>(
     session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
@@ -557,28 +562,33 @@ pub(crate) fn prefill_project_encoded<S: PrefillSession>(
     io: Rows<'_>,
     count: usize,
     add_to_y: bool,
-    time: &mut Timing,
+    time: &mut T,
 ) -> Result<()> {
-    check_projection2_encoding(encoding)?;
+    let planes = encoding.planes();
+    if planes == 2 {
+        check_projection2_encoding(encoding)?;
+    }
     let Rows { x, xs, k, y, ys, n } = io;
     let rows = gain.len();
     if count > rows || xs < k || ys < n || scales.len() < k + n {
-        return Err(Error::invalid(format!("invalid Projection2 prefill dimensions for graph {graph}")));
+        return Err(Error::invalid(format!("invalid INT8 prefill dimensions for graph {graph}")));
     }
     let (in_s, out_s) = (&scales[..k], &scales[scales.len() - n..]);
     let unit_out = out_s.iter().all(|&s| s == 1.0);
-    let bad = || Error::runtime(format!("unexpected Projection2 prefill I/O in graph {graph}"));
+    let bad = || Error::runtime(format!("unexpected INT8 prefill I/O in graph {graph}"));
     let m = session.model(graph)?;
-    if !check_projection2_rows(m, rows, k, n) {
+    if !check_encoded_rows(m, planes, rows, k, n) {
         return Err(bad());
     }
     let padded = k.next_multiple_of(64);
-    let input_len = 2 * rows * padded;
+    let input_len = planes * rows * padded;
     let gain_cell = RefCell::new(gain);
+    let (mut pack, mut unpack) = (Duration::ZERO, Duration::ZERO);
     let start = Instant::now();
     let (r, ()) = session.run_raw_with(
         graph,
         |m, buf| {
+            let start = T::SPLIT_IO.then(Instant::now);
             let t = &m.inputs[0];
             let offset = t.offset as usize;
             let region = buf.get_mut(offset..offset + input_len).ok_or_else(bad)?;
@@ -597,9 +607,17 @@ pub(crate) fn prefill_project_encoded<S: PrefillSession>(
                 region,
                 EncodeParallel::Pool(pool),
             );
+            if T::SPLIT_IO && gain_guard[..count].iter().any(|g| !g.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "non-finite scaled input in graph {}",
+                    graph_name.unwrap_or("prefill")
+                )));
+            }
+            pack = start.map_or(Duration::ZERO, |at| at.elapsed());
             Ok(())
         },
         |m, buf| {
+            let start = T::SPLIT_IO.then(Instant::now);
             let o = &m.outputs[0];
             let gain_guard = gain_cell.borrow();
             let gains: &[f32] = &gain_guard;
@@ -628,16 +646,17 @@ pub(crate) fn prefill_project_encoded<S: PrefillSession>(
                     }
                 }
                 Ok(())
-            })
+            })?;
+            unpack = start.map_or(Duration::ZERO, |at| at.elapsed());
+            Ok(())
         },
     )?;
-    let wall_ms = ms(start);
-    let fw_us = f64::from(r.inf_time);
-    time.runtime += wall_ms;
-    time.device += fw_us / 1000.0;
+    let wall = start.elapsed();
+    time.record(wall, pack + unpack, Duration::ZERO, Duration::from_micros(u64::from(r.inf_time)));
     if let Some(p) = profiler {
         let name = graph_name.unwrap_or("prefill_graph");
-        crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+        let (wall_us, fw_us) = (wall.as_secs_f64() * 1e6, f64::from(r.inf_time));
+        crate::record_single_exec(p, session.last_exec(), name, None, wall_us, fw_us, token_pos);
     }
     Ok(())
 }
@@ -1073,6 +1092,87 @@ mod tests {
         m.inputs[0].blocked = true;
         m.inputs[0].offset = 64;
         assert!(!check_projection2_rows(&m, 8, 70, 80));
+    }
+
+    /// A one-plane INT8 graph gets the codes that the FP32 graph makes on the card, so both give the same bytes.
+    #[test]
+    fn one_plane_int8_input_matches_fp32_input() {
+        use dx_rt_test::{MockCard, SessionPlan as MockSessionPlan, Submission as MockSubmission};
+
+        const ROWS: usize = 8;
+        const COUNT: usize = 5;
+        const K: usize = 80; // two blocks of 64 channels, the second one padded
+        const N: usize = 16;
+
+        let p = crate::TestPack::new("prefill-one-plane");
+        let paths = [p.0.join("fp32.dxnn"), p.0.join("int8.dxnn")];
+        crate::test_dxnn::write_dxnn(&paths[0], ROWS, K, N, b"w", 960);
+        crate::test_dxnn::write_vla_row_dxnn(&paths[1], ROWS, K, N, "single", 127.0, 0.0, 0.0, b"w", 960);
+        let encoding = dx_rt::inspect_vla_row(&paths[1], K).unwrap().1.expect("one-plane encoding");
+        let VlaRowInput::Single(grid) = encoding else { panic!("expected one plane") };
+
+        let weight = |o: usize, k: usize| (((o * K + k) * 37 + 11) % 29) as f32 * 0.05 - 0.7;
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut card = card.lock().unwrap();
+            card.exec_inf_us = Some(10);
+            card.eval = Some(Box::new(move |slot, input, output| {
+                for r in 0..ROWS {
+                    let code = |k: usize| match slot {
+                        0 => {
+                            let at = (r * K + k) * 4;
+                            let v = f32::from_le_bytes(input[at..at + 4].try_into().unwrap());
+                            crate::quant::device_input_q_on_grid(v, grid) as i8
+                        }
+                        _ => input[(k / 64 * ROWS + r) * 64 + k % 64] as i8,
+                    };
+                    assert!(r < COUNT || (0..K).all(|k| code(k) == 0), "padding row {r}");
+                    assert!(slot == 0 || (K..128).all(|k| code(k) == 0), "padding channel in row {r}");
+                    for o in 0..N {
+                        let y: f32 = (0..K).map(|k| f32::from(code(k)) * weight(o, k)).sum();
+                        output[(r * N + o) * 4..][..4].copy_from_slice(&y.to_le_bytes());
+                    }
+                }
+            }));
+        }
+        let mut session = MockSessionPlan::open(&paths).unwrap().load(MockSubmission::Fast, 0).unwrap();
+        let scales: Vec<f32> = (0..K + N).map(|i| 0.5 + 0.1 * (i % 7) as f32).collect();
+        let x: Vec<f32> = (0..ROWS * K).map(|i| ((i * 31 % 101) as f32 - 50.0) * 0.037).collect();
+        let (mut fp32, mut int8) = (vec![0.0f32; ROWS * N], vec![0.0f32; ROWS * N]);
+        let (mut gain, mut band) = (vec![1.0f32; ROWS], Vec::new());
+        let mut t = ProjectionTiming::default();
+        let s = &mut session;
+        let io = Rows { x: &x, xs: K, k: K, y: &mut fp32, ys: N, n: N };
+        prefill_project(s, None, 0, None, None, None, &scales, &mut gain, io, COUNT, &mut t).unwrap();
+        let io = Rows { x: &x, xs: K, k: K, y: &mut int8, ys: N, n: N };
+        prefill_project_encoded(
+            s, None, 1, None, None, None, &encoding, &mut band, &scales, &mut gain, io, COUNT, false, &mut t,
+        )
+        .unwrap();
+        assert!(fp32[..COUNT * N].iter().any(|v| v.abs() > 1.0), "a reference of zeros proves nothing");
+        assert_eq!(fp32, int8);
+        assert_eq!(t.calls, 2);
+
+        let mut bad = x.clone();
+        bad[3] = f32::INFINITY;
+        let io = Rows { x: &bad, xs: K, k: K, y: &mut int8, ys: N, n: N };
+        let err = prefill_project_encoded(
+            s,
+            None,
+            1,
+            Some("g"),
+            None,
+            None,
+            &encoding,
+            &mut band,
+            &scales,
+            &mut gain,
+            io,
+            COUNT,
+            false,
+            &mut t,
+        );
+        assert!(err.unwrap_err().to_string().contains("non-finite scaled input in graph g"));
     }
 
     #[test]

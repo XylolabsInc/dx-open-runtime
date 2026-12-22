@@ -112,14 +112,14 @@ fn read_clip<'a>(path: &'a Path, dims: &RnntDims) -> Result<(&'a str, Vec<f32>, 
 
 enum Engine {
     Device(Box<RnntRunner>),
-    Sim(Box<RnntPack>, SimBackend),
+    Sim(Box<RnntPack>, Box<SimBackend>),
 }
 
 impl Engine {
     fn transcribe(&mut self, feats: &[f32], prompt_id: Option<usize>) -> Result<RnntOutput> {
         match self {
             Self::Device(runner) => runner.transcribe(feats, prompt_id),
-            Self::Sim(pack, backend) => transcribe_with_backend(pack, backend, feats, prompt_id),
+            Self::Sim(pack, backend) => transcribe_with_backend(pack, backend.as_mut(), feats, prompt_id),
         }
     }
 }
@@ -169,7 +169,7 @@ fn run() -> Result<()> {
     let mut engine = if let Some(sim) = &o.sim {
         sim_work = SimWork::create(output)?;
         let backend = pack.sim_backend(sim, graphs, &sim_work.0)?;
-        Engine::Sim(Box::new(pack), backend)
+        Engine::Sim(Box::new(pack), Box::new(backend))
     } else {
         Engine::Device(Box::new(pack.open(graphs, o.submission, o.spin_us)?))
     };

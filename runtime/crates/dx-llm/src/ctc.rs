@@ -17,8 +17,9 @@ use crate::kernels::scaled_absmax;
 use crate::pack::{floats, invalid, positive, words};
 pub use crate::prefill::ProjectionTiming;
 use crate::prefill::{PrefillTiming, Rows, prefill_project, rounding_residual};
+use crate::quant::{EncodeParallel, encode_vla_rows};
 use crate::{Error, Result, Submission, Timing, add_residual, ms};
-use dx_rt::{Session, SessionPlan};
+use dx_rt::{Session, SessionPlan, VlaRowInput};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -386,6 +387,8 @@ pub struct SimBackend {
     calls: usize,
     residual: ResidualPlane,
     padded_outputs: Option<Vec<Vec<f32>>>,
+    /// Row encoder of each graph with an INT8 input; empty when all inputs are FP32.
+    encodings: Vec<Option<VlaRowInput>>,
 }
 
 impl SimBackend {
@@ -414,12 +417,19 @@ impl SimBackend {
             calls: 0,
             residual,
             padded_outputs: None,
+            encodings: Vec::new(),
         })
     }
 
     /// Apply per-channel output scales and discard the padding to 64 channels.
     pub(crate) fn with_padded_outputs(mut self, output_scales: Vec<Vec<f32>>) -> Self {
         self.padded_outputs = Some(output_scales);
+        self
+    }
+
+    /// Give INT8 input graphs the bytes that the device path sends, from the same encoder.
+    pub(crate) fn with_encodings(mut self, encodings: Vec<Option<VlaRowInput>>) -> Self {
+        self.encodings = encodings;
         self
     }
 
@@ -433,28 +443,48 @@ impl SimBackend {
         let graph = self.graphs.get(id).ok_or_else(|| Error::invalid(format!("no graph {id}")))?;
         let seq = self.graph_rows[id];
         let out_scale = self.padded_outputs.as_ref().map(|scales| &scales[id]);
+        let encoding = self.encodings.get(id).and_then(Option::as_ref);
         let mut gain = vec![1.0f32; op.rows];
         self.residual.project(op, out, &mut gain, |op, out, gain| {
             let ProjectOp { x, k, n, rows, in_scale, .. } = op;
             let output_channels = if out_scale.is_some() { n.next_multiple_of(64) } else { n };
             let chunks = rows.div_ceil(seq);
             let start = Instant::now();
-            let mut frames = vec![0.0f32; chunks * k * seq];
-            for (r, g) in gain.iter_mut().enumerate() {
-                let src = &x[r * k..(r + 1) * k];
-                *g = scaled_absmax(src, in_scale);
+            let (inp, outp) = (self.work.join("in.bin"), self.work.join("out.bin"));
+            let write =
+                |bytes: &[u8]| std::fs::write(&inp, bytes).map_err(|e| Error::system(&inp.display().to_string(), &e));
+            let finite = |g: f32| {
                 if T::SPLIT_IO && !g.is_finite() {
                     return Err(Error::invalid(format!("non-finite scaled input in {}", graph.display())));
                 }
-                let inv = 1.0 / *g;
-                let (c, i) = (r / seq, r % seq);
-                for (j, (&v, &s)) in src.iter().zip(in_scale).enumerate() {
-                    frames[(c * k + j) * seq + i] = (v * s) * inv;
+                Ok(())
+            };
+            if let Some(encoding) = encoding {
+                let frame = encoding.planes() * k.next_multiple_of(64) * seq;
+                let mut frames = vec![0u8; chunks * frame];
+                let mut band = Vec::new();
+                for ((x, gain), frame) in
+                    x[..rows * k].chunks(seq * k).zip(gain.chunks_mut(seq)).zip(frames.chunks_exact_mut(frame))
+                {
+                    let (live, scale, pool) = (gain.len(), Some(in_scale), EncodeParallel::Pool(None));
+                    encode_vla_rows(encoding, x, k, k, live, seq, scale, false, gain, &mut band, frame, pool);
+                    gain.iter().try_for_each(|&g| finite(g))?;
                 }
+                write(&frames)?;
+            } else {
+                let mut frames = vec![0.0f32; chunks * k * seq];
+                for (r, g) in gain.iter_mut().enumerate() {
+                    let src = &x[r * k..(r + 1) * k];
+                    *g = scaled_absmax(src, in_scale);
+                    finite(*g)?;
+                    let inv = 1.0 / *g;
+                    let (c, i) = (r / seq, r % seq);
+                    for (j, (&v, &s)) in src.iter().zip(in_scale).enumerate() {
+                        frames[(c * k + j) * seq + i] = (v * s) * inv;
+                    }
+                }
+                write(bytemuck::cast_slice(&frames))?;
             }
-            let (inp, outp) = (self.work.join("in.bin"), self.work.join("out.bin"));
-            std::fs::write(&inp, bytemuck::cast_slice(&frames))
-                .map_err(|e| Error::system(&inp.display().to_string(), &e))?;
             let removed = std::fs::remove_file(&outp);
             if out_scale.is_some()
                 && let Err(e) = removed
@@ -467,6 +497,7 @@ impl SimBackend {
                 .arg("run")
                 .arg("--frames")
                 .arg(chunks.to_string())
+                .args(encoding.map_or(&[][..], |_| &["--input-order", "blocked"]))
                 .arg(graph)
                 .arg(&inp)
                 .arg(&outp)

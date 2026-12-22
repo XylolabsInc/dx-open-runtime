@@ -2,16 +2,33 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use crate::pack::floats;
-use crate::prefill::check_rows;
+use crate::prefill::{check_encoded_rows, check_rows};
 use crate::{Error, Result};
-use dx_rt::Model;
+use dx_rt::{Model, VlaRowInput};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 pub(super) const PIXEL_ROWS: usize = 2520;
 pub(super) const PATCH_WIDTH: usize = 768;
-pub(super) const LAYER_GRAPHS: usize = 7;
+
+/// Which projections of a layer share a graph and its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    /// `q`, `k`, `v`, `o`, `gate`, `up`, `down`
+    Separate,
+    /// `qkv`, `o`, `mlp_in` (gate and up), `down`
+    Shared,
+}
+
+impl Layout {
+    pub(super) fn layer_graphs(self) -> usize {
+        match self {
+            Self::Separate => 7,
+            Self::Shared => 4,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Dims {
@@ -61,23 +78,26 @@ pub(super) struct Graph {
     pub(super) output: usize,
     pub(super) seq: usize,
     pub(super) input_clip: Clip,
-    pub(super) output_clip: Clip,
+    /// Width and clip bounds of each projection in the output, in order.
+    pub(super) parts: Vec<(usize, Clip)>,
     pub(super) scales: Range<usize>,
     pub(super) weights: Range<usize>,
 }
 
 impl Graph {
-    fn check_shape(&self, path: &Path, model: &Model) -> Result<()> {
+    fn check_shape(&self, path: &Path, model: &Model, encoding: Option<&VlaRowInput>) -> Result<()> {
         let padded = self.output.next_multiple_of(64);
         let shape = |t: &dx_rt::Tensor| {
             t.shape.as_slice() == [1, t.channels as u32, 1, self.seq as u32] && (t.transpose || self.seq == 1)
         };
-        if !check_rows(model, self.seq, self.input, padded)
-            || model.outputs[0].channels != padded
-            || !model.inputs.iter().chain(&model.outputs).all(shape)
-        {
+        let inputs = match encoding {
+            None => check_rows(model, self.seq, self.input, padded) && model.inputs.iter().all(shape),
+            Some(VlaRowInput::Single(_)) => check_encoded_rows(model, 1, self.seq, self.input, padded),
+            Some(VlaRowInput::Projection2 { .. }) => false,
+        };
+        if !inputs || model.outputs[0].channels != padded || !model.outputs.iter().all(shape) {
             return Err(Error::invalid(format!(
-                "{}: expected {} rows of {} -> {} FP32 channels ({} unpadded)",
+                "{}: expected {} rows of {} -> {} FP32 channels ({} unpadded), FP32 or one-plane INT8 input",
                 path.display(),
                 self.seq,
                 self.input,
@@ -97,6 +117,7 @@ impl Graph {
 #[derive(Debug)]
 pub(super) struct Pack {
     pub(super) dims: Dims,
+    pub(super) layout: Layout,
     pub(super) kv_width: usize,
     pub(super) host: Vec<f32>,
     pub(super) pos: Range<usize>,
@@ -176,8 +197,11 @@ impl Pack {
             ]);
         }
 
-        let (graphs, scale_count, weight_count) = read_graphs(&dir.join("vit_graphs.txt"), &dims)?;
-        let kv_width = graphs[2].output;
+        let (layout, graphs, scale_count, weight_count) = read_graphs(&dir.join("vit_graphs.txt"), &dims)?;
+        let kv_width = match layout {
+            Layout::Separate => graphs[2].output,
+            Layout::Shared => graphs[1].parts[1].0,
+        };
         let config = config_path(dir, model_config)?;
         check_config(&config, &dims, kv_width, &graphs)?;
         let host = read_f32(&dir.join("vit_host.f32"), host_count)?;
@@ -188,7 +212,7 @@ impl Pack {
             return Err(Error::invalid(format!("{}: scales must be positive", scale_path.display())));
         }
 
-        Ok(Self { dims, kv_width, host, pos, cos, sin, norms, pool_members, graphs, scales, weight_count })
+        Ok(Self { dims, layout, kv_width, host, pos, cos, sin, norms, pool_members, graphs, scales, weight_count })
     }
 
     pub(super) fn graph_paths(&self, dir: &Path) -> Result<Vec<PathBuf>> {
@@ -202,62 +226,35 @@ impl Pack {
             .collect()
     }
 
-    pub(super) fn check_models<'a>(
-        &self,
-        paths: &[PathBuf],
-        models: impl IntoIterator<Item = &'a Model>,
-    ) -> Result<()> {
-        for ((graph, path), model) in self.graphs.iter().zip(paths).zip(models) {
-            graph.check_shape(path, model)?;
-        }
-        Ok(())
+    /// Check every graph file against the pack. Returns the row encoder of each INT8 input graph.
+    pub(super) fn check_models(&self, paths: &[PathBuf]) -> Result<Vec<Option<VlaRowInput>>> {
+        self.graphs
+            .iter()
+            .zip(paths)
+            .map(|(graph, path)| {
+                let (model, encoding) = dx_rt::inspect_vla_row(path, graph.input)?;
+                graph.check_shape(path, &model, encoding.as_ref())?;
+                Ok(encoding)
+            })
+            .collect()
     }
 }
 
-fn read_graphs(path: &Path, d: &Dims) -> Result<(Vec<Graph>, usize, usize)> {
+fn read_graphs(path: &Path, d: &Dims) -> Result<(Layout, Vec<Graph>, usize, usize)> {
     let text = read_text(path)?;
-    let count = d.depth.checked_mul(LAYER_GRAPHS).and_then(|n| n.checked_add(2));
-    if count != Some(text.lines().count()) {
-        return Err(line_error(path, 1, "wrong number of graphs for the layer count"));
-    }
+    let lines = text.lines().count();
+    let count = |layout: Layout| d.depth.checked_mul(layout.layer_graphs()).and_then(|n| n.checked_add(2));
+    let layout = [Layout::Separate, Layout::Shared]
+        .into_iter()
+        .find(|&l| count(l) == Some(lines))
+        .ok_or_else(|| line_error(path, 1, "wrong number of graphs for the layer count"))?;
 
     let (mut scale_count, mut weight_count) = (0, 0);
     let mut graphs = Vec::<Graph>::new();
+    let mut kv = None;
     for (i, line) in text.lines().enumerate() {
         let line_no = i + 1;
-        let [name, input, output, seq, in_min, in_max, out_min, out_max] = fields(path, line_no, line)?;
         let size = |s| parse_size(path, line_no, s);
-        let (input, output, seq) = (size(input)?, size(output)?, size(seq)?);
-        let (expected, k, n) = if i == 0 {
-            ("patch".to_owned(), PATCH_WIDTH, d.width)
-        } else if Some(line_no) == count {
-            ("embed_proj".to_owned(), d.width, d.out)
-        } else {
-            let kv = graphs.get(2).map_or(output, |g| g.output);
-            let q = d.query_width();
-            let (suffix, k, n) = [
-                ("q", d.width, q),
-                ("k", d.width, kv),
-                ("v", d.width, kv),
-                ("o", q, d.width),
-                ("gate", d.width, d.ffn),
-                ("up", d.width, d.ffn),
-                ("down", d.ffn, d.width),
-            ][(i - 1) % LAYER_GRAPHS];
-            (format!("v{:02}_{suffix}", (i - 1) / LAYER_GRAPHS), k, n)
-        };
-        if name != expected || input != k || output != n {
-            return Err(line_error(path, line_no, format!("expected {expected} {k} {n}")));
-        }
-        if i == 2 && (!output.is_multiple_of(d.head_dim) || !d.query_width().is_multiple_of(output)) {
-            return Err(line_error(path, line_no, "key/value heads must divide the query heads"));
-        }
-        if seq > 128 || output.checked_add(63).is_none() {
-            return Err(line_error(path, line_no, "invalid graph row count or padded output size"));
-        }
-        let rows = if Some(line_no) == count { d.pooled_rows() } else { d.patches };
-        let frame_rows = rows.div_ceil(seq) * seq;
-        product(path, frame_rows, input.max(output.next_multiple_of(64)))?;
         let clip = |min, max| -> Result<Clip> {
             let (min, max) = (parse_float(path, line_no, min)?, parse_float(path, line_no, max)?);
             let min = if min == -1e30 { f32::NEG_INFINITY } else { min };
@@ -267,20 +264,78 @@ fn read_graphs(path: &Path, d: &Dims) -> Result<(Vec<Graph>, usize, usize)> {
             }
             Ok(Clip { min, max })
         };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (name, input, output, seq, input_clip, parts) = match (layout, words.as_slice()) {
+            (Layout::Separate, &[name, input, output, seq, in_min, in_max, out_min, out_max]) => {
+                let output = size(output)?;
+                (name, size(input)?, output, size(seq)?, clip(in_min, in_max)?, vec![(output, clip(out_min, out_max)?)])
+            }
+            (Layout::Shared, &[name, input, output, seq, in_min, in_max, parts, ref rest @ ..])
+                if size(parts)?.checked_mul(3) == Some(rest.len()) =>
+            {
+                let parts = rest
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[width, min, max]| Ok((size(width)?, clip(min, max)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                (name, size(input)?, size(output)?, size(seq)?, clip(in_min, in_max)?, parts)
+            }
+            _ => return Err(line_error(path, line_no, "wrong number of fields")),
+        };
+        let (q, ffn) = (d.query_width(), d.ffn);
+        let (expected, k, widths) = if i == 0 {
+            ("patch".to_owned(), PATCH_WIDTH, vec![d.width])
+        } else if line_no == lines {
+            ("embed_proj".to_owned(), d.width, vec![d.out])
+        } else {
+            let slot = (i - 1) % layout.layer_graphs();
+            // the first key projection sets the key/value width of all layers
+            if i == 1 && layout == Layout::Shared {
+                kv = parts.get(1).map(|part| part.0);
+            } else if i == 2 && layout == Layout::Separate {
+                kv = Some(output);
+            }
+            let kv_width = kv.unwrap_or(q);
+            if kv.is_some_and(|kv| !kv.is_multiple_of(d.head_dim) || !q.is_multiple_of(kv)) {
+                return Err(line_error(path, line_no, "key/value heads must divide the query heads"));
+            }
+            let (suffix, k, widths) = match layout {
+                Layout::Separate => [
+                    ("q", d.width, vec![q]),
+                    ("k", d.width, vec![kv_width]),
+                    ("v", d.width, vec![kv_width]),
+                    ("o", q, vec![d.width]),
+                    ("gate", d.width, vec![ffn]),
+                    ("up", d.width, vec![ffn]),
+                    ("down", ffn, vec![d.width]),
+                ][slot]
+                    .clone(),
+                Layout::Shared => [
+                    ("qkv", d.width, vec![q, kv_width, kv_width]),
+                    ("o", q, vec![d.width]),
+                    ("mlp_in", d.width, vec![ffn, ffn]),
+                    ("down", ffn, vec![d.width]),
+                ][slot]
+                    .clone(),
+            };
+            (format!("v{:02}_{suffix}", (i - 1) / layout.layer_graphs()), k, widths)
+        };
+        let n = widths.iter().try_fold(0usize, |sum, &w| sum.checked_add(w)).ok_or_else(|| size_error(path))?;
+        if name != expected || input != k || output != n || !parts.iter().map(|p| p.0).eq(widths.iter().copied()) {
+            return Err(line_error(path, line_no, format!("expected {expected} {k} {n}")));
+        }
+        if seq > 128 || output.checked_add(63).is_none() {
+            return Err(line_error(path, line_no, "invalid graph row count or padded output size"));
+        }
+        let rows = if line_no == lines { d.pooled_rows() } else { d.patches };
+        let frame_rows = rows.div_ceil(seq) * seq;
+        product(path, frame_rows, input.max(output.next_multiple_of(64)))?;
         let scales = advance(path, &mut scale_count, input.checked_add(output).ok_or_else(|| size_error(path))?)?;
         let weights = advance(path, &mut weight_count, product(path, input, output)?)?;
-        graphs.push(Graph {
-            name: expected,
-            input,
-            output,
-            seq,
-            input_clip: clip(in_min, in_max)?,
-            output_clip: clip(out_min, out_max)?,
-            scales,
-            weights,
-        });
+        graphs.push(Graph { name: expected, input, output, seq, input_clip, parts, scales, weights });
     }
-    Ok((graphs, scale_count, weight_count))
+    Ok((layout, graphs, scale_count, weight_count))
 }
 
 fn config_path(dir: &Path, given: Option<&Path>) -> Result<PathBuf> {
@@ -353,7 +408,7 @@ fn check_config(path: &Path, d: &Dims, kv_width: usize, graphs: &[Graph]) -> Res
     if let Some(clipped) = config.get("use_clipped_linears")
         && (clipped.as_bool().is_none()
             || (clipped.as_bool() == Some(false)
-                && graphs.iter().any(|g| g.input_clip.bounded() || g.output_clip.bounded())))
+                && graphs.iter().any(|g| g.input_clip.bounded() || g.parts.iter().any(|p| p.1.bounded()))))
     {
         return Err(bad("use_clipped_linears", "does not match the pack"));
     }

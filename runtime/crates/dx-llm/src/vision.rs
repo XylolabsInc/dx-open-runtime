@@ -11,11 +11,11 @@ use crate::ctc::{LinearBackend, ProjectOp, ProjectionTiming, SimBackend};
 use crate::host_simd::{dot_bf16_fast, gelu_mul_in_place_fast};
 use crate::multimodal::SoftTokens;
 use crate::pack::Table16;
-use crate::prefill::{PrefillSession, PrefillTiming, Rows, each_row, prefill_project};
+use crate::prefill::{PrefillSession, PrefillTiming, Rows, each_row, prefill_project, prefill_project_encoded};
 use crate::{Error, Result, Submission, Timing, add_residual};
-use dx_rt::{Session, SessionPlan};
+use dx_rt::{Session, SessionPlan, VlaRowInput};
 use math::{Attention, norm_in_place, norm_into, rotary, spatial_pool};
-use pack::{LAYER_GRAPHS, PATCH_WIDTH, PIXEL_ROWS, Pack, check_size, read_f32};
+use pack::{Layout, PATCH_WIDTH, PIXEL_ROWS, Pack, check_size, read_f32};
 use rayon::ThreadPool;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -121,19 +121,18 @@ impl VisionEncoder {
         spin_us: u32,
     ) -> Result<impl LinearBackend + '_> {
         let paths = self.pack.graph_paths(graphs)?;
-        let plan = SessionPlan::open(&paths)?;
-        self.pack.check_models(&paths, plan.models())?;
-        let session = plan.load(submission, spin_us)?;
-        Ok(DeviceBackend { session, pack: &self.pack, pool: self.pool.as_ref(), gain: Vec::new() })
+        let encodings = self.pack.check_models(&paths)?;
+        let session = SessionPlan::open(&paths)?.load(submission, spin_us)?;
+        Ok(DeviceBackend::new(session, &self.pack, self.pool.as_ref(), encodings))
     }
 
     pub fn sim_backend(&self, sim: &Path, graphs: &Path, work: &Path) -> Result<SimBackend> {
         let paths = self.pack.graph_paths(graphs)?;
-        let models = paths.iter().map(|p| dx_rt::inspect(p)).collect::<Result<Vec<_>>>()?;
-        self.pack.check_models(&paths, &models)?;
+        let encodings = self.pack.check_models(&paths)?;
         let rows = self.pack.graphs.iter().map(|g| g.seq).collect();
         let scales = self.pack.graphs.iter().map(|g| self.pack.scales[g.scales.start + g.input..g.scales.end].to_vec());
-        Ok(SimBackend::with_graph_rows(sim, paths, rows, 0, work)?.with_padded_outputs(scales.collect()))
+        let sim = SimBackend::with_graph_rows(sim, paths, rows, 0, work)?;
+        Ok(sim.with_padded_outputs(scales.collect()).with_encodings(encodings))
     }
 
     pub fn fp32_backend(&self, weights: &Path) -> Result<impl LinearBackend + '_> {
@@ -162,11 +161,11 @@ impl VisionEncoder {
         let (rows, width, q_width, kv_width, eps) = (d.patches, d.width, d.query_width(), pack.kv_width, d.eps);
         let (cos, sin) = (&pack.host[pack.cos.clone()], &pack.host[pack.sin.clone()]);
         let mut timing = VisionTiming::default();
-        let mut project = Projector { backend, pack, pool, clipped: Vec::new(), timing: ProjectionTiming::default() };
+        let mut project = Projector::new(backend, pack, pool);
 
         let pixels: Vec<f32> = pixels[..rows * PATCH_WIDTH].iter().map(|&x| 2.0 * (x - 0.5)).collect();
         let mut hidden = zeroed(rows, width)?;
-        project.run(0, &pixels, &mut hidden, &mut timing.pack)?;
+        project.run(0, &pixels, &mut [&mut hidden], &mut timing.pack)?;
         add_residual(&mut hidden, &pack.host[pack.pos.clone()]);
 
         let mut norm = zeroed(rows, width)?;
@@ -180,11 +179,20 @@ impl VisionEncoder {
 
         for (layer, weights) in pack.norms.iter().enumerate() {
             let [input, query, key, post_attn, pre_ffn, post_ffn] = weights.each_ref().map(|r| &pack.host[r.clone()]);
-            let id = 1 + layer * LAYER_GRAPHS;
+            let id = 1 + layer * pack.layout.layer_graphs();
             measure(&mut timing.norm, || norm_into(pool, &hidden, input, eps, &mut norm))?;
-            project.run(id, &norm, &mut q, &mut timing.pack)?;
-            project.run(id + 1, &norm, &mut k, &mut timing.pack)?;
-            project.run(id + 2, &norm, &mut v, &mut timing.pack)?;
+            let id = match pack.layout {
+                Layout::Separate => {
+                    project.run(id, &norm, &mut [&mut q], &mut timing.pack)?;
+                    project.run(id + 1, &norm, &mut [&mut k], &mut timing.pack)?;
+                    project.run(id + 2, &norm, &mut [&mut v], &mut timing.pack)?;
+                    id + 3
+                }
+                Layout::Shared => {
+                    project.run(id, &norm, &mut [&mut q, &mut k, &mut v], &mut timing.pack)?;
+                    id + 1
+                }
+            };
             measure(&mut timing.norm, || {
                 norm_in_place(pool, &mut q, d.head_dim, Some(query), eps)?;
                 norm_in_place(pool, &mut k, d.head_dim, Some(key), eps)?;
@@ -193,20 +201,29 @@ impl VisionEncoder {
             rotary(pool, &mut q, q_width, d.head_dim, cos, sin)?;
             rotary(pool, &mut k, kv_width, d.head_dim, cos, sin)?;
             attn.run(pool, [&q, &k, &v], &mut context, &mut timing)?;
-            project.run(id + 3, &context, &mut norm, &mut timing.pack)?;
+            project.run(id, &context, &mut [&mut norm], &mut timing.pack)?;
             measure(&mut timing.norm, || norm_in_place(pool, &mut norm, width, Some(post_attn), eps))?;
             add_residual(&mut hidden, &norm);
 
             measure(&mut timing.norm, || norm_into(pool, &hidden, pre_ffn, eps, &mut norm))?;
-            project.run(id + 4, &norm, &mut gate, &mut timing.pack)?;
-            project.run(id + 5, &norm, &mut up, &mut timing.pack)?;
+            let id = match pack.layout {
+                Layout::Separate => {
+                    project.run(id + 1, &norm, &mut [&mut gate], &mut timing.pack)?;
+                    project.run(id + 2, &norm, &mut [&mut up], &mut timing.pack)?;
+                    id + 3
+                }
+                Layout::Shared => {
+                    project.run(id + 1, &norm, &mut [&mut gate, &mut up], &mut timing.pack)?;
+                    id + 2
+                }
+            };
             measure(&mut timing.act, || {
                 each_row(pool, &mut gate, d.ffn, rows, |r, gate| {
                     gelu_mul_in_place_fast(gate, &up[r * d.ffn..(r + 1) * d.ffn]);
                     Ok(())
                 })
             })?;
-            project.run(id + 6, &gate, &mut norm, &mut timing.pack)?;
+            project.run(id, &gate, &mut [&mut norm], &mut timing.pack)?;
             measure(&mut timing.norm, || norm_in_place(pool, &mut norm, width, Some(post_ffn), eps))?;
             add_residual(&mut hidden, &norm);
         }
@@ -218,7 +235,7 @@ impl VisionEncoder {
         })?;
         measure(&mut timing.norm, || norm_in_place(pool, &mut pooled, width, None, eps))?;
         let mut embeddings = zeroed(pooled_rows, d.out)?;
-        project.run(pack.graphs.len() - 1, &pooled, &mut embeddings, &mut timing.pack)?;
+        project.run(pack.graphs.len() - 1, &pooled, &mut [&mut embeddings], &mut timing.pack)?;
         let tokens = SoftTokens::new(pooled_rows, d.out, embeddings)?;
         timing.finish(start.elapsed(), project.timing)?;
         Ok((tokens, timing))
@@ -230,11 +247,17 @@ struct Projector<'a, B: ?Sized> {
     pack: &'a Pack,
     pool: Option<&'a ThreadPool>,
     clipped: Vec<f32>,
+    joined: Vec<f32>,
     timing: ProjectionTiming,
 }
 
-impl<B: LinearBackend + ?Sized> Projector<'_, B> {
-    fn run(&mut self, id: usize, x: &[f32], out: &mut [f32], pack_time: &mut Duration) -> Result<()> {
+impl<'a, B: LinearBackend + ?Sized> Projector<'a, B> {
+    fn new(backend: &'a mut B, pack: &'a Pack, pool: Option<&'a ThreadPool>) -> Self {
+        Self { backend, pack, pool, clipped: Vec::new(), joined: Vec::new(), timing: ProjectionTiming::default() }
+    }
+
+    /// Run graph `id` and write each projection in its output to its own buffer.
+    fn run(&mut self, id: usize, x: &[f32], outs: &mut [&mut [f32]], pack_time: &mut Duration) -> Result<()> {
         let g = &self.pack.graphs[id];
         let x = measure(pack_time, || {
             let invalid = || Error::invalid(format!("{}: non-finite input", g.name));
@@ -262,20 +285,48 @@ impl<B: LinearBackend + ?Sized> Projector<'_, B> {
         })?;
         let in_scale = &self.pack.scales[g.scales.start..g.scales.start + g.input];
         let op = ProjectOp { graph_id: id, x, k: g.input, n: g.output, rows: x.len() / g.input, in_scale };
-        self.backend.project_profiled(op, out, &mut self.timing)?;
-        let rows = out.len() / g.output;
-        measure(pack_time, || {
-            each_row(self.pool, out, g.output, rows, |_, row| {
-                if row.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::runtime(format!("{}: non-finite output", g.name)));
-                }
-                if g.output_clip.bounded() {
-                    for v in row {
-                        *v = g.output_clip.apply(*v);
+        let rows = op.rows;
+        let invalid = || Error::runtime(format!("{}: non-finite output", g.name));
+        if let ([out], [(_, clip)]) = (&mut *outs, g.parts.as_slice()) {
+            self.backend.project_profiled(op, out, &mut self.timing)?;
+            return measure(pack_time, || {
+                each_row(self.pool, out, g.output, rows, |_, row| {
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err(invalid());
                     }
-                }
-                Ok(())
-            })
+                    if clip.bounded() {
+                        for v in row {
+                            *v = clip.apply(*v);
+                        }
+                    }
+                    Ok(())
+                })
+            });
+        }
+        if outs.len() != g.parts.len() {
+            return Err(Error::invalid(format!("{}: {} outputs for {} parts", g.name, outs.len(), g.parts.len())));
+        }
+        if self.joined.len() < rows * g.output {
+            self.joined = zeroed(rows, g.output)?;
+        }
+        let joined = &mut self.joined[..rows * g.output];
+        self.backend.project_profiled(op, joined, &mut self.timing)?;
+        measure(pack_time, || {
+            let mut start = 0;
+            for (out, &(width, clip)) in outs.iter_mut().zip(&g.parts) {
+                each_row(self.pool, out, width, rows, |r, row| {
+                    let from = &joined[r * g.output + start..][..width];
+                    if from.iter().any(|v| !v.is_finite()) {
+                        return Err(invalid());
+                    }
+                    for (to, &v) in row.iter_mut().zip(from) {
+                        *to = clip.apply(v);
+                    }
+                    Ok(())
+                })?;
+                start += width;
+            }
+            Ok(())
         })
     }
 }
@@ -284,10 +335,16 @@ struct DeviceBackend<'a, S = Session> {
     session: S,
     pack: &'a Pack,
     pool: Option<&'a ThreadPool>,
+    encodings: Vec<Option<VlaRowInput>>,
     gain: Vec<f32>,
+    band: Vec<u8>,
 }
 
-impl<S: PrefillSession> DeviceBackend<'_, S> {
+impl<'a, S: PrefillSession> DeviceBackend<'a, S> {
+    fn new(session: S, pack: &'a Pack, pool: Option<&'a ThreadPool>, encodings: Vec<Option<VlaRowInput>>) -> Self {
+        Self { session, pack, pool, encodings, gain: Vec::new(), band: Vec::new() }
+    }
+
     fn project_timed(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut impl PrefillTiming) -> Result<()> {
         let ProjectOp { graph_id, x, k, n, rows, .. } = op;
         let g = &self.pack.graphs[graph_id];
@@ -295,19 +352,16 @@ impl<S: PrefillSession> DeviceBackend<'_, S> {
         for r in (0..rows).step_by(g.seq) {
             let count = (rows - r).min(g.seq);
             let io = Rows { x: &x[r * k..], xs: k, k, y: &mut out[r * n..], ys: n, n };
-            prefill_project(
-                &mut self.session,
-                self.pool,
-                graph_id,
-                Some(&g.name),
-                None,
-                None,
-                &self.pack.scales[g.scales.clone()],
-                &mut self.gain,
-                io,
-                count,
-                timing,
-            )?;
+            let (session, pool, name) = (&mut self.session, self.pool, Some(g.name.as_str()));
+            let (scales, gain) = (&self.pack.scales[g.scales.clone()], &mut self.gain);
+            if let Some(encoding) = &self.encodings[graph_id] {
+                let band = &mut self.band;
+                prefill_project_encoded(
+                    session, pool, graph_id, name, None, None, encoding, band, scales, gain, io, count, false, timing,
+                )?;
+            } else {
+                prefill_project(session, pool, graph_id, name, None, None, scales, gain, io, count, timing)?;
+            }
         }
         Ok(())
     }

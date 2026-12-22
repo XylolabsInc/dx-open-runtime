@@ -166,17 +166,12 @@ fn clipping_wraps_the_projection() {
         }
     }
     let encoder = Fixture::new().load(1).unwrap();
-    let mut project = Projector {
-        backend: &mut Probe,
-        pack: &encoder.pack,
-        pool: None,
-        clipped: Vec::new(),
-        timing: ProjectionTiming::default(),
-    };
+    let mut probe = Probe;
+    let mut project = Projector::new(&mut probe, &encoder.pack, None);
     let x = [1.0, -2.0, 0.125, 0.0];
     let mut out = [0.0; 4];
     let mut pack_time = Duration::ZERO;
-    project.run(1, &x, &mut out, &mut pack_time).unwrap();
+    project.run(1, &x, &mut [&mut out], &mut pack_time).unwrap();
     assert_eq!(out, [0.5, -0.5, 0.125, 0.0]);
     assert_eq!(x, [1.0, -2.0, 0.125, 0.0]);
 }
@@ -240,6 +235,66 @@ fn tiny_pack_runs_end_to_end_on_mock_and_bf16_backends() {
     assert!(err.to_string().contains("non-finite BF16"));
 }
 
+/// One graph for `q`, `k`, `v` and one for `gate`, `up` hold the rows of the separate graphs, so the CPU path must
+/// give the same bytes with the same weight file. Each part keeps its own clip bounds.
+#[test]
+fn shared_graphs_match_separate_ones() {
+    let fixture = Fixture::new();
+    let separate = fixture.load(2).unwrap();
+    let weights: Vec<f32> =
+        (0..separate.pack.weight_count).map(|i| ((i * 37 + 11) % 29) as f32 / 16.0 - 0.875).collect();
+    fixture.write(
+        "dense.bf16",
+        weights.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>(),
+    );
+    let dense = fixture.0.join("dense.bf16");
+    let run = |encoder: &VisionEncoder| {
+        encoder.encode_with_backend(&mut encoder.fp32_backend(&dense).unwrap(), &Fixture::pixels()).unwrap().0
+    };
+    let bounds = |line: &str| line.split_whitespace().skip(4).map(str::to_owned).collect::<Vec<_>>();
+    let set_input = |line: &str, from: &str| {
+        let (mut words, from) = (line.split_whitespace().map(str::to_owned).collect::<Vec<_>>(), bounds(from));
+        words[4..6].clone_from_slice(&from[..2]);
+        words.join(" ")
+    };
+    // parts of one graph share the input clip of its first projection
+    let mut lines: Vec<String> = GRAPHS.lines().map(str::to_owned).collect();
+    for (to, from) in [(2, 1), (3, 1), (6, 5)] {
+        lines[to] = set_input(&lines[to], &lines[from].clone());
+    }
+    fixture.write("vit_graphs.txt", lines.join("\n") + "\n");
+    let want = run(&fixture.load(2).unwrap());
+    let merge = |name: &str, ids: &[usize]| {
+        let words: Vec<Vec<&str>> = ids.iter().map(|&i| lines[i].split_whitespace().collect()).collect();
+        let total: usize = words.iter().map(|w| w[2].parse::<usize>().unwrap()).sum();
+        let parts: Vec<_> = words.iter().map(|w| format!("{} {} {}", w[2], w[6], w[7])).collect();
+        let first = &words[0];
+        format!("{name} {} {total} {} {} {} {} {}", first[1], first[3], first[4], first[5], ids.len(), parts.join(" "))
+    };
+    let shared = [
+        merge("patch", &[0]),
+        merge("v00_qkv", &[1, 2, 3]),
+        merge("v00_o", &[4]),
+        merge("v00_mlp_in", &[5, 6]),
+        merge("v00_down", &[7]),
+        merge("embed_proj", &[8]),
+    ];
+    fixture.write("vit_graphs.txt", shared.join("\n") + "\n");
+    // the two shared inputs appear once each instead of three times and twice
+    fixture.write("scales.f32", 1.25f32.to_le_bytes().repeat(SCALE_COUNT - 3 * 4));
+    let encoder = fixture.load(2).unwrap();
+    assert_eq!((encoder.pack.layout, encoder.pack.graphs.len()), (Layout::Shared, 6));
+    let got = run(&encoder);
+    assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
+    assert_eq!(got, want);
+
+    let good = shared.join("\n") + "\n";
+    for (from, to) in [("v00_qkv", "v00_q"), (" 0.25 3 4 ", " 0.25 2 4 "), ("v00_down", "v00_up")] {
+        fixture.write("vit_graphs.txt", good.replacen(from, to, 1));
+        assert!(fixture.load(1).is_err(), "{from} -> {to}");
+    }
+}
+
 /// The device path through the production session on a mock card: padded outputs, uneven scales and a
 /// short last block (8 rows in graphs of 3) must give what the CPU path gives with the same weights.
 #[test]
@@ -296,9 +351,9 @@ fn device_backend_on_a_mock_card_matches_the_cpu_path() {
         }));
     }
     let plan = MockPlan::open(&paths).unwrap();
-    encoder.pack.check_models(&paths, plan.models()).unwrap();
+    let encodings = encoder.pack.check_models(&paths).unwrap();
     let session = plan.load(MockSubmission::Fast, 0).unwrap();
-    let mut device = DeviceBackend { session, pack: &encoder.pack, pool: encoder.pool.as_ref(), gain: Vec::new() };
+    let mut device = DeviceBackend::new(session, &encoder.pack, encoder.pool.as_ref(), encodings);
     let (got, timing) = encoder.encode_with_backend(&mut device, &pixels).unwrap();
     assert!(want.data.iter().any(|v| v.abs() > 0.1), "a reference of zeros proves nothing");
     let peak = want.data.iter().fold(0.0f32, |m, v| m.max(v.abs()));
