@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const RMAP: [u8; 960] = [3; 960];
 
@@ -735,4 +736,91 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     assert!(s.arena_call_bound(call, carry, Some(&[9; 64]), None).is_err());
     assert!(s.arena_call_bound(call, ArenaBinding { input_bytes: Some(96), ..carry }, Some(&[9; 96]), None).is_err());
     assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+}
+
+/// Three graphs with inputs and outputs of different sizes, on a card whose device memory keeps every byte.
+fn checked_session(f: &Fixture) -> (Arc<Mutex<MockCard>>, Session) {
+    let card = MockCard::fresh();
+    {
+        let mut c = card.lock().unwrap();
+        c.exec_inf_us = Some(5);
+        c.device_memory = true;
+    }
+    let files = f.graphs(&[(b"first weights", 1), (b"second weights", 3), (b"third weights", 2)]);
+    (card, SessionPlan::open(&files).unwrap().load(Submission::Fast, 0).unwrap())
+}
+
+/// `n` calls in order, each on a new input; the output of every call.
+fn walk(s: &mut Session, n: usize) -> Result<Vec<Vec<f32>>> {
+    (0..n)
+        .map(|i| {
+            let g = i % 3;
+            let m = &s.model(g).unwrap();
+            let (x, y) = (m.inputs[0].elements(), m.outputs[0].elements());
+            let mut out = vec![0.0; y];
+            s.run_f32(g, &vec![i as f32 + 0.5; x], &mut out)?;
+            Ok(out)
+        })
+        .collect()
+}
+
+#[test]
+fn the_output_check_changes_no_output_and_covers_every_graph() {
+    let f = Fixture::new();
+    let (_, mut plain) = checked_session(&f);
+    let want = walk(&mut plain, 600).unwrap();
+    assert_eq!(plain.outputs_checked(), None);
+    drop(plain);
+    let (card, mut s) = checked_session(&f);
+    s.check_outputs(true).unwrap();
+    assert_eq!(walk(&mut s, 600).unwrap(), want);
+    let (checked, calls) = s.outputs_checked().unwrap();
+    assert_eq!(calls, 600);
+    assert!((290..=300).contains(&checked), "{checked}");
+    s.check_outputs(false).unwrap();
+    assert_eq!(s.outputs_checked(), None);
+    // The plan slot is taken once, however often the check is turned on.
+    let top = s.top_slot;
+    s.check_outputs(true).unwrap();
+    assert_eq!(s.top_slot, top);
+    drop(s);
+    drop(card);
+}
+
+#[test]
+fn an_output_left_unwritten_is_found() {
+    let f = Fixture::new();
+    for (graph, written) in [(0, 0), (1, 0), (2, 0), (1, 128)] {
+        let (card, mut s) = checked_session(&f);
+        s.check_outputs(true).unwrap();
+        walk(&mut s, 12).unwrap();
+        let at = s.graphs[graph].request.weight_offset;
+        assert!(written < s.model(graph).unwrap().output_bytes as usize);
+        card.lock().unwrap().short_write = Some((at, written));
+        let err = walk(&mut s, 12).unwrap_err();
+        assert!(err.message.contains(&format!("graph {graph} reported success but did not write")), "{err}");
+        // Nothing runs after that.
+        assert!(walk(&mut s, 1).is_err());
+    }
+    // Without the check the same fault goes unnoticed.
+    let (card, mut s) = checked_session(&f);
+    walk(&mut s, 12).unwrap();
+    card.lock().unwrap().short_write = Some((s.graphs[1].request.weight_offset, 0));
+    assert!(walk(&mut s, 12).is_ok());
+}
+
+#[test]
+fn the_output_check_judges_only_fp32_tensors() {
+    let f = Fixture::new();
+    let (card, mut s) = checked_session(&f);
+    s.check_outputs(true).unwrap();
+    walk(&mut s, 12).unwrap();
+    // As if graph 1's output were INT8: 64 bytes of 0xFF are then a valid run of -1.
+    s.graphs[1].model.outputs[0].dtype = DType::I8;
+    card.lock().unwrap().short_write = Some((s.graphs[1].request.weight_offset, 0));
+    let before = s.outputs_checked().unwrap().0;
+    for _ in 0..8 {
+        s.submit(1).unwrap();
+    }
+    assert_eq!(s.outputs_checked().unwrap().0, before);
 }

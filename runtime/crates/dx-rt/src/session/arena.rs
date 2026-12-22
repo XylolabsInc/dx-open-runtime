@@ -260,6 +260,9 @@ impl Session {
         self.device.install(&plan, None)?;
         self.device.execute(slot, false)?;
         let response = self.device.result(0)?;
+        if let Some(c) = &mut self.output_check {
+            c.skip_call();
+        }
         if let Some(r) = read {
             r.copy_from_slice(&host(&self.device.os, Host::Window(PAGE as usize + input), output)[..output]);
         }

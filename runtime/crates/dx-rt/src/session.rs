@@ -31,6 +31,8 @@ use std::time::Duration;
 
 #[path = "session/arena.rs"]
 mod arena;
+#[path = "session/output_check.rs"]
+mod output_check;
 #[path = "session/resident.rs"]
 mod resident;
 #[cfg(test)]
@@ -263,6 +265,10 @@ pub struct Session {
     last_exec: Option<ExecTiming>,
     /// Persistent device arena for [`Session::arena_call`].
     arena: Option<ArenaState>,
+    /// The debug check of [`Session::check_outputs`].
+    output_check: Option<output_check::OutputCheck>,
+    /// Plan slot of the check's own calls, kept when it is turned off.
+    check_slot: Option<u32>,
 }
 
 /// One installed shared-input group (see [`Session::with_groups`]).
@@ -432,6 +438,8 @@ impl Session {
             exec_timing: false,
             last_exec: None,
             arena: None,
+            output_check: None,
+            check_slot: None,
         };
         s.load(
             &paths,
@@ -663,6 +671,9 @@ impl Session {
         }
         for (first, count) in self.group_specs.clone() {
             self.install_group(first, count)?;
+        }
+        if std::env::var_os("DX_CHECK_OUTPUTS").as_deref() == Some("1".as_ref()) {
+            self.check_outputs(true)?;
         }
         Ok(())
     }
@@ -1051,7 +1062,19 @@ impl Session {
         }
         self.graphs[index].request.req_id = self.serial;
         self.pending = true;
-        let (response, timing) = if self.device.os.window_len() != 0 && index < self.fast_count {
+        if self.coherent.get(index) != Some(&true)
+            && let Some(c) = &mut self.output_check
+        {
+            c.drop_pattern();
+        }
+        let (response, timing) = if self.output_check.is_some() && self.coherent.get(index) == Some(&true) {
+            let (res, timing) = measure_exec(self.exec_timing, || self.execute_checked(index));
+            let r = res?;
+            self.last_inf_us[index] = update_inf_estimate(self.last_inf_us[index], r.inf_time);
+            let timing = timing
+                .map(|(start, dur_us)| ExecTiming::Single(ExecSpan { start, dur_us, fw_us: u64::from(r.inf_time) }));
+            (r, timing)
+        } else if self.device.os.window_len() != 0 && index < self.fast_count {
             if self.async_ok && self.async_reap {
                 let prev = self.last_inf_us[index];
                 let wait_us = async_reap_wait_us(prev, self.spin, self.async_margin_us);
@@ -2025,6 +2048,9 @@ impl Drop for Session {
         {
             self.async_slot = None;
             self.pending = false;
+        }
+        if let Some((checked, calls)) = self.outputs_checked() {
+            eprintln!("dx-rt: checked {checked} outputs of {calls} graph calls for bytes left unwritten");
         }
     }
 }

@@ -26,6 +26,7 @@ pub(crate) struct Device {
     pub info: DeviceInfo,
     scheduled: bool,
     bound: u32,
+    executions: u64,
 }
 
 fn command(cmd: Command) -> String {
@@ -112,7 +113,7 @@ impl Device {
         let os = OsDevice::open(Path::new(DEVICE)).map_err(|e| Error::system(DEVICE, &e))?;
         os.try_lock().map_err(|e| Error::system("lock /dev/dxrt0", &e))?;
         let info = identify(&os)?;
-        Ok(Self { os, info, scheduled: false, bound: 0 })
+        Ok(Self { os, info, scheduled: false, bound: 0, executions: 0 })
     }
 
     /// Execution ABI 3 limits, or all zero when the driver lacks a usable ABI 3.
@@ -160,11 +161,18 @@ impl Device {
         self.os.install_plan(plan, io).map_err(|e| Error::system("FAST_PLAN", &e))
     }
 
+    /// Plans started so far.
+    pub fn executions(&self) -> u64 {
+        self.executions
+    }
+
     pub fn execute(&mut self, slot: u32, batch: bool) -> Result<()> {
+        self.executions += 1;
         self.os.exec(slot, batch).map_err(|e| Error::system(if batch { "EXEC_BATCH" } else { "EXEC_SYNC" }, &e))
     }
 
     pub fn submit_async(&mut self, slot: u32) -> Result<()> {
+        self.executions += 1;
         self.os.exec_submit(slot).map_err(|e| Error::system("EXEC_SUBMIT", &e))
     }
 
@@ -174,6 +182,7 @@ impl Device {
 
     #[allow(dead_code)]
     pub fn exec_chain(&mut self, chain: &Chain) -> Result<()> {
+        self.executions += 1;
         self.os.exec_chain(chain).map_err(|e| Error::system("EXEC_CHAIN", &e))
     }
 

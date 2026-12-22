@@ -65,6 +65,13 @@ pub struct MockCard {
     pub exec_inf_us: Option<u32>,
     pub fail_next_wait: bool,
     pub fail_waits_remaining: usize,
+    /// Batch member whose completion record reports a failure.
+    pub bad_member: Option<usize>,
+    /// Window plans go through device memory: the input is copied in, every graph fills its output with FP32
+    /// values made from its input and WEIGHT offset, and the outputs are copied back.
+    pub device_memory: bool,
+    /// The next runs of this graph (by WEIGHT offset) write only this many output bytes.
+    pub short_write: Option<(u32, usize)>,
     pub eval: Option<EvalFn>,
     open_files: usize,
     mapped: bool,
@@ -122,6 +129,9 @@ impl MockCard {
             exec_inf_us: None,
             fail_next_wait: false,
             fail_waits_remaining: 0,
+            bad_member: None,
+            device_memory: false,
+            short_write: None,
             eval: None,
             open_files: 0,
             mapped: false,
@@ -154,14 +164,14 @@ pub(crate) enum Host {
     Window(usize),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct InstalledSlot {
     input: Host,
     input_bytes: usize,
     output: Host,
     output_bytes: usize,
-    count: usize,
-    weights: [u32; dx_uapi::MAX_OPS],
+    input_offset: usize,
+    graphs: Vec<dx_uapi::FastGraph>,
 }
 
 /// A file on the mock card. Card memory persists across file lifetimes.
@@ -337,8 +347,8 @@ impl MockDevice {
                 input_bytes: plan.input_bytes as usize,
                 output,
                 output_bytes: out_bytes,
-                count,
-                weights: plan.graph.map(|g| g.weight_offset),
+                input_offset: plan.input_offset as usize,
+                graphs: plan.graph[..count].to_vec(),
             },
         );
         Ok(())
@@ -365,12 +375,12 @@ impl MockDevice {
             let mut card = self.card.lock().unwrap();
             card.executed_slots.push(slot);
             if let Some(spec) = self.installed.get(&slot) {
-                let weights = spec.weights[..spec.count].iter().map(|&at| card.memory[at as usize]).collect();
+                let weights = spec.graphs.iter().map(|g| card.memory[g.weight_offset as usize]).collect();
                 card.executed_weights.push(weights);
             }
             card.eval.take()
         };
-        if let (Some(spec), Some(f)) = (self.installed.get(&slot).copied(), eval.as_mut()) {
+        if let (Some(spec), Some(f)) = (self.installed.get(&slot).cloned(), eval.as_mut()) {
             let inp = self.read_host_slice(spec.input, spec.input_bytes);
             let mut out = vec![0u8; spec.output_bytes];
             f(slot, &inp, &mut out);
@@ -381,8 +391,28 @@ impl MockDevice {
         }
     }
 
+    fn run_through_memory(&mut self, slot: u32) {
+        let page = dx_uapi::PAGE as usize;
+        let mut card = self.card.lock().unwrap();
+        let Some(s) = self.installed.get(&slot).cloned().filter(|_| card.device_memory) else { return };
+        let (at, mut out) = (s.input_offset, s.input_offset + s.input_bytes);
+        card.memory[at..out].copy_from_slice(&self.window[page..page + s.input_bytes]);
+        // The value depends on the graph and on the first input value, so every call writes something new.
+        let x = f32::from_le_bytes(card.memory[at..at + 4].try_into().unwrap());
+        for g in &s.graphs {
+            let y: Vec<u8> =
+                (0..g.output_bytes / 4).flat_map(|i| (x + g.weight_offset as f32 + i as f32).to_le_bytes()).collect();
+            let n = card.short_write.filter(|w| w.0 == g.weight_offset).map_or(y.len(), |w| w.1);
+            card.memory[out..out + n].copy_from_slice(&y[..n]);
+            // The copy back takes everything behind the input, as the driver's does.
+            let back = page + out - at;
+            self.window[back..back + y.len()].copy_from_slice(&card.memory[out..out + y.len()]);
+            out += g.output_arena as usize;
+        }
+    }
+
     fn write_mock_response(&mut self, slot: u32, inf_us: u32) {
-        let count = self.installed.get(&slot).map_or(1, |spec| spec.count);
+        let count = self.installed.get(&slot).map_or(1, |spec| spec.graphs.len());
         let size = std::mem::size_of::<Response>();
         for (i, response) in self.window.chunks_exact_mut(size).take(count).enumerate() {
             response.fill(0);
@@ -394,7 +424,7 @@ impl MockDevice {
 
     pub fn exec(&mut self, slot: u32, batch: bool) -> io::Result<()> {
         if let Some(spec) = self.installed.get(&slot) {
-            assert_eq!(batch, spec.count > 1, "slot {slot} with {} graphs", spec.count);
+            assert_eq!(batch, spec.graphs.len() > 1, "slot {slot} with {} graphs", spec.graphs.len());
         }
         let inf = {
             let mut card = self.card.lock().unwrap();
@@ -406,7 +436,12 @@ impl MockDevice {
                 return Err(busy());
             }
             self.run_mock_eval(slot);
+            self.run_through_memory(slot);
             self.write_mock_response(slot, inf_us);
+            if let Some(i) = self.card.lock().unwrap().bad_member {
+                let status = i * size_of::<Response>() + 12;
+                self.window[status..status + 4].copy_from_slice(&(-5i32).to_ne_bytes());
+            }
             Ok(())
         } else {
             Err(io::Error::from(io::ErrorKind::Unsupported))
