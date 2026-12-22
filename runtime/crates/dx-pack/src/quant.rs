@@ -14,8 +14,7 @@
 //! `Tile::ok`): the two halves of the length word are equal, the tile's output channels `n` (low half
 //! of word 94 / 179) are a positive multiple of 64, and `n x K x bits == 8 x 64 x length` with `K`
 //! the input rows (high half of word 99 / 184). An INT8 tile whose graph stores fewer than 64 outputs
-//! sets bit 11 of the control word and loads only the stored rows: its length is a whole number of
-//! rows, below that of the full group. Other fetches, raw loads such as RMSNorm gamma, stay
+//! names 16, 32 or 48 of them in bits 12:11 of the control word (1, 2 or 3) and loads only those rows. Other fetches, raw loads such as RMSNorm gamma, stay
 //! INT8 and are not counted. A fetch with a packed width (W2 to W7) that is not a weight tile is
 //! an inconsistent weight fetch and an error, as `dxcc validate` reports it.
 
@@ -51,8 +50,9 @@ const FETCH_UNIT: u32 = 64;
 const SLOTS: [(usize, usize, usize, usize, usize); 2] = [(130, 131, 125, 94, 99), (215, 216, 210, 179, 184)];
 /// Output channels per tile group.
 const LANES: u64 = 64;
-/// Control-word bit of a tile that loads part of an output group (words 125 and 210).
-const PARTIAL: u32 = 1 << 11;
+/// Outputs per count in a control word's bits 12:11 (words 125 and 210): a tile that loads part of
+/// an output group.
+const PARTIAL: u64 = 16;
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// One weight fetch of one command.
@@ -107,17 +107,10 @@ pub fn weight_fetches(rmap: &[u8]) -> Result<Vec<WeightFetch>> {
             let (high, low) = (word(len) >> 16, word(len) & 0xFFFF);
             let (n, k) = (u64::from(word(outputs) & 0xFFFF), u64::from(word(rows) >> 16));
             let loaded = u64::from(FETCH_UNIT) * u64::from(high);
-            // Part of one INT8 group: `loaded / k` of its 64 outputs.
-            let partial = bits == 8
-                && word(ctrl) & PARTIAL != 0
-                && n == LANES
-                && k > 0
-                && loaded.is_multiple_of(k)
-                && loaded / k < LANES;
-            let tile = high == low
-                && n > 0
-                && n.is_multiple_of(LANES)
-                && (n * k * u64::from(bits) == 8 * loaded || partial);
+            let part = PARTIAL * u64::from((word(ctrl) >> 11) & 3);
+            let partial = bits == 8 && part != 0 && n == LANES && k > 0 && loaded == part * k;
+            let tile =
+                high == low && n > 0 && n.is_multiple_of(LANES) && (n * k * u64::from(bits) == 8 * loaded || partial);
             if bits != 8 && !tile {
                 return Err(Error::format(format!(
                     "command {command} PE{pe}: inconsistent weight fetch: W{bits} width field, but not a weight tile \
@@ -897,7 +890,11 @@ mod tests {
         assert_eq!(f, [WeightFetch { command: 0, pe: 0, bits: 8, bytes: 24_576, tile: true }]);
         assert!(verify_quant(&quant(Some(WeightBits::W8), vec![]), &f).is_ok());
         assert!(verify_quant(&quant(Some(WeightBits::W4), vec![]), &f).is_err());
-        // Without the bit, with a broken row, or at a packed width it is no partial tile.
+        // 32 and 48 stored outputs.
+        assert!(weight_fetches(&words(0x1041, 768)).unwrap()[0].tile);
+        assert!(weight_fetches(&words(0x1841, 1152)).unwrap()[0].tile);
+        // Without the count, with another count's length, or at a packed width it is no partial tile.
+        assert!(!weight_fetches(&words(0x1041, 384)).unwrap()[0].tile);
         assert!(!weight_fetches(&words(0x041, 384)).unwrap()[0].tile);
         assert!(!weight_fetches(&words(0x841, 385)).unwrap()[0].tile);
         assert!(weight_fetches(&words(0x821, 192)).is_err());
