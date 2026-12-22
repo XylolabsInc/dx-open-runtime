@@ -105,11 +105,21 @@ fn rotary_uses_two_independent_axes() {
 
 #[test]
 fn attention_matches_plain_bidirectional_reference() {
-    let (rows, heads, kv_heads, hd) = (35, 4, 2, 8);
+    // the second case fills more than one block of queries, two panels of value channels and short tails
+    for (rows, heads, kv_heads, hd) in [(35, 4, 2, 8), (53, 4, 2, 20)] {
+        let mut attention = Attention::new(rows, heads, hd, kv_heads * hd).unwrap();
+        // the second round has other inputs: nothing may be left from the first
+        for round in [0.0f32, 0.37] {
+            attention_round(&mut attention, (rows, heads, kv_heads, hd), round);
+        }
+    }
+}
+
+fn attention_round(attention: &mut Attention, (rows, heads, kv_heads, hd): (usize, usize, usize, usize), round: f32) {
     let (qw, kvw) = (heads * hd, kv_heads * hd);
-    let q: Vec<_> = (0..rows * qw).map(|i| (i as f32 + 1.0).sin()).collect();
-    let k: Vec<_> = (0..rows * kvw).map(|i| (i as f32 * 0.7).cos()).collect();
-    let v: Vec<_> = (0..rows * kvw).map(|i| i as f32 / 100.0 - 1.0).collect();
+    let q: Vec<_> = (0..rows * qw).map(|i| (i as f32 + 1.0 + round).sin()).collect();
+    let k: Vec<_> = (0..rows * kvw).map(|i| (i as f32 * 0.7 + round).cos()).collect();
+    let v: Vec<_> = (0..rows * kvw).map(|i| (i % 700) as f32 / 100.0 - 1.0 + round).collect();
     let mut want = vec![0.0; q.len()];
     for r in 0..rows {
         for h in 0..heads {
@@ -126,7 +136,6 @@ fn attention_matches_plain_bidirectional_reference() {
     }
     let mut got = vec![0.0; want.len()];
     let pool = crate::pool(2).unwrap();
-    let mut attention = Attention::new(rows, heads, hd, kvw).unwrap();
     attention.run(pool.as_ref(), [&q, &k, &v], &mut got, &mut VisionTiming::default()).unwrap();
     close(&got, &want);
     let mut serial = vec![0.0; want.len()];
@@ -483,8 +492,6 @@ fn shared_graph_lists_are_checked() {
     assert_eq!((layout, graphs.len(), graphs[5].parts.len()), (Layout::Shared, 10, 3));
     assert_eq!(weights, graphs.iter().map(|g| g.input * g.output).sum::<usize>());
     for (from, to) in [
-        ("v01_qkv 4 12 3 -2 2 3 4 -1 1 4 -0.5 0.5 4", "v01_qkv 4 10 3 -2 2 3 4 -1 1 3 -0.5 0.5 3"),
-        ("v00_qkv 4 12 3 -2 2 3 4 -1 1 4 -0.5 0.5 4", "v00_qkv 4 10 3 -2 2 3 4 -1 1 3 -0.5 0.5 3"),
         ("v00_mlp_in 4 16 3 -1e30 1e30 2 8", "v00_mlp_in 4 16 3 -1e30 1e30 2 9"),
         ("v00_mlp_in 4 16 3 -1e30 1e30 2", "v00_mlp_in 4 16 3 -1e30 1e30 3"),
         ("v00_mlp_in 4 16 3 -1e30 1e30 2", "v00_mlp_in 4 16 3 -1e30 1e30 18446744073709551615"),
@@ -496,6 +503,46 @@ fn shared_graph_lists_are_checked() {
         fixture.write("vit_graphs.txt", good.replacen(from, to, 1));
         assert!(read_graphs(&path, &dims).is_err(), "{from} -> {to}");
     }
+
+    // two query heads of 4: key/value widths of 4 and 8 are both legal, but all layers need the same one
+    dims.heads = 2;
+    let list = |kv: [usize; 2]| {
+        let layer = |l: usize| {
+            let (kv, q) = (kv[l], 8);
+            format!(
+                "v0{l}_qkv 4 {} 3 -1 1 3 {q} -1 1 {kv} -1 1 {kv} -1 1\nv0{l}_o {q} 4 3 -1 1 1 4 -1 1\n\
+                 v0{l}_mlp_in 4 16 3 -1 1 2 8 -1 1 8 -1 1\nv0{l}_down 8 4 3 -1 1 1 4 -1 1\n",
+                q + 2 * kv
+            )
+        };
+        format!("{}\n{}{}{}\n", lines[0], layer(0), layer(1), lines[5])
+    };
+    for (kv, good) in [([4, 4], true), ([8, 8], true), ([4, 8], false), ([8, 4], false), ([3, 3], false)] {
+        fixture.write("vit_graphs.txt", list(kv));
+        assert_eq!(read_graphs(&path, &dims).is_ok(), good, "key/value widths {kv:?}");
+    }
+}
+
+#[test]
+fn changed_graph_files_are_noticed() {
+    let fixture = Fixture::new();
+    let encoder = fixture.load(1).unwrap();
+    let graphs = fixture.0.join("graphs");
+    let write = |inv: f32, output: usize| -> Vec<Checked> {
+        for g in &encoder.pack.graphs {
+            let path = graphs.join(format!("{}.dxnn", g.name));
+            write_vla_row_dxnn(&path, g.seq, g.input, output, "single", inv, 0.0, 0.0, b"w", 960);
+        }
+        let paths = encoder.pack.graph_paths(&graphs).unwrap();
+        paths.iter().zip(&encoder.pack.graphs).map(|(p, g)| dx_rt::inspect_vla_row(p, g.input).unwrap()).collect()
+    };
+    let models = |files: &[Checked]| files.iter().map(|(model, _)| model.clone()).collect::<Vec<_>>();
+    fs::create_dir_all(&graphs).unwrap();
+    let (checked, grid, shape) = (write(127.0, 64), write(126.5, 64), write(127.0, 128));
+    assert!(same_files(&checked, &models(&checked), &checked));
+    assert!(!same_files(&checked, &models(&grid), &grid), "another INT8 grid");
+    assert!(!same_files(&checked, &models(&shape), &checked), "another shape in the plan");
+    assert!(!same_files(&checked, &models(&checked)[1..], &checked), "a missing graph");
 }
 
 #[test]
@@ -522,6 +569,7 @@ fn int8_graph_files_are_checked() {
         write_vla_row_dxnn(&q, rows, input, output, kind, inv, 0.0, low_gain, b"w", 960);
         let err = encoder.pack.check_models(&paths).unwrap_err().to_string();
         assert!(err.contains("v00_q.dxnn"), "{rows} {input} {output} {kind} {inv}: {err}");
+        assert_eq!(err.contains("INT8 input grid"), inv != 127.0, "{err}");
     }
 }
 

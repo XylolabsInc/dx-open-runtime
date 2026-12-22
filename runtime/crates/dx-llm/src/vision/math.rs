@@ -2,10 +2,10 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::{VisionTiming, measure, zeroed};
-use crate::Result;
 use crate::host_simd::{rms_fast, rms_in_place_fast, softmax_fast_in_place};
 use crate::kernels::axpy;
 use crate::prefill::each_row;
+use crate::{Error, Result};
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
@@ -104,14 +104,22 @@ pub(super) struct Attention {
 impl Attention {
     pub(super) fn new(patches: usize, heads: usize, dim: usize, kv_width: usize) -> Result<Self> {
         let kv_heads = kv_width / dim;
-        let panels = |n: usize, rows: usize| vec![[0.0; PANEL]; kv_heads * n.div_ceil(PANEL) * rows];
+        let panels = |n: usize, rows: usize| -> Result<Vec<[f32; PANEL]>> {
+            let size = kv_heads.checked_mul(n.div_ceil(PANEL)).and_then(|size| size.checked_mul(rows));
+            let size = size.ok_or_else(|| Error::invalid("vision attention size overflow"))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size)
+                .map_err(|_| Error::runtime(format!("cannot allocate {size} attention panels")))?;
+            data.resize(size, [0.0; PANEL]);
+            Ok(data)
+        };
         Ok(Self {
             patches,
             heads,
             kv_heads,
             dim,
-            keys: panels(patches, dim),
-            values: panels(dim, patches),
+            keys: panels(patches, dim)?,
+            values: panels(dim, patches)?,
             scores: zeroed(patches, patches)?,
             context: zeroed(patches, dim)?,
         })

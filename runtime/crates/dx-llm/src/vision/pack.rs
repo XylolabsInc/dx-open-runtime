@@ -92,9 +92,17 @@ impl Graph {
         };
         let inputs = match encoding {
             None => check_rows(model, self.seq, self.input, padded) && model.inputs.iter().all(shape),
-            // rows are scaled to a peak of 1, so the grid must hold [-1, 1] with nearly all codes
             Some(VlaRowInput::Single(grid)) => {
-                grid.radius >= 1.0 && grid.inv >= 126.0 && check_encoded_rows(model, 1, self.seq, self.input, padded)
+                // rows are scaled to a peak of 1
+                if grid.radius < 1.0 || grid.inv < 126.0 {
+                    return Err(Error::invalid(format!(
+                        "{}: the INT8 input grid (inv={}, off={}) must hold [-1, 1] with nearly all codes",
+                        path.display(),
+                        grid.inv,
+                        grid.off
+                    )));
+                }
+                check_encoded_rows(model, 1, self.seq, self.input, padded)
             }
             Some(VlaRowInput::Projection2 { .. }) => false,
         };

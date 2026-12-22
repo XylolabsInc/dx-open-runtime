@@ -13,7 +13,7 @@ use crate::multimodal::SoftTokens;
 use crate::pack::Table16;
 use crate::prefill::{PrefillSession, PrefillTiming, Rows, each_row, prefill_project, prefill_project_encoded};
 use crate::{Error, Result, Submission, Timing, add_residual};
-use dx_rt::{Session, SessionPlan, VlaRowInput};
+use dx_rt::{Model, Session, SessionPlan, VlaRowInput};
 use math::{Attention, norm_in_place, norm_into, rotary, spatial_pool};
 use pack::{Layout, PATCH_WIDTH, PIXEL_ROWS, Pack, check_size, read_f32};
 use rayon::ThreadPool;
@@ -125,7 +125,7 @@ impl VisionEncoder {
         let checked = self.pack.check_models(&paths)?;
         let plan = SessionPlan::open(&paths)?;
         // the plan opens the files again: they must still be the ones that were checked
-        if !checked.iter().map(|(model, _)| model).eq(plan.models()) || self.pack.check_models(&paths)? != checked {
+        if !same_files(&checked, plan.models(), &self.pack.check_models(&paths)?) {
             return Err(Error::invalid(format!("{}: graph files changed while loading", graphs.display())));
         }
         let session = plan.load(submission, spin_us)?;
@@ -247,6 +247,13 @@ impl VisionEncoder {
         timing.finish(start.elapsed(), project.timing)?;
         Ok((tokens, timing))
     }
+}
+
+type Checked = (Model, Option<VlaRowInput>);
+
+/// Whether the files checked before the session plan, the plan's own models and the files checked after it agree.
+fn same_files(before: &[Checked], plan: &[Model], after: &[Checked]) -> bool {
+    before == after && before.iter().map(|(model, _)| model).eq(plan)
 }
 
 struct Projector<'a, B: ?Sized> {
