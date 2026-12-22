@@ -4,6 +4,8 @@
 //! on the NPU, light ops and attention on the host. `--sim DXCC_SIM` runs the projections in
 //! `dxcc-sim` instead and never opens the device.
 
+mod asr;
+
 use dx_llm::ctc::{CtcEncoder, CtcPack, SimBackend, ctc_greedy_collapse, encode_with_backend};
 use dx_llm::{Error, Result, Submission};
 use std::collections::BTreeSet;
@@ -116,7 +118,7 @@ fn run() -> Result<()> {
     if o.feats.is_empty() {
         return Err(Error::invalid(USAGE));
     }
-    std::fs::create_dir_all(output).map_err(|e| Error::system(&format!("mkdir {}", output.display()), &e))?;
+    asr::prepare_outputs(output, &o.feats, &[".tokens", ".logits.f32"])?;
 
     let mut engine = match &o.sim {
         Some(sim) => {

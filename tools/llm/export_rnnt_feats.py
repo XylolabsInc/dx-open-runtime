@@ -4,6 +4,7 @@
 """Export unpadded Nemotron 3.5 ASR log-mel files for dx_open_rnnt."""
 
 import argparse
+from os.path import realpath
 from pathlib import Path
 
 from transformers import AutoProcessor
@@ -36,10 +37,20 @@ def main():
     if len({path.stem for path in args.audio}) != len(args.audio):
         parser.error("each audio file must have a distinct filename stem")
     try:
-        processor = AutoProcessor.from_pretrained(args.snapshot, local_files_only=True)
         args.output.mkdir(parents=True, exist_ok=True)
-        for path in args.audio:
-            export_clip(processor, path, args.output / f"{path.stem}.f32")
+        output_dir = args.output.resolve()
+        outputs = [output_dir / f"{path.stem}.f32" for path in args.audio]
+        inputs = {Path(realpath(path)) for path in args.audio}
+        inputs.update(Path(realpath(path.parent)) / path.name for path in args.audio)
+        for output in outputs:
+            if output in inputs:
+                raise ValueError(f"output {output} is also an input file")
+        for output in outputs:
+            output.unlink(missing_ok=True)
+
+        processor = AutoProcessor.from_pretrained(args.snapshot, local_files_only=True)
+        for path, output in zip(args.audio, outputs, strict=True):
+            export_clip(processor, path, output)
     except (KeyError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"error: {exc}\n")
 

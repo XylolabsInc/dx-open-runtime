@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Run offline Nemotron 3.5 ASR on DX-M1 or with dxcc-sim.
 
+mod asr;
+
 use dx_llm::ctc::SimBackend;
 use dx_llm::rnnt::{RnntDims, RnntOutput, RnntPack, RnntRunner, transcribe_with_backend};
 use dx_llm::{Error, Result, Submission};
@@ -141,21 +143,26 @@ fn run() -> Result<()> {
     dx_llm::build_info::check("dx_open_rnnt", o.allow_generic_build)?;
     let pack_dir = o.pack.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
     let graphs = o.graphs.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+    let output = if o.dry_run {
+        None
+    } else {
+        let output = o.output.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+        if o.feats.is_empty() {
+            return Err(Error::invalid(USAGE));
+        }
+        asr::prepare_outputs(output, &o.feats, &[".tokens"])?;
+        Some(output)
+    };
     let mut pack = RnntPack::load(pack_dir)?;
     pack.set_activation_planes(o.planes)?;
     let dims = pack.dims().clone();
     dims.prompt_id(o.prompt_id)?;
-    if o.dry_run {
+    let Some(output) = output else {
         let (n, graph_bytes, device_bytes) = pack.plan_check(graphs)?;
         println!("DRY_RUN_OK graphs={n} graph_bytes={graph_bytes} device_bytes={device_bytes}");
         return Ok(());
-    }
+    };
 
-    let output = o.output.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
-    if o.feats.is_empty() {
-        return Err(Error::invalid(USAGE));
-    }
-    std::fs::create_dir_all(output).map_err(|e| Error::system(&format!("mkdir {}", output.display()), &e))?;
     let sim_work;
     let mut engine = if let Some(sim) = &o.sim {
         sim_work = SimWork::create(output)?;
