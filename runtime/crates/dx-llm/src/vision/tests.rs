@@ -701,6 +701,44 @@ fn packs_that_need_too_much_memory_are_refused() {
         let err = fixture.load(1).unwrap_err().to_string();
         assert!(err.contains(expected), "ffn {ffn}: got {err}, expected {expected}");
     }
+    // a 128-row graph takes 128 rows for 8 patches: more than the limit, although 16 padded rows would fit
+    fixture.write("g4vit.txt", HOST.replacen("g4vit 1 4 8", &format!("g4vit 1 4 {}", 1 << 22), 1));
+    for (rows, expected) in [(3, "scales.f32: expected"), (128, "4 GiB")] {
+        let graphs = GRAPHS
+            .replace("v00_gate 4 8 3", &format!("v00_gate 4 {} {rows}", 1 << 22))
+            .replace("v00_up 4 8", &format!("v00_up 4 {}", 1 << 22))
+            .replace("v00_down 8", &format!("v00_down {}", 1 << 22));
+        fixture.write("vit_graphs.txt", graphs);
+        let err = fixture.load(1).unwrap_err().to_string();
+        assert!(err.contains(expected), "{rows} rows: got {err}, expected {expected}");
+    }
+    // 40 layers of width 2^23 on 4 patches: the buffers fit, the RMSNorm weights of all layers do not
+    let (width, depth) = (1usize << 23, 40);
+    let mut host = format!("g4vit {depth} {width} 8 1 4 4 2 3 2 2 1e-6\npos {}\ncos 16\nsin 16\n", 4 * width);
+    let clips = "3 -1e30 1e30 -1e30 1e30\n";
+    let mut graphs = format!("patch 768 {width} {clips}");
+    for l in 0..depth {
+        for (name, size) in
+            [("in", width), ("q", 4), ("k", 4), ("post_attn", width), ("pre_ffn", width), ("post_ffn", width)]
+        {
+            host += &format!("v{l:02}_{name}_ln {size}\n");
+        }
+        for (name, input, output) in [
+            ("q", width, 4),
+            ("k", width, 4),
+            ("v", width, 4),
+            ("o", 4, width),
+            ("gate", width, 8),
+            ("up", width, 8),
+            ("down", 8, width),
+        ] {
+            graphs += &format!("v{l:02}_{name} {input} {output} {clips}");
+        }
+    }
+    fixture.write("g4vit.txt", host);
+    fixture.write("vit_graphs.txt", graphs + &format!("embed_proj {width} 3 {clips}"));
+    let err = fixture.load(1).unwrap_err().to_string();
+    assert!(err.contains("host tables or scales are larger than 4 GiB"), "got {err}");
 }
 
 #[test]

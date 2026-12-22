@@ -61,9 +61,12 @@ impl Dims {
     fn working_floats(&self, kv_width: usize, graphs: &[Graph]) -> Option<usize> {
         let input = graphs.iter().map(|g| g.input).max()?;
         let output = graphs.iter().map(|g| g.output).max()?;
-        // hidden and norm; q and context; k and v with their panels, padded to 16; gate and up; scores
+        // hidden, norm and pooled; pixels; q and context, once more per head; k and v with their panels, padded to 16;
+        // gate and up; scores
         let widths = [
-            (self.width, 2),
+            (self.width, 3),
+            (PATCH_WIDTH, 1),
+            (self.head_dim, 1),
             (self.query_width(), 2),
             (kv_width, 2),
             ((kv_width / self.head_dim).checked_mul(self.head_dim.checked_next_multiple_of(16)?)?, 2),
@@ -74,7 +77,13 @@ impl Dims {
             (output, 1),
         ];
         let row = widths.iter().try_fold(0usize, |sum, &(width, n)| sum.checked_add(width.checked_mul(n)?))?;
-        self.patches.checked_next_multiple_of(16)?.checked_mul(row)
+        // dxcc-sim takes whole batches and its output is held twice, as bytes and as values
+        let batch = graphs.iter().try_fold(0usize, |most, g| {
+            let rows = self.patches.div_ceil(g.seq).checked_mul(g.seq)?;
+            let width = g.output.checked_next_multiple_of(64)?.checked_mul(2)?.checked_add(g.input)?;
+            Some(most.max(rows.checked_mul(width)?))
+        })?;
+        self.patches.checked_next_multiple_of(16)?.checked_mul(row)?.checked_add(batch)
     }
 }
 
@@ -240,6 +249,9 @@ impl Pack {
         check_config(&config, &dims, kv_width, &graphs)?;
         if dims.working_floats(kv_width, &graphs).is_none_or(|floats| floats > MAX_WORKING_FLOATS) {
             return Err(line_error(&path, 1, "the vision encoder needs more than 4 GiB of working memory per image"));
+        }
+        if host_count.max(scale_count) > MAX_WORKING_FLOATS {
+            return Err(line_error(&path, 1, "the pack's host tables or scales are larger than 4 GiB"));
         }
         let host = read_f32(&dir.join("vit_host.f32"), host_count)?;
         let pool_members = pool_members(&dims, &host[cos.clone()], &host[sin.clone()])?;
