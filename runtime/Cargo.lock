@@ -150,6 +150,7 @@ dependencies = [
  "dxnn",
  "libc",
  "rayon",
+ "sha2",
 ]
 
 [[package]]

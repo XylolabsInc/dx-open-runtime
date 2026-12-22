@@ -8,3 +8,8 @@ The DX-M1 Linux driver patches (dxm1-open, GPL-2.0-only) and the
 Thunderbolt/USB4 setup scripts moved to
 https://github.com/XylolabsInc/dx-open-driver, which carries their
 license and upstream notices.
+
+The image preprocessing in runtime/crates/dx-llm/src/preprocess.rs follows
+OpenCV, PyTorch, Pillow, Albumentations, Isaac-GR00T and Hugging Face
+transformers. Their notices are in
+runtime/crates/dx-llm/THIRD_PARTY_NOTICES.md.

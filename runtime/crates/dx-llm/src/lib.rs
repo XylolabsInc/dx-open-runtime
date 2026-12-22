@@ -5,14 +5,17 @@
 //! in a fixed evaluation order (see [`kernels`]).
 
 pub mod build_info;
+pub mod call_list;
 pub mod dense;
 pub mod driver;
+pub mod host_model;
 pub mod host_simd;
 pub mod kernels;
 pub mod lfm3;
 pub mod multimodal;
 mod pack;
 mod prefill;
+pub mod preprocess;
 mod quant;
 pub mod sample;
 mod shortconv;
