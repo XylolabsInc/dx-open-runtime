@@ -6,6 +6,7 @@
 //! one host scaling. Group names, member order and rows per graph follow the DX-M1 graph builder.
 
 use super::super::pack::{Norm, Op, OpId, TensorId, number, read_text, records};
+use super::super::projection::RowLayout;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
@@ -367,19 +368,21 @@ impl Builder {
     }
 }
 
-/// Rows per graph: the ViT runs its patches in tiles of 128, the DiT 48 rows for the state and actions.
-const VISION_ROWS: usize = 128;
-const MERGER_ROWS: usize = 64;
-const PROMPT_ROWS: usize = 128;
-const TIME_ROWS: usize = 4;
-const DIT_ROWS: usize = 48;
-const STATE_ROWS: usize = 2;
+/// Rows of every graph: patches, prompt tokens, the state and action rows and the time steps all run
+/// in tiles of 128.
+const ROWS: usize = 128;
+
+impl RowLayout for Layout {
+    fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+}
 
 impl Layout {
     pub fn new(c: &Config) -> Self {
         let mut b = Builder::default();
         let (v, t, w, e) = (c.vision_width, c.text_width, c.vl_width, c.dit_width);
-        let patch = b.op("v.patch", (c.patch_features(), v), VISION_ROWS, true);
+        let patch = b.op("v.patch", (c.patch_features(), v), ROWS, true);
         let pos_table = b.host("v.pos_embed", c.pos_grid.pow(2) * v);
         let vision = (0..c.vision_layers)
             .map(|i| {
@@ -387,10 +390,10 @@ impl Layout {
                 VisionBlock {
                     norm1: b.norm(&format!("{n}.norm1"), v),
                     norm2: b.norm(&format!("{n}.norm2"), v),
-                    qkv: b.op(format!("{n}.qkv"), (v, 3 * v), VISION_ROWS, true),
-                    proj: b.op(format!("{n}.proj"), (v, v), VISION_ROWS, true),
-                    fc1: b.op(format!("{n}.fc1"), (v, c.vision_ffn), VISION_ROWS, true),
-                    fc2: b.op(format!("{n}.fc2"), (c.vision_ffn, v), VISION_ROWS, true),
+                    qkv: b.op(format!("{n}.qkv"), (v, 3 * v), ROWS, true),
+                    proj: b.op(format!("{n}.proj"), (v, v), ROWS, true),
+                    fc1: b.op(format!("{n}.fc1"), (v, c.vision_ffn), ROWS, true),
+                    fc2: b.op(format!("{n}.fc2"), (c.vision_ffn, v), ROWS, true),
                 }
             })
             .collect();
@@ -398,8 +401,8 @@ impl Layout {
         let merger = |b: &mut Builder, j: usize, post_shuffle: bool| Merger {
             norm: b.norm(&format!("vm{j}.norm"), if post_shuffle { merged } else { v }),
             post_shuffle,
-            fc1: b.op(format!("vm{j}.fc1"), (merged, merged), MERGER_ROWS, true),
-            fc2: b.op(format!("vm{j}.fc2"), (merged, t), MERGER_ROWS, true),
+            fc1: b.op(format!("vm{j}.fc1"), (merged, merged), ROWS, true),
+            fc2: b.op(format!("vm{j}.fc2"), (merged, t), ROWS, true),
         };
         let deepstack = (0..c.deepstack.len()).map(|j| merger(&mut b, j, true)).collect();
         let merger = merger(&mut b, c.deepstack.len(), false);
@@ -412,10 +415,10 @@ impl Layout {
                     post_norm: b.host(format!("{n}.post_norm"), t),
                     q_norm: b.host(format!("{n}.q_norm"), c.text_dim),
                     k_norm: b.host(format!("{n}.k_norm"), c.text_dim),
-                    qkv: b.op(format!("{n}.qkv"), (t, c.text_query() + 2 * c.text_kv()), PROMPT_ROWS, false),
-                    o: b.op(format!("{n}.o"), (c.text_query(), t), PROMPT_ROWS, false),
-                    gate_up: b.op(format!("{n}.gu"), (t, 2 * c.text_ffn), PROMPT_ROWS, false),
-                    down: b.op(format!("{n}.down"), (c.text_ffn, t), PROMPT_ROWS, false),
+                    qkv: b.op(format!("{n}.qkv"), (t, c.text_query() + 2 * c.text_kv()), ROWS, false),
+                    o: b.op(format!("{n}.o"), (c.text_query(), t), ROWS, false),
+                    gate_up: b.op(format!("{n}.gu"), (t, 2 * c.text_ffn), ROWS, false),
+                    down: b.op(format!("{n}.down"), (c.text_ffn, t), ROWS, false),
                 }
             })
             .collect();
@@ -427,38 +430,38 @@ impl Layout {
                 VlBlock {
                     norm1: b.norm(&format!("{n}.norm1"), w),
                     norm3: b.norm(&format!("{n}.norm3"), w),
-                    qkv: b.op(format!("{n}.qkv"), (w, 3 * w), PROMPT_ROWS, true),
-                    out: b.op(format!("{n}.out"), (w, w), PROMPT_ROWS, true),
-                    ff1: b.op(format!("{n}.ff1"), (w, c.vl_ffn), PROMPT_ROWS, true),
-                    ff2: b.op(format!("{n}.ff2"), (c.vl_ffn, w), PROMPT_ROWS, true),
+                    qkv: b.op(format!("{n}.qkv"), (w, 3 * w), ROWS, true),
+                    out: b.op(format!("{n}.out"), (w, w), ROWS, true),
+                    ff1: b.op(format!("{n}.ff1"), (w, c.vl_ffn), ROWS, true),
+                    ff2: b.op(format!("{n}.ff2"), (c.vl_ffn, w), ROWS, true),
                 }
             })
             .collect();
-        let time1 = b.op("t.l1", (c.time_channels, e), TIME_ROWS, true);
-        let time2 = b.op("t.l2", (e, e), TIME_ROWS, true);
-        let ada = b.op("t.ada", (e, 2 * e * (c.dit_layers + 1)), TIME_ROWS, true);
-        let kv = b.op("d.kv", (w, 2 * e * c.cross_blocks()), PROMPT_ROWS, true);
+        let time1 = b.op("t.l1", (c.time_channels, e), ROWS, true);
+        let time2 = b.op("t.l2", (e, e), ROWS, true);
+        let ada = b.op("t.ada", (e, 2 * e * (c.dit_layers + 1)), ROWS, true);
+        let kv = b.op("d.kv", (w, 2 * e * c.cross_blocks()), ROWS, true);
         let dit = (0..c.dit_layers)
             .map(|i| {
                 let n = format!("d{i:02}");
                 let attention = if i % 2 == 1 {
-                    DitAttention::Joint(b.op(format!("{n}.qkv"), (e, 3 * e), DIT_ROWS, true))
+                    DitAttention::Joint(b.op(format!("{n}.qkv"), (e, 3 * e), ROWS, true))
                 } else {
                     DitAttention::Cross {
-                        query: b.op(format!("{n}.q"), (e, e), DIT_ROWS, true),
+                        query: b.op(format!("{n}.q"), (e, e), ROWS, true),
                         index: i / 2,
                         text: i.is_multiple_of(2 * c.text_every),
                     }
                 };
                 DitBlock {
                     attention,
-                    out: b.op(format!("{n}.out"), (e, e), DIT_ROWS, true),
-                    ff1: b.op(format!("{n}.ff1"), (e, c.dit_ffn), DIT_ROWS, true),
-                    ff2: b.op(format!("{n}.ff2"), (c.dit_ffn, e), DIT_ROWS, true),
+                    out: b.op(format!("{n}.out"), (e, e), ROWS, true),
+                    ff1: b.op(format!("{n}.ff1"), (e, c.dit_ffn), ROWS, true),
+                    ff2: b.op(format!("{n}.ff2"), (c.dit_ffn, e), ROWS, true),
                 }
             })
             .collect();
-        let proj_out = b.op("d.po2", (e, c.dit_output), DIT_ROWS, true);
+        let proj_out = b.op("d.po2", (e, c.dit_output), ROWS, true);
         let position = b.host("d.position_embedding", c.horizon * e);
         let (s, a, hh) = (c.state, c.action, c.head_hidden);
         let embodiments = c
@@ -468,13 +471,13 @@ impl Layout {
                 let n = format!("e{id:02}");
                 Embodiment {
                     id,
-                    state1: b.op(format!("{n}.se1"), (s, hh), STATE_ROWS, true),
-                    state2: b.op(format!("{n}.se2"), (hh, e), STATE_ROWS, true),
-                    action1: b.op(format!("{n}.ae1"), (a, e), c.horizon, true),
-                    action2: b.op(format!("{n}.ae2"), (2 * e, e), c.horizon, true),
-                    action3: b.op(format!("{n}.ae3"), (e, e), c.horizon, true),
-                    decode1: b.op(format!("{n}.ad1"), (c.dit_output, hh), DIT_ROWS, true),
-                    decode2: b.op(format!("{n}.ad2"), (hh, a), DIT_ROWS, true),
+                    state1: b.op(format!("{n}.se1"), (s, hh), ROWS, true),
+                    state2: b.op(format!("{n}.se2"), (hh, e), ROWS, true),
+                    action1: b.op(format!("{n}.ae1"), (a, e), ROWS, true),
+                    action2: b.op(format!("{n}.ae2"), (2 * e, e), ROWS, true),
+                    action3: b.op(format!("{n}.ae3"), (e, e), ROWS, true),
+                    decode1: b.op(format!("{n}.ad1"), (c.dit_output, hh), ROWS, true),
+                    decode2: b.op(format!("{n}.ad2"), (hh, a), ROWS, true),
                 }
             })
             .collect();

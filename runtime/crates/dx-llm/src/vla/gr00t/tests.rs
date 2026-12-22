@@ -81,6 +81,7 @@ fn config_matches_the_projection_groups_of_the_graph_builder() {
     for name in ["vm0.fc1", "vm1.fc2", "l01.gu", "s0.ff2", "t.ada", "d.kv", "d00.q", "d01.qkv", "d.po2", "e07.ad2"] {
         assert!(names.contains(&name), "{name}");
     }
+    assert!(layout.ops.iter().all(|op| op.rows == 128), "every GR00T graph has 128 rows");
     let op = |name: &str| layout.ops.iter().find(|op| op.name == name).unwrap();
     assert_eq!((op("t.ada").input, op("t.ada").output), (8, 2 * 8 * 3));
     assert_eq!((op("d.kv").input, op("d.kv").output), (16, 2 * 8));
@@ -111,7 +112,8 @@ fn host_fp32_zero_weights_return_the_noise_and_every_stage() {
     let mut wrong = observation(2, None);
     wrong.tokens.retain(|&t| t != 63);
     assert!(model.infer(&wrong, InferenceOptions::default()).is_err());
-    assert!(Gr00t::open(&dir.0, Weights::Graphs(&dir.0)).is_err());
+    let err = Gr00t::open(&dir.0, Weights::Graphs(&dir.0)).unwrap_err().to_string();
+    assert!(err.contains("prefill.txt"), "{err}");
 }
 
 #[test]

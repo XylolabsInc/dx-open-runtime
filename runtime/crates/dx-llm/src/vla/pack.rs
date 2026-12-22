@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Model geometry, projection names and host tensors of a VLA pack.
 
+use super::projection::RowLayout;
 use super::{ACTION_ROWS, CHUNK_ROWS};
 use crate::{Error, Result};
 use dx_uapi::MappedFile;
@@ -484,13 +485,24 @@ impl Layout {
             connector_tokens: (c.grid() / c.shuffle).pow(2),
         }
     }
+}
 
-    pub fn vision_live_rows(&self, id: OpId) -> Option<usize> {
+impl RowLayout for Layout {
+    fn ops(&self) -> &[Op] {
+        &self.ops
+    }
+
+    fn vision_live_rows(&self, id: OpId) -> Option<usize> {
         if id == self.connector {
             Some(self.connector_tokens)
         } else {
             self.ops[id].name.starts_with("vision_").then_some(self.vision_tokens)
         }
+    }
+
+    fn fused_ffns(&self) -> Vec<(OpId, [OpId; 2])> {
+        let layers = self.vision.iter().chain(&self.prefix).map(|layer| &layer.ffn);
+        layers.chain(self.expert.iter().map(|layer| &layer.ffn)).map(|ffn| (ffn.fused, [ffn.up, ffn.down])).collect()
     }
 }
 

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static row projections shared by the policy stages.
 
-use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
+use super::pack::{Op, OpId, Tensors, number, optional_text, read_text, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
 use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, SessionPlan, Submission, Tensor, VlaRowInput};
@@ -25,6 +25,25 @@ fn check_residency(bytes: u64) -> Result<()> {
     }
     Ok(())
 }
+
+/// What the graph manifest needs from a policy's layout.
+pub(super) trait RowLayout {
+    fn ops(&self) -> &[Op];
+
+    /// Rows a vision projection carries per submission, when its graph may have 256 or 512 rows.
+    fn vision_live_rows(&self, _id: OpId) -> Option<usize> {
+        None
+    }
+
+    /// Fused feed-forward graphs and the up and down projections each replaces.
+    fn fused_ffns(&self) -> Vec<(OpId, [OpId; 2])> {
+        Vec::new()
+    }
+}
+
+/// Most output tiles of one projection, and the most submitted as one group.
+const MAX_TILES: usize = 8;
+const MAX_GROUP: usize = 3;
 
 pub(super) trait Projections: Debug + Send {
     fn fused(&self, id: OpId) -> bool;
@@ -93,6 +112,8 @@ struct Tile {
 struct Graph {
     rows: usize,
     first: usize,
+    /// Input width of the graphs: the projection's, or that rounded up to 64.
+    input: usize,
     group: Option<usize>,
     tiles: Vec<Tile>,
     scale_at: Option<usize>,
@@ -111,8 +132,15 @@ struct Manifest {
 }
 
 impl Manifest {
-    fn parse(layout: &Layout, dir: &Path, linear: &str, fused: &str, map: &str, twoplane: &str) -> Result<Self> {
-        let ids: HashMap<_, _> = layout.ops.iter().enumerate().map(|(i, op)| (op.name.as_str(), i)).collect();
+    fn parse(
+        layout: &impl RowLayout,
+        dir: &Path,
+        linear: &str,
+        fused: &str,
+        map: &str,
+        twoplane: &str,
+    ) -> Result<Self> {
+        let ids: HashMap<_, _> = layout.ops().iter().enumerate().map(|(i, op)| (op.name.as_str(), i)).collect();
         let mut remap = HashMap::new();
         for (line, row) in records(map) {
             if !(2..=3).contains(&row.len())
@@ -123,35 +151,36 @@ impl Manifest {
             }
         }
         let mut plan = Self {
-            graphs: (0..layout.ops.len()).map(|_| Graph::default()).collect(),
-            small: vec![false; layout.ops.len()],
+            graphs: (0..layout.ops().len()).map(|_| Graph::default()).collect(),
+            small: vec![false; layout.ops().len()],
             scale_count: 0,
             twoplane: HashSet::new(),
         };
         let mut names = HashSet::new();
-        let mut variants: Vec<BTreeMap<usize, Graph>> = (0..layout.ops.len()).map(|_| BTreeMap::new()).collect();
-        let mut scale_at = vec![None; layout.ops.len()];
+        let mut variants: Vec<BTreeMap<usize, Graph>> = (0..layout.ops().len()).map(|_| BTreeMap::new()).collect();
+        let mut scale_at = vec![None; layout.ops().len()];
         for (text, fused, file) in [(linear, false, "prefill.txt"), (fused, true, "ffn.txt")] {
             for (line, row) in records(text) {
                 let invalid = || Error::invalid(format!("invalid {file} line {line}"));
                 let [op, graph, rows, input, output, padded] = row[..] else { return Err(invalid()) };
                 let id = *ids.get(op).ok_or_else(invalid)?;
-                let spec = &layout.ops[id];
+                let spec = &layout.ops()[id];
                 let rows = number(rows, "graph rows")?;
                 let input: usize = number(input, "graph input")?;
                 let output: usize = number(output, "tile output")?;
                 let padded = number(padded, "padded tile output")?;
-                let g = variants[id].entry(rows).or_insert_with(|| Graph { rows, ..Graph::default() });
+                let g = variants[id].entry(rows).or_insert_with(|| Graph { rows, input, ..Graph::default() });
                 if spec.fused != fused
                     || (spec.rows != rows && !(layout.vision_live_rows(id).is_some() && matches!(rows, 256 | 512)))
-                    || spec.input != input
+                    || (input != spec.input && input != spec.input.next_multiple_of(64))
+                    || input != g.input
                     || output == 0
                     || output > spec.output
                     || !(output..=output + 127).contains(&padded)
                     || graph.is_empty()
                     || !graph.bytes().all(|x| x.is_ascii_alphanumeric() || x == b'_')
                     || !names.insert(graph)
-                    || g.tiles.len() == 3
+                    || g.tiles.len() == MAX_TILES
                 {
                     return Err(invalid());
                 }
@@ -170,7 +199,7 @@ impl Manifest {
             return Err(Error::invalid("graph_map.txt refers to an undeclared graph"));
         }
         for (id, mut variants) in variants.into_iter().enumerate() {
-            let op = &layout.ops[id];
+            let op = &layout.ops()[id];
             for graph in variants.values() {
                 if graph.tiles.iter().map(|tile| tile.output).sum::<usize>() != op.output {
                     return Err(Error::invalid(format!(
@@ -187,20 +216,15 @@ impl Manifest {
             }
         }
         let mut replaced = HashSet::new();
-        let ffns = layout
-            .vision
-            .iter()
-            .chain(&layout.prefix)
-            .map(|layer| &layer.ffn)
-            .chain(layout.expert.iter().map(|layer| &layer.ffn));
-        for ffn in ffns {
-            if !plan.graphs[ffn.fused].tiles.is_empty() {
-                replaced.extend([ffn.up, ffn.down]);
-                plan.graphs[ffn.up].tiles.clear();
-                plan.graphs[ffn.down].tiles.clear();
+        for (fused, parts) in layout.fused_ffns() {
+            if !plan.graphs[fused].tiles.is_empty() {
+                for part in parts {
+                    replaced.insert(part);
+                    plan.graphs[part].tiles.clear();
+                }
             }
         }
-        for (id, (op, g)) in layout.ops.iter().zip(&plan.graphs).enumerate() {
+        for (id, (op, g)) in layout.ops().iter().zip(&plan.graphs).enumerate() {
             if !op.fused && g.tiles.is_empty() && !replaced.contains(&id) {
                 if !op.host_allowed {
                     return Err(Error::invalid(format!("missing graph for {}", op.name)));
@@ -212,7 +236,7 @@ impl Manifest {
             let invalid = |reason: &str| Error::invalid(format!("twoplane.txt line {line}: {reason}"));
             let [name] = row[..] else { return Err(invalid("expected one op name")) };
             let id = *ids.get(name).ok_or_else(|| invalid(&format!("unknown op {name}")))?;
-            if layout.ops[id].fused || plan.graphs[id].tiles.is_empty() {
+            if layout.ops()[id].fused || plan.graphs[id].tiles.is_empty() {
                 return Err(invalid(&format!("{name} must be an unfused NPU projection")));
             }
             plan.twoplane.insert(id);
@@ -220,7 +244,7 @@ impl Manifest {
         Ok(plan)
     }
 
-    fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
+    fn open(pack: &Path, dir: &Path, layout: &impl RowLayout) -> Result<Self> {
         Self::parse(
             layout,
             dir,
@@ -231,16 +255,16 @@ impl Manifest {
         )
     }
 
-    fn load(mut self, layout: &Layout) -> Result<(Session, Vec<Graph>)> {
+    fn load(mut self, layout: &impl RowLayout) -> Result<(Session, Vec<Graph>)> {
         let (mut paths, mut groups) = (Vec::new(), Vec::new());
-        for (id, (g, op)) in self.graphs.iter_mut().zip(&layout.ops).enumerate() {
+        for (id, (g, op)) in self.graphs.iter_mut().zip(layout.ops()).enumerate() {
             g.first = paths.len();
             let (mut input_bytes, mut outputs) = (0, 0u64);
             let mut output_extent = 0;
             let mut shared_input = None;
             let twoplane = self.twoplane.contains(&id);
             for tile in &g.tiles {
-                let (model, encoder) = dx_rt::inspect_vla_row(&tile.path, op.input)?;
+                let (model, encoder) = dx_rt::inspect_vla_row(&tile.path, g.input)?;
                 let model = if twoplane && encoder.is_none() {
                     let (model, conversion) = dx_rt::inspect_row_conversion(&tile.path).map_err(|e| {
                         Error::new(e.kind, format!("twoplane.txt op {} ({}): {e}", op.name, tile.path.display()))
@@ -254,7 +278,7 @@ impl Manifest {
                     Some(VlaRowInput::Single(_)) => !op.fused && !twoplane,
                     Some(VlaRowInput::Projection2 { .. }) => !op.fused && twoplane,
                     None => matches!(model.inputs.as_slice(), [t] if t.dtype == DType::F32
-                        && t.batch == 1 && t.rows == g.rows && t.channels == op.input),
+                        && t.batch == 1 && t.rows == g.rows && t.channels == op.input && g.input == op.input),
                 };
                 if let Some(encoder) = encoder {
                     g.encoded.push(encoder);
@@ -276,7 +300,9 @@ impl Manifest {
                 paths.push(tile.path.as_path());
             }
             g.transfer_bytes = Some((input_bytes as usize, output_extent as usize));
-            if g.tiles.len() > 1 && (g.encoded.is_empty() || g.encoded.windows(2).all(|w| w[0] == w[1])) {
+            if (2..=MAX_GROUP).contains(&g.tiles.len())
+                && (g.encoded.is_empty() || g.encoded.windows(2).all(|w| w[0] == w[1]))
+            {
                 g.group = Some(groups.len());
                 groups.push((g.first, g.tiles.len()));
             }
@@ -361,11 +387,11 @@ pub(super) struct DeviceProjections<D = Session> {
 }
 
 impl DeviceProjections {
-    pub fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
+    pub fn open(pack: &Path, dir: &Path, layout: &impl RowLayout) -> Result<Self> {
         let plan = Manifest::open(pack, dir, layout)?;
         crate::check_quant(pack, &[dir], plan.graphs.iter().flat_map(|g| g.tiles.iter().map(|t| &t.path)))?;
         let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
-        let small = Matrices::open(&pack.join("small.f32"), &layout.ops, |id, _| plan.small[id])?;
+        let small = Matrices::open(&pack.join("small.f32"), layout.ops(), |id, _| plan.small[id])?;
         let (device, graphs) = plan.load(layout)?;
         Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
     }
@@ -684,7 +710,7 @@ impl RowScratch {
 mod tests {
     use super::*;
     use crate::vla::Runner;
-    use crate::vla::pack::Config;
+    use crate::vla::pack::{Config, Layout};
     use crate::vla::tests::{TINY, TestDir, tensor_file};
     use std::fmt::Write as _;
 
@@ -1375,5 +1401,52 @@ mod tests {
         assert_eq!((combined, auto), (3_757_830_144, 3_758_354_432));
         assert!(check_residency(combined).is_ok());
         assert!(check_residency(auto).unwrap_err().to_string().contains("3.5 GiB residency limit"));
+    }
+
+    struct Wide(Vec<Op>);
+
+    impl RowLayout for Wide {
+        fn ops(&self) -> &[Op] {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn manifest_takes_many_tiles_rounded_widths_and_planes_per_projection() {
+        let op = |name: &str, input, output| Op {
+            name: name.into(),
+            input,
+            output,
+            rows: 128,
+            bias: None,
+            fused: false,
+            host_allowed: false,
+        };
+        let layout = Wide(vec![op("t.ada", 1536, 101_376), op("e24.se1", 132, 1024), op("l00.down", 6144, 2048)]);
+        let dir = Path::new("graphs");
+        let mut text = String::new();
+        for i in 0..7 {
+            let n = if i < 6 { 16_384 } else { 3072 };
+            writeln!(text, "t.ada t_ada{i:02} 128 1536 {n} {n}").unwrap();
+        }
+        text += "e24.se1 e24_se1 128 192 1024 1024\nl00.down l00_down 128 6144 2048 2048\n";
+        let map = "t_ada00 row/t.ada00.dxnn\n";
+        let plan = Manifest::parse(&layout, dir, &text, "", map, "l00.down\n").unwrap();
+        assert_eq!((plan.graphs[0].tiles.len(), plan.graphs[1].input, plan.graphs[2].input), (7, 192, 6144));
+        assert_eq!(plan.graphs[0].tiles[0].path, dir.join("row/t.ada00.dxnn"));
+        assert_eq!(plan.twoplane, [2].into());
+        // the scales file follows the projection's own width, not the rounded one
+        assert_eq!(plan.scale_count, 1536 + 101_376 + 132 + 1024 + 6144 + 2048);
+        for (bad, good) in [
+            ("t_ada06 128 1536 3072 3072", "t_ada06 128 1536 3000 3072"),
+            ("e24_se1 128 192", "e24_se1 128 256"),
+            ("e24_se1 128 192", "e24_se1 64 192"),
+            ("l00.down l00_down 128 6144 2048 2048\n", ""),
+        ] {
+            assert!(Manifest::parse(&layout, dir, &text.replace(bad, good), "", "", "").is_err(), "{good}");
+        }
+        let nine: String = (0..9).map(|i| format!("l00.down d{i} 128 6144 1 64\n")).collect();
+        assert!(Manifest::parse(&layout, dir, &nine, "", "", "").unwrap_err().to_string().contains("line 9"));
+        assert!(Manifest::parse(&layout, dir, &text, "", "", "l00.up\n").is_err());
     }
 }

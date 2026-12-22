@@ -15,7 +15,7 @@ mod tests;
 
 use super::observation::fingerprint;
 use super::pack::{Norm, OpId, Tensors};
-use super::projection::{Matrices, Projections};
+use super::projection::{DeviceProjections, Matrices, Projections};
 use super::{ActionChunk, InferenceOptions, Stage, StageTiming, Weights, seeded_noise};
 use crate::kernels::bf16;
 use crate::pack::Table16;
@@ -94,11 +94,7 @@ impl Gr00t {
         )?;
         let projections: Box<dyn Projections> = match weights {
             Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout.ops, |_, _| true)?),
-            Weights::Graphs(_) => {
-                return Err(Error::invalid(
-                    "GR00T-N1.7 runs on host FP32 projections only; device graphs are not wired yet",
-                ));
-            }
+            Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
         };
         Ok(Self { config, layout, host, token_embed, projections })
     }

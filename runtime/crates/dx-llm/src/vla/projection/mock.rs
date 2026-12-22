@@ -24,12 +24,12 @@ impl RowDevice for MockDevice {
     }
 }
 
-pub(in crate::vla) fn mock_projections(layout: &Layout) -> Result<Box<dyn Projections>> {
+pub(in crate::vla) fn mock_projections(layout: &impl RowLayout) -> Result<Box<dyn Projections>> {
     let mut scales = Vec::new();
     let mut weights = Vec::new();
     let mut inputs = Vec::new();
     let graphs = layout
-        .ops
+        .ops()
         .iter()
         .enumerate()
         .map(|(id, op)| {
@@ -53,7 +53,7 @@ pub(in crate::vla) fn mock_projections(layout: &Layout) -> Result<Box<dyn Projec
             graph
         })
         .collect();
-    let small = Matrices::open(Path::new(""), &layout.ops, |_, _| false)?;
+    let small = Matrices::open(Path::new(""), layout.ops(), |_, _| false)?;
     Ok(Box::new(DeviceProjections {
         device: MockDevice { weights, inputs },
         graphs,
