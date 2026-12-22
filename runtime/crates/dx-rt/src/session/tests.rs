@@ -869,3 +869,99 @@ fn the_output_check_judges_only_fp32_tensors() {
     }
     assert_eq!(s.outputs_checked().unwrap().0, before);
 }
+
+/// Like [`checked_session`] with three graphs of one input size, the last two as an installed group.
+fn grouped_session(f: &Fixture) -> (Arc<Mutex<MockCard>>, Session) {
+    let card = MockCard::fresh();
+    {
+        let mut c = card.lock().unwrap();
+        c.exec_inf_us = Some(5);
+        c.device_memory = true;
+    }
+    let files = f.graphs(&[(b"first weights", 2), (b"second weights", 2), (b"third weights", 2)]);
+    let s = SessionPlan::open(&files).unwrap().load_with_groups(Submission::Fast, 0, &[(1, 2)]).unwrap();
+    (card, s)
+}
+
+/// Rounds of a single graph, the installed group and a batch of all three graphs on one input.
+fn walk_groups(s: &mut Session, rounds: usize) -> Result<Vec<Vec<f32>>> {
+    let m = s.model(0).unwrap();
+    let (x, y) = (m.inputs[0].elements(), m.outputs[0].elements());
+    let mut all = Vec::new();
+    for i in 0..rounds {
+        let input = |k: usize| vec![(3 * i + k) as f32 + 0.5; x];
+        let mut out = vec![0.0; y];
+        s.run_f32(0, &input(0), &mut out)?;
+        all.push(out);
+        let mut out = vec![0.0; 2 * y];
+        s.run_group_f32_rows(0, &input(1), &mut out)?;
+        all.push(out);
+        let mut out = vec![0.0; 3 * y];
+        s.run_shared_f32(0, 3, &input(2), &mut out)?;
+        all.push(out);
+    }
+    Ok(all)
+}
+
+#[test]
+fn the_output_check_covers_groups_and_shared_batches() {
+    let f = Fixture::new();
+    let (_card, mut plain) = grouped_session(&f);
+    let want = walk_groups(&mut plain, 200).unwrap();
+    drop(plain);
+    let (_card, mut s) = grouped_session(&f);
+    s.check_outputs(true).unwrap();
+    assert_eq!(walk_groups(&mut s, 200).unwrap(), want);
+    let (checked, calls) = s.outputs_checked().unwrap();
+    assert_eq!(calls, 600);
+    assert!((290..=300).contains(&checked), "{checked}");
+    assert!(s.outputs_never_checked().is_empty());
+    drop(s);
+    // With little room the pattern is cut short: it still covers the start of every group's first output.
+    let (card, mut s) = grouped_session(&f);
+    s.available = {
+        let (_, _, arena) = s.outputs((0, 3));
+        arena - PAGE + 128
+    };
+    s.check_outputs(true).unwrap();
+    walk_groups(&mut s, 20).unwrap();
+    // The last member of the batch of three stays out of reach, so the batch does not count as checked.
+    assert!(s.outputs_checked().unwrap().0 > 0);
+    assert_eq!(s.outputs_never_checked(), [(0, 3)]);
+    // Its first member is still compared: one that writes nothing is found in the batch itself.
+    let m = s.model(0).unwrap();
+    let (x, y) = (m.inputs[0].elements(), m.outputs[0].elements());
+    let first = s.graphs[0].request.weight_offset;
+    let found = (0..4).any(|i| {
+        let input = |k: usize| vec![(3 * i + k) as f32 + 0.25; x];
+        s.run_f32(0, &input(0), &mut vec![0.0; y]).unwrap();
+        s.run_group_f32_rows(0, &input(1), &mut vec![0.0; 2 * y]).unwrap();
+        card.lock().unwrap().short_write = Some((first, 0));
+        let r = s.run_shared_f32(0, 3, &input(2), &mut vec![0.0; 3 * y]);
+        card.lock().unwrap().short_write = None;
+        r.is_err_and(|e| e.message.contains("graph 0 reported success but did not write"))
+    });
+    assert!(found);
+    // Without any room nothing is checked, and the report says what was missed. The batch of three then runs as single
+    // graphs, so every round has five calls.
+    let (_card, mut s) = grouped_session(&f);
+    s.check_outputs(true).unwrap();
+    s.available = 0;
+    walk_groups(&mut s, 4).unwrap();
+    assert_eq!(s.outputs_never_checked(), [(0, 1), (1, 1), (1, 2), (2, 1)]);
+    let report = s.output_check_report().unwrap();
+    let want =
+        "of 0 of 20 calls for bytes left unwritten; never checked in full: 4 kinds of call (graphs 0, 1, 1-2, 2)";
+    assert!(report.ends_with(want), "{report}");
+    // Any member that writes nothing is found and named; the single graph runs first, so graph 0 is found too.
+    for graph in 0..3 {
+        let (card, mut s) = grouped_session(&f);
+        s.check_outputs(true).unwrap();
+        walk_groups(&mut s, 4).unwrap();
+        let at = s.graphs[graph].request.weight_offset;
+        card.lock().unwrap().short_write = Some((at, 0));
+        let err = walk_groups(&mut s, 4).unwrap_err();
+        assert!(err.message.contains(&format!("graph {graph} reported success but did not write")), "{err}");
+        assert!(walk_groups(&mut s, 1).is_err());
+    }
+}

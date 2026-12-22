@@ -9,15 +9,18 @@
 //! output will lie, with its own output behind the pattern. A 64-byte piece of the next output that still
 //! holds the pattern was not written.
 //!
-//! The call that carries is not checked itself, so at most every second call is. Now and then one call
+//! What runs next is known from the time before, so the first pass over the graphs is not checked. If the whole pattern
+//! does not fit in the window, it covers the first part of the next outputs. The call that carries is not checked itself, so at most every second call is. Now and then one call
 //! carries nothing, so that a loop with an even number of calls does not always check the same half.
 //! Only whole pieces inside FP32 output tensors without padding count: no finite value has the pattern's bytes, while
 //! INT8 or INT32 outputs may, and nothing need write the gaps between tensors.
-//! Batches, groups, chains, arena calls and graphs on registered buffers are not checked. With the check on,
-//! [`Session::last_exec`] also contains its own work.
+//! A group or a batch of graphs on one shared input counts as one call: the outputs of all its members follow the input,
+//! so the same pattern covers them. It counts as checked only if every member had a piece to check. Batches with inputs of their own, chains, arena calls and anything on registered
+//! buffers are not checked. With the check on, [`Session::last_exec`] also contains its own work.
 
-use super::{Error, PAGE, Plan, Response, Result, Session, host, host_mut};
+use super::{Error, PAGE, Plan, Result, Session, host, host_mut};
 use crate::device::Host;
+use std::collections::{BTreeSet, HashMap};
 
 /// As FP32 a NaN.
 const PATTERN: u8 = 0xFF;
@@ -27,13 +30,16 @@ const SHIFT: u64 = 251;
 
 #[derive(Debug, Default)]
 pub(crate) struct OutputCheck {
-    /// The graph that ran after each graph last time.
-    next: Vec<Option<usize>>,
-    last: Option<usize>,
+    /// What ran after each call last time. A call is its first graph and its number of graphs.
+    next: HashMap<(usize, usize), (usize, usize)>,
+    last: Option<(usize, usize)>,
     /// Device bytes that hold the pattern, and the device's call count when they were written.
     carried: Option<(u64, u64, u64)>,
     calls: u64,
     checked: u64,
+    /// Every call seen, and those whose outputs were checked at least once.
+    seen: BTreeSet<(usize, usize)>,
+    covered: BTreeSet<(usize, usize)>,
 }
 
 /// An FP32 tensor whose every encoded byte is a value's.
@@ -76,94 +82,135 @@ impl Session {
             self.top_slot -= 1;
             self.check_slot = Some(self.top_slot as u32);
         }
-        self.output_check = Some(OutputCheck { next: vec![None; self.graphs.len()], ..Default::default() });
+        self.output_check = Some(OutputCheck::default());
         Ok(())
     }
 
-    /// `(outputs checked, graph calls seen)` since the check was turned on.
+    /// `(calls whose outputs were checked, calls seen)` since the check was turned on.
     pub fn outputs_checked(&self) -> Option<(u64, u64)> {
         self.output_check.as_ref().map(|c| (c.checked, c.calls))
     }
 
-    /// Run graph `index` on the coherent window and check its output or carry the pattern for the next.
-    pub(super) fn execute_checked(&mut self, index: usize) -> Result<Response> {
+    /// The calls seen since the check was turned on of which it never checked every member's output, as first graph and number of graphs.
+    pub fn outputs_never_checked(&self) -> Vec<(usize, usize)> {
+        self.output_check.as_ref().map_or_else(Vec::new, |c| c.seen.difference(&c.covered).copied().collect())
+    }
+
+    /// The report at the end of a session.
+    pub(super) fn output_check_report(&self) -> Option<String> {
+        let (checked, calls) = self.outputs_checked()?;
+        let mut text = format!("dx-rt: checked the outputs of {checked} of {calls} calls for bytes left unwritten");
+        let missed = self.outputs_never_checked();
+        if !missed.is_empty() {
+            let name = |&(first, count): &(usize, usize)| match count {
+                1 => format!("{first}"),
+                _ => format!("{first}-{}", first + count - 1),
+            };
+            let some: Vec<String> = missed.iter().take(12).map(name).collect();
+            let more = if missed.len() > some.len() { ", ..." } else { "" };
+            text +=
+                &format!("; never checked in full: {} kinds of call (graphs {}{more})", missed.len(), some.join(", "));
+        }
+        Some(text)
+    }
+
+    /// Run a plan on the coherent window: `count` graphs from `first` on one input at `slot`, or a single graph. Checks the
+    /// outputs or carries the pattern for the next call. Completion records and outputs are then where the plain plan
+    /// leaves them.
+    pub(super) fn execute_checked(&mut self, (first, count): (usize, usize), slot: u32) -> Result<()> {
         let mut c = self.output_check.take().expect("the check is on");
-        let r = self.checked(index, &mut c);
+        let r = self.checked((first, count), slot, &mut c);
         self.output_check = Some(c);
         r
     }
 
-    /// The first byte of graph `index`'s output in `[first, last)` of the window where a whole piece still holds the
-    /// pattern, or `Ok(false)` if no piece lies there.
-    fn unwritten(&self, index: usize, start: u64, (first, last): (u64, u64)) -> std::result::Result<bool, u64> {
-        let mut seen = false;
-        for t in self.graphs[index].model.outputs.iter().filter(|t| full(t)) {
-            let from = (start + u64::from(t.offset)).max(first).next_multiple_of(PIECE as u64);
-            let to = (start + u64::from(t.offset) + u64::from(t.bytes)).min(last);
-            if from + PIECE as u64 > to {
-                continue;
-            }
-            seen = true;
-            let y = &host(&self.device.os, Host::Window(from as usize), (to - from) as usize)[..(to - from) as usize];
-            if let Some(i) = y.as_chunks::<PIECE>().0.iter().position(|p| *p == [PATTERN; PIECE]) {
-                return Err(from - start + (i * PIECE) as u64);
-            }
+    /// Window bytes of a call's outputs: their start, their end and the end of the device memory the call may use.
+    pub(super) fn outputs(&self, (first, count): (usize, usize)) -> (u64, u64, u64) {
+        let start = PAGE + u64::from(self.graphs[first].model.input_bytes);
+        let (mut at, mut end) = (start, start);
+        for g in &self.graphs[first..first + count] {
+            end = at + u64::from(g.model.output_bytes);
+            at += u64::from(g.model.output_arena);
         }
-        Ok(seen)
+        (start, end, at)
     }
 
-    fn checked(&mut self, index: usize, c: &mut OutputCheck) -> Result<Response> {
-        let ends = |s: &Self, g: usize| {
-            let m = &s.graphs[g].model;
-            let start = PAGE + u64::from(m.input_bytes);
-            (start, start + u64::from(m.output_bytes))
-        };
-        let (start, end) = ends(self, index);
-        if let Some(last) = c.last.replace(index) {
-            c.next[last] = Some(index);
-        }
-        c.calls += 1;
-        if let Some((from, to, stamp)) = c.carried.take()
-            && stamp == self.device.executions()
-        {
-            self.device.execute(index as u32, false)?;
-            let r = self.device.result(0)?;
-            // The pattern may start behind this output's first bytes, after a longer input.
-            match self.unwritten(index, start, (start.max(from), end.min(to))) {
-                Ok(seen) => c.checked += u64::from(seen),
-                Err(at) => {
+    /// Whether whole pieces of every graph's outputs lie in `[first, last)` of the window. An error names a graph and the
+    /// first byte of its output that still holds the pattern.
+    fn unwritten(&self, call: (usize, usize), (first, last): (u64, u64)) -> Result<bool> {
+        let (mut all, mut at) = (true, self.outputs(call).0);
+        for (i, g) in self.graphs.iter().enumerate().skip(call.0).take(call.1) {
+            let mut seen = false;
+            for t in g.model.outputs.iter().filter(|t| full(t)) {
+                let from = (at + u64::from(t.offset)).max(first).next_multiple_of(PIECE as u64);
+                let to = (at + u64::from(t.offset) + u64::from(t.bytes)).min(last);
+                if from + PIECE as u64 > to {
+                    continue;
+                }
+                seen = true;
+                let n = (to - from) as usize;
+                let y = &host(&self.device.os, Host::Window(from as usize), n)[..n];
+                if let Some(k) = y.as_chunks::<PIECE>().0.iter().position(|p| *p == [PATTERN; PIECE]) {
+                    let byte = from - at + (k * PIECE) as u64;
                     return Err(Error::runtime(format!(
-                        "graph {index} reported success but did not write output byte {at}"
+                        "graph {i} reported success but did not write output byte {byte}"
                     )));
                 }
             }
-            return Ok(r);
+            all &= seen;
+            at += u64::from(g.model.output_arena);
         }
-        let output = u64::from(self.graphs[index].model.output_arena);
-        let to = c.next[index].map_or(0, |n| ends(self, n).1.next_multiple_of(PIECE as u64));
+        Ok(all)
+    }
+
+    fn checked(&mut self, call: (usize, usize), slot: u32, c: &mut OutputCheck) -> Result<()> {
+        let batch = call.1 > 1;
+        let (start, end, arena) = self.outputs(call);
+        if let Some(last) = c.last.replace(call) {
+            c.next.insert(last, call);
+        }
+        c.calls += 1;
+        c.seen.insert(call);
+        if let Some((from, to, stamp)) = c.carried.take()
+            && stamp == self.device.executions()
+        {
+            self.device.execute(slot, batch)?;
+            for i in 0..call.1 {
+                self.device.result(i)?;
+            }
+            // The pattern may start behind the first output's first bytes, after a longer input.
+            if self.unwritten(call, (start.max(from), end.min(to)))? {
+                c.checked += 1;
+                c.covered.insert(call);
+            }
+            return Ok(());
+        }
+        // The pattern reaches to the end of the next outputs, or as far as this call's own outputs leave room.
+        let to = c.next.get(&call).map_or(0, |&n| self.outputs(n).1.next_multiple_of(PIECE as u64));
         let room = (self.device.os.window_len() as u64).min(PAGE + self.available);
-        if c.calls.is_multiple_of(SHIFT) || to < start + PIECE as u64 || to + output > room {
-            self.device.execute(index as u32, false)?;
-            return self.device.result(0);
+        let to = to.min(room.saturating_sub(arena - start) / PIECE as u64 * PIECE as u64);
+        if c.calls.is_multiple_of(SHIFT) || to < start + PIECE as u64 {
+            return self.device.execute(slot, batch);
         }
         let (n, len) = ((to - start) as usize, (end - start) as usize);
         host_mut(&mut self.device.os, Host::Window(start as usize), n)[..n].fill(PATTERN);
-        let slot = self.check_slot.expect("allocated when the check was turned on");
+        let own = self.check_slot.expect("allocated when the check was turned on");
         let mut plan = Plan {
-            slot,
-            count: 1,
+            slot: own,
+            count: call.1 as u32,
             spin_us: self.spin,
             input_offset: PAGE as u32,
             input_bytes: (to - PAGE) as u32,
             ..Plan::default()
         };
-        plan.graph[0] = self.descriptor(index);
+        for (p, graph) in plan.graph.iter_mut().zip(call.0..call.0 + call.1) {
+            *p = self.descriptor(graph);
+        }
         self.device.install(&plan, None)?;
-        self.device.execute(slot, false)?;
-        let r = self.device.result(0)?;
-        // Callers read the output right behind the input.
+        self.device.execute(own, batch)?;
+        // Callers read the outputs right behind the input.
         self.device.os.window_mut().copy_within(to as usize..to as usize + len, start as usize);
         c.carried = Some((start, to, self.device.executions()));
-        Ok(r)
+        Ok(())
     }
 }

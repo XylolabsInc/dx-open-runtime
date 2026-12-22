@@ -792,6 +792,14 @@ impl Session {
         Ok(())
     }
 
+    /// Execute the installed plan of `count` graphs from `first` on one shared window input, with the output check if it is on.
+    fn execute_group(&mut self, first: usize, count: usize, slot: u32) -> Result<()> {
+        match self.output_check {
+            Some(_) => self.execute_checked((first, count), slot),
+            None => self.device.execute(slot, true),
+        }
+    }
+
     /// The group whose first graph is `first`, if one was installed.
     pub fn group_of(&self, first: usize) -> Option<usize> {
         self.groups.iter().position(|g| g.first == first)
@@ -831,7 +839,10 @@ impl Session {
             (g.first, g.count, g.slot, g.input, g.output, g.input_bytes, g.extent);
         fill(&self.graphs[first].model, host_mut(&mut self.device.os, input, input_bytes))?;
         self.pending = true;
-        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        let (exec_res, timing) = measure_exec(self.exec_timing, || match input {
+            Host::Window(_) => self.execute_group(first, count, slot),
+            Host::Buffer(..) => self.device.execute(slot, true),
+        });
         exec_res?;
         let mut us = 0u64;
         for i in 0..count {
@@ -1068,8 +1079,9 @@ impl Session {
             c.drop_pattern();
         }
         let (response, timing) = if self.output_check.is_some() && self.coherent.get(index) == Some(&true) {
-            let (res, timing) = measure_exec(self.exec_timing, || self.execute_checked(index));
-            let r = res?;
+            let (res, timing) = measure_exec(self.exec_timing, || self.execute_checked((index, 1), index as u32));
+            res?;
+            let r = self.device.result(0)?;
             self.last_inf_us[index] = update_inf_estimate(self.last_inf_us[index], r.inf_time);
             let timing = timing
                 .map(|(start, dur_us)| ExecTiming::Single(ExecSpan { start, dur_us, fw_us: u64::from(r.inf_time) }));
@@ -1764,7 +1776,7 @@ impl Session {
         let window = &mut self.device.os.window_mut()[PAGE as usize..PAGE as usize + input_bytes];
         self.graphs[first].model.inputs[0].pack_f32(input, window)?;
         self.pending = true;
-        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.execute_group(first, count, slot));
         exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
@@ -1862,7 +1874,7 @@ impl Session {
         self.graphs[first].model.inputs[0].pack_f32(input, win_in)?;
         self.pending = true;
         // Multi-graph batch plans always execute via EXEC_BATCH (never EXEC_SUBMIT).
-        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.execute_group(first, count, slot));
         exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
@@ -1999,7 +2011,7 @@ impl Session {
             self.graphs[first].model.inputs[0].pack_f32(&input, window)?;
         }
         self.pending = true;
-        let (exec_res, timing) = measure_exec(self.exec_timing, || self.device.execute(slot, true));
+        let (exec_res, timing) = measure_exec(self.exec_timing, || self.execute_group(first, count, slot));
         exec_res?;
         let mut us = 0u64;
         let mut src = PAGE as usize + input_bytes;
@@ -2049,8 +2061,8 @@ impl Drop for Session {
             self.async_slot = None;
             self.pending = false;
         }
-        if let Some((checked, calls)) = self.outputs_checked() {
-            eprintln!("dx-rt: checked {checked} outputs of {calls} graph calls for bytes left unwritten");
+        if let Some(report) = self.output_check_report() {
+            eprintln!("{report}");
         }
     }
 }
