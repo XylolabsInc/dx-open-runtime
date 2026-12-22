@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Static row projections shared by the policy stages.
 
-use super::pack::{Layout, Op, OpId, Tensors, number, optional_text, read_text, records};
+use super::file_sums::FileSums;
+use super::pack::{Layout, Op, OpId, Tensors, number, optional_text_checked, read_text_checked, records};
 use super::profile::{Measure, Off, Phase, VisionProfile};
 use crate::{Error, Result, Timing, kernels, ms};
 use dx_rt::{DType, RowInputConversion, Session, SessionPlan, Submission, Tensor, VlaRowInput};
@@ -43,6 +44,15 @@ pub(super) struct Matrices {
 
 impl Matrices {
     pub fn open(path: &Path, layout: &Layout, load: impl Fn(OpId, &Op) -> bool) -> Result<Self> {
+        Self::open_checked(path, layout, load, None)
+    }
+
+    pub fn open_checked(
+        path: &Path,
+        layout: &Layout,
+        load: impl Fn(OpId, &Op) -> bool,
+        sums: Option<&FileSums>,
+    ) -> Result<Self> {
         let mut expected = Vec::new();
         let index = layout
             .ops
@@ -56,7 +66,7 @@ impl Matrices {
                 })
             })
             .collect();
-        Ok(Self { weights: Tensors::open(path, expected)?, index })
+        Ok(Self { weights: Tensors::open_checked(path, expected, sums)?, index })
     }
 }
 
@@ -221,14 +231,14 @@ impl Manifest {
         Ok(plan)
     }
 
-    fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
+    fn open(pack: &Path, dir: &Path, layout: &Layout, sums: Option<&FileSums>) -> Result<Self> {
         Self::parse(
             layout,
             dir,
-            &read_text(&pack.join("prefill.txt"))?,
-            &optional_text(&pack.join("ffn.txt"))?,
-            &optional_text(&pack.join("graph_map.txt"))?,
-            &optional_text(&pack.join("twoplane.txt"))?,
+            &read_text_checked(&pack.join("prefill.txt"), sums)?,
+            &optional_text_checked(&pack.join("ffn.txt"), sums)?,
+            &optional_text_checked(&pack.join("graph_map.txt"), sums)?,
+            &optional_text_checked(&pack.join("twoplane.txt"), sums)?,
         )
     }
 
@@ -362,11 +372,25 @@ pub(super) struct DeviceProjections<D = Session> {
 }
 
 impl DeviceProjections {
-    pub fn open(pack: &Path, dir: &Path, layout: &Layout) -> Result<Self> {
-        let plan = Manifest::open(pack, dir, layout)?;
-        crate::check_quant(pack, &[dir], plan.graphs.iter().flat_map(|g| g.tiles.iter().map(|t| &t.path)))?;
-        let scales = crate::pack::positive(&pack.join("scales_prefill.f32"), plan.scale_count)?;
-        let small = Matrices::open(&pack.join("small.f32"), layout, |id, _| plan.small[id])?;
+    pub fn open(pack: &Path, dir: &Path, layout: &Layout, sums: Option<&FileSums>) -> Result<Self> {
+        let plan = Manifest::open(pack, dir, layout, sums)?;
+        let mut seen = HashSet::new();
+        let graph_paths: Vec<&Path> = plan
+            .graphs
+            .iter()
+            .flat_map(|g| g.tiles.iter().map(|t| t.path.as_path()))
+            .filter(|p| seen.insert(*p))
+            .collect();
+        if let Some(sums) = sums {
+            sums.check_optional_file(&pack.join("quant.json"))?;
+            sums.check_files_par(&graph_paths)?;
+        }
+        crate::check_quant(pack, &[dir], graph_paths.iter().copied())?;
+        let scales_path = pack.join("scales_prefill.f32");
+        let scales = crate::pack::positive_checked(&scales_path, plan.scale_count, |bytes| {
+            sums.map_or(Ok(()), |s| s.check(&scales_path, bytes))
+        })?;
+        let small = Matrices::open_checked(&pack.join("small.f32"), layout, |id, _| plan.small[id], sums)?;
         let (device, graphs) = plan.load(layout)?;
         Ok(Self { device, graphs, scales, small, scratch: RowScratch::default() })
     }
@@ -684,6 +708,7 @@ impl RowScratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vla::file_sums::{FILE_SUMS, sha256_hex};
     use crate::vla::pack::Config;
     use crate::vla::tests::{TINY, TestDir, tensor_file};
     use crate::vla::{CHUNK_ROWS, Image, InferenceOptions, Observation, Runner, Vla, Weights, seeded_noise};
@@ -1285,10 +1310,10 @@ mod tests {
         let pack = TestDir::new();
         std::fs::write(pack.0.join("prefill.txt"), &linear).unwrap();
         std::fs::write(pack.0.join("ffn.txt"), fused).unwrap();
-        assert!(Manifest::open(&pack.0, dir, &layout).unwrap().twoplane.is_empty());
+        assert!(Manifest::open(&pack.0, dir, &layout, None).unwrap().twoplane.is_empty());
         let manifest = pack.0.join("twoplane.txt");
         std::fs::write(&manifest, "# correction ops\n\n  prefix_00_qkv # both tiles\n").unwrap();
-        assert_eq!(Manifest::open(&pack.0, dir, &layout).unwrap().twoplane, [prefix.qkv].into());
+        assert_eq!(Manifest::open(&pack.0, dir, &layout, None).unwrap().twoplane, [prefix.qkv].into());
         for (text, reason) in [
             ("absent_op", "unknown op absent_op"),
             ("action_in", "must be an unfused NPU projection"),
@@ -1297,7 +1322,7 @@ mod tests {
             ("prefix_00_qkv vision_patch", "expected one op name"),
         ] {
             std::fs::write(&manifest, format!("# comment\n{text}\n")).unwrap();
-            let error = Manifest::open(&pack.0, dir, &layout).unwrap_err().to_string();
+            let error = Manifest::open(&pack.0, dir, &layout, None).unwrap_err().to_string();
             assert!(error.starts_with("twoplane.txt line 2") && error.contains(reason), "{error}");
         }
     }
@@ -1317,15 +1342,142 @@ mod tests {
         let quant = format!(r#"{{"version": 1, "bits": {{"{}": 8}}}}"#, ops[0].name);
         std::fs::write(pack.0.join("quant.json"), quant).unwrap();
         // Refused before scales_prefill.f32 (absent here) is read or a session opens.
-        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
+        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout, None).unwrap_err();
         assert_eq!(err.kind, crate::ErrorKind::Model);
         assert!(
             err.message.ends_with(&format!("{}: has no weight tiles; quant.json declares W8", graph.display())),
             "{err}"
         );
         std::fs::remove_file(pack.0.join("quant.json")).unwrap();
-        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout).unwrap_err();
+        let err = DeviceProjections::open(&pack.0, &graphs.0, &layout, None).unwrap_err();
         assert!(err.message.contains("scales_prefill.f32"), "{err}");
+    }
+
+    #[test]
+    fn device_projections_verify_file_sums_before_device_open() {
+        let layout = Layout::new(&Config::parse(TINY).unwrap());
+        let root = TestDir::new();
+        let pack = root.0.join("pack");
+        let graphs = root.0.join("graphs");
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::create_dir(&graphs).unwrap();
+
+        let mut linear = String::new();
+        for op in layout.ops.iter().filter(|op| !op.fused && !op.host_allowed) {
+            writeln!(linear, "{} {} {} {} {} {}", op.name, op.name, op.rows, op.input, op.output, op.output).unwrap();
+        }
+        let fused = "prefix_00_ffn prefix_ffn 64 4 4 4\n";
+        let map = "vision_patch custom_patch.dxnn 8\n";
+        let twoplane = "prefix_00_qkv\n";
+        let quant = r#"{"version": 1, "bits": {"prefix_00_qkv": 8}}"#;
+
+        std::fs::write(pack.join("prefill.txt"), &linear).unwrap();
+        std::fs::write(pack.join("ffn.txt"), fused).unwrap();
+        std::fs::write(pack.join("graph_map.txt"), map).unwrap();
+        std::fs::write(pack.join("twoplane.txt"), twoplane).unwrap();
+        std::fs::write(pack.join("quant.json"), quant).unwrap();
+
+        let plan = Manifest::open(&pack, &graphs, &layout, None).unwrap();
+        let scales: Vec<u8> = vec![1.0f32; plan.scale_count].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(pack.join("scales_prefill.f32"), &scales).unwrap();
+        let small_blocks: Vec<_> = layout
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(id, _)| plan.small[*id])
+            .map(|(_, op)| (op.name.clone(), vec![0.0; op.input * op.output]))
+            .collect();
+        assert!(!small_blocks.is_empty());
+        tensor_file(&pack.join("small.f32"), &small_blocks);
+
+        // Give the first graph a mismatched row count so plan.load stops before opening any device.
+        let mut graph_files = Vec::new();
+        for (idx, (g, op)) in plan.graphs.iter().zip(&layout.ops).enumerate() {
+            for tile in &g.tiles {
+                let rows = if graph_files.is_empty() { g.rows + 1 } else { g.rows };
+                crate::test_dxnn::write_dxnn(&tile.path, rows, op.input, tile.padded, &[idx as u8; 16], 960);
+                graph_files.push(tile.path.clone());
+            }
+        }
+
+        let write_manifest = |include_quant: bool, omit: Option<&Path>| {
+            let mut text = String::new();
+            let mut add = |rel: &str, p: &Path| {
+                if omit != Some(p) {
+                    let sum = sha256_hex(&std::fs::read(p).unwrap());
+                    writeln!(text, "{sum}  {rel}").unwrap();
+                }
+            };
+            for name in ["prefill.txt", "ffn.txt", "graph_map.txt", "twoplane.txt", "scales_prefill.f32", "small.f32"] {
+                add(&format!("pack/{name}"), &pack.join(name));
+            }
+            if include_quant {
+                add("pack/quant.json", &pack.join("quant.json"));
+            }
+            for p in &graph_files {
+                let name = p.file_name().unwrap().to_str().unwrap();
+                add(&format!("graphs/{name}"), p);
+            }
+            std::fs::write(root.0.join(FILE_SUMS), &text).unwrap();
+            FileSums::for_pack(&pack).unwrap().unwrap()
+        };
+
+        // Valid manifest passes all text, quant.json and graph SHA-256 checks and reaches check_quant.
+        let sums = write_manifest(true, None);
+        let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums)).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::Model, "{err}");
+
+        // Flipping one bit in any text file, quant.json, or loaded graph (regular, remapped, fused) is refused.
+        for path in [
+            pack.join("prefill.txt"),
+            pack.join("ffn.txt"),
+            pack.join("graph_map.txt"),
+            pack.join("twoplane.txt"),
+            pack.join("quant.json"),
+            graphs.join("custom_patch.dxnn"),
+            graphs.join("prefix_ffn.dxnn"),
+            graphs.join("prefix_00_qkv.dxnn"),
+        ] {
+            let orig = std::fs::read(&path).unwrap();
+            let mut bad = orig.clone();
+            bad[orig.len() - 1] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums)).unwrap_err().to_string();
+            std::fs::write(&path, &orig).unwrap();
+            assert!(err.contains("SHA-256 differs"), "{}: {err}", path.display());
+        }
+
+        // Removing any listed optional file is refused.
+        for name in ["ffn.txt", "graph_map.txt", "twoplane.txt", "quant.json"] {
+            let path = pack.join(name);
+            let orig = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums)).unwrap_err().to_string();
+            std::fs::write(&path, &orig).unwrap();
+            assert!(err.contains("is listed in") && err.contains("missing"), "{name}: {err}");
+        }
+
+        // Unlisted loaded graph is refused before check_quant.
+        let unlisted = graphs.join("prefix_00_qkv.dxnn");
+        let sums_missing_graph = write_manifest(true, Some(&unlisted));
+        let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums_missing_graph)).unwrap_err().to_string();
+        assert!(err.contains("is not listed in"), "{err}");
+
+        // Without quant.json, scales_prefill.f32 and small.f32 are checked before plan.load.
+        std::fs::remove_file(pack.join("quant.json")).unwrap();
+        let sums = write_manifest(false, None);
+        let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums)).unwrap_err().to_string();
+        assert!(!err.contains("SHA-256") && !err.contains("not listed") && !err.contains("missing"), "{err}");
+        for name in ["scales_prefill.f32", "small.f32"] {
+            let path = pack.join(name);
+            let orig = std::fs::read(&path).unwrap();
+            let mut bad = orig.clone();
+            bad[orig.len() - 1] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let err = DeviceProjections::open(&pack, &graphs, &layout, Some(&sums)).unwrap_err().to_string();
+            std::fs::write(&path, &orig).unwrap();
+            assert!(err.contains("SHA-256 differs"), "{name}: {err}");
+        }
     }
 
     #[test]

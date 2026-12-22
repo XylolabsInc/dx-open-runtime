@@ -5,6 +5,7 @@
 #[path = "../version.rs"]
 mod version;
 
+use dx_llm::vla::file_sums::{FILE_SUMS, manifest_for};
 use dx_llm::vla::score::{RunIdentity, score_directory, valid_case_id};
 use dx_llm::vla::{InferenceOptions, Observation, Stage, Vla, Weights};
 use dx_llm::{Error, Result};
@@ -169,6 +170,7 @@ fn run() -> Result<bool> {
             Ok(stem)
         })
         .collect::<Result<_>>()?;
+    let manifest = manifest_for(&pack)?;
     // Clear earlier outputs first, so that a refused run leaves no old actions behind.
     for file in inputs.iter().flat_map(|stem| OUTPUTS.map(|kind| output.join(format!("{stem}.{kind}")))) {
         match std::fs::remove_file(&file) {
@@ -181,6 +183,9 @@ fn run() -> Result<bool> {
     Vla::check_observations(&pack, &a.observations, a.steps)?;
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
+    if manifest.is_none() {
+        eprintln!("dx_open_vla: warning: no {FILE_SUMS} found for {}; pack files are not checked", pack.display());
+    }
     let mut model = Vla::open(&pack, weights)?;
     model.set_exact_host_math(a.exact_host_math);
     for (done, (path, stem)) in a.observations.iter().zip(inputs).enumerate() {

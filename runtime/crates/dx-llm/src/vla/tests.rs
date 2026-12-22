@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+use super::file_sums::{FILE_SUMS, sha256_hex};
 use super::score::{RunIdentity, compare_chunk, score_directory};
 use super::*;
 use crate::vla::pack::Op;
@@ -361,6 +362,76 @@ fn bf16_token_embedding_matches_the_same_values_in_fp32() {
     assert_ne!(run().unwrap(), fp32);
     write_bf16(&embed_bits(7)[1..]);
     assert!(run().is_err());
+}
+
+#[test]
+fn file_sums_verify_pack_files_missing_optionals_and_host_fp32() {
+    let root = TestDir::new();
+    let pack = root.0.join("pack");
+    let external = TestDir::new();
+    std::fs::create_dir(&pack).unwrap();
+    let config = Config::parse(TINY).unwrap();
+    let layout = Layout::new(&config);
+    let mut host: Vec<_> = layout
+        .host
+        .iter()
+        .map(|(name, len)| {
+            let value =
+                if name.ends_with("_weight") || name == "state_divisor" || name == "action_scale" { 1.0 } else { 0.0 };
+            (name.clone(), vec![value; *len])
+        })
+        .collect();
+    host[layout.token_embed].1.clear();
+    tensor_file(&pack.join("host.f32"), &host);
+    std::fs::write(pack.join("vla.txt"), TINY).unwrap();
+    let embed: Vec<u16> =
+        seeded_noise(7, config.vocab * config.prefix.width).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    std::fs::write(pack.join("token_embed.bf16"), bytemuck::cast_slice::<u16, u8>(&embed)).unwrap();
+    let blocks: Vec<_> =
+        layout.ops.iter().filter(|op| !op.fused).map(|op| (op.name.clone(), vec![0.0; op.input * op.output])).collect();
+    let listed_fp32 = pack.join("linear.f32");
+    let external_fp32 = external.0.join("outside.f32");
+    tensor_file(&listed_fp32, &blocks);
+    tensor_file(&external_fp32, &blocks);
+
+    let sum_of = |p: &Path| sha256_hex(&std::fs::read(p).unwrap());
+    let manifest = format!(
+        "{}  pack/vla.txt\n{}  pack/host.f32\n{}  pack/token_embed.bf16\n{}  pack/linear.f32\n",
+        sum_of(&pack.join("vla.txt")),
+        sum_of(&pack.join("host.f32")),
+        sum_of(&pack.join("token_embed.bf16")),
+        sum_of(&listed_fp32),
+    );
+    std::fs::write(root.0.join(FILE_SUMS), &manifest).unwrap();
+
+    // Valid parent manifest with normal path, trailing slash, and external unlisted host-fp32.
+    let with_slash = PathBuf::from(format!("{}/", pack.display()));
+    Vla::open(&pack, Weights::HostFp32(&listed_fp32)).unwrap();
+    Vla::open(&with_slash, Weights::HostFp32(&listed_fp32)).unwrap();
+    Vla::open(&pack, Weights::HostFp32(&external_fp32)).unwrap();
+
+    // Flipping one bit in each pack file or in a listed host-fp32 file is refused.
+    for path in [pack.join("vla.txt"), pack.join("host.f32"), pack.join("token_embed.bf16"), listed_fp32.clone()] {
+        let orig = std::fs::read(&path).unwrap();
+        let mut damaged = orig.clone();
+        damaged[orig.len() - 1] ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        let err = Vla::open(&pack, Weights::HostFp32(&listed_fp32)).unwrap_err().to_string();
+        std::fs::write(&path, &orig).unwrap();
+        assert!(err.contains("SHA-256 differs"), "{}: {err}", path.display());
+    }
+
+    // Removing a listed optional file (token_embed.bf16) is refused.
+    let bf16_path = pack.join("token_embed.bf16");
+    let bf16_bytes = std::fs::read(&bf16_path).unwrap();
+    std::fs::remove_file(&bf16_path).unwrap();
+    let err = Vla::open(&pack, Weights::HostFp32(&listed_fp32)).unwrap_err().to_string();
+    assert!(err.contains("is listed in") && err.contains("missing"), "{err}");
+    std::fs::write(&bf16_path, &bf16_bytes).unwrap();
+
+    // Without any manifest, loading still succeeds.
+    std::fs::remove_file(root.0.join(FILE_SUMS)).unwrap();
+    Vla::open(&pack, Weights::HostFp32(&listed_fp32)).unwrap();
 }
 
 #[test]

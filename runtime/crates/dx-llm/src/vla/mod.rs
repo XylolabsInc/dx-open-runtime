@@ -6,6 +6,7 @@
 mod attention;
 #[doc(hidden)]
 pub mod benchmark;
+pub mod file_sums;
 mod math;
 mod observation;
 mod pack;
@@ -20,6 +21,7 @@ use crate::kernels::bf16;
 use crate::pack::Table16;
 use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
+use file_sums::{FileSums, exists_or_broken};
 use math::{
     Kv, Mask, attend, attend_qkv, euler, layer_norm, layer_norm_into, patches, rope_table, rotate, shuffle,
     time_embedding,
@@ -90,23 +92,34 @@ pub struct Vla {
 
 impl Vla {
     pub fn open(pack: &Path, weights: Weights<'_>) -> Result<Self> {
-        let config = Config::open(&pack.join("vla.txt"))?;
+        let sums = FileSums::for_pack(pack)?;
+        let config = Config::open_checked(&pack.join("vla.txt"), sums.as_ref())?;
         let layout = Layout::new(&config);
         // `token_embed.bf16` (vocab x prefix width) replaces the FP32 table; host.f32 then holds it empty.
         let bf16_path = pack.join("token_embed.bf16");
-        let token_embed =
-            bf16_path.exists().then(|| Table16::open(&bf16_path, config.vocab, config.prefix.width)).transpose()?;
+        let token_embed = if exists_or_broken(&bf16_path) {
+            let table = Table16::open(&bf16_path, config.vocab, config.prefix.width)?;
+            if let Some(sums) = &sums {
+                sums.check(&bf16_path, table.as_bytes())?;
+            }
+            Some(table)
+        } else if let Some(sums) = sums.as_ref().filter(|s| s.lists(&bf16_path)) {
+            return Err(sums.missing(&bf16_path));
+        } else {
+            None
+        };
         if token_embed
             .as_ref()
             .is_some_and(|t| t.all().par_chunks(1 << 20).any(|x| x.iter().any(|&v| !bf16(v).is_finite())))
         {
             return Err(Error::invalid(format!("non-finite value in {}", bf16_path.display())));
         }
-        let host = Tensors::open(
+        let host = Tensors::open_checked(
             &pack.join("host.f32"),
             layout.host.iter().enumerate().map(|(i, (name, count))| {
                 (name.as_str(), if token_embed.is_some() && i == layout.token_embed { 0 } else { *count })
             }),
+            sums.as_ref(),
         )?;
         if let Some(state) = &layout.state
             && host[state.divisor].iter().any(|&v| v <= 0.0)
@@ -114,8 +127,12 @@ impl Vla {
             return Err(Error::invalid("state_divisor must be positive"));
         }
         let projections: Box<dyn Projections> = match weights {
-            Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout)?),
-            Weights::HostFp32(file) => Box::new(Matrices::open(file, &layout, |_, op| !op.fused)?),
+            Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout, sums.as_ref())?),
+            Weights::HostFp32(file) => {
+                // Host FP32 weights may lie outside the pack: check them only when listed.
+                let host_sums = sums.as_ref().filter(|s| s.lists(file));
+                Box::new(Matrices::open_checked(file, &layout, |_, op| !op.fused, host_sums)?)
+            }
         };
         Ok(Self { config, layout, host, token_embed, projections, exact_host_math: false })
     }
@@ -127,7 +144,8 @@ impl Vla {
 
     /// Read every observation file and check it against the pack, without its weights and without a device.
     pub fn check_observations(pack: &Path, files: &[PathBuf], steps: Option<usize>) -> Result<()> {
-        let config = Config::open(&pack.join("vla.txt"))?;
+        let sums = FileSums::for_pack(pack)?;
+        let config = Config::open_checked(&pack.join("vla.txt"), sums.as_ref())?;
         for file in files {
             let (obs, _) = Observation::open(file)?;
             Self::validate(&config, &obs, steps.unwrap_or(config.steps))

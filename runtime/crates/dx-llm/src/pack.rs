@@ -12,6 +12,11 @@ pub(crate) fn invalid(path: &Path) -> Error {
 
 /// Exactly `count` finite little-endian f32 values.
 pub(crate) fn floats(path: &Path, count: usize) -> Result<Vec<f32>> {
+    floats_checked(path, count, |_| Ok(()))
+}
+
+/// [`floats`], running `check` on the raw file bytes before decoding.
+pub(crate) fn floats_checked(path: &Path, count: usize, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<Vec<f32>> {
     let need = count
         .checked_mul(4)
         .filter(|&b| b <= isize::MAX as usize)
@@ -24,6 +29,7 @@ pub(crate) fn floats(path: &Path, count: usize) -> Result<Vec<f32>> {
     if bytes.len() != need {
         return Err(invalid(path));
     }
+    check(&bytes)?;
     let mut values = Vec::new();
     values
         .try_reserve_exact(count)
@@ -40,7 +46,12 @@ pub(crate) fn floats(path: &Path, count: usize) -> Result<Vec<f32>> {
 
 /// [`floats`] that must also be strictly positive.
 pub(crate) fn positive(path: &Path, count: usize) -> Result<Vec<f32>> {
-    let values = floats(path, count)?;
+    positive_checked(path, count, |_| Ok(()))
+}
+
+/// [`positive`], running `check` on the raw file bytes before decoding.
+pub(crate) fn positive_checked(path: &Path, count: usize, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<Vec<f32>> {
+    let values = floats_checked(path, count, check)?;
     if values.iter().any(|&v| v <= 0.0) {
         return Err(invalid(path));
     }
@@ -66,6 +77,10 @@ impl Table16 {
             return Err(invalid(path));
         }
         Ok(Self { map, width })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.map.as_bytes()
     }
 
     pub fn row(&self, index: usize) -> &[u16] {

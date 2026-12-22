@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Model geometry, projection names and host tensors of a VLA pack.
 
+use super::file_sums::{FileSums, exists_or_broken};
 use super::{ACTION_ROWS, CHUNK_ROWS};
 use crate::{Error, Result};
 use dx_uapi::MappedFile;
@@ -77,12 +78,22 @@ pub(super) fn read_text(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| file_error(path, &e))
 }
 
-pub(super) fn optional_text(path: &Path) -> Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(file_error(path, &e)),
+pub(super) fn read_text_checked(path: &Path, sums: Option<&FileSums>) -> Result<String> {
+    let bytes = std::fs::read(path).map_err(|e| file_error(path, &e))?;
+    if let Some(sums) = sums {
+        sums.check(path, &bytes)?;
     }
+    String::from_utf8(bytes).map_err(|e| file_error(path, &std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+pub(super) fn optional_text_checked(path: &Path, sums: Option<&FileSums>) -> Result<String> {
+    if !exists_or_broken(path) {
+        if let Some(sums) = sums.filter(|s| s.lists(path)) {
+            return Err(sums.missing(path));
+        }
+        return Ok(String::new());
+    }
+    read_text_checked(path, sums)
 }
 
 pub(super) fn records(text: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
@@ -97,8 +108,8 @@ pub(super) fn number<T: std::str::FromStr>(value: &str, field: &str) -> Result<T
 }
 
 impl Config {
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(&read_text(path)?).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))
+    pub fn open_checked(path: &Path, sums: Option<&FileSums>) -> Result<Self> {
+        Self::parse(&read_text_checked(path, sums)?).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))
     }
 
     pub(super) fn parse(text: &str) -> Result<Self> {
@@ -503,6 +514,14 @@ pub(super) struct Tensors {
 
 impl Tensors {
     pub fn open<'a>(path: &Path, expected: impl IntoIterator<Item = (&'a str, usize)>) -> Result<Self> {
+        Self::open_checked(path, expected, None)
+    }
+
+    pub fn open_checked<'a>(
+        path: &Path,
+        expected: impl IntoIterator<Item = (&'a str, usize)>,
+        sums: Option<&FileSums>,
+    ) -> Result<Self> {
         let expected: Vec<_> = expected.into_iter().collect();
         if expected.is_empty() {
             return Ok(Self { map: None, spans: Vec::new() });
@@ -511,6 +530,9 @@ impl Tensors {
         let size = std::fs::metadata(path).map_err(|e| file_error(path, &e))?.len() as usize;
         let map = MappedFile::open(path, size).map_err(|e| file_error(path, &e))?;
         let bytes = map.as_bytes();
+        if let Some(sums) = sums {
+            sums.check(path, bytes)?;
+        }
         const RECORD: usize = 72;
         let header_end = 16 + RECORD * expected.len();
         if bytes.get(..8) != Some(b"DXVLAF32")
