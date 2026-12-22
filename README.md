@@ -27,6 +27,7 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_rt` | Device checks (`--info`, `--caps`, `--dma-test`, `--recover`), graph inspection and single-graph inference |
 | `dx_open_llm` | Text LLM decoding (Qwen, Llama, MiniCPM, LFM2.5, LFM3 packs) |
 | `dx_open_vlm` | VLM and hybrid decoders (Qwen3-VL, Qwen3.5, Gemma 4, Nemotron-H) |
+| `dx_open_vision` | Gemma 4 image patches to soft-token embeddings for `dx_open_vlm` |
 | `dx_open_vla` | SmolVLA and Pi05 action chunks |
 | `dx_open_tts` | Qwen3-TTS codec frames |
 | `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |

@@ -14,6 +14,7 @@ fn every_tool_prints_its_release_and_commit() {
         ("dx_open_rnnt", env!("CARGO_BIN_EXE_dx_open_rnnt")),
         ("dx_open_rt", env!("CARGO_BIN_EXE_dx_open_rt")),
         ("dx_open_tts", env!("CARGO_BIN_EXE_dx_open_tts")),
+        ("dx_open_vision", env!("CARGO_BIN_EXE_dx_open_vision")),
         ("dx_open_vla", env!("CARGO_BIN_EXE_dx_open_vla")),
         ("dx_open_vlm", env!("CARGO_BIN_EXE_dx_open_vlm")),
     ] {

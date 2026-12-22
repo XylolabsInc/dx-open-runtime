@@ -27,6 +27,7 @@ mod spinkv;
 #[cfg(test)]
 mod test_dxnn;
 pub mod tts;
+pub mod vision;
 pub mod vla;
 pub mod vlm;
 

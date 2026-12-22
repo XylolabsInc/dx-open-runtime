@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Encode Gemma 4 image patches into soft tokens for `dx_open_vlm --embeds`.
+
+#[path = "../version.rs"]
+mod version;
+
+use dx_llm::ctc::LinearBackend;
+use dx_llm::vision::{VisionEncoder, VisionTiming};
+use dx_llm::{Error, Result, Submission};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+const TOOL: &str = "dx_open_vision";
+const USAGE: &str = "\
+dx_open_vision --pack DIR (--graphs DIR [--sim DXCC_SIM] | --fp32 DENSE.bf16)
+               --pixels F.f32 [--pixels F.f32 ...] --output DIR [--repeat N] [--threads N]
+               [--model-config CONFIG.json] [--split|--v2|--fast] [--spin-us N] [--allow-generic-build]";
+
+#[derive(Debug)]
+struct Options {
+    pack: PathBuf,
+    graphs: Option<PathBuf>,
+    output: PathBuf,
+    pixels: Vec<PathBuf>,
+    model_config: Option<PathBuf>,
+    sim: Option<PathBuf>,
+    fp32: Option<PathBuf>,
+    repeat: usize,
+    threads: usize,
+    submission: Submission,
+    spin_us: u32,
+    allow_generic_build: bool,
+}
+
+impl Options {
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>> {
+        let (mut pack, mut graphs, mut output, mut model_config, mut sim, mut fp32) =
+            (None, None, None, None, None, None);
+        let (mut repeat, mut threads, mut spin_us) = (1, 1, 0);
+        let (mut submission, mut allow_generic_build) = (Submission::Automatic, false);
+        let mut pixels = Vec::new();
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .filter(|s| !s.starts_with("--"))
+                    .ok_or_else(|| Error::invalid(format!("missing value for {flag}")))
+            };
+            match flag.as_str() {
+                "--pack" => pack = Some(value()?.into()),
+                "--graphs" => graphs = Some(value()?.into()),
+                "--output" | "--out" => output = Some(value()?.into()),
+                "--pixels" => pixels.push(value()?.into()),
+                "--model-config" => model_config = Some(value()?.into()),
+                "--sim" => sim = Some(value()?.into()),
+                "--fp32" => fp32 = Some(value()?.into()),
+                "--repeat" => repeat = positive(&flag, &value()?)?,
+                "--threads" => threads = positive(&flag, &value()?)?,
+                "--spin-us" => spin_us = value()?.parse().map_err(|_| Error::invalid("invalid --spin-us"))?,
+                "--split" => submission = Submission::Split,
+                "--v2" => submission = Submission::Combined,
+                "--fast" => submission = Submission::Fast,
+                "--allow-generic-build" => allow_generic_build = true,
+                "-h" | "--help" => return Ok(None),
+                _ => return Err(Error::invalid(format!("unknown option {flag}\n{USAGE}"))),
+            }
+        }
+        if sim.is_some() && fp32.is_some() {
+            return Err(Error::invalid("choose one of --sim and --fp32"));
+        }
+        if (graphs.is_none() && fp32.is_none()) || pixels.is_empty() {
+            return Err(Error::invalid(USAGE));
+        }
+        Ok(Some(Self {
+            pack: pack.ok_or_else(|| Error::invalid(USAGE))?,
+            graphs,
+            output: output.ok_or_else(|| Error::invalid(USAGE))?,
+            pixels,
+            model_config,
+            sim,
+            fp32,
+            repeat,
+            threads,
+            submission,
+            spin_us,
+            allow_generic_build,
+        }))
+    }
+}
+
+fn positive(flag: &str, value: &str) -> Result<usize> {
+    value.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| Error::invalid(format!("{flag} must be >= 1")))
+}
+
+fn prepare_outputs(dir: &Path, pixels: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(dir).map_err(|e| Error::system(&format!("mkdir {}", dir.display()), &e))?;
+    let mut stems = BTreeSet::new();
+    pixels
+        .iter()
+        .map(|input| {
+            let stem =
+                input.file_stem().ok_or_else(|| Error::invalid(format!("invalid pixel path {}", input.display())))?;
+            if !stems.insert(stem) {
+                return Err(Error::invalid("pixel files must have distinct filename stems"));
+            }
+            let mut name = stem.to_os_string();
+            name.push(".embeds.f32");
+            let path = dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => Err(Error::invalid(format!("output already exists: {}", path.display()))),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(path),
+                Err(e) => Err(Error::system(&format!("check {}", path.display()), &e)),
+            }
+        })
+        .collect()
+}
+
+fn run(o: Options) -> Result<()> {
+    dx_llm::build_info::check(TOOL, o.allow_generic_build)?;
+    let outputs = prepare_outputs(&o.output, &o.pixels)?;
+    let vision = VisionEncoder::load(&o.pack, o.model_config.as_deref(), o.threads)?;
+    let mut backend: Box<dyn LinearBackend + '_> = match (&o.fp32, &o.sim, &o.graphs) {
+        (Some(dense), _, _) => Box::new(vision.fp32_backend(dense)?),
+        (_, Some(sim), Some(graphs)) => {
+            let work = o.output.join(format!("sim-work-{}", std::process::id()));
+            fs::create_dir(&work).map_err(|e| Error::system(&format!("mkdir {}", work.display()), &e))?;
+            Box::new(vision.sim_backend(sim, graphs, &work)?)
+        }
+        (_, _, Some(graphs)) => Box::new(vision.device_backend(graphs, o.submission, o.spin_us)?),
+        _ => return Err(Error::invalid(USAGE)),
+    };
+
+    for (path, output) in o.pixels.iter().zip(&outputs) {
+        let pixels = VisionEncoder::read_pixels(path)?;
+        for rep in 1..=o.repeat {
+            let (embeddings, timing) = vision.encode_with_backend(&mut *backend, &pixels)?;
+            if rep == 1 {
+                File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(output)
+                    .and_then(|mut file| file.write_all(bytemuck::cast_slice(&embeddings.data)))
+                    .map_err(|e| Error::system(&format!("write {}", output.display()), &e))?;
+            }
+            print_timing(path, rep, timing);
+        }
+    }
+    Ok(())
+}
+
+fn print_timing(path: &Path, rep: usize, t: VisionTiming) {
+    let ms = |d: Duration| {
+        let ns = d.as_nanos();
+        format!("{}.{:06}", ns / 1_000_000, ns % 1_000_000)
+    };
+    println!(
+        "vision={:?} rep={rep} wall_ms={} npu_fw_ms={} npu_rt_ms={} attn_ms={} norm_ms={} act_ms={} pack_ms={} pool_ms={} other_ms={} calls={} qk_ms={} softmax_ms={} pv_ms={}",
+        path.file_stem().unwrap_or_default(),
+        ms(t.wall),
+        ms(t.npu_fw),
+        ms(t.npu_rt),
+        ms(t.attention()),
+        ms(t.norm),
+        ms(t.act),
+        ms(t.pack),
+        ms(t.pool),
+        ms(t.other),
+        t.calls,
+        ms(t.qk),
+        ms(t.softmax),
+        ms(t.pv),
+    );
+}
+
+fn main() -> ExitCode {
+    if version::printed(TOOL) {
+        return ExitCode::SUCCESS;
+    }
+    let result = Options::parse(std::env::args().skip(1)).and_then(|opts| match opts {
+        Some(o) => run(o),
+        None => {
+            println!("{USAGE}");
+            Ok(())
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_allow_multiple_images_and_cpu_without_graphs() {
+        let base = ["--pack", "p", "--pixels", "a.f32", "--pixels", "b.f32", "--output", "out", "--fp32", "w"];
+        let parse = |extra: &[&str]| Options::parse(base.iter().chain(extra).map(|s| (*s).into()));
+        let opts = parse(&["--repeat", "2", "--threads", "3", "--model-config", "cfg"]).unwrap().unwrap();
+        assert_eq!((opts.repeat, opts.threads, opts.pixels.len()), (2, 3, 2));
+        assert_eq!(opts.model_config, Some(PathBuf::from("cfg")));
+        assert!(opts.graphs.is_none());
+        assert!(parse(&["--threads", "0"]).is_err());
+        assert!(parse(&["--sim", "sim"]).is_err());
+    }
+
+    #[test]
+    fn rejects_stale_outputs_and_duplicate_stems() {
+        let dir = std::env::temp_dir().join(format!("dx-vision-cli-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a = PathBuf::from("a.f32");
+        assert!(prepare_outputs(&dir, &[a.clone(), PathBuf::from("other/a.f32")]).is_err());
+        let output = dir.join("a.embeds.f32");
+        fs::write(&output, b"old").unwrap();
+        let err = prepare_outputs(&dir, &[a]).unwrap_err();
+        assert!(err.to_string().contains("output already exists"));
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

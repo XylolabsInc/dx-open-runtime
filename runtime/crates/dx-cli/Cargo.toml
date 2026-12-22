@@ -23,6 +23,10 @@ name = "dx_open_vlm"
 path = "src/bin/dx_open_vlm.rs"
 
 [[bin]]
+name = "dx_open_vision"
+path = "src/bin/dx_open_vision.rs"
+
+[[bin]]
 name = "dx_open_pack"
 path = "src/bin/dx_open_pack.rs"
 

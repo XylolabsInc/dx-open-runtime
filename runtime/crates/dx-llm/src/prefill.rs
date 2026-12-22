@@ -10,7 +10,7 @@ use dx_rt::{DType, ExecTiming, Model, Response, RowInputConversion, Session, Vla
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Minimal session interface used by batched prefill projections, allowing unit tests to run
 /// the production packing and execution paths against `dx-rt-test`'s mock `Session`.
@@ -212,11 +212,49 @@ pub(crate) fn check_projection2_rows(m: &Model, rows: usize, k: usize, n: usize)
     input_ok && output_ok
 }
 
+/// Disjoint wall times for batched linear graph calls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProjectionTiming {
+    pub firmware: Duration,
+    pub runtime: Duration,
+    pub pack: Duration,
+    pub calls: usize,
+}
+
+pub(crate) trait PrefillTiming {
+    const SPLIT_IO: bool;
+
+    fn record(&mut self, wall: Duration, io: Duration, setup: Duration, firmware: Duration);
+}
+
+impl PrefillTiming for Timing {
+    const SPLIT_IO: bool = false;
+
+    fn record(&mut self, wall: Duration, _: Duration, _: Duration, firmware: Duration) {
+        self.runtime += wall.as_secs_f64() * 1000.0;
+        self.device += firmware.as_micros() as f64 / 1000.0;
+    }
+}
+
+impl PrefillTiming for ProjectionTiming {
+    const SPLIT_IO: bool = true;
+
+    fn record(&mut self, wall: Duration, io: Duration, setup: Duration, firmware: Duration) {
+        let execution = wall.saturating_sub(io);
+        // Firmware reports whole microseconds. Bound that reading by the measured call.
+        let firmware = firmware.min(execution);
+        self.firmware += firmware;
+        self.runtime += execution - firmware;
+        self.pack += setup + io;
+        self.calls += 1;
+    }
+}
+
 /// Run one dense prefill projection over `count` rows of `io` (graph rows = `gain.len()`).
 /// `scales` holds the `k` input scales followed by the `n` output scales. Each row is scaled by
 /// its own gain `max |x * s|` on the way in and multiplied back on the way out.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_project<S: PrefillSession>(
+pub(crate) fn prefill_project<S: PrefillSession, T: PrefillTiming>(
     session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
@@ -227,8 +265,9 @@ pub(crate) fn prefill_project<S: PrefillSession>(
     gain: &mut [f32],
     io: Rows<'_>,
     count: usize,
-    time: &mut Timing,
+    time: &mut T,
 ) -> Result<()> {
+    let setup_start = T::SPLIT_IO.then(Instant::now);
     let Rows { x, xs, k, y, ys, n } = io;
     let rows = gain.len();
     // A fused prefill FFN can span two original projection scale blocks.
@@ -247,6 +286,9 @@ pub(crate) fn prefill_project<S: PrefillSession>(
             }
         }
     }
+    if T::SPLIT_IO && gain[..count].iter().any(|g| !g.is_finite()) {
+        return Err(Error::invalid(format!("non-finite scaled input in graph {}", graph_name.unwrap_or("prefill"))));
+    }
     let unit_out = out_s.iter().all(|&s| s == 1.0);
     let bad = || Error::runtime(format!("unexpected prefill I/O in graph {graph}"));
     let m = session.model(graph)?;
@@ -256,10 +298,13 @@ pub(crate) fn prefill_project<S: PrefillSession>(
     let mut order: Vec<usize> = (0..m.inputs.len()).collect();
     order.sort_by_key(|&i| m.inputs[i].offset);
     let gain = &*gain;
+    let (mut pack, mut unpack) = (Duration::ZERO, Duration::ZERO);
     let start = Instant::now();
+    let setup = setup_start.map_or(Duration::ZERO, |at| start - at);
     let (r, ()) = session.run_raw_with(
         graph,
         |m, buf| {
+            let start = T::SPLIT_IO.then(Instant::now);
             let mut begin = 0;
             for &i in &order {
                 let t = &m.inputs[i];
@@ -293,9 +338,11 @@ pub(crate) fn prefill_project<S: PrefillSession>(
                 }
                 begin = end;
             }
+            pack = start.map_or(Duration::ZERO, |at| at.elapsed());
             Ok(())
         },
         |m, buf| {
+            let start = T::SPLIT_IO.then(Instant::now);
             let o = &m.outputs[0];
             each_row(pool, y, ys, count, |row, dst| {
                 let at = o.offset as usize + row * o.stride;
@@ -312,16 +359,25 @@ pub(crate) fn prefill_project<S: PrefillSession>(
                     }
                 }
                 Ok(())
-            })
+            })?;
+            unpack = start.map_or(Duration::ZERO, |at| at.elapsed());
+            Ok(())
         },
     )?;
-    let wall_ms = ms(start);
-    let fw_us = f64::from(r.inf_time);
-    time.runtime += wall_ms;
-    time.device += fw_us / 1000.0;
+    let wall = start.elapsed();
+    time.record(wall, pack + unpack, setup, Duration::from_micros(u64::from(r.inf_time)));
     if let Some(p) = profiler {
         let name = graph_name.unwrap_or("prefill_graph");
-        crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+        let wall_ms = wall.as_secs_f64() * 1000.0;
+        crate::record_single_exec(
+            p,
+            session.last_exec(),
+            name,
+            None,
+            wall_ms * 1000.0,
+            f64::from(r.inf_time),
+            token_pos,
+        );
     }
     Ok(())
 }

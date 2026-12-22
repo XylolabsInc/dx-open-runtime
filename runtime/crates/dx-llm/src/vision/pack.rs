@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+use crate::pack::floats;
+use crate::prefill::check_rows;
+use crate::{Error, Result};
+use dx_rt::Model;
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+pub(super) const PIXEL_ROWS: usize = 2520;
+pub(super) const PATCH_WIDTH: usize = 768;
+pub(super) const LAYER_GRAPHS: usize = 7;
+
+#[derive(Debug)]
+pub(super) struct Dims {
+    pub(super) depth: usize,
+    pub(super) width: usize,
+    pub(super) ffn: usize,
+    pub(super) heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) patches: usize,
+    pub(super) pool_k: usize,
+    pub(super) out: usize,
+    pub(super) grid_h: usize,
+    pub(super) grid_w: usize,
+    pub(super) eps: f32,
+}
+
+impl Dims {
+    pub(super) fn query_width(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    pub(super) fn pooled_rows(&self) -> usize {
+        self.patches / (self.pool_k * self.pool_k)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clip {
+    min: f32,
+    max: f32,
+}
+
+impl Clip {
+    pub(super) fn bounded(self) -> bool {
+        self.min.is_finite() || self.max.is_finite()
+    }
+
+    pub(super) fn apply(self, value: f32) -> f32 {
+        value.clamp(self.min, self.max)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Graph {
+    pub(super) name: String,
+    pub(super) input: usize,
+    pub(super) output: usize,
+    pub(super) seq: usize,
+    pub(super) input_clip: Clip,
+    pub(super) output_clip: Clip,
+    pub(super) scales: Range<usize>,
+    pub(super) weights: Range<usize>,
+}
+
+impl Graph {
+    fn check_shape(&self, path: &Path, model: &Model) -> Result<()> {
+        let padded = self.output.next_multiple_of(64);
+        let shape = |t: &dx_rt::Tensor| {
+            t.shape.as_slice() == [1, t.channels as u32, 1, self.seq as u32] && (t.transpose || self.seq == 1)
+        };
+        if !check_rows(model, self.seq, self.input, padded)
+            || model.outputs[0].channels != padded
+            || !model.inputs.iter().chain(&model.outputs).all(shape)
+        {
+            return Err(Error::invalid(format!(
+                "{}: expected {} rows of {} -> {} FP32 channels ({} unpadded)",
+                path.display(),
+                self.seq,
+                self.input,
+                padded,
+                self.output,
+            )));
+        }
+        let mut inputs: Vec<_> = model.inputs.iter().collect();
+        inputs.sort_by_key(|t| t.offset);
+        if inputs.windows(2).any(|pair| pair[0].offset + pair[0].bytes > pair[1].offset) {
+            return Err(Error::invalid(format!("{}: overlapping graph inputs", path.display())));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Pack {
+    pub(super) dims: Dims,
+    pub(super) kv_width: usize,
+    pub(super) host: Vec<f32>,
+    pub(super) pos: Range<usize>,
+    pub(super) cos: Range<usize>,
+    pub(super) sin: Range<usize>,
+    pub(super) norms: Vec<[Range<usize>; 6]>,
+    pub(super) pool_members: Vec<usize>,
+    pub(super) graphs: Vec<Graph>,
+    pub(super) scales: Vec<f32>,
+    pub(super) weight_count: usize,
+}
+
+impl Pack {
+    pub(super) fn load(dir: &Path, model_config: Option<&Path>) -> Result<Self> {
+        let path = dir.join("g4vit.txt");
+        let description = read_text(&path)?;
+        let mut lines = description.lines();
+        let [magic, depth, width, ffn, heads, head_dim, patches, pool_k, out, grid_h, grid_w, eps] =
+            fields(&path, 1, lines.next().unwrap_or_default())?;
+        let size = |word| parse_size(&path, 1, word);
+        let dims = Dims {
+            depth: size(depth)?,
+            width: size(width)?,
+            ffn: size(ffn)?,
+            heads: size(heads)?,
+            head_dim: size(head_dim)?,
+            patches: size(patches)?,
+            pool_k: size(pool_k)?,
+            out: size(out)?,
+            grid_h: size(grid_h)?,
+            grid_w: size(grid_w)?,
+            eps: parse_float(&path, 1, eps)?,
+        };
+        if magic != "g4vit"
+            || dims.patches > PIXEL_ROWS
+            || dims.pool_k < 2
+            || dims.grid_h.checked_mul(dims.grid_w) != Some(dims.patches)
+            || !dims.grid_h.is_multiple_of(dims.pool_k)
+            || !dims.grid_w.is_multiple_of(dims.pool_k)
+            || !PIXEL_ROWS.is_multiple_of(product(&path, dims.pool_k, dims.pool_k)?)
+            || !dims.head_dim.is_multiple_of(4)
+            || dims.eps <= 0.0
+        {
+            return Err(line_error(&path, 1, "invalid vision dimensions or RMS epsilon"));
+        }
+        product(&path, dims.heads, dims.head_dim)?;
+        let count = dims.depth.checked_mul(6).and_then(|n| n.checked_add(3));
+        if count != Some(lines.clone().count()) {
+            return Err(line_error(&path, 1, "wrong number of host tensors for the layer count"));
+        }
+        let mut host_count = 0;
+        let mut lines = lines.enumerate();
+        let mut take = |name: &str, size| -> Result<Range<usize>> {
+            let (i, line) =
+                lines.next().ok_or_else(|| Error::invalid(format!("{}: missing {name}", path.display())))?;
+            let number = i + 2;
+            let [got, count] = fields(&path, number, line)?;
+            if got != name || parse_size(&path, number, count)? != size {
+                return Err(line_error(&path, number, format!("expected {name} {size}")));
+            }
+            advance(&path, &mut host_count, size)
+        };
+        let angles = product(&path, dims.patches, dims.head_dim)?;
+        let pos = take("pos", product(&path, dims.patches, dims.width)?)?;
+        let cos = take("cos", angles)?;
+        let sin = take("sin", angles)?;
+        let mut norms = Vec::new();
+        for i in 0..dims.depth {
+            let mut norm = |name, size| take(&format!("v{i:02}_{name}"), size);
+            norms.push([
+                norm("in_ln", dims.width)?,
+                norm("q_ln", dims.head_dim)?,
+                norm("k_ln", dims.head_dim)?,
+                norm("post_attn_ln", dims.width)?,
+                norm("pre_ffn_ln", dims.width)?,
+                norm("post_ffn_ln", dims.width)?,
+            ]);
+        }
+
+        let (graphs, scale_count, weight_count) = read_graphs(&dir.join("vit_graphs.txt"), &dims)?;
+        let kv_width = graphs[2].output;
+        let config = config_path(dir, model_config)?;
+        check_config(&config, &dims, kv_width, &graphs)?;
+        let host = read_f32(&dir.join("vit_host.f32"), host_count)?;
+        let pool_members = pool_members(&dims, &host[cos.clone()], &host[sin.clone()])?;
+        let scale_path = dir.join("scales.f32");
+        let scales = read_f32(&scale_path, scale_count)?;
+        if scales.iter().any(|&v| v <= 0.0) {
+            return Err(Error::invalid(format!("{}: scales must be positive", scale_path.display())));
+        }
+
+        Ok(Self { dims, kv_width, host, pos, cos, sin, norms, pool_members, graphs, scales, weight_count })
+    }
+
+    pub(super) fn graph_paths(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.graphs
+            .iter()
+            .map(|g| {
+                let path = dir.join(format!("{}.dxnn", g.name));
+                regular_file_size(&path)?;
+                Ok(path)
+            })
+            .collect()
+    }
+
+    pub(super) fn check_models<'a>(
+        &self,
+        paths: &[PathBuf],
+        models: impl IntoIterator<Item = &'a Model>,
+    ) -> Result<()> {
+        for ((graph, path), model) in self.graphs.iter().zip(paths).zip(models) {
+            graph.check_shape(path, model)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_graphs(path: &Path, d: &Dims) -> Result<(Vec<Graph>, usize, usize)> {
+    let text = read_text(path)?;
+    let count = d.depth.checked_mul(LAYER_GRAPHS).and_then(|n| n.checked_add(2));
+    if count != Some(text.lines().count()) {
+        return Err(line_error(path, 1, "wrong number of graphs for the layer count"));
+    }
+
+    let (mut scale_count, mut weight_count) = (0, 0);
+    let mut graphs = Vec::<Graph>::new();
+    for (i, line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let [name, input, output, seq, in_min, in_max, out_min, out_max] = fields(path, line_no, line)?;
+        let size = |s| parse_size(path, line_no, s);
+        let (input, output, seq) = (size(input)?, size(output)?, size(seq)?);
+        let (expected, k, n) = if i == 0 {
+            ("patch".to_owned(), PATCH_WIDTH, d.width)
+        } else if Some(line_no) == count {
+            ("embed_proj".to_owned(), d.width, d.out)
+        } else {
+            let kv = graphs.get(2).map_or(output, |g| g.output);
+            let q = d.query_width();
+            let (suffix, k, n) = [
+                ("q", d.width, q),
+                ("k", d.width, kv),
+                ("v", d.width, kv),
+                ("o", q, d.width),
+                ("gate", d.width, d.ffn),
+                ("up", d.width, d.ffn),
+                ("down", d.ffn, d.width),
+            ][(i - 1) % LAYER_GRAPHS];
+            (format!("v{:02}_{suffix}", (i - 1) / LAYER_GRAPHS), k, n)
+        };
+        if name != expected || input != k || output != n {
+            return Err(line_error(path, line_no, format!("expected {expected} {k} {n}")));
+        }
+        if i == 2 && (!output.is_multiple_of(d.head_dim) || !d.query_width().is_multiple_of(output)) {
+            return Err(line_error(path, line_no, "key/value heads must divide the query heads"));
+        }
+        if seq > 128 || output.checked_add(63).is_none() {
+            return Err(line_error(path, line_no, "invalid graph row count or padded output size"));
+        }
+        let rows = if Some(line_no) == count { d.pooled_rows() } else { d.patches };
+        let frame_rows = rows.div_ceil(seq) * seq;
+        product(path, frame_rows, input.max(output.next_multiple_of(64)))?;
+        let clip = |min, max| -> Result<Clip> {
+            let (min, max) = (parse_float(path, line_no, min)?, parse_float(path, line_no, max)?);
+            let min = if min == -1e30 { f32::NEG_INFINITY } else { min };
+            let max = if max == 1e30 { f32::INFINITY } else { max };
+            if min > max {
+                return Err(line_error(path, line_no, "reversed clip bounds"));
+            }
+            Ok(Clip { min, max })
+        };
+        let scales = advance(path, &mut scale_count, input.checked_add(output).ok_or_else(|| size_error(path))?)?;
+        let weights = advance(path, &mut weight_count, product(path, input, output)?)?;
+        graphs.push(Graph {
+            name: expected,
+            input,
+            output,
+            seq,
+            input_clip: clip(in_min, in_max)?,
+            output_clip: clip(out_min, out_max)?,
+            scales,
+            weights,
+        });
+    }
+    Ok((graphs, scale_count, weight_count))
+}
+
+fn config_path(dir: &Path, given: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = given {
+        return Ok(path.to_owned());
+    }
+    let local = dir.join("config.json");
+    if local.is_file() {
+        return Ok(local);
+    }
+    if let Some(vision) = dir.parent().filter(|p| p.ends_with("vision"))
+        && let Some(root) = vision.parent()
+        && let Some(path) = [root.join("pack/config.json"), root.join("config.json")].into_iter().find(|p| p.is_file())
+    {
+        return Ok(path);
+    }
+    Err(Error::invalid("missing model config for vision activation and standardization; pass --model-config"))
+}
+
+fn check_config(path: &Path, d: &Dims, kv_width: usize, graphs: &[Graph]) -> Result<()> {
+    let bad = |field: &str, msg: &str| Error::invalid(format!("{}: vision_config.{field} {msg}", path.display()));
+    let config: serde_json::Value =
+        serde_json::from_str(&read_text(path)?).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
+    if let Some(width) = config["text_config"].get("hidden_size")
+        && width.as_u64() != Some(d.out as u64)
+    {
+        return Err(Error::invalid(format!("{}: text_config.hidden_size does not match embed_proj", path.display())));
+    }
+    let config = &config["vision_config"];
+    match config["hidden_activation"].as_str() {
+        Some("gelu_pytorch_tanh") => (),
+        Some(_) => return Err(bad("hidden_activation", "must be gelu_pytorch_tanh")),
+        None => return Err(bad("hidden_activation", "is required")),
+    }
+    match config["standardize"].as_bool() {
+        Some(false) => (),
+        Some(true) => {
+            return Err(bad("standardize", "requires std_bias and std_scale, which the pack does not export"));
+        }
+        None => return Err(bad("standardize", "must be set explicitly")),
+    }
+    for (key, expected) in [
+        ("num_hidden_layers", d.depth),
+        ("hidden_size", d.width),
+        ("intermediate_size", d.ffn),
+        ("num_attention_heads", d.heads),
+        ("head_dim", d.head_dim),
+        ("num_key_value_heads", kv_width / d.head_dim),
+        ("pooling_kernel_size", d.pool_k),
+        ("patch_size", 16),
+        ("output_proj_dims", d.width),
+    ] {
+        if let Some(value) = config.get(key)
+            && value.as_u64() != Some(expected as u64)
+        {
+            return Err(bad(key, "does not match the pack"));
+        }
+    }
+    if let Some(eps) = config.get("rms_norm_eps")
+        && eps.as_f64().map(|x| x as f32) != Some(d.eps)
+    {
+        return Err(bad("rms_norm_eps", "does not match the pack"));
+    }
+    if let Some(rope) = config["rope_parameters"].get("rope_type")
+        && !matches!(rope.as_str(), Some("axial" | "default"))
+    {
+        // The published configs call the axial scheme "default".
+        return Err(bad("rope_parameters.rope_type", "must be axial or default"));
+    }
+    if let Some(clipped) = config.get("use_clipped_linears")
+        && (clipped.as_bool().is_none()
+            || (clipped.as_bool() == Some(false)
+                && graphs.iter().any(|g| g.input_clip.bounded() || g.output_clip.bounded())))
+    {
+        return Err(bad("use_clipped_linears", "does not match the pack"));
+    }
+    Ok(())
+}
+
+fn pool_members(d: &Dims, cos: &[f32], sin: &[f32]) -> Result<Vec<usize>> {
+    // The first axial frequency is 1. Both tables preserve the original patch order.
+    let angles = |n| (0..n).map(|i| (i as f32).sin_cos()).collect::<Vec<_>>();
+    let (xs, ys) = (angles(d.grid_w), angles(d.grid_h));
+    let coordinate = |axis: &[(f32, f32)], c: f32, s: f32| {
+        axis.iter().position(|&(sin, cos)| (c - cos).abs() <= 1e-5 && (s - sin).abs() <= 1e-5)
+    };
+    let mut occupied = vec![false; d.patches];
+    let mut members = Vec::with_capacity(d.patches);
+    for (r, (c, s)) in cos.chunks_exact(d.head_dim).zip(sin.chunks_exact(d.head_dim)).enumerate() {
+        let half = d.head_dim / 2;
+        let (Some(x), Some(y)) = (coordinate(&xs, c[0], s[0]), coordinate(&ys, c[half], s[half])) else {
+            return Err(Error::invalid(format!("vit_host.f32: RoPE row {r} is outside the patch grid")));
+        };
+        let taken = &mut occupied[y * d.grid_w + x];
+        if *taken {
+            return Err(Error::invalid(format!("vit_host.f32: duplicate patch position ({x}, {y})")));
+        }
+        *taken = true;
+        let tile = (y / d.pool_k) * (d.grid_w / d.pool_k) + x / d.pool_k;
+        members.push((tile, r));
+    }
+    members.sort_unstable();
+    Ok(members.into_iter().map(|(_, r)| r).collect())
+}
+
+fn line_error(path: &Path, line: usize, message: impl std::fmt::Display) -> Error {
+    Error::invalid(format!("{}:{line}: {message}", path.display()))
+}
+
+fn fields<'a, const N: usize>(path: &Path, n: usize, line: &'a str) -> Result<[&'a str; N]> {
+    let mut parts = line.split_whitespace();
+    let fields = std::array::from_fn(|_| parts.next().unwrap_or_default());
+    if fields.contains(&"") || parts.next().is_some() {
+        return Err(line_error(path, n, format!("expected {N} fields")));
+    }
+    Ok(fields)
+}
+
+fn parse_size(path: &Path, line: usize, word: &str) -> Result<usize> {
+    word.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| line_error(path, line, format!("invalid size {word}")))
+}
+
+fn parse_float(path: &Path, line: usize, word: &str) -> Result<f32> {
+    word.parse::<f32>()
+        .ok()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| line_error(path, line, format!("invalid float {word}")))
+}
+
+fn size_error(path: &Path) -> Error {
+    Error::invalid(format!("{}: array size overflow", path.display()))
+}
+
+fn product(path: &Path, a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b).filter(|&n| n <= isize::MAX as usize / 4).ok_or_else(|| size_error(path))
+}
+
+fn advance(path: &Path, offset: &mut usize, len: usize) -> Result<Range<usize>> {
+    let start = *offset;
+    *offset = start.checked_add(len).ok_or_else(|| size_error(path))?;
+    Ok(start..*offset)
+}
+
+fn regular_file_size(path: &Path) -> Result<u64> {
+    let meta = fs::metadata(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!("{}: expected a regular file", path.display())));
+    }
+    Ok(meta.len())
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    regular_file_size(path)?;
+    fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))
+}
+
+pub(super) fn check_size(path: &Path, count: usize, elem: usize) -> Result<()> {
+    let need = count.checked_mul(elem).filter(|&n| n <= isize::MAX as usize).ok_or_else(|| size_error(path))?;
+    let got = regular_file_size(path)?;
+    if got != need as u64 {
+        return Err(Error::invalid(format!("{}: expected {need} bytes, got {got}", path.display())));
+    }
+    Ok(())
+}
+
+pub(super) fn read_f32(path: &Path, count: usize) -> Result<Vec<f32>> {
+    check_size(path, count, 4)?;
+    floats(path, count)
+        .map_err(|e| Error::invalid(format!("{}: expected {count} finite FP32 values ({e})", path.display())))
+}

@@ -15,12 +15,13 @@
 
 use crate::kernels::scaled_absmax;
 use crate::pack::{floats, invalid, positive, words};
-use crate::prefill::{Rows, prefill_project, rounding_residual};
+pub use crate::prefill::ProjectionTiming;
+use crate::prefill::{PrefillTiming, Rows, prefill_project, rounding_residual};
 use crate::{Error, Result, Submission, Timing, add_residual, ms};
 use dx_rt::{Session, SessionPlan};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const LN_EPS: f64 = 1e-5;
 const DW_KERNEL: usize = 7;
@@ -274,9 +275,13 @@ pub struct ProjectOp<'a> {
     pub in_scale: &'a [f32],
 }
 
-/// Abstract batched linear backend so unit tests can verify exact Conformer math without a device.
+/// Batched linear backend for hybrid encoders.
 pub trait LinearBackend {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()>;
+
+    fn project_profiled(&mut self, op: ProjectOp<'_>, out: &mut [f32], _: &mut ProjectionTiming) -> Result<()> {
+        self.project(op, out, &mut Timing::default())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -380,6 +385,7 @@ pub struct SimBackend {
     work: PathBuf,
     calls: usize,
     residual: ResidualPlane,
+    padded_outputs: Option<Vec<Vec<f32>>>,
 }
 
 impl SimBackend {
@@ -400,29 +406,46 @@ impl SimBackend {
         }
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
         let residual = ResidualPlane { graphs: residual_graphs, ..ResidualPlane::default() };
-        Ok(Self { sim: sim.to_path_buf(), graphs, graph_rows, work: work.to_path_buf(), calls: 0, residual })
+        Ok(Self {
+            sim: sim.to_path_buf(),
+            graphs,
+            graph_rows,
+            work: work.to_path_buf(),
+            calls: 0,
+            residual,
+            padded_outputs: None,
+        })
+    }
+
+    /// Apply per-channel output scales and discard the padding to 64 channels.
+    pub(crate) fn with_padded_outputs(mut self, output_scales: Vec<Vec<f32>>) -> Self {
+        self.padded_outputs = Some(output_scales);
+        self
     }
 
     /// Number of `dxcc-sim run` calls so far.
     pub fn calls(&self) -> usize {
         self.calls
     }
-}
 
-impl LinearBackend for SimBackend {
-    fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()> {
+    fn project_timed<T: PrefillTiming>(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut T) -> Result<()> {
         let id = op.graph_id;
         let graph = self.graphs.get(id).ok_or_else(|| Error::invalid(format!("no graph {id}")))?;
         let seq = self.graph_rows[id];
+        let out_scale = self.padded_outputs.as_ref().map(|scales| &scales[id]);
         let mut gain = vec![1.0f32; op.rows];
         self.residual.project(op, out, &mut gain, |op, out, gain| {
             let ProjectOp { x, k, n, rows, in_scale, .. } = op;
+            let output_channels = if out_scale.is_some() { n.next_multiple_of(64) } else { n };
             let chunks = rows.div_ceil(seq);
             let start = Instant::now();
             let mut frames = vec![0.0f32; chunks * k * seq];
             for (r, g) in gain.iter_mut().enumerate() {
                 let src = &x[r * k..(r + 1) * k];
                 *g = scaled_absmax(src, in_scale);
+                if T::SPLIT_IO && !g.is_finite() {
+                    return Err(Error::invalid(format!("non-finite scaled input in {}", graph.display())));
+                }
                 let inv = 1.0 / *g;
                 let (c, i) = (r / seq, r % seq);
                 for (j, (&v, &s)) in src.iter().zip(in_scale).enumerate() {
@@ -432,7 +455,14 @@ impl LinearBackend for SimBackend {
             let (inp, outp) = (self.work.join("in.bin"), self.work.join("out.bin"));
             std::fs::write(&inp, bytemuck::cast_slice(&frames))
                 .map_err(|e| Error::system(&inp.display().to_string(), &e))?;
-            let _ = std::fs::remove_file(&outp);
+            let removed = std::fs::remove_file(&outp);
+            if out_scale.is_some()
+                && let Err(e) = removed
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(Error::system(&outp.display().to_string(), &e));
+            }
+            let call_start = T::SPLIT_IO.then(Instant::now);
             let status = Command::new(&self.sim)
                 .arg("run")
                 .arg("--frames")
@@ -442,6 +472,7 @@ impl LinearBackend for SimBackend {
                 .arg(&outp)
                 .output()
                 .map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
+            let call = call_start.map_or(Duration::ZERO, |at| at.elapsed());
             if !status.status.success() {
                 return Err(Error::runtime(format!(
                     "dxcc-sim {} failed: {}",
@@ -449,26 +480,44 @@ impl LinearBackend for SimBackend {
                     String::from_utf8_lossy(&status.stderr).trim()
                 )));
             }
-            let bytes = std::fs::read(&outp).map_err(|e| Error::system(&outp.display().to_string(), &e))?;
-            if bytes.len() != chunks * n * seq * 4 {
-                return Err(Error::runtime(format!(
-                    "dxcc-sim {} wrote {} bytes, expected {}",
-                    graph.display(),
-                    bytes.len(),
-                    chunks * n * seq * 4
-                )));
-            }
-            let raw: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            let count = chunks * output_channels * seq;
+            let raw = if out_scale.is_some() {
+                floats(&outp, count).map_err(|e| Error::runtime(format!("dxcc-sim {}: {e}", graph.display())))?
+            } else {
+                let bytes = std::fs::read(&outp).map_err(|e| Error::system(&outp.display().to_string(), &e))?;
+                if bytes.len() != count * 4 {
+                    return Err(Error::runtime(format!(
+                        "dxcc-sim {} wrote {} bytes, expected {}",
+                        graph.display(),
+                        bytes.len(),
+                        count * 4
+                    )));
+                }
+                bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+            };
             for (r, &g) in gain.iter().enumerate() {
                 let (c, i) = (r / seq, r % seq);
                 for (j, d) in out[r * n..(r + 1) * n].iter_mut().enumerate() {
-                    *d = raw[(c * n + j) * seq + i] * g;
+                    let restore = out_scale.map_or(g, |s| s[j] * g);
+                    *d = raw[(c * output_channels + j) * seq + i] * restore;
                 }
             }
             self.calls += 1;
-            timing.runtime += ms(start);
+            let wall = start.elapsed();
+            let io = if T::SPLIT_IO { wall - call } else { Duration::ZERO };
+            timing.record(wall, io, Duration::ZERO, Duration::ZERO);
             Ok(())
         })
+    }
+}
+
+impl LinearBackend for SimBackend {
+    fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()> {
+        self.project_timed(op, out, timing)
+    }
+
+    fn project_profiled(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut ProjectionTiming) -> Result<()> {
+        self.project_timed(op, out, timing)
     }
 }
 
