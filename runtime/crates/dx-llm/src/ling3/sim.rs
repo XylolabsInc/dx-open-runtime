@@ -14,6 +14,10 @@ use super::device::{Device, DeviceNpu, Manifest, Trace};
 use super::host::load_host_layers;
 use super::runner::HostWeights;
 use crate::{Error, Result};
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -73,8 +77,25 @@ fn table_bases(m: &Manifest) -> Result<(Vec<Option<u64>>, Vec<SimTable>)> {
     Ok((bases, tables))
 }
 
+/// Run one call: `sim` is a program, or the Unix socket of a server that takes the same arguments as one
+/// tab-separated line and answers `ok` (a process per call costs more than most calls). `Some` is
+/// the failure's text.
+fn ask(sim: &Path, args: &[OsString]) -> std::io::Result<Option<String>> {
+    if std::fs::metadata(sim).is_ok_and(|m| m.file_type().is_socket()) {
+        let mut line = args.join(OsStr::new("\t"));
+        line.push("\n");
+        let mut s = UnixStream::connect(sim)?;
+        s.write_all(line.as_encoded_bytes())?;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer)?;
+        return Ok((answer != "ok\n").then_some(answer));
+    }
+    let res = Command::new(sim).args(args).output()?;
+    Ok((!res.status.success()).then(|| String::from_utf8_lossy(&res.stderr).into_owned()))
+}
+
 impl SimDevice {
-    /// `sim` is the `dxcc-sim` binary, `work` a scratch folder for the call files.
+    /// `sim` is the `dxcc-sim` binary (or a server's socket, see [`ask`]), `work` a scratch folder for the call files.
     pub fn new(m: &Manifest, sim: &Path, work: &Path, trace: Option<&Path>) -> Result<(Self, Vec<Option<u64>>)> {
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
         let mut graphs = Vec::new();
@@ -125,16 +146,16 @@ impl SimDevice {
         }
         let (inp, outp) = (self.work.join("in.f32"), self.work.join("out.f32"));
         std::fs::write(&inp, &bytes).map_err(|e| Error::system(&inp.display().to_string(), &e))?;
-        let mut cmd = Command::new(&self.sim);
-        cmd.arg("run").arg(&g.path).arg(&inp).arg(&outp).args(["--frames", "1"]);
+        let mut args: Vec<OsString> =
+            vec!["run".into(), (&g.path).into(), (&inp).into(), (&outp).into(), "--frames".into(), "1".into()];
         if let Some((file, at)) = weights {
-            cmd.arg("--weights").arg(file).arg("--weights-offset").arg(at.to_string());
+            args.extend(["--weights".into(), file.into(), "--weights-offset".into(), at.to_string().into()]);
         }
         let start = Instant::now();
-        let res = cmd.output().map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
+        let failed = ask(&self.sim, &args).map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
         self.ms += crate::ms(start);
-        if !res.status.success() {
-            return Err(bad(format!("{} failed: {}", g.path.display(), String::from_utf8_lossy(&res.stderr).trim())));
+        if let Some(why) = failed {
+            return Err(bad(format!("{} failed: {}", g.path.display(), why.trim())));
         }
         let y = std::fs::read(&outp).map_err(|e| Error::system(&outp.display().to_string(), &e))?;
         if y.len() < out.len() * 4 {
@@ -209,6 +230,30 @@ pub fn open_sim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_answers_like_the_program() {
+        let path = std::env::temp_dir().join(format!("dx-llm-ling3-ask-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let server = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let answers = std::thread::spawn(move || {
+            ["ok\n", "no such graph\n"].map(|a| {
+                let (mut s, _) = server.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut line).unwrap();
+                s.write_all(a.as_bytes()).unwrap();
+                line
+            })
+        });
+        let args = ["run", "a b.dxnn", "in"].map(OsString::from);
+        assert_eq!(ask(&path, &args).unwrap(), None);
+        assert_eq!(ask(&path, &args).unwrap().as_deref(), Some("no such graph\n"));
+        assert_eq!(answers.join().unwrap(), ["run\ta b.dxnn\tin\n"; 2]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ask(Path::new("true"), &args).unwrap(), None);
+        assert!(ask(Path::new("false"), &args).unwrap().is_some());
+        assert!(ask(&path, &args).is_err());
+    }
 
     #[test]
     fn tables_are_placed_like_the_arena_from_file_sizes() {
