@@ -17,7 +17,7 @@ while [[ $# -gt 0 ]]; do
     if [[ $1 == --target-dir ]]; then target=$2; shift 2; else shift; fi
 done
 mkdir -p "$target/release"
-for b in dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_ctc dx_open_pack dx_open_prof; do
+for b in dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_pack dx_open_prof; do
     printf '#!/bin/sh\nexit 0\n' > "$target/release/$b"
     chmod +x "$target/release/$b"
 done
@@ -29,6 +29,7 @@ chmod +x "$work/bin/cargo"
 
 PATH="$work/bin:$PATH" bash "$here/scripts/install.sh" --with-capi \
     --prefix "$work/prefix" --target-dir "$work/target" >/dev/null
+test -x "$work/prefix/bin/dx_open_rnnt"
 
 got=$(cd "$work/prefix" && find lib include -type f | sort | tr '\n' ' ')
 want="include/dx_open.h lib/libdx_open.a lib/libdx_open.so "

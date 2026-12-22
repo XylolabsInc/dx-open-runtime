@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+//! Run offline Nemotron 3.5 ASR on DX-M1 or with dxcc-sim.
+
+use dx_llm::ctc::SimBackend;
+use dx_llm::rnnt::{RnntOutput, RnntPack, RnntRunner, transcribe_with_backend};
+use dx_llm::{Error, Result, Submission};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+dx_open_rnnt --pack DIR --graphs DIR [--dry-run | --feats FILE [FILE ...] --output DIR]
+             [--prompt-id N] [--sim DXCC_SIM] [--fast] [--spin-us N] [--repeat N]
+             [--allow-generic-build]";
+
+struct Options {
+    pack: Option<PathBuf>,
+    graphs: Option<PathBuf>,
+    output: Option<PathBuf>,
+    feats: Vec<PathBuf>,
+    submission: Submission,
+    spin_us: u32,
+    repeat: usize,
+    prompt_id: Option<usize>,
+    dry_run: bool,
+    sim: Option<PathBuf>,
+    allow_generic_build: bool,
+}
+
+impl Options {
+    fn parse() -> Result<Self> {
+        let mut o = Self {
+            pack: None,
+            graphs: None,
+            output: None,
+            feats: Vec::new(),
+            submission: Submission::Automatic,
+            spin_us: 0,
+            repeat: 1,
+            prompt_id: None,
+            dry_run: false,
+            sim: None,
+            allow_generic_build: false,
+        };
+        let mut args = std::env::args().skip(1).peekable();
+        while let Some(flag) = args.next() {
+            let mut value = || args.next().ok_or_else(|| Error::invalid(format!("missing value for {flag}")));
+            match flag.as_str() {
+                "--pack" => o.pack = Some(value()?.into()),
+                "--graphs" => o.graphs = Some(value()?.into()),
+                "--output" | "--out" => o.output = Some(value()?.into()),
+                "--sim" => o.sim = Some(value()?.into()),
+                "--fast" => o.submission = Submission::Fast,
+                "--dry-run" => o.dry_run = true,
+                "--allow-generic-build" => o.allow_generic_build = true,
+                "--prompt-id" => {
+                    o.prompt_id = Some(value()?.parse().map_err(|_| Error::invalid("invalid --prompt-id"))?);
+                }
+                "--spin-us" => o.spin_us = value()?.parse().map_err(|_| Error::invalid("invalid --spin-us"))?,
+                "--repeat" => {
+                    o.repeat = value()?.parse().map_err(|_| Error::invalid("invalid --repeat"))?;
+                    if o.repeat == 0 {
+                        return Err(Error::invalid("--repeat must be >= 1"));
+                    }
+                }
+                "--feats" => {
+                    o.feats.push(value()?.into());
+                    while let Some(next) = args.next_if(|s| !s.starts_with("--")) {
+                        o.feats.push(next.into());
+                    }
+                }
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    std::process::exit(0);
+                }
+                _ => return Err(Error::invalid(format!("unknown option {flag}\n{USAGE}"))),
+            }
+        }
+        Ok(o)
+    }
+}
+
+fn read_features(path: &Path) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+    let (floats, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(Error::invalid(format!("{} byte length must be a multiple of 4", path.display())));
+    }
+    Ok(floats.iter().map(|&c| f32::from_le_bytes(c)).collect())
+}
+
+enum Engine {
+    Device(Box<RnntRunner>),
+    Sim(Box<RnntPack>, SimBackend),
+}
+
+impl Engine {
+    fn transcribe(&mut self, feats: &[f32], prompt_id: Option<usize>) -> Result<RnntOutput> {
+        match self {
+            Self::Device(runner) => runner.transcribe(feats, prompt_id),
+            Self::Sim(pack, backend) => transcribe_with_backend(pack, backend, feats, prompt_id),
+        }
+    }
+}
+
+struct SimWork(PathBuf);
+
+impl SimWork {
+    fn create(output: &Path) -> Result<Self> {
+        let path = output.join(format!("sim-work-{}", std::process::id()));
+        std::fs::create_dir(&path).map_err(|e| Error::system(&format!("mkdir {}", path.display()), &e))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for SimWork {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run() -> Result<()> {
+    let o = Options::parse()?;
+    dx_llm::build_info::check("dx_open_rnnt", o.allow_generic_build)?;
+    let pack_dir = o.pack.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+    let graphs = o.graphs.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+    let pack = RnntPack::load(pack_dir)?;
+    let dims = pack.dims().clone();
+    dims.prompt_id(o.prompt_id)?;
+    if o.dry_run {
+        let (n, graph_bytes, device_bytes) = pack.plan_check(graphs)?;
+        println!("DRY_RUN_OK graphs={n} graph_bytes={graph_bytes} device_bytes={device_bytes}");
+        return Ok(());
+    }
+
+    let output = o.output.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+    if o.feats.is_empty() {
+        return Err(Error::invalid(USAGE));
+    }
+    std::fs::create_dir_all(output).map_err(|e| Error::system(&format!("mkdir {}", output.display()), &e))?;
+    let sim_work;
+    let mut engine = if let Some(sim) = &o.sim {
+        sim_work = SimWork::create(output)?;
+        let backend = pack.sim_backend(sim, graphs, &sim_work.0)?;
+        Engine::Sim(Box::new(pack), backend)
+    } else {
+        Engine::Device(Box::new(pack.open(graphs, o.submission, o.spin_us)?))
+    };
+
+    let mut too_short = 0;
+    for path in &o.feats {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::invalid(format!("invalid feature path {}", path.display())))?;
+        let feats = read_features(path)?;
+        if feats.is_empty() {
+            eprintln!("skipped {stem} (at least one mel frame is required)");
+            too_short += 1;
+            continue;
+        }
+        let in_frames = dims.input_frames(feats.len())?;
+        for rep in 1..=o.repeat {
+            let RnntOutput { frames, tokens, timing } = engine.transcribe(&feats, o.prompt_id)?;
+            if rep == 1 {
+                let dest = output.join(format!("{stem}.tokens"));
+                let line = tokens.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+                std::fs::write(&dest, format!("{line}\n"))
+                    .map_err(|e| Error::system(&format!("write {}", dest.display()), &e))?;
+            }
+            println!(
+                "rnnt={stem} rep={rep} in_frames={in_frames} out_frames={frames} tokens={} wall_ms={:.3} device_ms={:.3} runtime_ms={:.3}",
+                tokens.len(),
+                timing.wall,
+                timing.device,
+                timing.runtime,
+            );
+        }
+    }
+    if too_short > 0 {
+        return Err(Error::invalid(format!("{too_short} of {} clips were too short to run", o.feats.len())));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

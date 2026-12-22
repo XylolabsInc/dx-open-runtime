@@ -279,12 +279,21 @@ pub trait LinearBackend {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()>;
 }
 
-struct SessionBackend {
+pub(crate) struct SessionBackend {
     session: Session,
+    graph_rows: Vec<usize>,
     gain: Vec<f32>,
     /// Per graph: the input scales followed by `n` unit output scales, the layout
     /// [`prefill_project`] takes.
     scales: Vec<Vec<f32>>,
+}
+
+impl SessionBackend {
+    pub(crate) fn new(session: Session, graph_rows: Vec<usize>) -> Self {
+        let gain = vec![1.0; graph_rows.iter().copied().max().unwrap_or(0)];
+        let scales = vec![Vec::new(); graph_rows.len()];
+        Self { session, graph_rows, gain, scales }
+    }
 }
 
 impl LinearBackend for SessionBackend {
@@ -296,7 +305,7 @@ impl LinearBackend for SessionBackend {
             scales.extend_from_slice(in_scale);
             scales.resize(k + n, 1.0);
         }
-        let seq = self.gain.len();
+        let seq = self.graph_rows[graph_id];
         let mut row = 0;
         while row < rows {
             let count = (rows - row).min(seq);
@@ -309,7 +318,7 @@ impl LinearBackend for SessionBackend {
                 None,
                 None,
                 scales,
-                &mut self.gain,
+                &mut self.gain[..seq],
                 io,
                 count,
                 timing,
@@ -328,18 +337,28 @@ impl LinearBackend for SessionBackend {
 pub struct SimBackend {
     sim: PathBuf,
     graphs: Vec<PathBuf>,
-    seq_len: usize,
+    graph_rows: Vec<usize>,
     work: PathBuf,
     calls: usize,
 }
 
 impl SimBackend {
     pub fn new(sim: &Path, graphs: Vec<PathBuf>, seq_len: usize, work: &Path) -> Result<Self> {
+        let graph_rows = vec![seq_len; graphs.len()];
+        Self::with_graph_rows(sim, graphs, graph_rows, work)
+    }
+
+    pub(crate) fn with_graph_rows(
+        sim: &Path,
+        graphs: Vec<PathBuf>,
+        graph_rows: Vec<usize>,
+        work: &Path,
+    ) -> Result<Self> {
         if !sim.is_file() {
             return Err(Error::invalid(format!("no dxcc-sim at {}", sim.display())));
         }
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
-        Ok(Self { sim: sim.to_path_buf(), graphs, seq_len, work: work.to_path_buf(), calls: 0 })
+        Ok(Self { sim: sim.to_path_buf(), graphs, graph_rows, work: work.to_path_buf(), calls: 0 })
     }
 
     /// Number of `dxcc-sim run` calls so far.
@@ -351,9 +370,9 @@ impl SimBackend {
 impl LinearBackend for SimBackend {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()> {
         let ProjectOp { graph_id, x, k, n, rows, in_scale } = op;
-        let seq = self.seq_len;
-        let chunks = rows.div_ceil(seq);
         let graph = self.graphs.get(graph_id).ok_or_else(|| Error::invalid(format!("no graph {graph_id}")))?;
+        let seq = self.graph_rows[graph_id];
+        let chunks = rows.div_ceil(seq);
         let start = Instant::now();
         let mut gain = vec![1.0f32; rows];
         let mut frames = vec![0.0f32; chunks * k * seq];
@@ -428,9 +447,8 @@ impl CtcEncoder {
             return Err(Error::invalid(format!("missing CTC graph {}", missing.display())));
         }
         let session = SessionPlan::open(&paths)?.load(submission, spin_us)?;
-        let seq_len = pack.dims.seq_len;
-        let scales = vec![Vec::new(); paths.len()];
-        Ok(Self { pack, backend: SessionBackend { session, gain: vec![1.0; seq_len], scales } })
+        let backend = SessionBackend::new(session, vec![pack.dims.seq_len; paths.len()]);
+        Ok(Self { pack, backend })
     }
 
     /// Validate the pack files and plan all graphs without opening `/dev/dxrt0`.
@@ -464,7 +482,7 @@ fn add_bias_rows(buf: &mut [f32], bias: &[f32], rows: usize) {
     }
 }
 
-fn layernorm_rows(x: &[f32], w: &[f32], b: &[f32], rows: usize, out: &mut [f32]) {
+pub(crate) fn layernorm_rows(x: &[f32], w: &[f32], b: &[f32], rows: usize, out: &mut [f32]) {
     let d = w.len();
     for r in 0..rows {
         let src = &x[r * d..(r + 1) * d];

@@ -13,7 +13,7 @@ fi
 
 REPO_SLUG="XylolabsInc/dx-open-runtime"
 ARCHIVE="dx-open-runtime-linux-x86_64.tar.gz"
-BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_ctc dx_open_pack dx_open_prof)
+BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_pack dx_open_prof)
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
@@ -102,8 +102,8 @@ if [[ $PREBUILT -eq 1 ]]; then
     mkdir -p "$BIN_DIR"
     installed=()
     for b in "${BINS[@]}"; do
-        # Releases up to v0.2.0 have no dx_open_ctc.
-        if [[ $b == dx_open_ctc && ! -e "$TMP_DL/$b" ]]; then
+        # Older release archives may omit one or both speech recognition tools.
+        if [[ ( $b == dx_open_ctc || $b == dx_open_rnnt ) && ! -e "$TMP_DL/$b" ]]; then
             echo "This release has no $b; skipping it."
             continue
         fi

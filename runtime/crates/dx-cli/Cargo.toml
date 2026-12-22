@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "dx-cli"
-description = "dx_open_rt, dx_open_llm, dx_open_vlm, dx_open_vla, dx_open_pack, dx_open_prof, dx_open_tts, and dx_open_ctc command-line tools"
+description = "Command-line tools for dx-open-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -41,6 +41,10 @@ path = "src/bin/dx_open_tts.rs"
 [[bin]]
 name = "dx_open_ctc"
 path = "src/bin/dx_open_ctc.rs"
+
+[[bin]]
+name = "dx_open_rnnt"
+path = "src/bin/dx_open_rnnt.rs"
 
 [dependencies]
 dx-rt.workspace = true

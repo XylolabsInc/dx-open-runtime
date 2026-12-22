@@ -20,6 +20,7 @@ mod pack;
 mod prefill;
 mod quant;
 pub mod resident;
+pub mod rnnt;
 pub mod sample;
 mod shortconv;
 mod spinkv;

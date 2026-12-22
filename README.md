@@ -30,6 +30,7 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_vla` | SmolVLA and Pi05 action chunks |
 | `dx_open_tts` | Qwen3-TTS codec frames |
 | `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
+| `dx_open_rnnt` | Offline FastConformer RNN-T speech recognition (Nemotron 3.5 ASR) |
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
