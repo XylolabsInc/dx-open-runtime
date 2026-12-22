@@ -3,7 +3,7 @@
 //! Run offline Nemotron 3.5 ASR on DX-M1 or with dxcc-sim.
 
 use dx_llm::ctc::SimBackend;
-use dx_llm::rnnt::{RnntOutput, RnntPack, RnntRunner, transcribe_with_backend};
+use dx_llm::rnnt::{RnntDims, RnntOutput, RnntPack, RnntRunner, transcribe_with_backend};
 use dx_llm::{Error, Result, Submission};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -94,13 +94,16 @@ impl Options {
     }
 }
 
-fn read_features(path: &Path) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
+fn read_clip<'a>(path: &'a Path, dims: &RnntDims) -> Result<(&'a str, Vec<f32>, usize)> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| Error::invalid("invalid filename stem"))?;
+    let bytes = std::fs::read(path).map_err(|e| Error::system("read features", &e))?;
     let (floats, rest) = bytes.as_chunks::<4>();
     if !rest.is_empty() {
-        return Err(Error::invalid(format!("{} byte length must be a multiple of 4", path.display())));
+        return Err(Error::invalid("feature byte length must be a multiple of 4"));
     }
-    Ok(floats.iter().map(|&c| f32::from_le_bytes(c)).collect())
+    let features: Vec<_> = floats.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    let frames = dims.validate_features(&features)?;
+    Ok((stem, features, frames))
 }
 
 enum Engine {
@@ -162,19 +165,16 @@ fn run() -> Result<()> {
         Engine::Device(Box::new(pack.open(graphs, o.submission, o.spin_us)?))
     };
 
-    let mut too_short = 0;
+    let mut skipped = 0;
     for path in &o.feats {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::invalid(format!("invalid feature path {}", path.display())))?;
-        let feats = read_features(path)?;
-        if feats.is_empty() {
-            eprintln!("skipped {stem} (at least one mel frame is required)");
-            too_short += 1;
-            continue;
-        }
-        let in_frames = dims.input_frames(feats.len())?;
+        let (stem, feats, in_frames) = match read_clip(path, &dims) {
+            Ok(clip) => clip,
+            Err(e) => {
+                eprintln!("skipped {}: {e}", path.display());
+                skipped += 1;
+                continue;
+            }
+        };
         for rep in 1..=o.repeat {
             let RnntOutput { frames, tokens, timing } = engine.transcribe(&feats, o.prompt_id)?;
             if rep == 1 {
@@ -192,8 +192,8 @@ fn run() -> Result<()> {
             );
         }
     }
-    if too_short > 0 {
-        return Err(Error::invalid(format!("{too_short} of {} clips were too short to run", o.feats.len())));
+    if skipped > 0 {
+        return Err(Error::invalid(format!("{skipped} of {} clips could not be run", o.feats.len())));
     }
     Ok(())
 }

@@ -180,6 +180,15 @@ impl RnntDims {
         Ok(frames)
     }
 
+    /// Validate the shape and values of a single unpadded spectrogram.
+    pub fn validate_features(&self, features: &[f32]) -> Result<usize> {
+        let frames = self.input_frames(features.len())?;
+        if features.iter().any(|v| !v.is_finite()) {
+            return Err(Error::invalid("non-finite RNN-T input feature"));
+        }
+        Ok(frames)
+    }
+
     fn layer_graph(&self, layer: usize) -> usize {
         FIRST_LAYER_GRAPH + layer * LAYER_GRAPHS.len()
     }
@@ -486,11 +495,8 @@ pub fn transcribe_with_backend<B: LinearBackend + ?Sized>(
     prompt_id: Option<usize>,
 ) -> Result<RnntOutput> {
     let start = Instant::now();
-    let input_frames = pack.dims.input_frames(feats.len())?;
+    let input_frames = pack.dims.validate_features(feats)?;
     let prompt_id = pack.dims.prompt_id(prompt_id)?;
-    if feats.iter().any(|v| !v.is_finite()) {
-        return Err(Error::invalid("non-finite RNN-T input feature"));
-    }
     let mut forward = Forward { pack, backend, timing: Timing::default() };
     let frames = subsampled(input_frames);
     let encoded = forward.encode(feats, input_frames, frames, prompt_id)?;
