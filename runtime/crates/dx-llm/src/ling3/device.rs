@@ -4,7 +4,7 @@
 //! table, routed experts called by rebinding the expert graph's WEIGHT region to an expert's
 //! table row (`Session::arena_call`, one synchronous call per expert).
 //!
-//! # Pack manifest (`ling3.json`, version 1)
+//! # Pack manifest (`ling3.json`, versions 1 and 2)
 //!
 //! Paths are relative to the manifest's folder.
 //!
@@ -50,6 +50,9 @@
 //!   The input is encoded as for `F`. The index's `experts` entries give each expert's
 //!   `offset` in the table; their `source` folder names (`e000` ... `e127`, `shared`) say which
 //!   expert an entry is. The shared expert is the `shared` entry, called like the routed ones.
+//! - `shared`, on a MoE layer: a graph of its own (an `F`) for the shared expert, for a width the
+//!   table's graph does not have. It replaces the table's `shared` entry, which stays unused. Such a
+//!   pack has `"version": 2`, so that a runner without this feature refuses it.
 //!
 //! - `E` may add `"slots": {"graph": "l01_slots.dxnn", "spec": "l01_slots.json"}`: the
 //!   `dxcc expert-slots` graph of `slots` copies of the expert graph over the whole layer table,
@@ -60,7 +63,7 @@
 //!   holds those records patched to each table section, `[slot][section][P][record_bytes]`.
 //!
 //! The session loads, in order, each layer's projections (`kda_in`, `mla_a`, `mla_q`, `out`,
-//! `dense`), its expert graph and, with slot calls only, its slot graph, then the head shards. The arena holds every
+//! `dense`, `shared`), its expert graph and, with slot calls only, its slot graph, then the head shards. The arena holds every
 //! table at a 4 KiB boundary, then the expert calls' input and output.
 //!
 //! # Slot calls (off by default)
@@ -169,8 +172,14 @@ pub struct Manifest {
 }
 
 /// Session order of a layer's projections.
-const ORDER: [(Proj, &str); 5] =
-    [(Proj::KdaIn, "kda_in"), (Proj::MlaA, "mla_a"), (Proj::MlaQ, "mla_q"), (Proj::Out, "out"), (Proj::Dense, "dense")];
+const ORDER: [(Proj, &str); 6] = [
+    (Proj::KdaIn, "kda_in"),
+    (Proj::MlaA, "mla_a"),
+    (Proj::MlaQ, "mla_q"),
+    (Proj::Out, "out"),
+    (Proj::Dense, "dense"),
+    (Proj::Shared, "shared"),
+];
 
 fn bad(what: impl std::fmt::Display) -> Error {
     Error::invalid(format!("ling3 manifest: {what}"))
@@ -192,8 +201,9 @@ impl Manifest {
 
     pub fn parse(text: &str, dir: &Path) -> Result<Self> {
         let v: Value = serde_json::from_str(text).map_err(bad)?;
-        if v["version"].as_u64() != Some(1) {
-            return Err(bad("version must be 1"));
+        let version = v["version"].as_u64();
+        if !matches!(version, Some(1 | 2)) {
+            return Err(bad("version must be 1 or 2"));
         }
         let path = |v: &Value, key: &str, at: &str| -> Result<PathBuf> {
             v[key].as_str().map(|p| dir.join(p)).ok_or_else(|| bad(format!("{at}: missing {key}")))
@@ -235,6 +245,10 @@ impl Manifest {
                     },
                 });
             }
+            // A runner that knows only version 1 would run the table's shared expert instead.
+            if version == Some(1) && entry.proj.iter().any(|(p, _)| *p == Proj::Shared) {
+                return Err(bad(format!("layer {i}: a shared graph needs version 2")));
+            }
             layers.push(entry);
         }
         let head = v["head"]
@@ -267,7 +281,11 @@ impl Manifest {
                 Mixer::Kda => has(Proj::KdaIn) && !has(Proj::MlaA) && !has(Proj::MlaQ),
                 Mixer::Mla => has(Proj::MlaA) && has(Proj::MlaQ) && !has(Proj::KdaIn),
             };
-            let ffn_ok = if cfg.is_moe(i) { l.experts.is_some() && !has(Proj::Dense) } else { has(Proj::Dense) };
+            let ffn_ok = if cfg.is_moe(i) {
+                l.experts.is_some() && !has(Proj::Dense)
+            } else {
+                has(Proj::Dense) && !has(Proj::Shared)
+            };
             if !(mixer_ok && has(Proj::Out) && ffn_ok) {
                 return Err(bad(format!("layer {i} does not match the {:?} schedule", cfg.mixer(i))));
             }
@@ -846,6 +864,10 @@ impl<D: Device> DeviceNpu<D> {
             self.slot_calls = None;
             return Ok(());
         };
+        // Slot calls send their command lists with the table's shared-expert call.
+        if self.proj.iter().any(|m| m.contains_key(&Proj::Shared)) {
+            return Err(bad("slot calls need the shared expert in the table, not in a graph of its own"));
+        }
         let calls =
             self.slot_call_count(top_k).ok_or_else(|| bad("slot calls need a slot graph in every MoE layer"))?;
         for t in self.tables.iter().flatten() {
@@ -941,7 +963,8 @@ impl<D: Device> DeviceNpu<D> {
 
 impl<D: Device> Ling3Npu for DeviceNpu<D> {
     fn proj(&mut self, layer: usize, p: Proj, x: &[f32], out: &mut [f32]) -> Result<()> {
-        if p == Proj::Shared {
+        let own = self.proj.get(layer).is_some_and(|m| m.contains_key(&p));
+        if p == Proj::Shared && !own {
             if let Some((l, y)) = self.shared_out.take()
                 && l == layer
                 && y.len() == out.len()
@@ -1331,6 +1354,11 @@ mod tests {
     /// A pack for the tiny config: manifest, scales and index files in `dir`; the device's fake
     /// graphs and arena rows; the FP32 reference over the same weights.
     fn pack(dir: &Path, slots: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
+        pack_with(dir, slots, false)
+    }
+
+    /// With `own`, every MoE layer's shared expert is a graph of its own, unlike the table's entry.
+    fn pack_with(dir: &Path, slots: bool, own: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
         let cfg = tiny_config();
         std::fs::create_dir_all(dir).unwrap();
         let (h, (inv_x, k)) = (cfg.hidden_size, (9.5f32, 256.0f32));
@@ -1397,6 +1425,15 @@ mod tests {
                         direct.experts.insert((i, e), op);
                     }
                 }
+                if own {
+                    let op = Op::glu(seed + 91, h, cfg.moe_shared_expert_intermediate_size);
+                    fake.graphs.push(FakeGraph { op: Some(op.clone()), k: Some(k), io: (8 * h, 4 * (h + 8)) });
+                    direct.proj.insert((i, Proj::Shared), op);
+                    l.insert(
+                        "shared".into(),
+                        serde_json::json!({"graph": format!("l{i}_shared.dxnn"), "inv_x": inv_x, "k": k, "bits": 6}),
+                    );
+                }
                 entries.reverse(); // the index order does not matter
                 std::fs::write(
                     dir.join(format!("l{i}_index.json")),
@@ -1451,7 +1488,7 @@ mod tests {
             let shard = Op::Lin { k: *hk, w: w[s * hk..(s + rows) * hk].to_vec() };
             head.push(plus(format!("head{s}"), &shard, (h, rows), 77 + s as u32, &mut fake));
         }
-        let manifest = serde_json::json!({"version": 1, "checkpoint": "hf", "mla_q_rows": "latents_then_rope",
+        let manifest = serde_json::json!({"version": 1 + u8::from(own), "checkpoint": "hf", "mla_q_rows": "latents_then_rope",
             "layers": layers, "head": head});
         std::fs::write(dir.join("ling3.json"), manifest.to_string()).unwrap();
         (Manifest::load(&dir.join("ling3.json")).unwrap(), fake, direct, bases)
@@ -1489,6 +1526,43 @@ mod tests {
         let ga = a.generate(&mut dev, &[5, 9], 5, None, |_, _| {}).unwrap();
         let gb = b.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
         assert_eq!(ga, gb);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shared_expert_may_have_its_own_graph() {
+        let dir = scratch("own-shared");
+        let (m, fake, mut direct, bases) = pack_with(&dir, false, true);
+        let cfg = tiny_config();
+        assert_eq!(m.graphs().len(), fake.graphs.len());
+        let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let mut a = Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap();
+        let mut b = Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap();
+        for &t in &[1u32, 7, 3, 12] {
+            let x = a.step(&mut dev, t).unwrap().to_vec();
+            let worst = crate::ling3::rel_error(&x, b.step(&mut direct, t).unwrap());
+            assert!(worst < 1e-5, "logits differ by {worst:.2e}");
+        }
+        // 3 MoE layers x 4 tokens x 4 routed experts: the table's shared entry is never called.
+        assert_eq!(dev.device().rebound, 3 * 4 * 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = scratch("own-shared-slots");
+        let (m, fake, _, bases) = pack_with(&dir, true, true);
+        let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let r =
+            SlotRegions { carrier: 8 << 20, carrier_bytes: 1 << 20, io: vec![10 << 20, 11 << 20], io_bytes: 1 << 20 };
+        let err = dev.enable_slot_calls(Some(r), cfg.num_experts_per_tok).unwrap_err();
+        assert!(err.message.contains("shared expert"), "{err}");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ling3.json")).unwrap()).unwrap();
+        for old in [1, 3] {
+            v["version"] = old.into();
+            assert!(Manifest::parse(&v.to_string(), &dir).unwrap_err().message.contains("version"));
+        }
+        v["version"] = 2.into();
+        // A dense layer has no shared expert.
+        v["layers"][0]["shared"] = v["layers"][1]["shared"].clone();
+        assert!(Manifest::parse(&v.to_string(), &dir).unwrap().check(&cfg).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
