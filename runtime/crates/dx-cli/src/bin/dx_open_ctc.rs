@@ -125,6 +125,7 @@ fn run() -> Result<()> {
     let dims = engine.dims().clone();
     let vocab = dims.vocab;
 
+    let mut too_short = 0;
     for feat_path in &o.feats {
         let stem = feat_path
             .file_stem()
@@ -132,6 +133,11 @@ fn run() -> Result<()> {
             .ok_or_else(|| Error::invalid(format!("invalid feature path {}", feat_path.display())))?;
         let feats = read_f32_file(feat_path)?;
         let in_frames = feats.len() / dims.feat_dim();
+        if in_frames < dims.min_frames() {
+            eprintln!("skipped {stem}: {in_frames} frames, at least {} are needed", dims.min_frames());
+            too_short += 1;
+            continue;
+        }
         for rep in 1..=o.repeat {
             let (out_frames, logits, timing) = engine.encode(&feats)?;
             let ids = ctc_greedy_collapse(&logits, out_frames, vocab);
@@ -152,6 +158,9 @@ fn run() -> Result<()> {
                 timing.runtime,
             );
         }
+    }
+    if too_short > 0 {
+        return Err(Error::invalid(format!("{too_short} of {} clips were too short to run", o.feats.len())));
     }
     Ok(())
 }
