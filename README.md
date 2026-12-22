@@ -33,6 +33,28 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-runtime for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Install the release its quickstart names.
+4. Run the smoke test. It should end with:
+   the SHA-256 given under "Expected output" in the README
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Download a small LLM from the Hugging Face collection and run one prompt on my DX-M1."
+- "Profile a decode run and show me the slowest graphs."
+
+The smoke test needs no card. Running a model needs a DX-M1 with its driver, one process at a time, and the agent asks before it opens the card. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Quickstart (for agents)
 
 Check the host first. On a ready host each command prints what its comment
