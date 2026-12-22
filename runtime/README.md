@@ -122,6 +122,8 @@ dx_open_vla --pack smolvla/pack --graphs smolvla/graphs --obs obs/*.obs --out ac
 dx_open_vla --score smolvla/eval --out actions
 ```
 
+Check the exit code before using an action file. A run clears the earlier outputs of the observations it names, but a usage error leaves them in place.
+
 Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 graphs, `--score REF_DIR`, `--host-fp32 FILE`, `--vision-profile`, `--stop-file PATH`, and `--allow-generic-build` (`DX_ALLOW_GENERIC_BUILD=1` on x86-64 without AVX2/FMA). Details: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
 
 ## `dx_open_pack`
