@@ -23,7 +23,9 @@ use crate::kernels::{
 use crate::multimodal::PromptPlan;
 use crate::npu_attn::{Attn, Companion, NpuAttention};
 use crate::pack::{Table16, floats, invalid, positive, words};
-use crate::prefill::{Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused};
+use crate::prefill::{
+    Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused, rounding_residual,
+};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::spinkv::SpinKvPool;
 use crate::{
@@ -758,21 +760,6 @@ fn split_outliers(
     }
 }
 
-/// The part of each projection input row that the graph's INT8 input conversion drops. Row `r`
-/// of `x` (stride `xs`, `k` inputs) is scaled by `in_s` and its gain `max |x * s|`, as the
-/// projection packs it, and rounded to 127 levels; `e` (stride `k`) gets `x` minus that value.
-fn rounding_residual(x: &[f32], xs: usize, k: usize, in_s: &[f32], count: usize, e: &mut [f32]) {
-    for r in 0..count {
-        let row = &x[r * xs..r * xs + k];
-        let g = scaled_absmax(row, in_s);
-        let inv = 1.0 / g;
-        for ((d, &v), &s) in e[r * k..(r + 1) * k].iter_mut().zip(row).zip(in_s) {
-            let u = (v * s) * inv * 127.0;
-            *d = if s == 0.0 { 0.0 } else { (u - u.round_ties_even()) * (g / (127.0 * s)) };
-        }
-    }
-}
-
 /// Second INT8 activation plane of one batched projection: the same graph on the rounding
 /// residual of `x`, added to `y`. Together the two planes carry about 15 bits of each input.
 #[allow(clippy::too_many_arguments)]
@@ -789,7 +776,11 @@ fn second_plane(
     timing: &mut Timing,
 ) -> Result<()> {
     let rows = gain.len();
-    rounding_residual(x, xs, k, &scales[..k], count, e);
+    let in_scale = &scales[..k];
+    for (r, dst) in e.chunks_exact_mut(k).take(count).enumerate() {
+        let row = &x[r * xs..r * xs + k];
+        rounding_residual(row, in_scale, scaled_absmax(row, in_scale), dst);
+    }
     let io = Rows { x: &e[..rows * k], xs: k, k, y: &mut ey[..rows * n], ys: n, n };
     prefill_project(session, pool, graph, None, None, None, scales, gain, io, count, timing)?;
     let ey = &*ey;
@@ -5195,16 +5186,13 @@ mod tests {
 
     #[test]
     fn rounding_residual_is_what_the_int8_input_drops() {
-        let (k, xs) = (5, 7);
-        let x = [0.3f32, -1.7, 0.02, 2.5, -0.9, 9.0, 9.0, 1.0, 0.0, -0.25, 0.125, 0.6, 9.0, 9.0];
+        let x = [[0.3f32, -1.7, 0.02, 2.5, -0.9], [1.0, 0.0, -0.25, 0.125, 0.6]];
         let s = [1.0f32, 0.5, 2.0, 1.0, 0.0];
-        let mut e = vec![f32::NAN; 2 * k];
-        rounding_residual(&x, xs, k, &s, 2, &mut e);
-        for r in 0..2 {
-            let row = &x[r * xs..r * xs + k];
+        for (r, row) in x.iter().enumerate() {
+            let mut e = [f32::NAN; 5];
             let g = scaled_absmax(row, &s);
-            for j in 0..k {
-                let (v, d) = (row[j], e[r * k + j]);
+            rounding_residual(row, &s, g, &mut e);
+            for (j, (&v, &d)) in row.iter().zip(&e).enumerate() {
                 if s[j] == 0.0 {
                     assert_eq!(d, 0.0);
                     continue;
@@ -5213,9 +5201,9 @@ mod tests {
                 assert!((kept - kept.round()).abs() < 1e-3, "row {r} input {j}: {kept}");
                 assert!((d * s[j]).abs() <= 0.5 * g / 127.0 * (1.0 + 1e-5));
             }
+            // The largest input of each row is exactly representable, so it leaves nothing.
+            assert_eq!(e[if r == 0 { 3 } else { 0 }], 0.0);
         }
-        // The largest input of each row is exactly representable, so it leaves nothing.
-        assert_eq!(e[3], 0.0);
     }
 
     #[test]

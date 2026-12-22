@@ -311,6 +311,7 @@ pub struct RnntPack {
     dims: RnntDims,
     graphs: Vec<Graph>,
     projections: Vec<Projection>,
+    residual_graphs: usize,
     subsampling: [Conv; 3],
     layers: Vec<EncoderLayer>,
     predictor: PredictorWeights,
@@ -396,11 +397,22 @@ impl RnntPack {
         let projections =
             graphs.iter().map(|g| Projection { bias: bias.take(g.bias_len), scale: scale.take(g.k) }).collect();
 
-        Ok(Self { dims, graphs, projections, subsampling, layers, predictor })
+        Ok(Self { dims, graphs, projections, residual_graphs: 0, subsampling, layers, predictor })
     }
 
     pub fn dims(&self) -> &RnntDims {
         &self.dims
+    }
+
+    /// Set the number of INT8 input planes for backends created from this pack.
+    /// The last graph is `joint` and always uses a single plane.
+    pub fn set_activation_planes(&mut self, planes: u8) -> Result<()> {
+        self.residual_graphs = match planes {
+            1 => 0,
+            2 => self.graphs.len() - 1,
+            _ => return Err(Error::range("activation planes must be 1 or 2")),
+        };
+        Ok(())
     }
 
     fn plan(&self, graphs_dir: &Path) -> Result<SessionPlan> {
@@ -420,7 +432,7 @@ impl RnntPack {
 
     pub fn open(self, graphs_dir: &Path, submission: Submission, spin_us: u32) -> Result<RnntRunner> {
         let session = self.plan(graphs_dir)?.load(submission, spin_us)?;
-        let backend = SessionBackend::new(session, self.graphs.iter().map(|g| g.rows).collect());
+        let backend = SessionBackend::new(session, self.graphs.iter().map(|g| g.rows).collect(), self.residual_graphs);
         Ok(RnntRunner { pack: self, backend })
     }
 
@@ -429,7 +441,13 @@ impl RnntPack {
         for (graph, path) in self.graphs.iter().zip(&paths) {
             graph.check(&dxnn::inspect(path)?)?;
         }
-        SimBackend::with_graph_rows(sim, paths, self.graphs.iter().map(|g| g.rows).collect(), work)
+        SimBackend::with_graph_rows(
+            sim,
+            paths,
+            self.graphs.iter().map(|g| g.rows).collect(),
+            self.residual_graphs,
+            work,
+        )
     }
 }
 
@@ -1025,25 +1043,44 @@ mod tests {
     }
 
     #[test]
-    fn simulator_joint_requires_one_padded_row() {
+    fn simulator_uses_two_planes_for_encoder_and_one_padded_row_for_joint() {
         use std::os::unix::fs::PermissionsExt;
 
-        let (_, dir, pack) = Fixture::load();
+        let (_, dir, mut pack) = Fixture::load();
+        pack.set_activation_planes(2).unwrap();
         for (graph, path) in pack.graphs.iter().zip(Graph::paths(&pack.graphs, &dir.0)) {
             write_dxnn(&path, graph.rows, graph.k, graph.n, &[11; 32], 960);
         }
         let sim = dir.0.join("sim");
         let raw_output = dir.0.join("raw-output");
-        std::fs::write(&sim, "#!/bin/sh\ncp \"${0%/*}/raw-output\" \"$6\"\n").unwrap();
+        std::fs::write(
+            &sim,
+            "#!/bin/sh\ncase \"$4\" in\n  */joint.dxnn) cp \"${0%/*}/raw-output\" \"$6\";;\n  *) cat \"$5\" >> \"${0%/*}/encoder-inputs\" && cp \"$5\" \"$6\";;\nesac\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&sim, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut backend = pack.sim_backend(&sim, &dir.0, &dir.0.join("sim-work")).unwrap();
         let id = pack.graphs.len() - 1;
         let mut forward = Forward { pack: &pack, backend: &mut backend, timing: Timing::default() };
+
+        // sub_pw0 is square, so the mock can copy the normalized input to its output.
+        let g = &pack.graphs[0];
+        let x: Vec<_> = (1..=g.k).map(|i| i as f32).collect();
+        forward.project(0, &x).unwrap();
+        assert_eq!(forward.backend.calls(), 2);
+        let inputs = std::fs::read(dir.0.join("encoder-inputs")).unwrap();
+        let plane_bytes = g.k * g.rows * 4;
+        assert_eq!(inputs.len(), 2 * plane_bytes);
+        for channel in inputs.chunks_exact(g.rows * 4) {
+            assert!(channel[4..].iter().all(|&b| b == 0));
+        }
+
         let x = vec![0.0; pack.dims.decoder_width];
 
         std::fs::write(&raw_output, vec![0u8; pack.dims.joint_width * 4]).unwrap();
         let logits = forward.project(id, &x).unwrap();
         assert_eq!(&logits[..pack.dims.vocab], &pack.projections[id].bias);
+        assert_eq!(forward.backend.calls(), 3);
         std::fs::write(&raw_output, vec![0u8; pack.dims.vocab * 4]).unwrap();
         let error = forward.project(id, &x).unwrap_err().to_string();
         assert!(error.contains("joint.dxnn wrote"), "{error}");

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "\
 dx_open_rnnt --pack DIR --graphs DIR [--dry-run | --feats FILE [FILE ...] --output DIR]
-             [--prompt-id N] [--sim DXCC_SIM] [--fast] [--spin-us N] [--repeat N]
+             [--prompt-id N] [--planes 1|2] [--sim DXCC_SIM] [--fast] [--spin-us N] [--repeat N]
              [--allow-generic-build]";
 
 struct Options {
@@ -22,6 +22,7 @@ struct Options {
     spin_us: u32,
     repeat: usize,
     prompt_id: Option<usize>,
+    planes: u8,
     dry_run: bool,
     sim: Option<PathBuf>,
     allow_generic_build: bool,
@@ -38,6 +39,7 @@ impl Options {
             spin_us: 0,
             repeat: 1,
             prompt_id: None,
+            planes: 1,
             dry_run: false,
             sim: None,
             allow_generic_build: false,
@@ -55,6 +57,13 @@ impl Options {
                 "--allow-generic-build" => o.allow_generic_build = true,
                 "--prompt-id" => {
                     o.prompt_id = Some(value()?.parse().map_err(|_| Error::invalid("invalid --prompt-id"))?);
+                }
+                "--planes" => {
+                    o.planes = match value()?.as_str() {
+                        "1" => 1,
+                        "2" => 2,
+                        _ => return Err(Error::invalid("--planes must be 1 or 2")),
+                    };
                 }
                 "--spin-us" => o.spin_us = value()?.parse().map_err(|_| Error::invalid("invalid --spin-us"))?,
                 "--repeat" => {
@@ -124,7 +133,8 @@ fn run() -> Result<()> {
     dx_llm::build_info::check("dx_open_rnnt", o.allow_generic_build)?;
     let pack_dir = o.pack.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
     let graphs = o.graphs.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
-    let pack = RnntPack::load(pack_dir)?;
+    let mut pack = RnntPack::load(pack_dir)?;
+    pack.set_activation_planes(o.planes)?;
     let dims = pack.dims().clone();
     dims.prompt_id(o.prompt_id)?;
     if o.dry_run {

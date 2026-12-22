@@ -23,6 +23,16 @@ pub(crate) struct Rows<'a> {
     pub n: usize,
 }
 
+/// The part of an input row dropped when the graph rounds to INT8. Use the same input scales
+/// and gain as the first plane, and return the residual in the original input units.
+pub(crate) fn rounding_residual(x: &[f32], in_scale: &[f32], gain: f32, residual: &mut [f32]) {
+    let inv = 1.0 / gain;
+    for ((d, &v), &s) in residual.iter_mut().zip(x).zip(in_scale) {
+        let u = (v * s) * inv * 127.0;
+        *d = if s == 0.0 { 0.0 } else { (u - u.round_ties_even()) * (gain / (127.0 * s)) };
+    }
+}
+
 /// Run `f(row, y_row)` over the first `count` rows of `y`, on `pool` when given. Rows are
 /// independent, so the result does not depend on the thread count.
 pub(crate) fn each_row<F>(

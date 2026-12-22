@@ -15,8 +15,8 @@
 
 use crate::kernels::scaled_absmax;
 use crate::pack::{floats, invalid, positive, words};
-use crate::prefill::{Rows, prefill_project};
-use crate::{Error, Result, Submission, Timing, ms};
+use crate::prefill::{Rows, prefill_project, rounding_residual};
+use crate::{Error, Result, Submission, Timing, add_residual, ms};
 use dx_rt::{Session, SessionPlan};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -279,6 +279,36 @@ pub trait LinearBackend {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()>;
 }
 
+#[derive(Debug, Default)]
+struct ResidualPlane {
+    /// Number of graphs, starting at graph ID zero, that use the second plane.
+    graphs: usize,
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
+impl ResidualPlane {
+    fn project(
+        &mut self,
+        op: ProjectOp<'_>,
+        out: &mut [f32],
+        gain: &mut [f32],
+        mut run_plane: impl FnMut(ProjectOp<'_>, &mut [f32], &mut [f32]) -> Result<()>,
+    ) -> Result<()> {
+        run_plane(op, out, gain)?;
+        if op.graph_id < self.graphs {
+            self.input.resize(op.rows * op.k, 0.0);
+            self.output.resize(op.rows * op.n, 0.0);
+            for ((row, residual), &g) in op.x.chunks_exact(op.k).zip(self.input.chunks_exact_mut(op.k)).zip(&*gain) {
+                rounding_residual(row, op.in_scale, g, residual);
+            }
+            run_plane(ProjectOp { x: &self.input, ..op }, &mut self.output, gain)?;
+            add_residual(&mut out[..op.rows * op.n], &self.output);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct SessionBackend {
     session: Session,
     graph_rows: Vec<usize>,
@@ -286,13 +316,15 @@ pub(crate) struct SessionBackend {
     /// Per graph: the input scales followed by `n` unit output scales, the layout
     /// [`prefill_project`] takes.
     scales: Vec<Vec<f32>>,
+    residual: ResidualPlane,
 }
 
 impl SessionBackend {
-    pub(crate) fn new(session: Session, graph_rows: Vec<usize>) -> Self {
+    pub(crate) fn new(session: Session, graph_rows: Vec<usize>, residual_graphs: usize) -> Self {
         let gain = vec![1.0; graph_rows.iter().copied().max().unwrap_or(0)];
         let scales = vec![Vec::new(); graph_rows.len()];
-        Self { session, graph_rows, gain, scales }
+        let residual = ResidualPlane { graphs: residual_graphs, ..ResidualPlane::default() };
+        Self { session, graph_rows, gain, scales, residual }
     }
 }
 
@@ -309,19 +341,26 @@ impl LinearBackend for SessionBackend {
         let mut row = 0;
         while row < rows {
             let count = (rows - row).min(seq);
-            let io = Rows { x: &x[row * k..], xs: k, k, y: &mut out[row * n..], ys: n, n };
-            prefill_project(
-                &mut self.session,
-                None,
-                graph_id,
-                None,
-                None,
-                None,
-                scales,
+            self.residual.project(
+                ProjectOp { x: &x[row * k..], rows: count, ..op },
+                &mut out[row * n..],
                 &mut self.gain[..seq],
-                io,
-                count,
-                timing,
+                |op, out, gain| {
+                    let io = Rows { x: op.x, xs: k, k, y: out, ys: n, n };
+                    prefill_project(
+                        &mut self.session,
+                        None,
+                        graph_id,
+                        None,
+                        None,
+                        None,
+                        scales,
+                        gain,
+                        io,
+                        count,
+                        timing,
+                    )
+                },
             )?;
             row += count;
         }
@@ -340,25 +379,28 @@ pub struct SimBackend {
     graph_rows: Vec<usize>,
     work: PathBuf,
     calls: usize,
+    residual: ResidualPlane,
 }
 
 impl SimBackend {
     pub fn new(sim: &Path, graphs: Vec<PathBuf>, seq_len: usize, work: &Path) -> Result<Self> {
         let graph_rows = vec![seq_len; graphs.len()];
-        Self::with_graph_rows(sim, graphs, graph_rows, work)
+        Self::with_graph_rows(sim, graphs, graph_rows, 0, work)
     }
 
     pub(crate) fn with_graph_rows(
         sim: &Path,
         graphs: Vec<PathBuf>,
         graph_rows: Vec<usize>,
+        residual_graphs: usize,
         work: &Path,
     ) -> Result<Self> {
         if !sim.is_file() {
             return Err(Error::invalid(format!("no dxcc-sim at {}", sim.display())));
         }
         std::fs::create_dir_all(work).map_err(|e| Error::system(&work.display().to_string(), &e))?;
-        Ok(Self { sim: sim.to_path_buf(), graphs, graph_rows, work: work.to_path_buf(), calls: 0 })
+        let residual = ResidualPlane { graphs: residual_graphs, ..ResidualPlane::default() };
+        Ok(Self { sim: sim.to_path_buf(), graphs, graph_rows, work: work.to_path_buf(), calls: 0, residual })
     }
 
     /// Number of `dxcc-sim run` calls so far.
@@ -369,61 +411,64 @@ impl SimBackend {
 
 impl LinearBackend for SimBackend {
     fn project(&mut self, op: ProjectOp<'_>, out: &mut [f32], timing: &mut Timing) -> Result<()> {
-        let ProjectOp { graph_id, x, k, n, rows, in_scale } = op;
-        let graph = self.graphs.get(graph_id).ok_or_else(|| Error::invalid(format!("no graph {graph_id}")))?;
-        let seq = self.graph_rows[graph_id];
-        let chunks = rows.div_ceil(seq);
-        let start = Instant::now();
-        let mut gain = vec![1.0f32; rows];
-        let mut frames = vec![0.0f32; chunks * k * seq];
-        for (r, g) in gain.iter_mut().enumerate() {
-            let src = &x[r * k..(r + 1) * k];
-            *g = scaled_absmax(src, in_scale);
-            let inv = 1.0 / *g;
-            let (c, i) = (r / seq, r % seq);
-            for (j, (&v, &s)) in src.iter().zip(in_scale).enumerate() {
-                frames[(c * k + j) * seq + i] = (v * s) * inv;
+        let id = op.graph_id;
+        let graph = self.graphs.get(id).ok_or_else(|| Error::invalid(format!("no graph {id}")))?;
+        let seq = self.graph_rows[id];
+        let mut gain = vec![1.0f32; op.rows];
+        self.residual.project(op, out, &mut gain, |op, out, gain| {
+            let ProjectOp { x, k, n, rows, in_scale, .. } = op;
+            let chunks = rows.div_ceil(seq);
+            let start = Instant::now();
+            let mut frames = vec![0.0f32; chunks * k * seq];
+            for (r, g) in gain.iter_mut().enumerate() {
+                let src = &x[r * k..(r + 1) * k];
+                *g = scaled_absmax(src, in_scale);
+                let inv = 1.0 / *g;
+                let (c, i) = (r / seq, r % seq);
+                for (j, (&v, &s)) in src.iter().zip(in_scale).enumerate() {
+                    frames[(c * k + j) * seq + i] = (v * s) * inv;
+                }
             }
-        }
-        let (inp, outp) = (self.work.join("in.bin"), self.work.join("out.bin"));
-        std::fs::write(&inp, bytemuck::cast_slice(&frames))
-            .map_err(|e| Error::system(&inp.display().to_string(), &e))?;
-        let _ = std::fs::remove_file(&outp);
-        let status = Command::new(&self.sim)
-            .arg("run")
-            .arg("--frames")
-            .arg(chunks.to_string())
-            .arg(graph)
-            .arg(&inp)
-            .arg(&outp)
-            .output()
-            .map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
-        if !status.status.success() {
-            return Err(Error::runtime(format!(
-                "dxcc-sim {} failed: {}",
-                graph.display(),
-                String::from_utf8_lossy(&status.stderr).trim()
-            )));
-        }
-        let bytes = std::fs::read(&outp).map_err(|e| Error::system(&outp.display().to_string(), &e))?;
-        if bytes.len() != chunks * n * seq * 4 {
-            return Err(Error::runtime(format!(
-                "dxcc-sim {} wrote {} bytes, expected {}",
-                graph.display(),
-                bytes.len(),
-                chunks * n * seq * 4
-            )));
-        }
-        let raw: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
-        for (r, &g) in gain.iter().enumerate() {
-            let (c, i) = (r / seq, r % seq);
-            for (j, d) in out[r * n..(r + 1) * n].iter_mut().enumerate() {
-                *d = raw[(c * n + j) * seq + i] * g;
+            let (inp, outp) = (self.work.join("in.bin"), self.work.join("out.bin"));
+            std::fs::write(&inp, bytemuck::cast_slice(&frames))
+                .map_err(|e| Error::system(&inp.display().to_string(), &e))?;
+            let _ = std::fs::remove_file(&outp);
+            let status = Command::new(&self.sim)
+                .arg("run")
+                .arg("--frames")
+                .arg(chunks.to_string())
+                .arg(graph)
+                .arg(&inp)
+                .arg(&outp)
+                .output()
+                .map_err(|e| Error::system(&self.sim.display().to_string(), &e))?;
+            if !status.status.success() {
+                return Err(Error::runtime(format!(
+                    "dxcc-sim {} failed: {}",
+                    graph.display(),
+                    String::from_utf8_lossy(&status.stderr).trim()
+                )));
             }
-        }
-        self.calls += 1;
-        timing.runtime += ms(start);
-        Ok(())
+            let bytes = std::fs::read(&outp).map_err(|e| Error::system(&outp.display().to_string(), &e))?;
+            if bytes.len() != chunks * n * seq * 4 {
+                return Err(Error::runtime(format!(
+                    "dxcc-sim {} wrote {} bytes, expected {}",
+                    graph.display(),
+                    bytes.len(),
+                    chunks * n * seq * 4
+                )));
+            }
+            let raw: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            for (r, &g) in gain.iter().enumerate() {
+                let (c, i) = (r / seq, r % seq);
+                for (j, d) in out[r * n..(r + 1) * n].iter_mut().enumerate() {
+                    *d = raw[(c * n + j) * seq + i] * g;
+                }
+            }
+            self.calls += 1;
+            timing.runtime += ms(start);
+            Ok(())
+        })
     }
 }
 
@@ -447,7 +492,7 @@ impl CtcEncoder {
             return Err(Error::invalid(format!("missing CTC graph {}", missing.display())));
         }
         let session = SessionPlan::open(&paths)?.load(submission, spin_us)?;
-        let backend = SessionBackend::new(session, vec![pack.dims.seq_len; paths.len()]);
+        let backend = SessionBackend::new(session, vec![pack.dims.seq_len; paths.len()], 0);
         Ok(Self { pack, backend })
     }
 
@@ -886,6 +931,60 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn residual_plane_reduces_int8_projection_error() {
+        const K: usize = 4;
+        const N: usize = 2;
+        let x = [[0.31, -1.71, 0.02, 2.4], [0.08, 0.31, -0.17, 0.14], [0.0; K]];
+        let scale = [1.0, 0.5, 2.0, 0.75];
+        let weights = [[0.35, -0.65, 0.25, 0.125], [-0.6, 0.55, 0.5, -0.45]];
+        let op = ProjectOp { graph_id: 0, x: x.as_flattened(), k: K, n: N, rows: x.len(), in_scale: &scale };
+        let mut calls = 0;
+        let mut quantized = |op: ProjectOp<'_>, out: &mut [f32], gain: &mut [f32]| {
+            let input = op.x.as_chunks::<K>().0;
+            let output = out.as_chunks_mut::<N>().0;
+            for ((src, dst), row_gain) in input.iter().zip(output).zip(&mut gain[..op.rows]) {
+                let g = scaled_absmax(src, op.in_scale);
+                *row_gain = g;
+                let inv = 1.0 / g;
+                let q: [f32; K] = std::array::from_fn(|j| ((src[j] * op.in_scale[j]) * inv * 127.0).round_ties_even());
+                for (d, w) in dst.iter_mut().zip(&weights) {
+                    *d = w.iter().zip(q).map(|(&w, q)| w * (q / 127.0)).sum::<f32>() * g;
+                }
+            }
+            calls += 1;
+            Ok(())
+        };
+
+        // The output has room for the graph padding after the three live rows.
+        let mut gain = [1.0; 4];
+        let mut legacy = [0.0; 4 * N];
+        quantized(op, &mut legacy, &mut gain).unwrap();
+        let mut residual = ResidualPlane::default();
+        let mut one = [0.0; 4 * N];
+        residual.project(op, &mut one, &mut gain, &mut quantized).unwrap();
+        assert_eq!(one.map(f32::to_bits), legacy.map(f32::to_bits));
+
+        residual.graphs = 1;
+        let mut two = [0.0; 4 * N];
+        residual.project(op, &mut two, &mut gain, &mut quantized).unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(&two[2 * N..], &[0.0; 2 * N]);
+
+        let max_error = |out: &[f32]| {
+            let mut error = 0.0f32;
+            for (src, dst) in x.iter().zip(out.as_chunks::<N>().0) {
+                for (d, w) in dst.iter().zip(&weights) {
+                    let fp32: f32 = src.iter().zip(scale).zip(w).map(|((&v, s), &w)| (v * s) * w).sum();
+                    error = error.max((d - fp32).abs());
+                }
+            }
+            error
+        };
+        let (one_error, two_error) = (max_error(&one), max_error(&two));
+        assert!(one_error > 1e-3 && two_error < one_error * 0.05, "one plane: {one_error}, two planes: {two_error}");
     }
 
     #[cfg(unix)]
