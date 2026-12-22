@@ -837,7 +837,7 @@ fn run(args: &[String]) -> Result<()> {
         run_all(&mut engine, &o, &splices, start)
     } else if o.embed {
         let graphs = o.graphs.clone().expect("validated");
-        let mut engine = dense::Decoder::open_embed(&pack, &graphs, context, device)?;
+        let mut engine = dense::Decoder::open_embed_with_planes(&pack, &graphs, context, o.planes, device)?;
         run_embed(&mut engine, &o, start)
     } else {
         let graphs = o.graphs.clone().expect("validated");

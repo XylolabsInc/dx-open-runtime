@@ -3,13 +3,96 @@
 //! Token-major helpers for batched prefill, shared by the decoders.
 
 use crate::kernels::{rms, rms_fast, scaled_absmax};
+use crate::quant::{EncodeParallel, encode_vla_rows};
 use crate::{Error, Result, Timing, ms};
 use dx_profiler::Profiler;
-use dx_rt::{DType, Model, Session};
+use dx_rt::{DType, ExecTiming, Model, Response, RowInputConversion, Session, VlaRowInput};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
+
+/// Minimal session interface used by batched prefill projections, allowing unit tests to run
+/// the production packing and execution paths against `dx-rt-test`'s mock `Session`.
+pub(crate) trait PrefillSession {
+    fn model(&self, graph: usize) -> Result<&Model>;
+    fn run_raw_with<R>(
+        &mut self,
+        graph: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+    ) -> Result<(Response, R)>;
+    fn last_exec(&self) -> Option<&ExecTiming>;
+}
+
+impl PrefillSession for Session {
+    fn model(&self, graph: usize) -> Result<&Model> {
+        Session::model(self, graph)
+    }
+
+    fn run_raw_with<R>(
+        &mut self,
+        graph: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+    ) -> Result<(Response, R)> {
+        Session::run_raw_with(self, graph, fill, read)
+    }
+
+    fn last_exec(&self) -> Option<&ExecTiming> {
+        Session::last_exec(self)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn from_mock_err(e: dx_rt_test::Error) -> Error {
+    let kind = match e.kind {
+        dx_rt_test::ErrorKind::InvalidArgument => crate::ErrorKind::InvalidArgument,
+        dx_rt_test::ErrorKind::OutOfRange => crate::ErrorKind::OutOfRange,
+        dx_rt_test::ErrorKind::Model => crate::ErrorKind::Model,
+        dx_rt_test::ErrorKind::System(n) => crate::ErrorKind::System(n),
+        dx_rt_test::ErrorKind::Runtime => crate::ErrorKind::Runtime,
+    };
+    Error::new(kind, e.message)
+}
+
+#[cfg(test)]
+fn to_mock_err(e: Error) -> dx_rt_test::Error {
+    let kind = match e.kind {
+        crate::ErrorKind::InvalidArgument => dx_rt_test::ErrorKind::InvalidArgument,
+        crate::ErrorKind::OutOfRange => dx_rt_test::ErrorKind::OutOfRange,
+        crate::ErrorKind::Model => dx_rt_test::ErrorKind::Model,
+        crate::ErrorKind::System(n) => dx_rt_test::ErrorKind::System(n),
+        crate::ErrorKind::Runtime => dx_rt_test::ErrorKind::Runtime,
+    };
+    dx_rt_test::Error::new(kind, e.message)
+}
+
+#[cfg(test)]
+impl PrefillSession for dx_rt_test::Session {
+    fn model(&self, graph: usize) -> Result<&Model> {
+        dx_rt_test::Session::model(self, graph).map_err(from_mock_err)
+    }
+
+    fn run_raw_with<R>(
+        &mut self,
+        graph: usize,
+        fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+        read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+    ) -> Result<(Response, R)> {
+        dx_rt_test::Session::run_raw_with(
+            self,
+            graph,
+            |m, buf| fill(m, buf).map_err(to_mock_err),
+            |m, buf| read(m, buf).map_err(to_mock_err),
+        )
+        .map_err(from_mock_err)
+    }
+
+    fn last_exec(&self) -> Option<&ExecTiming> {
+        None
+    }
+}
 
 /// One batched prefill projection: `rows` token rows of `k` inputs (row stride `xs`) to `n`
 /// outputs (row stride `ys`). Every row gets the deployed input scale and its own gain;
@@ -69,12 +152,72 @@ pub(crate) fn check_rows(m: &Model, rows: usize, k: usize, n: usize) -> bool {
     inputs_ok && output_ok
 }
 
+/// Validate that a `VlaRowInput` is a two-plane `Projection2` grid that
+/// [`crate::quant::RowEncoder`] can represent without clipping normalized `[-1, 1]` inputs or
+/// their plane-1 rounding residuals.
+pub(crate) fn check_projection2_encoding(encoding: &VlaRowInput) -> Result<(RowInputConversion, f32)> {
+    let VlaRowInput::Projection2 { grid, low_gain } = *encoding else {
+        return Err(Error::invalid("expected a two-plane Projection2 FORMATTED INT8 graph"));
+    };
+    let ok = grid.inv.is_finite()
+        && grid.inv > 0.0
+        && grid.off.is_finite()
+        && grid.off > -128.0
+        && grid.off < 127.0
+        && grid.radius.is_finite()
+        && grid.radius >= 1.0
+        && grid.inv * grid.radius >= 126.0
+        && low_gain.is_finite()
+        && low_gain > 0.0
+        && 0.5 / (grid.inv * low_gain) <= grid.radius;
+    if !ok {
+        return Err(Error::invalid(format!(
+            "unsupported Projection2 quantization grid (inv={}, off={}, radius={}, low_gain={})",
+            grid.inv, grid.off, grid.radius, low_gain
+        )));
+    }
+    let expected_radius = ((128.0 + grid.off) / grid.inv).min((127.0 - grid.off) / grid.inv);
+    if !expected_radius.is_finite() || (grid.radius - expected_radius).abs() > 1e-5 * expected_radius.max(1.0) {
+        return Err(Error::invalid(format!(
+            "inconsistent Projection2 grid radius {} (expected {expected_radius})",
+            grid.radius
+        )));
+    }
+    Ok((grid, low_gain))
+}
+
+/// Check a two-plane `Projection2` prefill graph: one FORMATTED INT8 blocked input of shape
+/// `[1, k.next_multiple_of(64), 2, rows]` and one FP32 output of `rows` rows with at least `n`
+/// channels.
+pub(crate) fn check_projection2_rows(m: &Model, rows: usize, k: usize, n: usize) -> bool {
+    let padded = k.next_multiple_of(64);
+    let input_ok = m.inputs.len() == 1 && {
+        let t = &m.inputs[0];
+        t.dtype == DType::I8
+            && t.blocked
+            && t.transpose
+            && t.batch == 1
+            && t.channels == padded
+            && t.shape == [1, padded as u32, 2, rows as u32]
+            && t.rows == 2 * rows
+            && t.stride == padded
+            && t.offset == 0
+            && t.bytes == m.input_bytes
+            && t.bytes as usize == 2 * rows * padded
+    };
+    let output_ok = m.outputs.len() == 1 && {
+        let o = &m.outputs[0];
+        o.dtype == DType::F32 && o.batch == 1 && o.rows == rows && o.channels >= n && o.stride >= n * 4
+    };
+    input_ok && output_ok
+}
+
 /// Run one dense prefill projection over `count` rows of `io` (graph rows = `gain.len()`).
 /// `scales` holds the `k` input scales followed by the `n` output scales. Each row is scaled by
 /// its own gain `max |x * s|` on the way in and multiplied back on the way out.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_project(
-    session: &mut Session,
+pub(crate) fn prefill_project<S: PrefillSession>(
+    session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
     graph_name: Option<&str>,
@@ -160,6 +303,110 @@ pub(crate) fn prefill_project(
                     bytemuck::try_cast_slice(buf.get(at..at + n * 4).ok_or_else(bad)?).map_err(|_| bad())?;
                 let g = gain[row];
                 if unit_out {
+                    for (d, &v) in dst[..n].iter_mut().zip(src) {
+                        *d = v * g;
+                    }
+                } else {
+                    for ((d, &v), &s) in dst[..n].iter_mut().zip(src).zip(out_s) {
+                        *d = v * (s * g);
+                    }
+                }
+                Ok(())
+            })
+        },
+    )?;
+    let wall_ms = ms(start);
+    let fw_us = f64::from(r.inf_time);
+    time.runtime += wall_ms;
+    time.device += fw_us / 1000.0;
+    if let Some(p) = profiler {
+        let name = graph_name.unwrap_or("prefill_graph");
+        crate::record_single_exec(p, session.last_exec(), name, None, wall_ms * 1000.0, fw_us, token_pos);
+    }
+    Ok(())
+}
+
+/// Run one batched two-plane FORMATTED INT8 (`Projection2`) prefill projection over `count` rows
+/// of `io` (graph rows = `gain.len()`). Encodes both planes with [`encode_vla_rows`] directly into
+/// the graph's DMA input buffer, submits once, and multiplies the FP32 output by
+/// `out_scale * row_gain` (accumulating into `y` when `add_to_y` is true).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_project_encoded<S: PrefillSession>(
+    session: &mut S,
+    pool: Option<&rayon::ThreadPool>,
+    graph: usize,
+    graph_name: Option<&str>,
+    profiler: Option<&Profiler>,
+    token_pos: Option<u32>,
+    encoding: &VlaRowInput,
+    row_band: &mut Vec<u8>,
+    scales: &[f32],
+    gain: &mut [f32],
+    io: Rows<'_>,
+    count: usize,
+    add_to_y: bool,
+    time: &mut Timing,
+) -> Result<()> {
+    check_projection2_encoding(encoding)?;
+    let Rows { x, xs, k, y, ys, n } = io;
+    let rows = gain.len();
+    if count > rows || xs < k || ys < n || scales.len() < k + n {
+        return Err(Error::invalid(format!("invalid Projection2 prefill dimensions for graph {graph}")));
+    }
+    let (in_s, out_s) = (&scales[..k], &scales[scales.len() - n..]);
+    let unit_out = out_s.iter().all(|&s| s == 1.0);
+    let bad = || Error::runtime(format!("unexpected Projection2 prefill I/O in graph {graph}"));
+    let m = session.model(graph)?;
+    if !check_projection2_rows(m, rows, k, n) {
+        return Err(bad());
+    }
+    let padded = k.next_multiple_of(64);
+    let input_len = 2 * rows * padded;
+    let gain_cell = RefCell::new(gain);
+    let start = Instant::now();
+    let (r, ()) = session.run_raw_with(
+        graph,
+        |m, buf| {
+            let t = &m.inputs[0];
+            let offset = t.offset as usize;
+            let region = buf.get_mut(offset..offset + input_len).ok_or_else(bad)?;
+            let mut gain_guard = gain_cell.borrow_mut();
+            encode_vla_rows(
+                encoding,
+                x,
+                xs,
+                k,
+                count,
+                rows,
+                Some(in_s),
+                false,
+                &mut gain_guard[..count],
+                row_band,
+                region,
+                EncodeParallel::Pool(pool),
+            );
+            Ok(())
+        },
+        |m, buf| {
+            let o = &m.outputs[0];
+            let gain_guard = gain_cell.borrow();
+            let gains: &[f32] = &gain_guard;
+            each_row(pool, y, ys, count, |row, dst| {
+                let at = o.offset as usize + row * o.stride;
+                let src: &[f32] =
+                    bytemuck::try_cast_slice(buf.get(at..at + n * 4).ok_or_else(bad)?).map_err(|_| bad())?;
+                let g = gains[row];
+                if add_to_y {
+                    if unit_out {
+                        for (d, &v) in dst[..n].iter_mut().zip(src) {
+                            *d += v * g;
+                        }
+                    } else {
+                        for ((d, &v), &s) in dst[..n].iter_mut().zip(src).zip(out_s) {
+                            *d += v * (s * g);
+                        }
+                    }
+                } else if unit_out {
                     for (d, &v) in dst[..n].iter_mut().zip(src) {
                         *d = v * g;
                     }
@@ -274,8 +521,8 @@ pub(crate) fn prefill_fused_ffn(
 /// in a single L1-hot parallel pass when single-input (`K <= 4096`), and optionally accumulates
 /// (`add_to_y`) directly into `y` (avoiding `p.proj`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_project_fused(
-    session: &mut Session,
+pub(crate) fn prefill_project_fused<S: PrefillSession>(
+    session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
     graph_name: Option<&str>,
@@ -424,8 +671,8 @@ pub(crate) fn prefill_project_fused(
 /// Fused prefill FFN with on-the-fly RMSNorm `(norm_w, eps, fast)` from `x` directly into DMA input
 /// (`dst = rms(x, norm_w) * in_s`) and direct residual accumulation into `y` (`y += out`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_fused_ffn_rms(
-    session: &mut Session,
+pub(crate) fn prefill_fused_ffn_rms<S: PrefillSession>(
+    session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
     graph_name: Option<&str>,
@@ -563,5 +810,345 @@ mod tests {
         assert!(!check_rows(&m, 16, 128, 96));
         m.inputs.clear();
         assert!(!check_rows(&m, 16, 0, 96));
+    }
+
+    #[test]
+    fn projection2_shape_and_grid_checks() {
+        let p = crate::TestPack::new("prefill-proj2-checks");
+        let path = p.0.join("proj2.dxnn");
+        crate::test_dxnn::write_projection2_dxnn(&path, 8, 70, 80, 127.0, 0.0, b"w", 960);
+        let (mut m, enc) = dx_rt::inspect_vla_row(&path, 70).unwrap();
+        let enc = enc.expect("Projection2 metadata");
+        let (grid, low_gain) = check_projection2_encoding(&enc).unwrap();
+        assert_eq!(grid, RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 });
+        assert_eq!(low_gain, 33.0 / 8192.0);
+
+        let vla_rad = ((128.0 + crate::quant::INPUT_OFF) / crate::quant::INPUT_INV)
+            .min((127.0 - crate::quant::INPUT_OFF) / crate::quant::INPUT_INV);
+        let vla_enc = VlaRowInput::Projection2 {
+            grid: RowInputConversion { inv: crate::quant::INPUT_INV, off: crate::quant::INPUT_OFF, radius: vla_rad },
+            low_gain: 33.0 / 8192.0,
+        };
+        assert!(check_projection2_encoding(&vla_enc).is_ok());
+
+        let bad_encodings = [
+            VlaRowInput::Single(grid),
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 0.0, off: 0.0, radius: 1.0 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: f32::NAN, off: 0.0, radius: 1.0 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 127.0, off: -128.0, radius: 1.0 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 127.0, off: 127.0, radius: 1.0 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 127.0, off: 0.0, radius: 0.9 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 127.0, off: 0.0, radius: 1.5 }, low_gain },
+            VlaRowInput::Projection2 { grid: RowInputConversion { inv: 125.0, off: 2.0, radius: 1.0 }, low_gain },
+            VlaRowInput::Projection2 { grid, low_gain: 0.0 },
+            VlaRowInput::Projection2 { grid, low_gain: 0.001 },
+        ];
+        for bad in &bad_encodings {
+            assert!(check_projection2_encoding(bad).is_err(), "accepted invalid encoding {bad:?}");
+        }
+
+        // Padded K (70 -> 128) and output padded past n (80 -> 80, or n = 64 <= 80).
+        assert!(check_projection2_rows(&m, 8, 70, 80));
+        assert!(check_projection2_rows(&m, 8, 70, 64));
+        assert!(!check_projection2_rows(&m, 8, 70, 81));
+        assert!(!check_projection2_rows(&m, 16, 70, 80));
+        assert!(!check_projection2_rows(&m, 8, 129, 80));
+        m.inputs[0].dtype = DType::F32;
+        assert!(!check_projection2_rows(&m, 8, 70, 80));
+        m.inputs[0].dtype = DType::I8;
+        m.inputs[0].blocked = false;
+        assert!(!check_projection2_rows(&m, 8, 70, 80));
+        m.inputs[0].blocked = true;
+        m.inputs[0].offset = 64;
+        assert!(!check_projection2_rows(&m, 8, 70, 80));
+    }
+
+    #[test]
+    fn projection2_submits_once_and_matches_two_run_fp32_on_same_weights() {
+        use dx_rt_test::{MockCard, SessionPlan as MockSessionPlan, Submission as MockSubmission};
+
+        const ROWS: usize = 8;
+        const COUNT: usize = 5;
+        const K: usize = 16;
+        const XS: usize = 20;
+        const N: usize = 16;
+        const YS: usize = 20;
+        const PADDED: usize = 64;
+
+        let p = crate::TestPack::new("prefill-proj2-exec");
+        let fp32_path = p.0.join("fp32.dxnn");
+        let proj2_path = p.0.join("proj2.dxnn");
+        crate::test_dxnn::write_dxnn(&fp32_path, ROWS, K, N, b"w", 960);
+        crate::test_dxnn::write_projection2_dxnn(&proj2_path, ROWS, K, N, 127.0, 0.0, b"w", 960);
+
+        let (_, enc_opt) = dx_rt::inspect_vla_row(&proj2_path, K).unwrap();
+        let enc = enc_opt.expect("Projection2 encoding");
+        let VlaRowInput::Projection2 { grid, low_gain } = enc else {
+            panic!("expected Projection2");
+        };
+        assert_eq!(grid, RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 });
+
+        let weights: Vec<f32> = (0..N * K).map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.05).collect();
+        let in_s: Vec<f32> = (0..K).map(|c| 0.5 + 0.1 * (c % 5) as f32).collect();
+        let out_s: Vec<f32> = (0..N).map(|o| 0.75 + 0.15 * (o % 4) as f32).collect();
+        let mut scales = Vec::with_capacity(K + N);
+        scales.extend_from_slice(&in_s);
+        scales.extend_from_slice(&out_s);
+
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let w_eval = weights.clone();
+        {
+            let mut c = card.lock().unwrap();
+            c.exec_inf_us = Some(10);
+            c.eval = Some(Box::new(move |slot, inp, out| {
+                let mut write_out = |row: usize, col: usize, val: f32| {
+                    let at = (row * N + col) * 4;
+                    out[at..at + 4].copy_from_slice(&val.to_le_bytes());
+                };
+                match slot {
+                    0 => {
+                        for r in 0..ROWS {
+                            let mut qx = [0.0f32; K];
+                            for (c_idx, dst) in qx.iter_mut().enumerate() {
+                                let at = (r * K + c_idx) * 4;
+                                let v = f32::from_le_bytes(inp[at..at + 4].try_into().unwrap());
+                                let q = crate::quant::device_input_q_on_grid(v, grid);
+                                *dst = (f32::from(q as i8) - grid.off) / grid.inv;
+                            }
+                            for o in 0..N {
+                                let sum: f32 = (0..K).map(|c_idx| w_eval[o * K + c_idx] * qx[c_idx]).sum();
+                                write_out(r, o, sum);
+                            }
+                        }
+                    }
+                    1 => {
+                        // Verify padding channels (K..PADDED) and padding rows (COUNT..ROWS) hold zero.
+                        for r in 0..ROWS {
+                            for plane in 0..2 {
+                                for c_idx in 0..PADDED {
+                                    let idx = ((c_idx / 64) * (2 * ROWS) + plane * ROWS + r) * 64 + (c_idx % 64);
+                                    if r >= COUNT || c_idx >= K {
+                                        assert_eq!(inp[idx], 0, "non-zero pad at r={r} plane={plane} c={c_idx}");
+                                    }
+                                }
+                            }
+                        }
+                        for r in 0..ROWS {
+                            let mut x_hi = [0.0f32; K];
+                            let mut x_lo = [0.0f32; K];
+                            for c_idx in 0..K {
+                                let hi_idx = ((c_idx / 64) * (2 * ROWS) + r) * 64 + (c_idx % 64);
+                                let lo_idx = ((c_idx / 64) * (2 * ROWS) + ROWS + r) * 64 + (c_idx % 64);
+                                x_hi[c_idx] = (f32::from(inp[hi_idx] as i8) - grid.off) / grid.inv;
+                                x_lo[c_idx] = (f32::from(inp[lo_idx] as i8) - grid.off) / grid.inv;
+                            }
+                            for o in 0..N {
+                                let hi_sum: f32 = (0..K).map(|c_idx| w_eval[o * K + c_idx] * x_hi[c_idx]).sum();
+                                let lo_sum: f32 = (0..K).map(|c_idx| w_eval[o * K + c_idx] * x_lo[c_idx]).sum();
+                                write_out(r, o, hi_sum + low_gain * lo_sum);
+                            }
+                        }
+                    }
+                    other => panic!("unexpected mock slot {other}"),
+                }
+            }));
+        }
+
+        let mut session =
+            MockSessionPlan::open(&[&fp32_path, &proj2_path]).unwrap().load(MockSubmission::Fast, 0).unwrap();
+
+        let run_fp32_two_plane = |session: &mut dx_rt_test::Session, x: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut y1 = vec![0.0f32; ROWS * YS];
+            let mut gain = vec![0.0f32; ROWS];
+            let mut t = Timing::default();
+            prefill_project(
+                session,
+                None,
+                0,
+                None,
+                None,
+                None,
+                &scales,
+                &mut gain,
+                Rows { x, xs: XS, k: K, y: &mut y1, ys: YS, n: N },
+                COUNT,
+                &mut t,
+            )
+            .unwrap();
+            let mut e = vec![0.0f32; ROWS * K];
+            for r in 0..COUNT {
+                let row = &x[r * XS..r * XS + K];
+                let g = scaled_absmax(row, &in_s);
+                let inv = 1.0 / g;
+                for ((d, &v), &s) in e[r * K..(r + 1) * K].iter_mut().zip(row).zip(&in_s) {
+                    let u = (v * s) * inv * 127.0;
+                    *d = (u - u.round_ties_even()) * (g / (127.0 * s));
+                }
+            }
+            let mut ey = vec![0.0f32; ROWS * N];
+            prefill_project(
+                session,
+                None,
+                0,
+                None,
+                None,
+                None,
+                &scales,
+                &mut gain,
+                Rows { x: &e, xs: K, k: K, y: &mut ey, ys: N, n: N },
+                COUNT,
+                &mut t,
+            )
+            .unwrap();
+            let mut y2 = y1.clone();
+            for r in 0..COUNT {
+                for o in 0..N {
+                    y2[r * YS + o] += ey[r * N + o];
+                }
+            }
+            (y1, y2)
+        };
+
+        // Case 1: inputs with active plane-2 residuals exact on both grids (+ one all-zero row).
+        // Both paths have zero plane-2 quantization error and must match within FP32 rounding.
+        let r_exact = 120.0 / 127.0 * low_gain; // < 0.5 / 127, exact on both plane-2 grids
+        let mut x_exact = vec![99.0f32; ROWS * XS];
+        for r in 0..COUNT {
+            for c_idx in 0..K {
+                let u = if r == COUNT - 1 {
+                    0.0
+                } else if c_idx == 0 {
+                    1.0
+                } else {
+                    let base = (((r * 7 + c_idx * 3) % 19) as f32 - 9.0) / 127.0;
+                    let sign = if (r + c_idx).is_multiple_of(2) { 1.0 } else { -1.0 };
+                    base + sign * r_exact
+                };
+                x_exact[r * XS + c_idx] = (u * (1.0 + 0.25 * r as f32)) / in_s[c_idx];
+            }
+        }
+
+        card.lock().unwrap().executed_slots.clear();
+        let (y_fp32_p1, y_fp32_p2) = run_fp32_two_plane(&mut session, &x_exact);
+        assert_eq!(card.lock().unwrap().executed_slots, vec![0, 0]);
+
+        card.lock().unwrap().executed_slots.clear();
+        let mut y_proj2 = vec![-7.0f32; ROWS * YS];
+        let mut gain = vec![0.0f32; ROWS];
+        let mut row_band = Vec::new();
+        let mut t = Timing::default();
+        prefill_project_encoded(
+            &mut session,
+            None,
+            1,
+            None,
+            None,
+            None,
+            &enc,
+            &mut row_band,
+            &scales,
+            &mut gain,
+            Rows { x: &x_exact, xs: XS, k: K, y: &mut y_proj2, ys: YS, n: N },
+            COUNT,
+            false,
+            &mut t,
+        )
+        .unwrap();
+        assert_eq!(card.lock().unwrap().executed_slots, vec![1], "Projection2 must submit once per batch");
+
+        let mut max_p1_err = 0.0f32;
+        let mut max_p2_diff = 0.0f32;
+        for r in 0..COUNT {
+            for o in 0..N {
+                let exact: f64 = (0..K)
+                    .map(|c_idx| {
+                        f64::from(weights[o * K + c_idx]) * f64::from(x_exact[r * XS + c_idx]) * f64::from(in_s[c_idx])
+                    })
+                    .sum::<f64>()
+                    * f64::from(out_s[o]);
+                let p1_err = (y_fp32_p1[r * YS + o] - exact as f32).abs();
+                let p2_diff = (y_proj2[r * YS + o] - y_fp32_p2[r * YS + o]).abs();
+                max_p1_err = max_p1_err.max(p1_err);
+                max_p2_diff = max_p2_diff.max(p2_diff);
+                if r == COUNT - 1 {
+                    assert_eq!(y_proj2[r * YS + o], 0.0);
+                }
+            }
+            // Stride padding past N must stay untouched.
+            for o in N..YS {
+                assert_eq!(y_proj2[r * YS + o], -7.0);
+            }
+        }
+        assert!(max_p1_err > 1e-3, "expected plane-2 to be materially active, got max_p1_err={max_p1_err}");
+        assert!(max_p2_diff < 1e-5, "Projection2 vs two-run FP32 diff {max_p2_diff} exceeded FP32 rounding");
+
+        // Case 2: general inputs, add_to_y = true, and multi-threaded pool bit-exactness.
+        let mut x_gen = vec![0.0f32; ROWS * XS];
+        for r in 0..COUNT {
+            for c_idx in 0..K {
+                x_gen[r * XS + c_idx] = ((r * 31 + c_idx * 17 + 5) as f32 * 0.37).sin() * 2.5;
+            }
+        }
+        let (_, y_gen_fp32_p2) = run_fp32_two_plane(&mut session, &x_gen);
+
+        let base = vec![1.25f32; ROWS * YS];
+        let mut y_add = base.clone();
+        card.lock().unwrap().executed_slots.clear();
+        prefill_project_encoded(
+            &mut session,
+            None,
+            1,
+            None,
+            None,
+            None,
+            &enc,
+            &mut row_band,
+            &scales,
+            &mut gain,
+            Rows { x: &x_gen, xs: XS, k: K, y: &mut y_add, ys: YS, n: N },
+            COUNT,
+            true,
+            &mut t,
+        )
+        .unwrap();
+        assert_eq!(card.lock().unwrap().executed_slots, vec![1]);
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut y_add_mt = base;
+        prefill_project_encoded(
+            &mut session,
+            Some(&pool),
+            1,
+            None,
+            None,
+            None,
+            &enc,
+            &mut row_band,
+            &scales,
+            &mut gain,
+            Rows { x: &x_gen, xs: XS, k: K, y: &mut y_add_mt, ys: YS, n: N },
+            COUNT,
+            true,
+            &mut t,
+        )
+        .unwrap();
+        assert_eq!(
+            y_add.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            y_add_mt.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        for r in 0..COUNT {
+            for o in 0..N {
+                let got = y_add[r * YS + o] - 1.25;
+                let diff = (got - y_gen_fp32_p2[r * YS + o]).abs();
+                assert!(
+                    diff < 2e-4,
+                    "row {r} out {o}: proj2={got}, fp32_p2={}, diff={diff}",
+                    y_gen_fp32_p2[r * YS + o]
+                );
+            }
+            for o in N..YS {
+                assert_eq!(y_add[r * YS + o], 1.25);
+            }
+        }
     }
 }

@@ -24,7 +24,8 @@ use crate::multimodal::PromptPlan;
 use crate::npu_attn::{Attn, Companion, NpuAttention};
 use crate::pack::{Table16, floats, invalid, positive, words};
 use crate::prefill::{
-    Rows, each_row, prefill_fused_ffn_rms, prefill_project, prefill_project_fused, rounding_residual,
+    PrefillSession, Rows, check_projection2_encoding, check_projection2_rows, each_row, prefill_fused_ffn_rms,
+    prefill_project, prefill_project_encoded, prefill_project_fused, rounding_residual,
 };
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
 use crate::spinkv::SpinKvPool;
@@ -33,7 +34,7 @@ use crate::{
     fused_ffn as run_fused_ffn, ms, scaled_input,
 };
 use dx_profiler::{GraphMeta, HostOpKind, Profiler};
-use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission};
+use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission, VlaRowInput};
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -763,8 +764,8 @@ fn split_outliers(
 /// Second INT8 activation plane of one batched projection: the same graph on the rounding
 /// residual of `x`, added to `y`. Together the two planes carry about 15 bits of each input.
 #[allow(clippy::too_many_arguments)]
-fn second_plane(
-    session: &mut Session,
+fn second_plane<S: PrefillSession>(
+    session: &mut S,
     pool: Option<&rayon::ThreadPool>,
     graph: usize,
     scales: &[f32],
@@ -825,8 +826,125 @@ struct PrefillBufs {
     /// Second-plane input and output rows (empty with one plane).
     res: Vec<f32>,
     res_y: Vec<f32>,
+    /// Per prefill graph (indexed by `graph - first_graph`): `Some(Projection2)` when the graph
+    /// takes two host-encoded INT8 planes in one call, or `None` for FP32 prefill graphs.
+    encoded: Vec<Option<VlaRowInput>>,
+    /// Reusable staging scratch for [`crate::quant::encode_vla_rows`].
+    row_band: Vec<u8>,
     /// Sequence position of each row of a frame that packs several texts (empty: consecutive).
     positions: Vec<usize>,
+}
+
+impl PrefillBufs {
+    fn first_projection2_name(&self) -> Option<String> {
+        let idx = self.encoded.iter().position(Option::is_some)?;
+        Some(
+            self.paths
+                .get(idx)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("graph {}", self.first_graph + idx)),
+        )
+    }
+
+    fn check_planes_compat(&self) -> Result<()> {
+        if self.planes == 1
+            && let Some(name) = self.first_projection2_name()
+        {
+            return Err(Error::invalid(format!(
+                "--planes 1 cannot run two-plane Projection2 graph {name} (use --planes 2)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn graph_encoding(&self, graph: usize) -> Option<VlaRowInput> {
+        graph.checked_sub(self.first_graph).and_then(|i| self.encoded.get(i)).and_then(Option::clone)
+    }
+}
+
+/// Logical `(in_width, out_width, allow_projection2)` for every `--embed` prefill graph.
+fn embed_graph_dims(d: &Dimensions, ffn2: bool) -> Vec<(usize, usize, bool)> {
+    let mut dims = Vec::with_capacity(d.layers * body_kinds(ffn2).len());
+    for i in 0..d.layers {
+        let op_in = d.operator_in(i);
+        let op_out = d.operator_out(i);
+        dims.push((d.width, op_in, true));
+        dims.push((op_out, d.width, true));
+        if ffn2 {
+            dims.push((d.width, d.width, false));
+        } else {
+            dims.push((d.width, 2 * d.ffn, true));
+            dims.push((d.ffn, d.width, true));
+        }
+    }
+    dims
+}
+
+/// Inspect every graph of an `--embed` pack, detecting per-graph `Projection2` FORMATTED INT8
+/// inputs, verifying tensor shapes and grids, and returning `(rows, per_graph_encodings)`.
+/// When `planes == Some(1)`, refuses any pack containing a `Projection2` graph, naming it.
+fn inspect_embed_graphs(
+    paths: &[PathBuf],
+    d: &Dimensions,
+    ffn2: bool,
+    planes: Option<u8>,
+) -> Result<(usize, Vec<Option<VlaRowInput>>)> {
+    let specs = embed_graph_dims(d, ffn2);
+    if paths.len() != specs.len() {
+        return Err(Error::runtime(format!("embed pack has {} graphs, expected {}", paths.len(), specs.len())));
+    }
+    let mut rows = 0usize;
+    let mut encoded = Vec::with_capacity(paths.len());
+    for (path, &(in_w, out_w, allow_p2)) in paths.iter().zip(&specs) {
+        let (model, enc) =
+            dx_rt::inspect_vla_row(path, in_w).map_err(|e| Error::new(e.kind, format!("{}: {e}", path.display())))?;
+        let graph_rows = model.outputs.first().map_or(0, |t| t.rows);
+        if rows == 0 {
+            rows = graph_rows;
+            if rows <= 1 {
+                return Err(Error::runtime(format!("embed prefill graph {} has rows <= 1", path.display())));
+            }
+        }
+        match &enc {
+            Some(vla @ VlaRowInput::Projection2 { .. }) => {
+                if !allow_p2 {
+                    return Err(Error::invalid(format!(
+                        "fused FFN graph {} cannot use two-plane Projection2 input",
+                        path.display()
+                    )));
+                }
+                if planes == Some(1) {
+                    return Err(Error::invalid(format!(
+                        "--planes 1 cannot run two-plane Projection2 graph {} (use --planes 2)",
+                        path.display()
+                    )));
+                }
+                check_projection2_encoding(vla).map_err(|e| Error::new(e.kind, format!("{}: {e}", path.display())))?;
+                if !check_projection2_rows(&model, rows, in_w, out_w) {
+                    return Err(Error::runtime(format!(
+                        "Projection2 prefill graph {} tensor size or row mismatch",
+                        path.display()
+                    )));
+                }
+            }
+            Some(VlaRowInput::Single(_)) => {
+                return Err(Error::invalid(format!(
+                    "embed mode does not support single-plane FORMATTED INT8 graph {}",
+                    path.display()
+                )));
+            }
+            None => {
+                if !crate::prefill::check_rows(&model, rows, in_w, out_w) {
+                    return Err(Error::runtime(format!(
+                        "prefill graph {} tensor size or row mismatch",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        encoded.push(enc);
+    }
+    Ok((rows, encoded))
 }
 
 /// Sequence position of row `r` in a frame that starts at `first`.
@@ -1322,6 +1440,8 @@ impl Decoder {
                 planes: 1,
                 res: Vec::new(),
                 res_y: Vec::new(),
+                encoded: Vec::new(),
+                row_band: Vec::new(),
                 positions: Vec::new(),
             }
         } else {
@@ -1388,12 +1508,41 @@ impl Decoder {
     /// Load a batched-prefill-only causal embedding model (`pXX_{qkv,o,mlp_in,mlp_out}.dxnn` or
     /// `pXX_{qkv,o,ffn2}.dxnn`) with no LM head or single-token decode graphs.
     pub fn open_embed(pack: &Path, graphs: &Path, context: usize, device: DeviceOptions) -> Result<Self> {
+        Self::open_embed_inner(pack, graphs, context, None, device)
+    }
+
+    /// Like [`Decoder::open_embed`], checking the activation plane count before opening the device
+    /// so `--planes 1` refuses a pack with two-plane `Projection2` graphs immediately.
+    pub fn open_embed_with_planes(
+        pack: &Path,
+        graphs: &Path,
+        context: usize,
+        planes: u8,
+        device: DeviceOptions,
+    ) -> Result<Self> {
+        if !(1..=2).contains(&planes) {
+            return Err(Error::range("activation planes must be 1 or 2"));
+        }
+        Self::open_embed_inner(pack, graphs, context, Some(planes), device)
+    }
+
+    fn open_embed_inner(
+        pack: &Path,
+        graphs: &Path,
+        context: usize,
+        planes: Option<u8>,
+        device: DeviceOptions,
+    ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let pf = PrefillPlan::detect_embed(graphs, &d);
         if pf.paths.is_empty() {
             return Err(Error::invalid(format!("incomplete prefill graphs for embed mode in {}", graphs.display())));
         }
+        if planes == Some(2) && pf.ffn2 {
+            return Err(Error::runtime("two activation planes need the unfused batched prefill graphs"));
+        }
         crate::check_quant(pack, &[graphs], pf.paths.iter())?;
+        let (pf_rows, encoded) = inspect_embed_graphs(&pf.paths, &d, pf.ffn2, planes)?;
         let compact = pf.ffn2;
         let scales = positive(&pack.join("balanced.f32"), d.scale_count(compact))?;
         let embedding = Table16::open(&pack.join("embed_head.f16"), d.vocab, d.width)?;
@@ -1414,10 +1563,6 @@ impl Decoder {
 
         let plan = SessionPlan::open(&pf.paths)?;
         plan.memory_for(device.submission, &[], None)?;
-        let pf_rows = plan.models()[0].inputs.first().map_or(0, |t| t.rows);
-        if pf_rows <= 1 {
-            return Err(Error::runtime("embed prefill graph has rows <= 1"));
-        }
         let session =
             plan.with_weight_verification(device.verify_shared_weights).load(device.submission, device.spin_us)?;
         let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
@@ -1443,6 +1588,8 @@ impl Decoder {
             planes: 1,
             res: Vec::new(),
             res_y: Vec::new(),
+            encoded,
+            row_band: Vec::new(),
             positions: Vec::new(),
         };
 
@@ -1499,39 +1646,37 @@ impl Decoder {
         };
         decoder.layers = build_layers(&decoder.dims, &conv_filters, compact);
         decoder.check_embed_bank()?;
+        if let Some(p) = planes {
+            decoder.set_activation_planes(p)?;
+        }
         Ok(decoder)
     }
 
     fn check_embed_bank(&self) -> Result<()> {
         let d = &self.dims;
         let rows = self.prefill.rows;
-        let kinds = body_kinds(self.prefill.ffn2);
-        let expected_graphs = d.layers * kinds.len();
+        let specs = embed_graph_dims(d, self.prefill.ffn2);
+        let expected_graphs = specs.len();
         if self.session()?.residency().graphs != expected_graphs {
             return Err(Error::runtime(format!(
                 "embed session loaded {} graphs, expected {expected_graphs}",
                 self.session()?.residency().graphs
             )));
         }
-        for i in 0..d.layers {
-            let base = i * kinds.len();
-            let op_in = d.operator_in(i);
-            let op_out = d.operator_out(i);
-            self.check_prefill_io(base, rows, d.width, op_in)?;
-            self.check_prefill_io(base + 1, rows, op_out, d.width)?;
-            if self.prefill.ffn2 {
-                self.check_prefill_io(base + 2, rows, d.width, d.width)?;
-            } else {
-                self.check_prefill_io(base + 2, rows, d.width, 2 * d.ffn)?;
-                self.check_prefill_io(base + 3, rows, d.ffn, d.width)?;
-            }
+        for (graph, &(in_width, out_width, _)) in specs.iter().enumerate() {
+            self.check_prefill_io(graph, rows, in_width, out_width)?;
         }
         Ok(())
     }
 
     fn check_prefill_io(&self, graph: usize, rows: usize, in_width: usize, out_width: usize) -> Result<()> {
         let m = self.session()?.model(graph)?;
-        if !crate::prefill::check_rows(m, rows, in_width, out_width) {
+        let ok = match self.prefill.encoded.get(graph).and_then(Option::as_ref) {
+            Some(VlaRowInput::Projection2 { .. }) => check_projection2_rows(m, rows, in_width, out_width),
+            Some(VlaRowInput::Single(_)) => false,
+            None => crate::prefill::check_rows(m, rows, in_width, out_width),
+        };
+        if !ok {
             return Err(Error::runtime(format!("prefill graph {graph} tensor size or row mismatch")));
         }
         Ok(())
@@ -1540,8 +1685,9 @@ impl Decoder {
     /// Run causal batched prefill over `tokens`, apply the final RMSNorm to the last token's
     /// hidden state, and return the L2-normalized embedding vector of length `dims.width`.
     /// INT8 activation planes for batched prefill projections: 1 (default) or 2. Two planes run
-    /// each projection graph a second time on the input's rounding residual, which doubles the
-    /// prefill NPU calls and leaves about 15 bits of activation precision.
+    /// each FP32 projection graph a second time on the input's rounding residual (or submit a
+    /// `Projection2` FORMATTED INT8 graph once with both planes packed), leaving about 15 bits of
+    /// activation precision.
     pub fn set_activation_planes(&mut self, planes: u8) -> Result<()> {
         if !(1..=2).contains(&planes) {
             return Err(Error::range("activation planes must be 1 or 2"));
@@ -1551,10 +1697,21 @@ impl Decoder {
             if p.rows == 0 || p.ffn2 {
                 return Err(Error::runtime("two activation planes need the unfused batched prefill graphs"));
             }
-            p.res = vec![0.0; p.rows * d.width.max(d.query_width()).max(d.ffn)];
-            let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
-            p.res_y = vec![0.0; p.rows * max_op.max(d.width).max(2 * d.ffn)];
+            let has_fp32 = p.encoded.is_empty() || p.encoded.iter().any(Option::is_none);
+            if has_fp32 {
+                p.res = vec![0.0; p.rows * d.width.max(d.query_width()).max(d.ffn)];
+                let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
+                p.res_y = vec![0.0; p.rows * max_op.max(d.width).max(2 * d.ffn)];
+            } else {
+                p.res = Vec::new();
+                p.res_y = Vec::new();
+            }
         } else {
+            if let Some(name) = p.first_projection2_name() {
+                return Err(Error::invalid(format!(
+                    "--planes 1 cannot run two-plane Projection2 graph {name} (use --planes 2)"
+                )));
+            }
             p.res = Vec::new();
             p.res_y = Vec::new();
         }
@@ -1569,6 +1726,7 @@ impl Decoder {
         if self.prefill.rows == 0 {
             return Err(Error::runtime("batched prefill unavailable for embedding"));
         }
+        self.prefill.check_planes_compat()?;
         self.conv_past.fill(0.0);
         self.prefill_with_plan(tokens, &PromptPlan::empty(), 0, false, timing, None)?;
         let w = self.dims.width;
@@ -1596,6 +1754,7 @@ impl Decoder {
         if rows == 0 {
             return Err(Error::runtime("batched prefill unavailable for embedding"));
         }
+        self.prefill.check_planes_compat()?;
         let count: usize = texts.iter().map(|t| t.len()).sum();
         if texts.is_empty() || texts.iter().any(|t| t.is_empty() || t.len() > self.dims.context) || count > rows {
             return Err(Error::range("packed texts must be non-empty and fit the context and one prefill frame"));
@@ -3124,6 +3283,22 @@ impl Decoder {
     }
 
     fn prefill_layer(&mut self, index: usize, first: usize, count: usize, timing: &mut Timing) -> Result<()> {
+        let mut session =
+            self.session.take().ok_or_else(|| Error::runtime("no device session after a failed graph bank swap"))?;
+        let res = self.prefill_layer_on(&mut session, index, first, count, timing);
+        self.session = Some(session);
+        res
+    }
+
+    fn prefill_layer_on<S: PrefillSession>(
+        &mut self,
+        session: &mut S,
+        index: usize,
+        first: usize,
+        count: usize,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        self.prefill.check_planes_compat()?;
         let d = &self.dims;
         let (w, ffn, eps, fast) = (d.width, d.ffn, d.epsilon, self.fast);
         let op_in = d.operator_in(index);
@@ -3133,49 +3308,75 @@ impl Decoder {
         let (norm, mut scale) = (self.layers[index].norm, self.layers[index].scale);
         let pf_graph = self.prefill.first_graph + index * body_kinds(self.prefill.ffn2).len();
 
-        // 1. Operator input projection: fuse RMSNorm(h) + scaled_absmax + DMA pack in one pass.
+        // 1. Operator input projection:
+        //    - Projection2 INT8: RMSNorm into p.n, pack both planes once, skip second_plane.
+        //    - FP32: fuse RMSNorm(h) + scaled_absmax + DMA pack in one pass, plus second_plane if planes == 2.
         {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let nw = &self.norms[norm..norm + w];
-            let io = Rows { x: &p.h, xs: w, k: w, y: &mut p.op, ys: max_op, n: op_in };
-            prefill_project_fused(
-                session,
-                pool,
-                pf_graph,
-                gname,
-                prof,
-                Some(first as u32),
-                &scales[scale..scale + w + op_in],
-                &mut p.gain,
-                io,
-                count,
-                Some((nw, eps, fast)),
-                false,
-                timing,
-            )?;
-            if p.planes == 2 {
+            if let Some(enc) = p.graph_encoding(pf_graph) {
                 let h = &p.h;
                 each_row(pool, &mut p.n, w, count, |r, dst| {
                     rms_mode(fast, &h[r * w..(r + 1) * w], nw, dst, eps);
                     Ok(())
                 })?;
-                second_plane(
+                let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.op, ys: max_op, n: op_in };
+                prefill_project_encoded(
                     session,
                     pool,
                     pf_graph,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &enc,
+                    &mut p.row_band,
                     &scales[scale..scale + w + op_in],
                     &mut p.gain,
-                    (&p.n, w, w),
-                    (&mut p.op, max_op, op_in),
-                    (&mut p.res, &mut p.res_y),
+                    io,
                     count,
+                    false,
                     timing,
                 )?;
+            } else {
+                let io = Rows { x: &p.h, xs: w, k: w, y: &mut p.op, ys: max_op, n: op_in };
+                prefill_project_fused(
+                    session,
+                    pool,
+                    pf_graph,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &scales[scale..scale + w + op_in],
+                    &mut p.gain,
+                    io,
+                    count,
+                    Some((nw, eps, fast)),
+                    false,
+                    timing,
+                )?;
+                if p.planes == 2 {
+                    let h = &p.h;
+                    each_row(pool, &mut p.n, w, count, |r, dst| {
+                        rms_mode(fast, &h[r * w..(r + 1) * w], nw, dst, eps);
+                        Ok(())
+                    })?;
+                    second_plane(
+                        session,
+                        pool,
+                        pf_graph,
+                        &scales[scale..scale + w + op_in],
+                        &mut p.gain,
+                        (&p.n, w, w),
+                        (&mut p.op, max_op, op_in),
+                        (&mut p.res, &mut p.res_y),
+                        count,
+                        timing,
+                    )?;
+                }
             }
             scale += w + op_in;
         }
@@ -3264,47 +3465,65 @@ impl Decoder {
         }
         // 3. Operator output projection: accumulate directly into `p.h` (`add_to_y = true`).
         {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph + 1).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let encoding = p.graph_encoding(pf_graph + 1);
             let io = Rows { x: &p.attn, xs: max_out, k: op_out, y: &mut p.h, ys: w, n: w };
-            prefill_project_fused(
-                session,
-                pool,
-                pf_graph + 1,
-                gname,
-                prof,
-                Some(first as u32),
-                &scales[scale..scale + op_out + w],
-                &mut p.gain,
-                io,
-                count,
-                None,
-                true,
-                timing,
-            )?;
-            if p.planes == 2 {
-                second_plane(
+            if let Some(enc) = encoding {
+                prefill_project_encoded(
                     session,
                     pool,
                     pf_graph + 1,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &enc,
+                    &mut p.row_band,
                     &scales[scale..scale + op_out + w],
                     &mut p.gain,
-                    (&p.attn, max_out, op_out),
-                    (&mut p.h, w, w),
-                    (&mut p.res, &mut p.res_y),
+                    io,
                     count,
+                    true,
                     timing,
                 )?;
+            } else {
+                prefill_project_fused(
+                    session,
+                    pool,
+                    pf_graph + 1,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &scales[scale..scale + op_out + w],
+                    &mut p.gain,
+                    io,
+                    count,
+                    None,
+                    true,
+                    timing,
+                )?;
+                if p.planes == 2 {
+                    second_plane(
+                        session,
+                        pool,
+                        pf_graph + 1,
+                        &scales[scale..scale + op_out + w],
+                        &mut p.gain,
+                        (&p.attn, max_out, op_out),
+                        (&mut p.h, w, w),
+                        (&mut p.res, &mut p.res_y),
+                        count,
+                        timing,
+                    )?;
+                }
             }
             scale += op_out + w;
         }
         // 4. FFN: if fused prefill_ffn2, fuse post-norm RMS + in_scale into DMA input and residual into p.h!
         if self.prefill.ffn2 {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
             let prof = self.profiler.as_deref();
@@ -3346,39 +3565,58 @@ impl Decoder {
             })?;
         }
         {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph + 2).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
+            let encoding = p.graph_encoding(pf_graph + 2);
             let io = Rows { x: &p.n, xs: w, k: w, y: &mut p.gu, ys: 2 * ffn, n: 2 * ffn };
-            prefill_project(
-                session,
-                pool,
-                pf_graph + 2,
-                gname,
-                prof,
-                Some(first as u32),
-                &scales[scale..scale + w + 2 * ffn],
-                &mut p.gain,
-                io,
-                count,
-                timing,
-            )?;
-            if p.planes == 2 {
-                second_plane(
+            if let Some(enc) = encoding {
+                prefill_project_encoded(
                     session,
                     pool,
                     pf_graph + 2,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &enc,
+                    &mut p.row_band,
                     &scales[scale..scale + w + 2 * ffn],
                     &mut p.gain,
-                    (&p.n, w, w),
-                    (&mut p.gu, 2 * ffn, 2 * ffn),
-                    (&mut p.res, &mut p.res_y),
+                    io,
+                    count,
+                    false,
+                    timing,
+                )?;
+            } else {
+                prefill_project(
+                    session,
+                    pool,
+                    pf_graph + 2,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &scales[scale..scale + w + 2 * ffn],
+                    &mut p.gain,
+                    io,
                     count,
                     timing,
                 )?;
+                if p.planes == 2 {
+                    second_plane(
+                        session,
+                        pool,
+                        pf_graph + 2,
+                        &scales[scale..scale + w + 2 * ffn],
+                        &mut p.gain,
+                        (&p.n, w, w),
+                        (&mut p.gu, 2 * ffn, 2 * ffn),
+                        (&mut p.res, &mut p.res_y),
+                        count,
+                        timing,
+                    )?;
+                }
             }
             scale += w + 2 * ffn;
         }
@@ -3401,8 +3639,8 @@ impl Decoder {
                 Ok(())
             })?;
         }
+        let down_enc = self.prefill.graph_encoding(pf_graph + 3);
         if let Some(o) = &self.outliers {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
             let prof = self.profiler.as_deref();
@@ -3431,46 +3669,82 @@ impl Decoder {
                 }
             }
             let io = Rows { x: &p.masked, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
-            prefill_project(
-                session,
-                pool,
-                pf_graph + 3,
-                gname,
-                prof,
-                Some(first as u32),
-                &scales[scale..scale + ffn + w],
-                &mut p.gain,
-                io,
-                count,
-                timing,
-            )?;
+            if let Some(enc) = &down_enc {
+                prefill_project_encoded(
+                    session,
+                    pool,
+                    pf_graph + 3,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    enc,
+                    &mut p.row_band,
+                    &scales[scale..scale + ffn + w],
+                    &mut p.gain,
+                    io,
+                    count,
+                    false,
+                    timing,
+                )?;
+            } else {
+                prefill_project(
+                    session,
+                    pool,
+                    pf_graph + 3,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &scales[scale..scale + ffn + w],
+                    &mut p.gain,
+                    io,
+                    count,
+                    timing,
+                )?;
+            }
             for (proj, &a) in p.proj[..count * w].iter_mut().zip(&p.extra[..count * w]) {
                 *proj += a;
             }
         } else {
-            let session = active(&mut self.session)?;
             let pool = self.pool.as_ref();
             let gname = self.graph_names.get(pf_graph + 3).map(String::as_str);
             let prof = self.profiler.as_deref();
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let io = Rows { x: &p.pr, xs: ffn, k: ffn, y: &mut p.proj, ys: w, n: w };
-            prefill_project(
-                session,
-                pool,
-                pf_graph + 3,
-                gname,
-                prof,
-                Some(first as u32),
-                &scales[scale..scale + ffn + w],
-                &mut p.gain,
-                io,
-                count,
-                timing,
-            )?;
+            if let Some(enc) = &down_enc {
+                prefill_project_encoded(
+                    session,
+                    pool,
+                    pf_graph + 3,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    enc,
+                    &mut p.row_band,
+                    &scales[scale..scale + ffn + w],
+                    &mut p.gain,
+                    io,
+                    count,
+                    false,
+                    timing,
+                )?;
+            } else {
+                prefill_project(
+                    session,
+                    pool,
+                    pf_graph + 3,
+                    gname,
+                    prof,
+                    Some(first as u32),
+                    &scales[scale..scale + ffn + w],
+                    &mut p.gain,
+                    io,
+                    count,
+                    timing,
+                )?;
+            }
         }
-        if self.prefill.planes == 2 {
-            let session = active(&mut self.session)?;
+        if self.prefill.planes == 2 && down_enc.is_none() {
             let p = &mut self.prefill;
             let scales = p.scales.as_deref().unwrap_or(&self.scales);
             let x = if self.outliers.is_some() { &p.masked } else { &p.pr };
@@ -5359,5 +5633,299 @@ mod tests {
         dec.prefill.h = (0..8 * d.width).map(|i| if i / d.width == i % d.width { 1.0 } else { 0.0 }).collect();
         let hot: Vec<_> = dec.frame_vectors(&last_rows).iter().map(|v| v.iter().position(|&x| x == 1.0)).collect();
         assert_eq!(hot, [Some(2), Some(3), Some(5)]);
+    }
+
+    #[test]
+    fn embed_inspect_detects_mixed_pack_checks_memory_plan_and_refuses_planes_1() {
+        use crate::test_dxnn::{write_projection2_dxnn, write_vla_row_dxnn};
+
+        const ROWS: usize = 8;
+        let p = TestPack::new("embed-proj2-inspect");
+        p.write("dims.txt", "2 16 16 1 1 16 16 16 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+        let write_f32 = |pack: &TestPack, name, n| {
+            pack.write(name, bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; n]));
+        };
+        write_f32(&p, "norms.f32", d.norm_count());
+        write_f32(&p, "balanced.f32", d.scale_count(false));
+        write_f32(&p, "rotary.f32", d.rotary_rows * d.head_dim);
+
+        // Layer 0 mixes Projection2 (qkv, mlp_in) and FP32 (o, mlp_out); layer 1 is all Projection2.
+        write_projection2_dxnn(&p.0.join("p00_qkv.dxnn"), ROWS, d.width, d.qkv_width(), 127.0, 0.0, b"w", 960);
+        write_dxnn(&p.0.join("p00_o.dxnn"), ROWS, d.query_width(), d.width, b"w", 960);
+        write_projection2_dxnn(&p.0.join("p00_mlp_in.dxnn"), ROWS, d.width, 2 * d.ffn, 127.0, 0.0, b"w", 960);
+        write_dxnn(&p.0.join("p00_mlp_out.dxnn"), ROWS, d.ffn, d.width, b"w", 960);
+        write_projection2_dxnn(&p.0.join("p01_qkv.dxnn"), ROWS, d.width, d.qkv_width(), 127.0, 0.0, b"w", 960);
+        write_projection2_dxnn(&p.0.join("p01_o.dxnn"), ROWS, d.query_width(), d.width, 127.0, 0.0, b"w", 960);
+        write_projection2_dxnn(&p.0.join("p01_mlp_in.dxnn"), ROWS, d.width, 2 * d.ffn, 127.0, 0.0, b"w", 960);
+        write_projection2_dxnn(&p.0.join("p01_mlp_out.dxnn"), ROWS, d.ffn, d.width, 127.0, 0.0, b"w", 960);
+
+        let pf = PrefillPlan::detect_embed(&p.0, &d);
+        assert!(!pf.ffn2);
+        assert_eq!(pf.paths.len(), 8);
+
+        // Detection must use output rows (8, not 2*8=16) and identify Projection2 per graph.
+        let (rows, encoded) = inspect_embed_graphs(&pf.paths, &d, false, Some(2)).unwrap();
+        assert_eq!(rows, ROWS);
+        let flags: Vec<bool> = encoded.iter().map(Option::is_some).collect();
+        assert_eq!(flags, vec![true, false, true, false, true, true, true, true]);
+
+        // Memory planning works natively on a mixed FP32 + Projection2 pack.
+        let mem = SessionPlan::open(&pf.paths).unwrap().memory_for(Submission::Fast, &[], None).unwrap();
+        assert!(mem.device_bytes() > 0);
+
+        // --planes 1 refuses the pack before device open and names the offending Projection2 graph.
+        let err = inspect_embed_graphs(&pf.paths, &d, false, Some(1)).unwrap_err();
+        assert!(err.to_string().contains("p00_qkv.dxnn"), "missing graph name: {err}");
+        let dev = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let open_err = Decoder::open_embed_with_planes(&p.0, &p.0, 16, 1, dev).unwrap_err();
+        assert!(open_err.to_string().contains("p00_qkv.dxnn"), "open_embed_with_planes: {open_err}");
+
+        // set_activation_planes(1) refuses a Decoder carrying Projection2 graphs, naming the graph;
+        // set_activation_planes(2) skips allocating res/res_y when every graph is Projection2.
+        p.write("emb.f16", vec![0u8; 2 * d.vocab * d.width]);
+        let mut dec = host_decoder(&p, &d, false, false);
+        dec.prefill.rows = ROWS;
+        dec.prefill.paths = pf.paths.clone();
+        dec.prefill.encoded = encoded.clone();
+        let plane1_err = dec.set_activation_planes(1).unwrap_err();
+        assert!(plane1_err.to_string().contains("p00_qkv.dxnn"), "{plane1_err}");
+        dec.set_activation_planes(2).unwrap();
+        assert!(!dec.prefill.res.is_empty() && !dec.prefill.res_y.is_empty(), "mixed pack needs FP32 residual scratch");
+
+        let p2_only = encoded[0].clone();
+        dec.prefill.encoded = vec![p2_only; pf.paths.len()];
+        dec.set_activation_planes(2).unwrap();
+        assert!(dec.prefill.res.is_empty() && dec.prefill.res_y.is_empty(), "all-Projection2 skips residual scratch");
+
+        // Single-plane FORMATTED INT8 graph is refused, naming it.
+        let ps = TestPack::new("embed-proj2-single-invalid");
+        ps.write("dims.txt", "1 16 16 1 1 16 16 16 16 0 1e-06 1 1");
+        ps.write("zoo.txt", "0 0");
+        let ds = Dimensions::load(&ps.0, 16).unwrap();
+        write_vla_row_dxnn(
+            &ps.0.join("p00_qkv.dxnn"),
+            ROWS,
+            ds.width,
+            ds.qkv_width(),
+            "single",
+            127.0,
+            0.0,
+            0.0,
+            b"w",
+            960,
+        );
+        write_dxnn(&ps.0.join("p00_o.dxnn"), ROWS, ds.query_width(), ds.width, b"w", 960);
+        write_dxnn(&ps.0.join("p00_mlp_in.dxnn"), ROWS, ds.width, 2 * ds.ffn, b"w", 960);
+        write_dxnn(&ps.0.join("p00_mlp_out.dxnn"), ROWS, ds.ffn, ds.width, b"w", 960);
+        let pfs = PrefillPlan::detect_embed(&ps.0, &ds);
+        let err_single = inspect_embed_graphs(&pfs.paths, &ds, false, Some(2)).unwrap_err();
+        assert!(err_single.to_string().contains("p00_qkv.dxnn"), "{err_single}");
+
+        // Projection2 on fused ffn2 is refused, naming p00_ffn2.dxnn.
+        let pf2 = TestPack::new("embed-proj2-ffn2-invalid");
+        write_dxnn(&pf2.0.join("p00_qkv.dxnn"), ROWS, ds.width, ds.qkv_width(), b"w", 960);
+        write_dxnn(&pf2.0.join("p00_o.dxnn"), ROWS, ds.query_width(), ds.width, b"w", 960);
+        write_projection2_dxnn(&pf2.0.join("p00_ffn2.dxnn"), ROWS, ds.width, ds.width, 127.0, 0.0, b"w", 960);
+        let pff = PrefillPlan::detect_embed(&pf2.0, &ds);
+        assert!(pff.ffn2);
+        let err_ffn2 = inspect_embed_graphs(&pff.paths, &ds, true, None).unwrap_err();
+        assert!(err_ffn2.to_string().contains("p00_ffn2.dxnn"), "{err_ffn2}");
+    }
+
+    #[test]
+    fn embed_prefill_layer_projection2_mixed_and_packed_texts_match_fp32_two_plane() {
+        use crate::test_dxnn::write_projection2_dxnn;
+        use dx_rt_test::{MockCard, SessionPlan as MockSessionPlan, Submission as MockSubmission};
+
+        const ROWS: usize = 8;
+        const W: usize = 16;
+        const FFN: usize = 16;
+        const QKV: usize = 48;
+        const GU: usize = 32;
+
+        let p = TestPack::new("embed-proj2-exec");
+        p.write("dims.txt", "1 16 16 1 1 16 8 16 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+
+        // Non-dyadic IEEE-754 f16 palette so RMSNorm produces non-trivial INT8 residuals.
+        let palette: [u16; 8] = [0x3c00, 0xb999, 0x3555, 0x3a00, 0xbb00, 0x3d00, 0xb600, 0x3800];
+        let mut emb_bytes = Vec::with_capacity(2 * d.vocab * W);
+        for tok in 0..d.vocab {
+            for c in 0..W {
+                let h = palette[(tok * 5 + c * 3) % palette.len()];
+                emb_bytes.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        p.write("emb.f16", emb_bytes);
+
+        let make_weights = |rows_out: usize, cols_in: usize, seed: usize| -> Vec<f32> {
+            (0..rows_out * cols_in).map(|i| (((i * 29 + seed * 13 + 7) % 31) as f32 - 15.0) * 0.04).collect()
+        };
+        let mats = [
+            (W, QKV, make_weights(QKV, W, 1)),
+            (W, W, make_weights(W, W, 2)),
+            (W, GU, make_weights(GU, W, 3)),
+            (FFN, W, make_weights(W, FFN, 4)),
+        ];
+
+        let dir_fp32 = TestPack::new("embed-proj2-exec-fp32");
+        let dir_p2 = TestPack::new("embed-proj2-exec-p2");
+        let dir_mixed = TestPack::new("embed-proj2-exec-mixed");
+        let names = ["p00_qkv.dxnn", "p00_o.dxnn", "p00_mlp_in.dxnn", "p00_mlp_out.dxnn"];
+        let mixed_p2 = [true, false, false, true];
+        for (idx, (&name, (in_w, out_w, _))) in names.iter().zip(&mats).enumerate() {
+            write_dxnn(&dir_fp32.0.join(name), ROWS, *in_w, *out_w, b"w", 960);
+            write_projection2_dxnn(&dir_p2.0.join(name), ROWS, *in_w, *out_w, 127.0, 0.0, b"w", 960);
+            if mixed_p2[idx] {
+                write_projection2_dxnn(&dir_mixed.0.join(name), ROWS, *in_w, *out_w, 127.0, 0.0, b"w", 960);
+            } else {
+                write_dxnn(&dir_mixed.0.join(name), ROWS, *in_w, *out_w, b"w", 960);
+            }
+        }
+
+        let grid = dx_rt::RowInputConversion { inv: 127.0, off: 0.0, radius: 1.0 };
+        let low_gain = 33.0 / 8192.0f32;
+        let run_dir = |graph_dir: &Path, texts: &[&[i64]], planes: u8| -> Result<(Vec<Vec<f32>>, Vec<u32>)> {
+            let pf = PrefillPlan::detect_embed(graph_dir, &d);
+            let (rows, encoded) = inspect_embed_graphs(&pf.paths, &d, false, None)?;
+            assert_eq!(rows, ROWS);
+
+            let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            let mats_eval = mats.clone();
+            let enc_eval = encoded.clone();
+            {
+                let mut c = card.lock().unwrap();
+                c.exec_inf_us = Some(10);
+                c.eval = Some(Box::new(move |slot, inp, out| {
+                    let s = slot as usize;
+                    let (k, n, ref w_mat) = mats_eval[s];
+                    let mut write_out = |row: usize, col: usize, val: f32| {
+                        let at = (row * n + col) * 4;
+                        out[at..at + 4].copy_from_slice(&val.to_le_bytes());
+                    };
+                    if enc_eval[s].is_some() {
+                        for r in 0..ROWS {
+                            let mut x_hi = vec![0.0f32; k];
+                            let mut x_lo = vec![0.0f32; k];
+                            for c_idx in 0..k {
+                                let hi_idx = ((c_idx / 64) * (2 * ROWS) + r) * 64 + (c_idx % 64);
+                                let lo_idx = ((c_idx / 64) * (2 * ROWS) + ROWS + r) * 64 + (c_idx % 64);
+                                x_hi[c_idx] = (f32::from(inp[hi_idx] as i8) - grid.off) / grid.inv;
+                                x_lo[c_idx] = (f32::from(inp[lo_idx] as i8) - grid.off) / grid.inv;
+                            }
+                            for o in 0..n {
+                                let hi_s: f32 = (0..k).map(|c_idx| w_mat[o * k + c_idx] * x_hi[c_idx]).sum();
+                                let lo_s: f32 = (0..k).map(|c_idx| w_mat[o * k + c_idx] * x_lo[c_idx]).sum();
+                                write_out(r, o, hi_s + low_gain * lo_s);
+                            }
+                        }
+                    } else {
+                        for r in 0..ROWS {
+                            let mut qx = vec![0.0f32; k];
+                            for (c_idx, dst) in qx.iter_mut().enumerate() {
+                                let at = (r * k + c_idx) * 4;
+                                let v = f32::from_le_bytes(inp[at..at + 4].try_into().unwrap());
+                                let q = crate::quant::device_input_q_on_grid(v, grid);
+                                *dst = (f32::from(q as i8) - grid.off) / grid.inv;
+                            }
+                            for o in 0..n {
+                                let sum: f32 = (0..k).map(|c_idx| w_mat[o * k + c_idx] * qx[c_idx]).sum();
+                                write_out(r, o, sum);
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let mut session = MockSessionPlan::open(&pf.paths).unwrap().load(MockSubmission::Fast, 0).unwrap();
+            let mut dec = host_decoder(&p, &d, false, false);
+            dec.decode_resident = false;
+            dec.norms = (0..d.norm_count()).map(|i| 0.8 + 0.05 * (i % 7) as f32).collect();
+            dec.scales = (0..d.scale_count(false)).map(|i| 0.7 + 0.1 * (i % 5) as f32).collect();
+            dec.rotary = (0..d.context)
+                .flat_map(|t| {
+                    let half = d.head_dim / 2;
+                    let cos = (0..half).map(move |j| (t as f32 * 0.1 * (j + 1) as f32).cos());
+                    let sin = (0..half).map(move |j| (t as f32 * 0.1 * (j + 1) as f32).sin());
+                    cos.chain(sin)
+                })
+                .collect();
+            dec.prefill = PrefillBufs {
+                rows: ROWS,
+                first_graph: 0,
+                ffn2: false,
+                paths: pf.paths,
+                scales: None,
+                h: vec![0.0; ROWS * W],
+                n: vec![0.0; ROWS * W],
+                op: vec![0.0; ROWS * QKV],
+                attn: vec![0.0; ROWS * W],
+                proj: vec![0.0; ROWS * W],
+                gu: vec![0.0; ROWS * GU],
+                pr: vec![0.0; ROWS * FFN],
+                gain: vec![0.0; ROWS],
+                masked: Vec::new(),
+                extra: Vec::new(),
+                planes: 1,
+                res: Vec::new(),
+                res_y: Vec::new(),
+                encoded,
+                row_band: Vec::new(),
+                positions: Vec::new(),
+            };
+            dec.set_activation_planes(planes)?;
+            let count: usize = texts.iter().map(|t| t.len()).sum();
+            let last_rows = dec.start_frame(texts);
+            let mut timing = Timing::default();
+            let run = dec.prefill_layer_on(&mut session, 0, 0, count, &mut timing);
+            dec.prefill.positions.clear();
+            run?;
+            let vecs = dec.frame_vectors(&last_rows);
+            let slots = card.lock().unwrap().executed_slots.clone();
+            Ok((vecs, slots))
+        };
+
+        // 1. Single prompt: check submission counts and parity across FP32-2plane, Projection2, Mixed.
+        let (v_fp32_p1, slots_p1) = run_dir(&dir_fp32.0, &[&[1, 2, 3]], 1).unwrap();
+        let (v_fp32_p2, slots_p2) = run_dir(&dir_fp32.0, &[&[1, 2, 3]], 2).unwrap();
+        let (v_proj2, slots_proj2) = run_dir(&dir_p2.0, &[&[1, 2, 3]], 2).unwrap();
+        let (v_mixed, slots_mixed) = run_dir(&dir_mixed.0, &[&[1, 2, 3]], 2).unwrap();
+
+        assert_eq!(slots_p1, vec![0, 1, 2, 3]);
+        assert_eq!(slots_p2, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(slots_proj2, vec![0, 1, 2, 3]);
+        assert_eq!(slots_mixed, vec![0, 1, 1, 2, 2, 3]);
+
+        let max_diff =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max) };
+        let d_p1 = max_diff(&v_fp32_p1[0], &v_fp32_p2[0]);
+        let d_p2 = max_diff(&v_proj2[0], &v_fp32_p2[0]);
+        let d_mix = max_diff(&v_mixed[0], &v_fp32_p2[0]);
+        assert!(d_p2 < 2e-4, "all-Projection2 vs FP32 two-plane max diff {d_p2} (1-plane diff {d_p1})");
+        assert!(d_mix < 2e-4, "mixed pack vs FP32 two-plane max diff {d_mix} (1-plane diff {d_p1})");
+        assert!(d_p2 < d_p1 && d_mix < d_p1, "two-plane paths ({d_p2}, {d_mix}) must beat 1-plane ({d_p1})");
+
+        // 2. Packed texts on both all-Projection2 and mixed packs match single-text vectors bit-for-bit.
+        let (v_proj2_second, _) = run_dir(&dir_p2.0, &[&[4, 5]], 2).unwrap();
+        let (v_proj2_packed, slots_proj2_packed) = run_dir(&dir_p2.0, &[&[1, 2, 3], &[4, 5]], 2).unwrap();
+        assert_eq!(slots_proj2_packed, vec![0, 1, 2, 3]);
+        assert_eq!(v_proj2_packed[0], v_proj2[0]);
+        assert_eq!(v_proj2_packed[1], v_proj2_second[0]);
+
+        let (v_mixed_second, _) = run_dir(&dir_mixed.0, &[&[4, 5]], 2).unwrap();
+        let (v_mixed_packed, slots_mixed_packed) = run_dir(&dir_mixed.0, &[&[1, 2, 3], &[4, 5]], 2).unwrap();
+        assert_eq!(slots_mixed_packed, vec![0, 1, 1, 2, 2, 3]);
+        assert_eq!(v_mixed_packed[0], v_mixed[0]);
+        assert_eq!(v_mixed_packed[1], v_mixed_second[0]);
+
+        // 3. --planes 1 refuses both all-Projection2 and mixed packs naming the Projection2 graph.
+        for dir in [&dir_p2.0, &dir_mixed.0] {
+            let err = run_dir(dir, &[&[1, 2, 3]], 1).unwrap_err();
+            assert!(err.to_string().contains("p00_qkv.dxnn"), "expected graph name in error: {err}");
+        }
     }
 }

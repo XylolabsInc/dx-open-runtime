@@ -12,6 +12,9 @@ mod block;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[path = "quant/avx2.rs"]
 mod block;
+mod row_encoding;
+
+pub(crate) use row_encoding::{EncodeParallel, encode_vla_rows};
 
 pub(crate) const INPUT_INV: f32 = 127.498_05; // exactly 127.498046875
 pub(crate) const INPUT_OFF: f32 = -0.501_937_87; // exactly -0.5019378662109375

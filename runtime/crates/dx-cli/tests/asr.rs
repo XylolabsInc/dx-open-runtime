@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)] // shared with dx-llm; this test needs only write_dxnn
 #[path = "../../dx-llm/src/test_dxnn.rs"]
 mod test_dxnn;
 
