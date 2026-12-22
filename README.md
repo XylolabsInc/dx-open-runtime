@@ -39,11 +39,11 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-runtime for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Install the release its quickstart names.
+3. Follow "Quickstart (for agents)" in the README with the release it names.
 4. Run the smoke test. It should end with:
-   the SHA-256 given under "Expected output" in the README
+   8ac2289b8d983a4753735bcb03b34b1419b5459a03d0f3a73ed1a3f62dc5b335
 5. Show me the real output, say whether it matches, and list what you installed and where.
 Ask me before you use sudo, install or load a driver, or open a card.
 ```
@@ -53,7 +53,7 @@ Then ask for what you need, for example:
 - "Download a small LLM from the Hugging Face collection and run one prompt on my DX-M1."
 - "Profile a decode run and show me the slowest graphs."
 
-The smoke test needs no card. Running a model needs a DX-M1 with its driver, one process at a time, and the agent asks before it opens the card. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+The smoke test needs no card. Running a model needs a DX-M1 with its driver, one process at a time, and the agent asks before it opens the card. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Quickstart (for agents)
 
