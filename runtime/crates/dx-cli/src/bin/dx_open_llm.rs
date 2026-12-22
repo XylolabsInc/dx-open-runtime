@@ -878,7 +878,7 @@ fn run(args: &[String]) -> Result<()> {
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
 dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--ignore-eos]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--profile] [--ignore-eos]
 dx_open_llm --ling3-plan PACK";
 
 /// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
@@ -1006,7 +1006,10 @@ fn run_ling3(args: &[String]) -> Result<()> {
         return Err(Error::invalid(LING3_USAGE));
     }
     let verify = args.iter().any(|a| a == "--verify-tables");
-    let args: Vec<String> = args.iter().filter(|a| *a != "--verify-tables").cloned().collect();
+    let profile = args.iter().any(|a| a == "--profile");
+    let batch = args.iter().any(|a| a == "--batch");
+    let own = ["--verify-tables", "--profile", "--batch"];
+    let args: Vec<String> = args.iter().filter(|a| !own.contains(&a.as_str())).cloned().collect();
     let [pack, rest @ ..] = &args[..] else { return Err(Error::invalid(LING3_USAGE)) };
     let o = ling3_options(rest, true)?;
     let path = ling3_plan(Path::new(pack))?;
@@ -1019,14 +1022,45 @@ fn run_ling3(args: &[String]) -> Result<()> {
         }
         None => None,
     };
-    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false, verify)?;
+    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false, verify, batch)?;
     npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
     if !npu.has_head() {
         eprintln!("ling3: the pack has no head; logits are zero and the tokens mean nothing");
     }
-    ling3_prompts("ling3", &mut runner, &mut npu, &o)
+    if !profile {
+        return ling3_prompts("ling3", &mut runner, &mut npu, &o);
+    }
+    let names: Vec<String> = dx_llm::ling3::device::Manifest::load(&path)?
+        .without_slots()
+        .graphs()
+        .iter()
+        .map(|g| g.file_stem().and_then(|s| s.to_str()).unwrap_or("graph").to_string())
+        .collect();
+    npu.device_mut().profile = Some(vec![dx_llm::ling3::device::CallTime::default(); names.len()]);
+    ling3_prompts("ling3", &mut runner, &mut npu, &o)?;
+    // One line a kind of graph: `l07_o` counts under `o`, `head03` under `head`.
+    let mut kinds: std::collections::BTreeMap<&str, dx_llm::ling3::device::CallTime> =
+        std::collections::BTreeMap::new();
+    for (name, t) in names.iter().zip(npu.device().profile.iter().flatten()) {
+        let kind = name.split_once('_').map_or(name.trim_end_matches(|c: char| c.is_ascii_digit()), |(_, k)| k);
+        let k = kinds.entry(kind).or_default();
+        k.calls += t.calls;
+        k.wall_us += t.wall_us;
+        k.device_us += t.device_us;
+    }
+    for (kind, t) in kinds {
+        let n = t.calls.max(1) as f64;
+        eprintln!(
+            "ling3-profile: {kind} calls={} wall_us={:.1} device_us={:.1} total_ms={:.1}",
+            t.calls,
+            t.wall_us / n,
+            t.device_us as f64 / n,
+            t.wall_us / 1000.0
+        );
+    }
+    Ok(())
 }
 
 /// Ling-3.0 from a pack, every NPU call run in `dxcc-sim`.

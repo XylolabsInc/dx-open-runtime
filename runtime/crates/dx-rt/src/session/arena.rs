@@ -30,6 +30,9 @@ pub struct ArenaCall {
     pub row: Option<u64>,
 }
 
+/// Most members of one [`Session::arena_batch`].
+pub const MAX_BATCH: usize = dx_uapi::MAX_OPS;
+
 /// Bytes of one command record.
 pub const COMMAND_BYTES: u64 = 960;
 
@@ -268,6 +271,107 @@ impl Session {
         }
         self.arena.as_mut().unwrap().failed = false;
         Ok(response.inf_time)
+    }
+
+    /// Run up to the driver's batch limit of independent calls as one request group: they
+    /// share the input at arena offset `input`, and each member may rebind WEIGHT to its own
+    /// arena row. The driver uploads the input once, the firmware spreads the members over the
+    /// cores, and the outputs follow the input in member order. Returns the firmware
+    /// microseconds summed over the members. `read` gets the outputs only after every member's completion
+    /// record reports success; any error, also one `read` returns, ends the session: later calls are refused.
+    /// Outputs are poisoned on the host first, as in [`Session::arena_call`]; a member that reports success
+    /// without writing leaves an earlier call's bytes, which only the caller can tell.
+    pub fn arena_batch(
+        &mut self,
+        input: u64,
+        members: &[(usize, Option<u64>)],
+        upload: &[u8],
+        mut read: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        if self.is_in_flight() {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let state = self.arena.as_ref().ok_or_else(|| Error::invalid("session has no arena"))?;
+        if state.failed {
+            return Err(Error::runtime("an arena call previously failed"));
+        }
+        if members.len() < 2 || members.len() > self.batch_capacity as usize {
+            return Err(Error::invalid(format!(
+                "an arena batch takes 2 to {} members, not {}",
+                self.batch_capacity,
+                members.len()
+            )));
+        }
+        let mut plan = Plan::default();
+        let mut spans = Vec::with_capacity(members.len());
+        let mut extent = upload.len() as u64;
+        for (i, &(graph, row)) in members.iter().enumerate() {
+            let g = self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?;
+            let m = &g.model;
+            if m.input_bytes as usize != upload.len() {
+                return Err(Error::invalid("arena batch members need one input size"));
+            }
+            let one = ArenaCall { graph, input, row }.plan(
+                m,
+                &g.request,
+                state,
+                self.spin,
+                (true, true),
+                ArenaBinding::default(),
+            )?;
+            if i == 0 {
+                plan = one;
+            } else {
+                plan.graph[i] = one.graph[0];
+            }
+            spans.push((extent as usize, m.output_bytes as usize));
+            extent += u64::from(m.output_arena);
+        }
+        plan.count = members.len() as u32;
+        // Every member's output lies behind the shared input: check that whole span once more.
+        span(input, extent, state.bytes)?;
+        for &(graph, row) in members {
+            let size = u64::from(self.graphs[graph].model.weight.size);
+            if row.is_some_and(|row| overlaps(row, size, input, extent)) {
+                return Err(Error::invalid("arena row overlaps the batch I/O"));
+            }
+        }
+        if PAGE + extent > self.device.os.window_len() as u64 {
+            return Err(Error::runtime("arena batch I/O exceeds the execution window"));
+        }
+        host_mut(&mut self.device.os, Host::Window(PAGE as usize), upload.len()).copy_from_slice(upload);
+        for &(at, len) in &spans {
+            host_mut(&mut self.device.os, Host::Window(PAGE as usize + at), len).fill(0xFF);
+        }
+        let slot = plan.slot;
+        // Both stay set after any error below: no later call of any kind runs in this session.
+        self.arena.as_mut().unwrap().failed = true;
+        self.pending = true;
+        self.device.install(&plan, None)?;
+        self.device.execute(slot, true)?;
+        if let Some(c) = &mut self.output_check {
+            c.skip_call();
+        }
+        let mut us = 0;
+        for i in 0..members.len() {
+            us += u64::from(self.device.result(i)?.inf_time);
+        }
+        for (i, &(at, len)) in spans.iter().enumerate() {
+            read(i, &host(&self.device.os, Host::Window(PAGE as usize + at), len)[..len])?;
+        }
+        self.pending = false;
+        self.arena.as_mut().unwrap().failed = false;
+        Ok(us)
+    }
+
+    /// Arena bytes a batch of `members` spans from its input: the input and every output region.
+    pub fn arena_batch_extent(&self, members: &[usize]) -> Result<u64> {
+        let mut bytes = 0;
+        for (i, &graph) in members.iter().enumerate() {
+            let m = &self.graphs.get(graph).ok_or_else(|| Error::range("graph index out of range"))?.model;
+            bytes += u64::from(m.output_arena) + if i == 0 { u64::from(m.input_bytes) } else { 0 };
+        }
+        Ok(bytes)
     }
 }
 

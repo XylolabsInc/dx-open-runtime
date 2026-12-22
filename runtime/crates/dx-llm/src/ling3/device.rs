@@ -87,6 +87,7 @@ use crate::{Error, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ALIGN: u64 = 4096;
 
@@ -482,6 +483,28 @@ pub trait Device {
     fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()>;
     /// The same with the graph's WEIGHT region rebound to the arena row at `row`.
     fn run_rebound(&mut self, graph: usize, row: u64, input: &[f32], out: &mut [f32]) -> Result<()>;
+    /// `members` (a graph, its WEIGHT rebound to an arena row or not) on one input, side by side;
+    /// `outs` holds their outputs' first values one after another, all of one length.
+    fn run_many(&mut self, members: &[(usize, Option<u64>)], input: &[f32], outs: &mut [f32]) -> Result<()> {
+        let n = outs.len() / members.len().max(1);
+        for (&(graph, row), out) in members.iter().zip(outs.chunks_exact_mut(n.max(1))) {
+            match row {
+                Some(row) => self.run_rebound(graph, row, input, out)?,
+                None => self.run(graph, input, out)?,
+            }
+        }
+        Ok(())
+    }
+    /// Consecutive graphs from `first` on one input, side by side; `outs[i]` values go to `out` in order.
+    /// Both have a serial default for devices without request groups.
+    fn run_shards(&mut self, first: usize, outs: &[usize], input: &[f32], out: &mut [f32]) -> Result<()> {
+        let mut at = 0;
+        for (j, n) in outs.iter().enumerate() {
+            self.run(first + j, input, &mut out[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
     /// Bytes a call of `graph` spans from its input offset: its input and its output region.
     fn extent(&self, graph: usize) -> Result<u64>;
     /// Run `graph` rebound to `row` with `upload` (its input, then carried bytes) at arena `at`.
@@ -526,9 +549,9 @@ impl Trace {
     }
 }
 
-/// The first `out.len()` values of an arena call's output. The session fills the output window with
-/// ones (NaN) before such a call, so a value that is not finite was not copied back. A graph that reports
-/// success without writing its output is not noticed: an earlier call's values are finite too.
+/// The first `out.len()` values of an arena call's output. The session fills the output window on the host with
+/// ones (NaN) before such a call, so a value that is not finite means that no output was copied back.
+/// It does not show a call that ended well without writing device memory: see [`Written`].
 fn finite(graph: usize, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     for (v, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
         *v = f32::from_le_bytes(*b);
@@ -539,12 +562,80 @@ fn finite(graph: usize, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     }
 }
 
+/// The calls of one graph: how many, their wall time in the session and what the firmware reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CallTime {
+    pub calls: u64,
+    pub wall_us: f64,
+    pub device_us: u64,
+}
+
+/// The last output of every member of the calls at each arena offset. Device memory keeps an output until the next
+/// one overwrites it, so a call that reports success without writing returns the output of an earlier call:
+/// finite, and wrong. Outputs of different calls do not share 16 values in a row, so an unchanged 64-byte piece is refused,
+/// and so is an output that did not change at all. This needs one layout for all outputs at a place. Not seen: a repeat of the member's last call (its input, graph
+/// and weights; the old output is then the right one), single pieces that stay zero, which a head's unused rows may give
+/// every time, and an unwritten tail of less than 64 bytes.
+#[derive(Debug, Default)]
+struct Written {
+    last: HashMap<(u64, usize), Last>,
+    /// An output that was not taken may have been written in part, so its place no longer holds what is kept here.
+    refused: bool,
+}
+
+#[derive(Debug)]
+struct Last {
+    graph: Member,
+    input: Arc<[u8]>,
+    output: Vec<u8>,
+}
+
+/// A graph and the arena row its WEIGHT is bound to.
+type Member = (usize, Option<u64>);
+
+impl Written {
+    /// `y` is the output of member `at.1` of a call at arena offset `at.0`. After a refusal every later output is refused too.
+    fn check(&mut self, at: (u64, usize), graph: Member, input: &Arc<[u8]>, y: &[u8]) -> Result<()> {
+        if self.refused {
+            return Err(Error::runtime("an earlier call left its output unwritten; open the pack again"));
+        }
+        // The arena starts zeroed.
+        let new = || Last { graph, input: Arc::default(), output: vec![0; y.len()] };
+        let last = self.last.entry(at).or_insert_with(new);
+        if last.output.len() != y.len() {
+            self.refused = true;
+            return Err(Error::invalid(format!("graph {}: another output size at the same place", graph.0)));
+        }
+        if !(last.graph == graph && last.input == *input) {
+            let (old, new) = (last.output.as_chunks::<64>().0, y.as_chunks::<64>().0);
+            let piece = old.iter().zip(new).position(|(a, b)| a == b && *b != [0; 64]);
+            if let Some(i) = piece.or((last.output == y).then_some(0)) {
+                self.refused = true;
+                return Err(Error::runtime(format!(
+                    "graph {} left output bytes from {} as an earlier call wrote them",
+                    graph.0,
+                    64 * i
+                )));
+            }
+        }
+        last.graph = graph;
+        last.input = input.clone();
+        last.output.copy_from_slice(y);
+        Ok(())
+    }
+}
+
 /// A loaded session; expert calls place their input and output at arena offset `io`.
 pub struct SessionDevice {
     pub session: dx_rt::Session,
     pub io: u64,
     /// Keep every plain and rebound call's input and output (slot calls are not traced).
     pub trace: Option<Trace>,
+    /// Count the calls and the time of every graph.
+    pub profile: Option<Vec<CallTime>>,
+    /// Where a group of head shards runs: apart from the experts, so that each place holds outputs of one layout.
+    head_io: u64,
+    written: Written,
     /// Table offsets in the arena, ascending.
     tables: Vec<u64>,
     input: Vec<u8>,
@@ -554,6 +645,48 @@ pub struct SessionDevice {
 impl std::fmt::Debug for SessionDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionDevice").field("io", &self.io).finish_non_exhaustive()
+    }
+}
+
+impl SessionDevice {
+    /// One request group on `input`; member `j` gives the next `outs[j]` values of `out`. An error means that
+    /// no value of the group may be used, and the session refuses every later arena call.
+    fn group(
+        &mut self,
+        io: u64,
+        members: &[(usize, Option<u64>)],
+        outs: &[usize],
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let bytes = self.io_bytes(members.first().ok_or_else(|| Error::invalid("an empty group"))?.0)?.0;
+        self.input.clear();
+        self.input.extend(input.iter().flat_map(|v| v.to_le_bytes()));
+        self.input.resize(bytes, 0);
+        let sent: &Arc<[u8]> = &Arc::from(&self.input[..]);
+        let (trace, tables, written, mut at) = (&mut self.trace, &self.tables, &mut self.written, 0);
+        let start = std::time::Instant::now();
+        let us = self.session.arena_batch(io, members, sent, |j, y| {
+            let (graph, row) = members[j];
+            finite(graph, y, &mut out[at..at + outs[j]])?;
+            written.check((io, j), (graph, row), sent, &y[..4 * outs[j]])?;
+            at += outs[j];
+            if let Some(t) = trace {
+                let at = row.map(|row| row - tables.iter().rev().find(|&&b| b <= row).copied().unwrap_or(0));
+                t.write(graph, at, sent, y)?;
+            }
+            Ok(())
+        })?;
+        self.count(members[0].0, start, us as u32);
+        Ok(())
+    }
+
+    fn count(&mut self, graph: usize, start: std::time::Instant, device_us: u32) {
+        if let Some(t) = self.profile.as_mut().and_then(|p| p.get_mut(graph)) {
+            t.calls += 1;
+            t.wall_us += start.elapsed().as_secs_f64() * 1e6;
+            t.device_us += u64::from(device_us);
+        }
     }
 }
 
@@ -572,7 +705,8 @@ impl Device for SessionDevice {
         let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let (mut sent, mut got) = (Vec::new(), Vec::new());
         let traced = self.trace.is_some();
-        self.session.run_f32_with(
+        let start = std::time::Instant::now();
+        let (response, ()) = self.session.run_f32_with(
             graph,
             |dst| {
                 dst[..input.len()].copy_from_slice(input);
@@ -588,6 +722,7 @@ impl Device for SessionDevice {
                 }
             },
         )?;
+        self.count(graph, start, response.inf_time);
         match &mut self.trace {
             Some(t) => t.write(graph, None, &sent, &got),
             None => Ok(()),
@@ -603,13 +738,27 @@ impl Device for SessionDevice {
             *d = v.to_le_bytes();
         }
         let call = dx_rt::ArenaCall { graph, input: self.io, row: Some(row) };
-        self.session.arena_call(call, Some(&self.input), Some(&mut self.output))?;
-        finite(graph, &self.output, out)?;
+        let start = std::time::Instant::now();
+        let device_us = self.session.arena_call(call, Some(&self.input), Some(&mut self.output))?;
+        self.count(graph, start, device_us);
+        finite(graph, &self.output, out).inspect_err(|_| self.written.refused = true)?;
+        let sent = Arc::from(&self.input[..]);
+        self.written.check((self.io, 0), (graph, Some(row)), &sent, &self.output[..4 * out.len()])?;
         if let Some(t) = &mut self.trace {
             let base = self.tables.iter().rev().find(|&&b| b <= row).copied().unwrap_or(0);
             t.write(graph, Some(row - base), &self.input, &self.output)?;
         }
         Ok(())
+    }
+
+    fn run_many(&mut self, members: &[(usize, Option<u64>)], input: &[f32], outs: &mut [f32]) -> Result<()> {
+        let n = outs.len() / members.len().max(1);
+        self.group(self.io, members, &vec![n; members.len()], input, outs)
+    }
+
+    fn run_shards(&mut self, first: usize, outs: &[usize], input: &[f32], out: &mut [f32]) -> Result<()> {
+        let members: Vec<_> = (first..first + outs.len()).map(|g| (g, None)).collect();
+        self.group(self.head_io, &members, outs, input, out)
     }
 
     fn extent(&self, graph: usize) -> Result<u64> {
@@ -642,7 +791,7 @@ impl Device for SessionDevice {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Enc {
     Plus(Vec<f32>),
     TwoPlane { inv_x: f32, k: f32 },
@@ -685,10 +834,14 @@ pub struct DeviceNpu<D> {
     xin: Vec<f32>,
     yout: Vec<f32>,
     slot_calls: Option<SlotRegions>,
-    /// The shared expert's output of the last slot-call layer, for the [`Proj::Shared`] call
+    /// The shared expert's output of the last slot-call or batched layer, for the [`Proj::Shared`] call
     /// that follows.
     shared_out: Option<(usize, Vec<f32>)>,
     carried: Vec<u8>,
+    /// Routed experts in a group; 0: every call goes alone.
+    batch: usize,
+    /// The head's shards run as one group.
+    batch_head: bool,
 }
 
 /// `[x_hi, k (x - x_hi)]`, `x_hi` being `x` on the grid of `1 / inv_x` (codes clipped to +-127).
@@ -850,6 +1003,8 @@ impl<D: Device> DeviceNpu<D> {
             slot_calls: None,
             shared_out: None,
             carried: Vec::new(),
+            batch: 0,
+            batch_head: false,
         })
     }
 
@@ -949,9 +1104,70 @@ impl<D: Device> DeviceNpu<D> {
         Ok(())
     }
 
-    /// Encode `x`, run the graph (rebound to `row` when given) and decode into `out`.
-    fn call(&mut self, b: Bound, row: Option<u64>, x: &[f32], out: &mut [f32]) -> Result<()> {
-        let gain = match &b.enc {
+    /// Run calls that take the same input side by side, one request group each: a layer's routed
+    /// experts with its shared expert, and the head's row shards when their input scales are equal.
+    /// The graphs and what they compute do not change.
+    /// [`open`] turns it on, because the session's arena needs room for the outputs.
+    /// `experts`: how many routed experts a group has (0: none), `head`: whether the head's shards form one. The arena has
+    /// room for these.
+    fn set_batch(&mut self, experts: usize, head: bool) {
+        self.batch = experts;
+        self.batch_head = head;
+    }
+
+    /// Whether `shards` can run as one group: consecutive graphs on one encoded input.
+    fn one_group(&self, shards: &[(Bound, usize)]) -> bool {
+        self.batch_head
+            && (2..=dx_rt::MAX_BATCH).contains(&shards.len())
+            && shards.windows(2).all(|w| w[1].0.graph == w[0].0.graph + 1 && w[1].0.enc == w[0].0.enc)
+    }
+
+    /// `x` through row shards into `out`, in one group where possible.
+    fn sharded(&mut self, shards: &[(Bound, usize)], x: &[f32], out: &mut [f32]) -> Result<()> {
+        if self.one_group(shards) {
+            let gain = self.encode(&shards[0].0.enc, x);
+            let rows: Vec<usize> = shards.iter().map(|(_, n)| *n).collect();
+            self.dev.run_shards(shards[0].0.graph, &rows, &self.xin, out)?;
+            out.iter_mut().for_each(|v| *v *= gain);
+            return Ok(());
+        }
+        let mut at = 0;
+        for (b, n) in shards {
+            self.call(b.clone(), None, x, &mut out[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    /// The routed experts `ids` and the shared expert (kept for [`Proj::Shared`]) in one group.
+    fn batched_experts(&mut self, layer: usize, t: &Table, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()> {
+        let mut members = Vec::with_capacity(ids.len() + 1);
+        for &e in ids {
+            let row = *t.rows.get(e).ok_or_else(|| Error::range(format!("expert {e} out of range")))?;
+            members.push((t.graph, Some(row)));
+        }
+        // A shared expert of its own joins when it reads the same planes.
+        let shared = match self.proj.get(layer).and_then(|m| m.get(&Proj::Shared)).map(Vec::as_slice) {
+            None => Some((t.graph, Some(t.shared))),
+            Some([(b, _)]) if b.enc == t.enc => Some((b.graph, None)),
+            Some(_) => None,
+        };
+        members.extend(shared);
+        self.encode(&t.enc, x);
+        let mut y = std::mem::take(&mut self.yout);
+        y.resize(members.len() * x.len(), 0.0);
+        self.dev.run_many(&members, &self.xin, &mut y)?;
+        out.copy_from_slice(&y[..out.len()]);
+        if shared.is_some() {
+            self.shared_out = Some((layer, y[out.len()..].to_vec()));
+        }
+        self.yout = y;
+        Ok(())
+    }
+
+    /// Encode `x` into `self.xin`; returns the gain its output takes.
+    fn encode(&mut self, enc: &Enc, x: &[f32]) -> f32 {
+        match enc {
             Enc::Plus(s) => {
                 self.xin.clear();
                 self.xin.extend(x.iter().zip(s).map(|(v, s)| v * s));
@@ -965,7 +1181,12 @@ impl<D: Device> DeviceNpu<D> {
                 encode_two_plane(x, *inv_x, *k, &mut self.xin);
                 1.0
             }
-        };
+        }
+    }
+
+    /// Encode `x`, run the graph (rebound to `row` when given) and decode into `out`.
+    fn call(&mut self, b: Bound, row: Option<u64>, x: &[f32], out: &mut [f32]) -> Result<()> {
+        let gain = self.encode(&b.enc, x);
         self.yout.resize(out.len(), 0.0);
         match row {
             None => self.dev.run(b.graph, &self.xin, &mut self.yout)?,
@@ -981,14 +1202,15 @@ impl<D: Device> DeviceNpu<D> {
 impl<D: Device> Ling3Npu for DeviceNpu<D> {
     fn proj(&mut self, layer: usize, p: Proj, x: &[f32], out: &mut [f32]) -> Result<()> {
         let own = self.proj.get(layer).is_some_and(|m| m.contains_key(&p));
+        if p == Proj::Shared
+            && let Some((l, y)) = self.shared_out.take()
+            && l == layer
+            && y.len() == out.len()
+        {
+            out.copy_from_slice(&y);
+            return Ok(());
+        }
         if p == Proj::Shared && !own {
-            if let Some((l, y)) = self.shared_out.take()
-                && l == layer
-                && y.len() == out.len()
-            {
-                out.copy_from_slice(&y);
-                return Ok(());
-            }
             let t = self
                 .tables
                 .get(layer)
@@ -1022,6 +1244,9 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
         if self.slot_calls.is_some() {
             return self.slot_experts(layer, &t, ids, x, out);
         }
+        if self.batch > 0 && ids.len() == self.batch {
+            return self.batched_experts(layer, &t, ids, x, out);
+        }
         for (&e, o) in ids.iter().zip(out.chunks_exact_mut(x.len())) {
             let row = *t.rows.get(e).ok_or_else(|| Error::range(format!("expert {e} out of range")))?;
             self.call(Bound { graph: t.graph, enc: t.enc.clone() }, Some(row), x, o)?;
@@ -1032,12 +1257,8 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
     fn head(&mut self, x: &[f32], logits: &mut [f32]) -> Result<()> {
         // A truncated pack without a head: zero logits (its tokens mean nothing).
         logits.fill(0.0);
-        let mut at = 0;
-        for (b, n) in self.head.clone() {
-            self.call(b, None, x, &mut logits[at..at + n])?;
-            at += n;
-        }
-        Ok(())
+        let head = self.head.clone();
+        self.sharded(&head, x, logits)
     }
 }
 
@@ -1072,17 +1293,111 @@ pub fn arena_tables(m: &Manifest) -> Result<ArenaLayout> {
     Ok(ArenaLayout { tables, bases, io: at })
 }
 
+/// What a grouped call needs to know of a graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    input: u64,
+    output: u64,
+    arena: u64,
+    /// One FP32 row in and one out, each from byte 0 and wide enough: arena calls copy raw rows.
+    plain: bool,
+}
+
+impl Shape {
+    /// `g` as a graph that takes `ins` values and gives `outs`.
+    fn of(g: &dx_rt::Model, (ins, outs): (usize, usize)) -> Self {
+        let (input, output, arena) = (g.input_bytes.into(), g.output_bytes.into(), g.output_arena.into());
+        Self { input, output, arena, plain: one_row(&g.inputs, input, ins) && one_row(&g.outputs, output, outs) }
+    }
+}
+
+/// Whether the tensors are a single FP32 row of at least `values` from byte 0. Padding behind them does no harm.
+fn one_row(t: &[dx_rt::Tensor], bytes: u64, values: usize) -> bool {
+    let [t] = t else { return false };
+    t.dtype == dx_rt::DType::F32
+        && (t.batch, t.rows, t.offset) == (1, 1, 0)
+        && !t.blocked
+        && t.channels >= values
+        && t.logical_bytes() as u64 <= bytes
+}
+
+/// Which calls run as groups, and the arena bytes of the largest of each kind: the shared input, then every member's
+/// output, up to a 4 KiB boundary. 0 members and 0 bytes: that kind runs call by call.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GroupRoom {
+    experts: u64,
+    routed: usize,
+    /// A shared expert joins the routed ones.
+    joined: bool,
+    head: u64,
+    shards: usize,
+}
+
+impl GroupRoom {
+    /// `layers`: each layer's expert graph and the graphs of a shared expert of its own.
+    fn new(layers: &[(Option<Shape>, Vec<Shape>)], top_k: usize, head: &[Shape], same_input: bool) -> Result<Self> {
+        let mut room = Self::default();
+        let mut layout = None;
+        // As [`DeviceNpu::experts`] decides it.
+        for (li, (e, own)) in layers.iter().enumerate().filter(|_| (2..dx_rt::MAX_BATCH).contains(&top_k)) {
+            let Some(e) = e else { continue };
+            // The shared expert of the table, or one graph of its own; in several graphs it never joins.
+            let (shared, own) = match &own[..] {
+                [] => (e.arena, None),
+                [g] => (g.arena, Some(g)),
+                _ => (0, None),
+            };
+            // All layers' experts share one place, which must hold outputs of one layout (see [`Written`]).
+            let same = *layout.get_or_insert(*e) == *e;
+            if !same || !e.plain || own.is_some_and(|g| !g.plain) {
+                return Err(bad(format!(
+                    "layer {li}: batched calls need plain FP32 experts of one layout in every layer"
+                )));
+            }
+            room.experts = room.experts.max((e.input + top_k as u64 * e.arena + shared).next_multiple_of(ALIGN));
+            room.joined |= shared > 0;
+            room.routed = top_k;
+        }
+        if same_input && (2..=dx_rt::MAX_BATCH).contains(&head.len()) {
+            if !head.iter().all(|g| g.plain) {
+                return Err(bad("batched calls need plain FP32 head shards"));
+            }
+            room.head = (head[0].input + head.iter().map(|g| g.arena).sum::<u64>()).next_multiple_of(ALIGN);
+            room.shards = head.len();
+        }
+        Ok(room)
+    }
+
+    fn largest(&self) -> u64 {
+        self.experts.max(self.head)
+    }
+
+    /// Graphs in the largest group: the routed experts with a shared one, or the head's shards.
+    fn members(&self) -> usize {
+        self.shards.max(self.routed + usize::from(self.joined))
+    }
+}
+
+fn small_window(need: u64, have: u64) -> Error {
+    bad(format!("batched calls need an execution window of {need} bytes, and these graphs get {have}"))
+}
+
 /// Open a pack on the device: host weights from the manifest's checkpoint, every graph in one
 /// session, the expert tables in its arena, then the rebound calls' I/O and, with `slot_calls`,
 /// the carrier and slot-call regions. `verify` reads every expert table back from the device after the
 /// upload and refuses a difference (see the module docs; keep `slot_calls` off until the
-/// stale-command canary has passed on silicon).
+/// stale-command canary has passed on silicon). `batch` runs calls that share an input side by side
+/// (a layer's experts, the head's shards); it takes room for those calls' outputs, which [`memory`] does not count.
 pub fn open(
     manifest: &Path,
     spin_us: u32,
     slot_calls: bool,
     verify: bool,
+    batch: bool,
 ) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
+    if slot_calls && batch {
+        return Err(bad("slot calls and batched calls exclude each other"));
+    }
     let m = Manifest::load(manifest)?;
     let m = if slot_calls { m } else { m.without_slots() };
     let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
@@ -1097,7 +1412,42 @@ pub fn open(
     let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
     let widest = widest.next_multiple_of(ALIGN);
     let layout = arena_tables(&m)?;
-    let mut end = layout.io + widest;
+    // A batch keeps its members' outputs one after another behind the shared input.
+    let layout_io = layout.io;
+    let mut end = layout_io + widest;
+    let mut head_io = 0;
+    let mut room = GroupRoom::default();
+    let (files, models) = (m.graphs(), plan.models());
+    // Two planes in, one row out.
+    let widths = (2 * cfg.hidden_size, cfg.hidden_size);
+    let shape = |path: &PathBuf| files.iter().position(|f| f == path).map(|i| Shape::of(&models[i], widths));
+    for (li, e) in m.layers.iter().enumerate().filter_map(|(li, l)| Some((li, l.experts.as_ref()?))) {
+        if !shape(&e.graph).is_some_and(|g| g.plain) {
+            return Err(bad(format!("layer {li}: the expert graph must take and give one FP32 row from byte 0")));
+        }
+    }
+    if batch {
+        let layers: Vec<_> = m
+            .layers
+            .iter()
+            .map(|l| {
+                let own = l.proj.iter().filter(|(p, _)| *p == Proj::Shared).flat_map(|(_, gs)| gs);
+                let own: Vec<Shape> = own.filter_map(|g| shape(&g.graph)).collect();
+                (l.experts.as_ref().and_then(|e| shape(&e.graph)), own)
+            })
+            .collect();
+        let same_input = m.head.windows(2).all(|w| w[0].input == w[1].input);
+        // A shard's rows are counted from its output bytes, so all of them must be values.
+        let shard = |g: &dx_rt::Model| Shape::of(g, (cfg.hidden_size, g.output_bytes as usize / 4));
+        let head: Vec<Shape> = models[models.len() - m.head.len()..].iter().map(shard).collect();
+        room = GroupRoom::new(&layers, cfg.num_experts_per_tok, &head, same_input)?;
+        head_io = layout_io + widest.max(room.experts);
+        end = head_io + room.head;
+        let window = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.io_bytes;
+        if room.largest() > window {
+            return Err(small_window(room.largest(), window));
+        }
+    }
     let regions = if slot_calls {
         let mut list = 0u64;
         let mut slots = None;
@@ -1122,12 +1472,35 @@ pub fn open(
     };
     let arena = dx_rt::Arena { bytes: end, files: layout.tables, ..Default::default() };
     let session = plan.with_arena(arena).with_weight_verification(verify).load(dx_rt::Submission::Fast, spin_us)?;
+    // The driver may have mapped less than the graphs can use.
+    let r = session.residency();
+    if (r.mapped_bytes as u64) < ALIGN + room.largest() && batch {
+        return Err(small_window(room.largest(), (r.mapped_bytes as u64).saturating_sub(ALIGN)));
+    }
+    if (r.batch_capacity as usize) < room.members() {
+        return Err(bad(format!(
+            "batched calls need groups of {} graphs, and this driver takes {}",
+            room.members(),
+            r.batch_capacity
+        )));
+    }
     if verify {
         session.post_load_weight_report()?.check("load")?;
     }
     let tables = layout.bases.iter().flatten().copied().collect();
-    let dev = SessionDevice { session, io: layout.io, trace: None, tables, input: Vec::new(), output: Vec::new() };
+    let dev = SessionDevice {
+        session,
+        io: layout.io,
+        trace: None,
+        profile: None,
+        tables,
+        input: Vec::new(),
+        output: Vec::new(),
+        head_io,
+        written: Written::default(),
+    };
     let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;
+    npu.set_batch(room.routed, room.shards > 0);
     if regions.is_some() {
         npu.enable_slot_calls(regions, cfg.num_experts_per_tok)?;
     }
@@ -1263,6 +1636,8 @@ mod tests {
         list_calls: usize,
         /// Command records of the slot graphs, if not the spec's.
         slot_commands: Option<usize>,
+        /// Member counts of the groups that ran side by side.
+        groups: Vec<usize>,
     }
 
     fn overlap((a, al): (u64, u64), (b, bl): (u64, u64)) -> bool {
@@ -1303,6 +1678,26 @@ mod tests {
             let x: Vec<f32> = hi.iter().zip(lo).map(|(h, l)| h + l / k).collect();
             let op = self.rows.get(&row).ok_or_else(|| Error::invalid(format!("no expert at row {row}")))?;
             out.copy_from_slice(&op.apply(&x)[..out.len()]);
+            Ok(())
+        }
+        fn run_many(&mut self, members: &[(usize, Option<u64>)], input: &[f32], outs: &mut [f32]) -> Result<()> {
+            let n = outs.len() / members.len();
+            self.groups.push(members.len());
+            for (&(graph, row), out) in members.iter().zip(outs.chunks_exact_mut(n)) {
+                match row {
+                    Some(row) => self.run_rebound(graph, row, input, out)?,
+                    None => self.run(graph, input, out)?,
+                }
+            }
+            Ok(())
+        }
+        fn run_shards(&mut self, first: usize, rows: &[usize], input: &[f32], out: &mut [f32]) -> Result<()> {
+            self.groups.push(rows.len());
+            let mut at = 0;
+            for (j, n) in rows.iter().enumerate() {
+                self.run(first + j, input, &mut out[at..at + n])?;
+                at += n;
+            }
             Ok(())
         }
         fn extent(&self, graph: usize) -> Result<u64> {
@@ -1562,6 +1957,36 @@ mod tests {
         }
         // 3 MoE layers x 4 tokens x 4 routed experts: the table's shared entry is never called.
         assert_eq!(dev.device().rebound, 3 * 4 * 4);
+        assert!(dev.device().groups.is_empty());
+        // Side by side: the same logits bit for bit, 4 routed experts and the shared one a group.
+        dev.set_batch(cfg.num_experts_per_tok, true);
+        a.reset();
+        let mut c = Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap();
+        let (m, fake, _, bases) = pack_with(&dir, false, true);
+        let mut serial = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        for &t in &[1u32, 7, 3, 12] {
+            assert_eq!(a.step(&mut dev, t).unwrap(), c.step(&mut serial, t).unwrap());
+        }
+        assert_eq!(dev.device().rebound, 2 * 3 * 4 * 4);
+        assert_eq!(dev.device().groups.iter().filter(|&&n| n == 5).count(), 3 * 4);
+        // The head's two shards have scales of their own here; with one scale they run as a group, and only with room for it.
+        assert!(!dev.device().groups.contains(&2));
+        for d in [&mut dev, &mut serial] {
+            d.head[1].0.enc = d.head[0].0.enc.clone();
+        }
+        assert_eq!(a.step(&mut dev, 9).unwrap(), c.step(&mut serial, 9).unwrap());
+        assert_eq!(dev.device().groups.iter().filter(|&&n| n == 2).count(), 1);
+        dev.set_batch(cfg.num_experts_per_tok, false);
+        assert_eq!(a.step(&mut dev, 11).unwrap(), c.step(&mut serial, 11).unwrap());
+        assert_eq!(dev.device().groups.iter().filter(|&&n| n == 2).count(), 1);
+        // Another number of experts than the arena has room for goes one by one.
+        let groups = dev.device().groups.len();
+        let x = vec![0.5; cfg.hidden_size];
+        let (mut p, mut q) = (vec![0.0; 2 * x.len()], vec![0.0; 2 * x.len()]);
+        let layer = m.layers.iter().position(|l| l.experts.is_some()).unwrap();
+        dev.experts(layer, &[0, 1], &x, &mut p).unwrap();
+        serial.experts(layer, &[0, 1], &x, &mut q).unwrap();
+        assert_eq!((p, dev.device().groups.len()), (q, groups));
         std::fs::remove_dir_all(&dir).unwrap();
 
         let dir = scratch("own-shared-slots");
@@ -1634,6 +2059,159 @@ mod tests {
         assert_eq!(out, per_head);
         QRows::PerHead.to_per_head(&s, &per_head, &mut out);
         assert_eq!(out, per_head);
+    }
+
+    #[test]
+    fn an_output_an_earlier_call_left_is_refused() {
+        let y = |seed: u8| (0..=199u8).map(|i| i.wrapping_mul(7).wrapping_add(seed)).collect::<Vec<u8>>();
+        type Step = (u64, u8, usize, Member, Vec<u8>);
+        // All steps but the last are right; gives the last one's result.
+        let last = |steps: &[Step]| {
+            let mut w = Written::default();
+            let mut run =
+                |(at, input, member, graph, y): &Step| w.check((*at, *member), *graph, &Arc::from([*input; 64]), y);
+            let (end, before) = steps.split_last().unwrap();
+            before.iter().for_each(|s| run(s).unwrap());
+            run(end)
+        };
+        let first = (0, 1, 0, (3, None), y(1));
+        let second = (0, 2, 0, (3, None), y(2));
+        let refused = |steps: &[Step], from: &str| {
+            let err = last(steps).unwrap_err();
+            assert!(err.message.contains(&format!("left output bytes from {from} as")), "{err}");
+        };
+        // Never written: the arena's zeros.
+        refused(&[(0, 1, 0, (3, None), vec![0; 200])], "0");
+        last(&[first.clone(), second.clone()]).unwrap();
+        refused(&[first.clone(), second.clone(), (0, 4, 0, (3, None), y(2))], "0");
+        // The same bytes from another member or at another place are another call's.
+        last(&[second.clone(), (0, 3, 1, (3, None), y(2))]).unwrap();
+        last(&[second.clone(), (4096, 3, 0, (3, None), y(2))]).unwrap();
+        // A new output whose last whole piece was not written; the 8 bytes behind it are too few to tell.
+        let mut part = y(4);
+        part[128..].copy_from_slice(&y(2)[128..]);
+        refused(&[second.clone(), (0, 5, 0, (3, None), part)], "128");
+        let mut tail = y(4);
+        tail[192..].copy_from_slice(&y(2)[192..]);
+        last(&[second.clone(), (0, 6, 0, (3, None), tail)]).unwrap();
+        // The same call again gives the same output; another input, graph or row must not.
+        last(&[second.clone(), second.clone()]).unwrap();
+        refused(&[second.clone(), (0, 3, 0, (3, None), y(2))], "0");
+        refused(&[second.clone(), (0, 2, 0, (4, None), y(2))], "0");
+        refused(&[second.clone(), (0, 2, 0, (3, Some(64)), y(2))], "0");
+        // Rows that always give zeros are no fault while the rest changes.
+        let (mut a, mut b) = (y(7), y(8));
+        a[64..128].fill(0);
+        b[64..128].fill(0);
+        last(&[(0, 7, 0, (3, None), a), (0, 8, 0, (3, None), b)]).unwrap();
+        // Less than one piece: only the whole output can be compared. Zeros and then a value are a new output.
+        let short = |input| (0, input, 0, (3, None), y(1)[..40].to_vec());
+        refused(&[(0, 1, 0, (3, None), vec![0; 40])], "0");
+        last(&[short(1)]).unwrap();
+        refused(&[short(1), short(2)], "0");
+        let mut late = vec![0; 68];
+        late[67] = 1;
+        last(&[(0, 1, 0, (3, None), late)]).unwrap();
+        // One place, one size.
+        assert!(last(&[first.clone(), short(2)]).unwrap_err().message.contains("another output size"));
+        // A refusal is final, also for a call that would pass.
+        let mut w = Written::default();
+        let (x1, x2): (Arc<[u8]>, Arc<[u8]>) = (Arc::from([1; 64]), Arc::from([2; 64]));
+        w.check((0, 0), (3, None), &x1, &y(1)).unwrap();
+        w.check((0, 0), (3, None), &x2, &y(1)).unwrap_err();
+        assert!(w.check((0, 0), (3, None), &x1, &y(9)).unwrap_err().message.contains("open the pack again"));
+        let mut w = Written::default();
+        w.check((0, 0), (3, None), &x1, &y(1)).unwrap();
+        w.check((0, 0), (3, None), &x2, &y(2)[..64]).unwrap_err();
+        assert!(w.check((0, 0), (3, None), &x1, &y(1)).unwrap_err().message.contains("open the pack again"));
+    }
+
+    #[test]
+    fn a_member_is_compared_with_its_own_last_call() {
+        let y = |seed: u8| [seed; 128];
+        let (x1, x2): (Arc<[u8]>, Arc<[u8]>) = (Arc::from([1; 64]), Arc::from([2; 64]));
+        // Three members on one input, then two on another, then three on that one: the third last ran on the first.
+        let third = |seed: u8, x: &Arc<[u8]>| {
+            let mut w = Written::default();
+            for (x, outs) in
+                [(&x1, &[10, 11, 12][..]), (&x2, &[20, 21]), (x, &[if Arc::ptr_eq(x, &x1) { 10 } else { 20 }])]
+            {
+                for (j, &seed) in outs.iter().enumerate() {
+                    w.check((0, j), (j, None), x, &y(seed)).unwrap();
+                }
+            }
+            w.check((0, 2), (2, None), x, &y(seed))
+        };
+        assert!(third(12, &x2).is_err());
+        third(22, &x2).unwrap();
+        // Back on its own last input, the old output is the right one.
+        third(12, &x1).unwrap();
+    }
+
+    #[test]
+    fn groups_get_the_room_their_calls_take() {
+        let e = Shape { input: 12_288, output: 6_144, arena: 53_760, plain: true };
+        let own = Shape { arena: 60_000, ..e };
+        let odd = Shape { plain: false, ..e };
+        let h = |arena| Shape { input: 6_144, output: 4_000, arena, plain: true };
+        let head = [h(4_096), h(8_192)];
+        let layers = [(None, vec![]), (Some(e), vec![own]), (Some(e), vec![])];
+        let room = GroupRoom::new(&layers, 8, &head, true).unwrap();
+        let bytes = |n: u64| n.next_multiple_of(ALIGN);
+        assert_eq!((room.experts, room.head), (bytes(12_288 + 8 * 53_760 + 60_000), bytes(6_144 + 12_288)));
+        assert_eq!((room.members(), room.largest()), (9, room.experts));
+        // One expert or a full plan of them runs call by call, as does a head with inputs of its own or of one shard.
+        for top_k in [1, dx_rt::MAX_BATCH] {
+            let room = GroupRoom::new(&layers, top_k, &head, true).unwrap();
+            assert_eq!((room.experts, room.members(), room.largest()), (0, 2, room.head));
+            GroupRoom::new(&[(Some(odd), vec![])], top_k, &[], true).unwrap();
+        }
+        for (head, same) in [(&head[..], false), (&head[..1], true), (&[][..], true)] {
+            let room = GroupRoom::new(&layers, 8, head, same).unwrap();
+            assert_eq!((room.head, room.shards, room.members()), (0, 0, 9));
+        }
+        assert_eq!(GroupRoom::new(&[(None, vec![])], 8, &[], true).unwrap(), GroupRoom::default());
+        // A shared expert in two graphs does not join, whatever its layout.
+        let split = GroupRoom::new(&[(Some(e), vec![odd, odd])], 8, &[], true).unwrap();
+        assert_eq!((split.experts, split.members()), (bytes(12_288 + 8 * 53_760), 8));
+        // Layouts that a group cannot copy or compare.
+        for layers in [
+            vec![(Some(odd), vec![])],
+            vec![(Some(e), vec![odd])],
+            vec![(Some(e), vec![]), (Some(Shape { output: 8_192, ..e }), vec![])],
+        ] {
+            assert!(GroupRoom::new(&layers, 8, &[], true).unwrap_err().message.contains("one layout"));
+        }
+        assert!(GroupRoom::new(&[], 8, &[h(64), odd], true).unwrap_err().message.contains("head shards"));
+    }
+
+    #[test]
+    fn a_group_reads_single_fp32_rows_only() {
+        let row = dx_rt::Tensor {
+            name: "y".into(),
+            shape: vec![1, 34],
+            offset: 0,
+            bytes: 192,
+            batch: 1,
+            rows: 1,
+            channels: 34,
+            stride: 192,
+            dtype: dx_rt::DType::F32,
+            transpose: false,
+            blocked: false,
+        };
+        let one = |t: dx_rt::Tensor| one_row(&[t], 192, 34);
+        assert!(one(row.clone()));
+        // Two batches of 17 values with padding between them.
+        assert!(!one(dx_rt::Tensor { batch: 2, channels: 17, stride: 128, bytes: 256, ..row.clone() }));
+        assert!(!one(dx_rt::Tensor { rows: 2, channels: 17, ..row.clone() }));
+        assert!(!one(dx_rt::Tensor { offset: 64, ..row.clone() }));
+        assert!(!one(dx_rt::Tensor { dtype: dx_rt::DType::I8, ..row.clone() }));
+        assert!(!one(dx_rt::Tensor { blocked: true, ..row.clone() }));
+        assert!(!one(dx_rt::Tensor { channels: 64, ..row.clone() }));
+        // Fewer values than the reader takes, behind them padding.
+        assert!(!one_row(std::slice::from_ref(&row), 192, 35));
+        assert!(!one_row(&[row.clone(), row], 384, 34));
     }
 
     #[test]

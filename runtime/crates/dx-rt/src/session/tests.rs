@@ -736,6 +736,51 @@ fn arena_sits_below_graphs_and_runs_on_a_reserved_slot() {
     assert!(s.arena_call_bound(call, carry, Some(&[9; 64]), None).is_err());
     assert!(s.arena_call_bound(call, ArenaBinding { input_bytes: Some(96), ..carry }, Some(&[9; 96]), None).is_err());
     assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+    // Three members on one input: one execute, every output behind the input in member order.
+    let members = [(0, Some(1024)), (1, None), (0, Some(1088))];
+    let mut seen = Vec::new();
+    let us = s
+        .arena_batch(256, &members, &[9; 64], |i, y| {
+            assert!(y.iter().all(|&b| b == 0xFF));
+            seen.push((i, y.len()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!((us, seen), (15, vec![(0, 128), (1, 128), (2, 128)]));
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs + 1);
+    let mut drop = |_: usize, _: &[u8]| Ok(());
+    // One member, a wrong input size, a row under the third output, and too little arena are refused.
+    assert!(s.arena_batch(256, &members[..1], &[9; 64], &mut drop).is_err());
+    assert!(s.arena_batch(256, &members, &[9; 32], &mut drop).is_err());
+    assert!(s.arena_batch(256, &[members[0], (0, Some(576)), members[1]], &[9; 64], &mut drop).is_err());
+    assert!(s.arena_batch(2 * PAGE - 320, &members, &[9; 64], &mut drop).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs + 1);
+    // One failed member: no output is handed out, not even of the members before it, and later calls are refused.
+    card.lock().unwrap().bad_member = Some(2);
+    let mut reads = 0;
+    let failed = s.arena_batch(256, &members, &[9; 64], |_, _| {
+        reads += 1;
+        Ok(())
+    });
+    assert!(failed.is_err() && reads == 0);
+    card.lock().unwrap().bad_member = None;
+    let execs = card.lock().unwrap().executed_slots.len();
+    assert!(s.arena_batch(256, &members, &[9; 64], &mut drop).is_err());
+    assert!(s.arena_call(call, None, None).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+}
+
+#[test]
+fn an_arena_batch_output_the_caller_refuses_ends_the_session() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let files = f.graphs(&[(b"first weights", 1), (b"second weights", 1)]);
+    let arena = Arena { bytes: 2 * PAGE, ..Default::default() };
+    let mut s = SessionPlan::open(&files).unwrap().with_arena(arena).load(Submission::Fast, 0).unwrap();
+    let members = [(0, None), (1, None)];
+    assert!(s.arena_batch(256, &members, &[9; 64], |_, _| Err(Error::runtime("bad output"))).is_err());
+    assert!(s.arena_batch(256, &members, &[9; 64], |_, _| Ok(())).is_err());
 }
 
 /// Three graphs with inputs and outputs of different sizes, on a card whose device memory keeps every byte.

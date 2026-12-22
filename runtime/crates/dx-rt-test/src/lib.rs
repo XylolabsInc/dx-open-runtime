@@ -28,7 +28,7 @@ pub use error::{Error, ErrorKind, Result};
 pub use mock::{Call, DropEvent, MockCard, MockGuard};
 pub use session::{
     Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming,
-    Residency, ResidentCall, ResidentSession, Session, SharedWeightReport, SingleExec, Submission,
+    MAX_BATCH, Residency, ResidentCall, ResidentSession, Session, SharedWeightReport, SingleExec, Submission,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 
