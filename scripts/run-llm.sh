@@ -100,7 +100,7 @@ import sys
 try:
     from tokenizers import Tokenizer
 except ImportError:
-    sys.stderr.write("Install the tokenizers package (pip install tokenizers) or pass --ids <file>.\n")
+    sys.stderr.write("Install the tokenizers package (pip install \"tokenizers<1\") or pass --ids <file>.\n")
     sys.exit(1)
 tok = Tokenizer.from_file(sys.argv[1])
 ids = tok.encode(sys.argv[2], add_special_tokens=True).ids
