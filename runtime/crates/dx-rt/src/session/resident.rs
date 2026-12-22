@@ -163,12 +163,21 @@ impl ResidentSession {
         }
         let g = self.graphs.get(call.graph).ok_or_else(|| Error::invalid("invalid resident graph index"))?;
         let plan = call.plan(g, self.bytes, self.info.spin_us)?;
+        let start = PAGE as usize + plan.input_bytes as usize;
+        if call.return_word {
+            // All ones: a call that returns without writing its word never hands back an earlier one.
+            self.device
+                .os
+                .window_mut()
+                .get_mut(start..start + 4)
+                .ok_or_else(|| Error::runtime("missing token result"))?
+                .fill(0xFF);
+        }
         self.failed = true;
         self.device.install(&plan, None)?;
         self.device.execute(plan.slot, false)?;
         let response = self.device.result(0)?;
         let word = if call.return_word {
-            let start = PAGE as usize + plan.input_bytes as usize;
             let bytes =
                 self.device.os.window().get(start..start + 4).ok_or_else(|| Error::runtime("missing token result"))?;
             Some(u32::from_le_bytes(bytes.try_into().unwrap()))
