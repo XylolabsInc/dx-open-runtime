@@ -66,7 +66,7 @@ pub fn packed_commands(list: &[u8], m: &Model, place: Place) -> Result<Vec<u8>> 
         if sum(&w) != w[CHECKSUM] {
             return Err(bad(i, "wrong checksum"));
         }
-        for (at, reads_input, units) in transfers(&w) {
+        for (at, reads_input, units) in transfers(&w).map_err(|e| bad(i, &e.message))? {
             let (first, len) = (64 * u64::from(w[at]), 64 * units);
             let end = first + len;
             let by = if reads_input {
@@ -106,7 +106,7 @@ pub fn check_packed(lists: &[(&[u8], u64)], sent: u64, room: u64) -> Result<()> 
             for (w, b) in w.iter_mut().zip(record.as_chunks::<4>().0) {
                 *w = u32::from_le_bytes(*b);
             }
-            for (at, reads_input, units) in transfers(&w).into_iter().filter(|t| t.2 > 0) {
+            for (at, reads_input, units) in transfers(&w)?.into_iter().filter(|t| t.2 > 0) {
                 let (base, limit) = if reads_input { (0, sent) } else { (output, room) };
                 let first = base.checked_add(64 * u64::from(w[at]));
                 let span = first.and_then(|first| Some((first, first.checked_add(64 * units)?)));
@@ -142,7 +142,7 @@ pub fn check_packed(lists: &[(&[u8], u64)], sent: u64, room: u64) -> Result<()> 
 
 /// The DRAM side of every INPUT and OUTPUT transfer of a record, as `dxcc_command::slots` reads them: the word with
 /// the first 64-byte unit, whether it lies in INPUT, and the units it spans.
-fn transfers(w: &[u32; WORDS]) -> Vec<(usize, bool, u64)> {
+fn transfers(w: &[u32; WORDS]) -> Result<Vec<(usize, bool, u64)>> {
     let mut out = Vec::new();
     let mut add = |base: usize, count: u32, input: bool| {
         let (len, stride) = (u64::from(w[base] & 0xFFFF), u64::from(w[base + 1]));
@@ -155,6 +155,11 @@ fn transfers(w: &[u32; WORDS]) -> Vec<(usize, bool, u64)> {
             add(base, h & 0x3FFF, h & 0x8000 == 0);
         }
     }
+    // Loads of a second operand from OUTPUT are 0x03nn. Another form may read INPUT (0x0101 does), and moving its
+    // address as an OUTPUT one would give wrong values without an error.
+    if let Some(base) = [126, 211].into_iter().find(|&b| w[b] != 0 && !(0x301..=0x3FF).contains(&(w[b] >> 16))) {
+        return Err(Error::invalid(format!("word {base}: unknown load of a second operand, {:#010x}", w[base])));
+    }
     // Loads of a second operand, then stores.
     for (base, mask) in [(126, 0xFF), (211, 0xFF), (139, 0x3FFF), (224, 0x3FFF)] {
         let h = w[base] >> 16;
@@ -162,7 +167,7 @@ fn transfers(w: &[u32; WORDS]) -> Vec<(usize, bool, u64)> {
             add(base, h & mask, false);
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -203,7 +208,7 @@ mod tests {
         // an SRAM copy, whose address word is not a DRAM address, and a store of two segments.
         let list = [
             record(&[(134, 0x4001_0004), (136, 0), (139, 0x4001_0002), (141, 2)]),
-            record(&[(134, 0xC001_0002), (136, 6), (126, 0x4001_0001), (128, 1), (224, 0x4001_0002), (226, 0)]),
+            record(&[(134, 0xC001_0002), (136, 6), (126, 0x0301_0001), (128, 1), (224, 0x4001_0002), (226, 0)]),
             record(&[(134, 0xD001_0004), (136, 77), (139, 0x4002_0001), (140, 3), (141, 4)]),
         ]
         .concat();
@@ -273,6 +278,11 @@ mod tests {
         assert!(refused(&record(&[(139, 0x4001_0002), (141, 1)])).contains("across the end"));
         assert!(refused(&record(&[(139, 0x4001_0002), (141, 7)])).contains("across the end"));
         assert!(refused(&record(&[(134, 0x4001_0004), (136, 1)])).contains("INPUT"));
+        // A second operand from INPUT, in the rewriter and in the check of finished lists.
+        let input = record(&[(126, 0x0101_0001), (139, 0x4001_0002)]);
+        assert!(refused(&input).contains("second operand"));
+        assert!(refused(&record(&[(211, 0x0101_0001)])).contains("second operand"));
+        assert!(check_packed(&[(&input, 0)], 256, 512).unwrap_err().message.contains("second operand"));
         let mut damaged = record(&[(139, 0x4001_0002)]);
         damaged[8] ^= 1;
         assert!(refused(&damaged).contains("checksum"));
