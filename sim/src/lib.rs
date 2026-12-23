@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-#[path = "../../runtime/crates/dx-cli/src/bin/dx_open_llm.rs"]
-mod dx_open_llm;
+//! The DX-M1 tools of `dx-open-runtime` on a simulated card.
+
 #[cfg(test)]
 mod tests;
 
@@ -35,10 +35,11 @@ impl Program for CompilerProgram {
     }
 }
 
-fn main() -> ExitCode {
+/// Register the simulator as the card, then start the tool.
+pub fn run(tool: &str, main: fn() -> ExitCode) -> ExitCode {
     if let Err(error) = sim::register::<CompilerProgram>() {
-        eprintln!("dx_open_llm_sim: {error}");
+        eprintln!("{tool}: {error}");
         return ExitCode::FAILURE;
     }
-    dx_open_llm::main()
+    main()
 }

@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16 | --host-fp32 weights.f32) --output DIR --ids FILE [--ids FILE ...]
+const USAGE: &str = concat!(
+    env!("CARGO_BIN_NAME"),
+    " --pack DIR (--graphs DIR | --fp32 dense.bf16 | --host-fp32 weights.f32) --output DIR --ids FILE [--ids FILE ...]
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only] [--fast-math]
         [--kv-dtype fp32|bf16|int8] [--async-reap]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
@@ -30,7 +32,8 @@ const USAGE: &str = "dx_open_vlm --pack DIR (--graphs DIR | --fp32 dense.bf16 | 
         [--temperature T] [--seed N]
         [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
         [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
-        [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]";
+        [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]"
+);
 
 struct Options {
     pack: PathBuf,
@@ -368,7 +371,12 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usi
     };
     let mut trace = if o.trace && reference.is_none() { Some(create(&format!("{stem}.logits.f32"))?) } else { None };
     let mut rng = Mt19937_64::new(o.seed);
-    writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,host_ms,prediction,head_ms,head_npu_sum_ms").map_err(io)?;
+    let columns = if dx_rt::SIMULATED {
+        "pos,stage,sim_wall_ms,npu_est_ms,sim_runtime_ms,host_ms,prediction,sim_head_ms,head_npu_est_sum_ms"
+    } else {
+        "pos,stage,wall_ms,npu_ms,runtime_ms,host_ms,prediction,head_ms,head_npu_sum_ms"
+    };
+    writeln!(csv, "{columns}").map_err(io)?;
     let row = |csv: &mut BufWriter<File>, pos: usize, stage: &str, t: &Timing, next: i64| {
         writeln!(
             csv,
@@ -556,8 +564,9 @@ fn run() -> Result<()> {
         m.eos = o.stop.clone();
     }
     let r = m.proj.residency();
+    let load = if dx_rt::SIMULATED { "sim_load_ms" } else { "load_ms" };
     println!(
-        "kind={} load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} batch_head={} batch_capacity={} ctx={} host_state_bytes={} outlier_graphs={} ffn_graphs={} prefill_rows={}",
+        "kind={} {load}={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} batch_head={} batch_capacity={} ctx={} host_state_bytes={} outlier_graphs={} ffn_graphs={} prefill_rows={}",
         m.kind,
         start.elapsed().as_secs_f64() * 1000.0,
         m.proj.graphs.len(),
@@ -610,18 +619,19 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    if version::printed("dx_open_vlm") {
+pub(crate) fn main() -> ExitCode {
+    let tool = env!("CARGO_BIN_NAME");
+    if version::printed(tool) {
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = dx_llm::build_info::check("dx_open_vlm", false) {
-        eprintln!("dx_open_vlm: {e}");
+    if let Err(e) = dx_llm::build_info::check(tool, false) {
+        eprintln!("{tool}: {e}");
         return ExitCode::from(2);
     }
     match dx_rt::catch_panic(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("dx_open_vlm: {e}");
+            eprintln!("{tool}: {e}");
             ExitCode::FAILURE
         }
     }

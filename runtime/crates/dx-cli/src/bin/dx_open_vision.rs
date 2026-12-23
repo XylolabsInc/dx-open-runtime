@@ -15,11 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const TOOL: &str = "dx_open_vision";
-const USAGE: &str = "\
-dx_open_vision --pack DIR (--graphs DIR [--sim DXCC_SIM] | --fp32 DENSE.bf16)
+const TOOL: &str = env!("CARGO_BIN_NAME");
+const USAGE: &str = concat!(
+    env!("CARGO_BIN_NAME"),
+    " --pack DIR (--graphs DIR [--sim DXCC_SIM] | --fp32 DENSE.bf16)
                --pixels F.f32 [--pixels F.f32 ...] --output DIR [--repeat N] [--threads N]
-               [--model-config CONFIG.json] [--split|--v2|--fast] [--spin-us N] [--allow-generic-build]";
+               [--model-config CONFIG.json] [--split|--v2|--fast] [--spin-us N] [--allow-generic-build]"
+);
 
 #[derive(Debug)]
 struct Options {
@@ -177,8 +179,13 @@ fn print_timing(path: &Path, rep: usize, t: VisionTiming) {
         let ns = d.as_nanos();
         format!("{}.{:06}", ns / 1_000_000, ns % 1_000_000)
     };
+    let (wall, npu, runtime) = if dx_rt::SIMULATED {
+        ("sim_wall_ms", "npu_est_ms", "sim_runtime_ms")
+    } else {
+        ("wall_ms", "npu_fw_ms", "npu_rt_ms")
+    };
     println!(
-        "vision={:?} rep={rep} wall_ms={} npu_fw_ms={} npu_rt_ms={} attn_ms={} norm_ms={} act_ms={} pack_ms={} pool_ms={} other_ms={} calls={} qk_ms={} softmax_ms={} pv_ms={}",
+        "vision={:?} rep={rep} {wall}={} {npu}={} {runtime}={} attn_ms={} norm_ms={} act_ms={} pack_ms={} pool_ms={} other_ms={} calls={} qk_ms={} softmax_ms={} pv_ms={}",
         path.file_stem().unwrap_or_default(),
         ms(t.wall),
         ms(t.npu_fw),
@@ -196,7 +203,7 @@ fn print_timing(path: &Path, rep: usize, t: VisionTiming) {
     );
 }
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     if version::printed(TOOL) {
         return ExitCode::SUCCESS;
     }

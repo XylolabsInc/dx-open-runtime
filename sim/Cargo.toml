@@ -4,8 +4,8 @@
 resolver = "3"
 
 [package]
-name = "dx_open_llm_sim"
-description = "Run DX-M1 LLM packs with host simulation"
+name = "dx-open-sim"
+description = "Run DX-M1 packs on a simulated card"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -15,6 +15,7 @@ license = "Apache-2.0"
 dx-rt = { path = "../runtime/crates/dx-rt", features = ["sim"] }
 dx-llm = { path = "../runtime/crates/dx-llm" }
 dx-profiler = { path = "../runtime/crates/dx-profiler" }
+bytemuck = "1.25"
 dxcc-sim = { git = "https://github.com/XylolabsInc/dx-open-compiler", rev = "c22184ba0c32c1bb14bcaae7e258a4f602ab803c" }
 
 [dev-dependencies]

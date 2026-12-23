@@ -209,6 +209,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx-open-sim"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "dx-llm",
+ "dx-profiler",
+ "dx-rt",
+ "dx-uapi",
+ "dxcc-sim",
+ "dxnn",
+]
+
+[[package]]
 name = "dx-pack"
 version = "3.1.0"
 dependencies = [
@@ -248,18 +261,6 @@ name = "dx-uapi"
 version = "3.1.0"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "dx_open_llm_sim"
-version = "0.0.0"
-dependencies = [
- "dx-llm",
- "dx-profiler",
- "dx-rt",
- "dx-uapi",
- "dxcc-sim",
- "dxnn",
 ]
 
 [[package]]
