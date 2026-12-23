@@ -8,6 +8,7 @@
 //! modulation and the output modulation) runs once per chunk for all steps, and the DiT's
 //! cross-attention keys and values once per observation.
 
+mod case;
 mod math;
 mod pack;
 #[cfg(test)]
@@ -87,6 +88,13 @@ struct ImagePlan {
 }
 
 impl Gr00t {
+    /// Whether `pack` holds a GR00T model, by the `model` line of its `vla.txt`.
+    pub fn is_pack(pack: &Path) -> Result<bool> {
+        let path = pack.join("vla.txt");
+        let text = std::fs::read_to_string(&path).map_err(|e| super::pack::file_error(&path, &e))?;
+        Ok(text.lines().any(|line| line.split_whitespace().eq(["model", "gr00t-n1.7"])))
+    }
+
     pub fn open(pack: &Path, weights: Weights<'_>) -> Result<Self> {
         let config = Config::open(&pack.join("vla.txt"))?;
         let layout = Layout::new(&config);

@@ -279,3 +279,57 @@ fn a_nan_never_becomes_finite_actions() {
         assert!(err.contains("not finite"), "{err}");
     }
 }
+
+fn case_file(obs: &Gr00tObservation) -> Vec<u8> {
+    let mut b = b"DXG17OB2".to_vec();
+    let ints = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    b.extend(ints(&[obs.grids.len() as u32]));
+    b.extend(ints(&obs.grids.iter().flatten().map(|&s| s as u32).collect::<Vec<_>>()));
+    b.extend(obs.patches.iter().flat_map(|x| x.to_le_bytes()));
+    b.extend(ints(&[obs.tokens.len() as u32]));
+    b.extend(ints(&obs.tokens));
+    b.extend(ints(&[obs.state.len() as u32]));
+    b.extend(obs.state.iter().flat_map(|x| x.to_le_bytes()));
+    let noise = obs.noise.as_deref().unwrap_or_default();
+    b.extend(ints(&[obs.embodiment, noise.len() as u32]));
+    b.extend(noise.iter().flat_map(|x| x.to_le_bytes()));
+    b
+}
+
+#[test]
+fn observation_files_are_read_exactly_and_refused_when_damaged() {
+    let dir = TestDir::new();
+    pack(&dir.0, false, None);
+    assert!(Gr00t::is_pack(&dir.0).unwrap());
+    let mut model = Gr00t::open(&dir.0, Weights::HostFp32(&dir.0.join("linear.f32"))).unwrap();
+    for noise in [None, Some(seeded_noise(3, 3 * 5))] {
+        let want = observation(7, noise);
+        let bytes = case_file(&want);
+        let path = dir.0.join("a.g17obs");
+        std::fs::write(&path, &bytes).unwrap();
+        let (got, id) = model.observation(&path).unwrap();
+        assert_eq!((&got.patches, &got.grids, &got.tokens), (&want.patches, &want.grids, &want.tokens));
+        assert_eq!((&got.state, got.embodiment, &got.noise), (&want.state, want.embodiment, &want.noise));
+        let options = InferenceOptions { steps: Some(2), seed: 5 };
+        assert_eq!(model.infer(&got, options).unwrap().actions, model.infer(&want, options).unwrap().actions);
+        for cut in 0..bytes.len() {
+            assert!(model.decode(&bytes[..cut]).is_none(), "{cut}");
+        }
+        assert!(model.decode(&[&bytes[..], &[0]].concat()).is_none());
+        let mut bad = bytes.clone();
+        bad[8 + 4 + 8 * want.grids.len()..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(model.decode(&bad).is_none());
+        bad = bytes.clone();
+        bad[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(model.decode(&bad).is_none());
+        bad = bytes;
+        bad[7] = b'3';
+        std::fs::write(&path, &bad).unwrap();
+        assert!(model.observation(&path).unwrap_err().to_string().contains("a.g17obs"));
+        assert_ne!(id, 0);
+    }
+    std::fs::write(dir.0.join("vla.txt"), "vla 1\nmodel smolvla\n").unwrap();
+    assert!(!Gr00t::is_pack(&dir.0).unwrap());
+    std::fs::remove_file(dir.0.join("vla.txt")).unwrap();
+    assert!(Gr00t::is_pack(&dir.0).is_err());
+}

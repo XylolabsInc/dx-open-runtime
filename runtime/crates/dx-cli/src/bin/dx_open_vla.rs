@@ -2,8 +2,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Run and score VLA action chunks.
 
+use dx_llm::call_list::{CallList, Check, Part, ReplayOptions};
 use dx_llm::vla::score::{RunIdentity, score_directory, valid_case_id};
-use dx_llm::vla::{InferenceOptions, Observation, Stage, Vla, Weights};
+use dx_llm::vla::{ActionChunk, Gr00t, InferenceOptions, Observation, Stage, Vla, Weights};
 use dx_llm::{Error, Result};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,12 +13,16 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math] [--stop-file PATH] [--allow-generic-build]
 dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
-dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
+dx_open_vla --score REF_DIR [--out PRODUCED_DIR]
+GR00T-N1.7 packs, also with --emulated DIR in place of --graphs DIR (the graphs on the CPU, slow):
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--record] [--steps N] [--seed S] [--stop-file PATH]
+dx_open_vla --pack DIR --graphs DIR --replay CALLS_DIR [--chunks N] [--check all|ends|none]";
 
 #[derive(Default)]
 struct Args {
     pack: Option<PathBuf>,
     graphs: Option<PathBuf>,
+    emulated: Option<PathBuf>,
     host: Option<PathBuf>,
     output: Option<PathBuf>,
     observations: Vec<PathBuf>,
@@ -28,6 +33,10 @@ struct Args {
     exact_host_math: bool,
     allow_generic_build: bool,
     stop_file: Option<PathBuf>,
+    record: bool,
+    replay: Option<PathBuf>,
+    chunks: Option<usize>,
+    check: Option<Check>,
 }
 
 impl Args {
@@ -36,6 +45,7 @@ impl Args {
         let mut args = std::env::args().skip(1).peekable();
         while let Some(flag) = args.next() {
             let switch = match flag.as_str() {
+                "--record" => Some(&mut options.record),
                 "--vision-profile" => Some(&mut options.vision_profile),
                 "--exact-host-math" => Some(&mut options.exact_host_math),
                 "--allow-generic-build" => Some(&mut options.allow_generic_build),
@@ -51,6 +61,20 @@ impl Args {
             let duplicate = match flag.as_str() {
                 "--pack" => options.pack.replace(arg.into()).is_some(),
                 "--graphs" => options.graphs.replace(arg.into()).is_some(),
+                "--emulated" => options.emulated.replace(arg.into()).is_some(),
+                "--replay" => options.replay.replace(arg.into()).is_some(),
+                "--chunks" => {
+                    options.chunks.replace(arg.parse().map_err(|_| Error::invalid("invalid --chunks"))?).is_some()
+                }
+                "--check" => {
+                    let check = match arg.as_str() {
+                        "all" => Check::All,
+                        "ends" => Check::FirstAndLast,
+                        "none" => Check::None,
+                        _ => return Err(Error::invalid("--check takes all, ends or none")),
+                    };
+                    options.check.replace(check).is_some()
+                }
                 "--host-fp32" => options.host.replace(arg.into()).is_some(),
                 "--out" => options.output.replace(arg.into()).is_some(),
                 "--stop-file" => options.stop_file.replace(arg.into()).is_some(),
@@ -114,6 +138,62 @@ fn score(reference: &Path, produced: &Path) -> Result<bool> {
     Ok(report.passes())
 }
 
+enum Model {
+    Policy(Vla),
+    Gr00t(Gr00t),
+}
+
+/// One observation's chunk, its fingerprint and the vision profile's CSV.
+struct Output {
+    chunk: ActionChunk,
+    observation: u64,
+    profile: Option<String>,
+}
+
+impl Model {
+    fn run(&mut self, path: &Path, options: InferenceOptions, profile: bool, calls: Option<&Path>) -> Result<Output> {
+        match self {
+            Self::Policy(model) => {
+                let (obs, observation) = Observation::open(path)?;
+                let (chunk, profile) = if profile {
+                    let (chunk, profile) = model.infer_profiled(&obs, options)?;
+                    (chunk, Some(profile.to_string()))
+                } else {
+                    (model.infer(&obs, options)?, None)
+                };
+                Ok(Output { chunk, observation, profile })
+            }
+            Self::Gr00t(model) => {
+                let (obs, observation) = model.observation(path)?;
+                let chunk = match calls {
+                    Some(dir) => model.infer_recorded(&obs, options, dir)?,
+                    None => model.infer(&obs, options)?,
+                };
+                Ok(Output { chunk, observation, profile: None })
+            }
+        }
+    }
+}
+
+/// Submits a recorded chunk's calls again, compares the outputs and prints the times.
+fn replay(model: &mut Gr00t, dir: &Path, options: ReplayOptions) -> Result<()> {
+    let calls = CallList::open(dir)?.calls().len();
+    let report = model.replay(dir, options)?;
+    println!("chunk,checked,wall_ms");
+    for (i, (checked, wall)) in report.checked.iter().zip(&report.chunk_wall).enumerate() {
+        println!("{i},{},{:.6}", u8::from(*checked), wall.as_secs_f64() * 1000.0);
+    }
+    println!("part,wall_ms_per_chunk,npu_sum_ms_per_chunk");
+    let chunks = options.chunks as f64;
+    for part in Part::ALL {
+        let t = report.part(part);
+        println!("{part},{:.6},{:.6}", t.wall_ms() / chunks, t.device_ms() / chunks);
+    }
+    let checked = report.checked.iter().filter(|c| **c).count();
+    eprintln!("dx_open_vla: {calls} calls, {} chunks, {checked} compared, no difference", options.chunks);
+    Ok(())
+}
+
 fn run() -> Result<bool> {
     let a = Args::parse()?;
     dx_llm::build_info::check("dx_open_vla", a.allow_generic_build)?;
@@ -127,6 +207,11 @@ fn run() -> Result<bool> {
             || a.seed.is_some()
             || a.vision_profile
             || a.exact_host_math
+            || a.emulated.is_some()
+            || a.record
+            || a.replay.is_some()
+            || a.chunks.is_some()
+            || a.check.is_some()
         {
             return Err(usage());
         }
@@ -134,12 +219,32 @@ fn run() -> Result<bool> {
     }
 
     let pack = a.pack.ok_or_else(usage)?;
-    let output = a.output.ok_or_else(usage)?;
-    let weights = match (a.host.as_deref(), a.graphs.as_deref()) {
-        (Some(file), _) => Weights::HostFp32(file),
-        (None, Some(dir)) => Weights::Graphs(dir),
-        (None, None) => return Err(usage()),
+    let weights = match (a.host.as_deref(), a.graphs.as_deref(), a.emulated.as_deref()) {
+        (Some(file), _, None) => Weights::HostFp32(file),
+        (None, Some(dir), None) => Weights::Graphs(dir),
+        (None, None, Some(dir)) => Weights::Emulated(dir),
+        _ => return Err(usage()),
     };
+    let gr00t = Gr00t::is_pack(&pack)?;
+    if !gr00t && (a.record || a.replay.is_some()) {
+        return Err(Error::invalid("--record and --replay need a GR00T-N1.7 pack"));
+    }
+    if gr00t && (a.vision_profile || a.exact_host_math) {
+        return Err(Error::invalid("--vision-profile and --exact-host-math are not available for GR00T-N1.7 packs"));
+    }
+    if a.replay.is_none() && (a.chunks.is_some() || a.check.is_some()) {
+        return Err(usage());
+    }
+    if let Some(calls) = a.replay {
+        let extra = a.output.is_some() || a.record || a.steps.is_some() || a.seed.is_some() || a.stop_file.is_some();
+        if extra || !a.observations.is_empty() {
+            return Err(usage());
+        }
+        let options = ReplayOptions { check: a.check.unwrap_or_default(), chunks: a.chunks.unwrap_or(1) };
+        replay(&mut Gr00t::open(&pack, weights)?, &calls, options)?;
+        return Ok(true);
+    }
+    let output = a.output.ok_or_else(usage)?;
     if a.observations.is_empty() {
         return Err(usage());
     }
@@ -161,8 +266,13 @@ fn run() -> Result<bool> {
         .collect::<Result<_>>()?;
     std::fs::create_dir_all(&output).map_err(|e| Error::system(&format!("create {}", output.display()), &e))?;
     let options = InferenceOptions { steps: a.steps, seed: a.seed.unwrap_or(0) };
-    let mut model = Vla::open(&pack, weights)?;
-    model.set_exact_host_math(a.exact_host_math);
+    let mut model = if gr00t {
+        Model::Gr00t(Gr00t::open(&pack, weights)?)
+    } else {
+        let mut model = Vla::open(&pack, weights)?;
+        model.set_exact_host_math(a.exact_host_math);
+        Model::Policy(model)
+    };
     for (done, (path, stem)) in a.observations.iter().zip(inputs).enumerate() {
         // A stop file ends the run between observations, never inside one: the device hold
         // creates it shortly before its deadline so no submission is cut off.
@@ -170,14 +280,11 @@ fn run() -> Result<bool> {
             eprintln!("dx_open_vla: stop file present, stopping before observation {done} of {}", a.observations.len());
             break;
         }
-        let (obs, observation) = Observation::open(path)?;
-        let chunk = if a.vision_profile {
-            let (chunk, profile) = model.infer_profiled(&obs, options)?;
-            write_file(&output.join(format!("{stem}.vision.csv")), profile.to_string())?;
-            chunk
-        } else {
-            model.infer(&obs, options)?
-        };
+        let calls = a.record.then(|| output.join(format!("{stem}.calls")));
+        let Output { chunk, observation, profile } = model.run(path, options, a.vision_profile, calls.as_deref())?;
+        if let Some(profile) = profile {
+            write_file(&output.join(format!("{stem}.vision.csv")), profile)?;
+        }
         let actions: Vec<u8> = chunk.actions.iter().flat_map(|x| x.to_le_bytes()).collect();
         let identity = RunIdentity { observation, noise: chunk.noise_fingerprint, steps: chunk.steps };
         let mut csv = String::from("stage,step,wall_ms,npu_sum_ms,submit_ms,host_ms\n");
