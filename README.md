@@ -35,26 +35,38 @@ It comes as command-line tools, a C library and a Python module.
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
-## Quickstart
+## Quickstart for humans
 
-dx-open-runtime is the userspace side of the DX-M1 stack. It loads compiled
-graphs and bundles onto the card and runs the LLM, VLM, VLA and TTS decoders
-built on them. Running anything on the card needs dx-open-driver; the profiler
-and the bundle checks work without one.
+On Linux x86-64 you need curl, tar and a CPU with AVX2 and FMA. This installs the tools in `~/.local/bin` and prints a profile of a made-up decode run, so it works without a card:
 
 ```sh
-git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
-cd dx-open-runtime
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+dx_open_prof demo
 ```
 
-1. `./scripts/install.sh --prebuilt` downloads the latest Linux x86-64 release binaries to `~/.local/bin` and checks their SHA-256 sums. It needs Bash, Git, curl, tar and `sha256sum` or `shasum`, but no Rust. The tools need a CPU with AVX2 and FMA.
-2. Or `./scripts/install.sh` builds from source with Rust 1.100 or newer in a temporary directory that it deletes afterwards. `--with-capi` adds the C library and `--with-python` the Python module; `--help` lists every option.
-3. `export PATH="$HOME/.local/bin:$PATH"`, then `dx_open_prof demo` prints a profile summary of a synthetic decode trace.
-4. With the card and driver in place, `dx_open_rt --info` reads the firmware version, and [Run an LLM on the DX-M1](#run-an-llm-on-the-dx-m1) runs a first model. Only one process can use a card at a time.
+```text
+=== DX-M1 Open Profiler Summary: dx-m1-synthetic-decode ===
+Breakdown  : total=39.02 ms | NPU FW=10.56 ms (27.1%) | ...
+```
 
-The [runtime README](runtime/README.md) covers the crates and every tool flag.
+With a DX-M1 in the machine, install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with `dx_open_rt --info`. Then clone this repository and [run an LLM](#run-an-llm-on-the-dx-m1). One process can use the card at a time.
 
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
+To build from source, install Rust 1.100 or newer and a C compiler, clone this repository and run `./scripts/install.sh`. Its `--help` lists the options for the C library and the Python module, and the [runtime README](runtime/README.md) covers every tool.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-runtime for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+8ac2289b8d983a4753735bcb03b34b1419b5459a03d0f3a73ed1a3f62dc5b335
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Run an LLM on the DX-M1
 
