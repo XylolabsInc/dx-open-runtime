@@ -153,7 +153,7 @@ def main():
         mine_run = json.loads((out / "run.json").read_text())
         for key, what in (("arch", "CPU architecture"), ("libm", "C library")):
             if recorded_run.get(key, mine_run[key]) != mine_run[key]:
-                print(f"note: the recorded run had another {what}, which can change the last bits of a logit")
+                print(f"note: the recorded run had another {what}, which can change logits and sometimes a token")
         if a.ref:
             total = [stats(out / f"{f.stem}.stats") for f in ids]
             for f, (rows, kl, top1) in zip(ids, total):
