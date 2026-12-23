@@ -41,7 +41,7 @@ fn main() -> Result<(), String> {
     if replay {
         for dir in cases {
             let calls = CallList::open(dir).map_err(|e| e.to_string())?.calls().len();
-            let report = model.replay(dir, ReplayOptions::default()).map_err(|e| e.to_string())?;
+            let report = model.replay(dir, ReplayOptions::default(), None).map_err(|e| e.to_string())?;
             let parts = Part::ALL.map(|p| format!("{p} {:.0} ms", report.part(p).wall_ms()));
             println!("{}: {calls} calls, no difference; {}", dir.display(), parts.join(", "));
         }

@@ -67,8 +67,14 @@ pub(super) trait Projections: Debug + Send {
         Ok(())
     }
 
-    fn replay(&mut self, _dir: &Path, _options: ReplayOptions) -> Result<ReplayReport> {
+    /// `stop` ends the replay with an error before the next call once that file exists.
+    fn replay(&mut self, _dir: &Path, _options: ReplayOptions, _stop: Option<&Path>) -> Result<ReplayReport> {
         Err(Error::invalid("only projections that run as graphs can be replayed"))
+    }
+
+    /// What the loaded graphs take on the device; none without a device.
+    fn residency(&self) -> Option<dx_rt::Residency> {
+        None
     }
 }
 
@@ -361,9 +367,17 @@ trait RowDevice: Debug + Send {
     ) -> Result<u64> {
         Err(Error::invalid("FORMATTED INT8 row graphs require an encoded device input"))
     }
+
+    fn residency(&self) -> Option<dx_rt::Residency> {
+        None
+    }
 }
 
 impl RowDevice for Session {
+    fn residency(&self) -> Option<dx_rt::Residency> {
+        Some(Session::residency(self))
+    }
+
     fn rows(&mut self, graph: &Graph, tile: Option<usize>, input: &[f32], output: &mut [f32]) -> Result<u64> {
         match (tile, graph.group) {
             (None, Some(group)) => self.run_group_f32_rows(group, input, output),
@@ -474,8 +488,12 @@ impl<D: RowDevice> Projections for DeviceProjections<D> {
         self.recording.take().filter(|_| keep).map_or(Ok(()), recorded::Recording::finish)
     }
 
-    fn replay(&mut self, dir: &Path, options: ReplayOptions) -> Result<ReplayReport> {
-        recorded::replay(&mut self.device, &self.graphs, dir, options)
+    fn replay(&mut self, dir: &Path, options: ReplayOptions, stop: Option<&Path>) -> Result<ReplayReport> {
+        recorded::replay(&mut self.device, &self.graphs, dir, options, stop)
+    }
+
+    fn residency(&self) -> Option<dx_rt::Residency> {
+        self.device.residency()
     }
 }
 

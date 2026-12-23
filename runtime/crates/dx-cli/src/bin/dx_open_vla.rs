@@ -16,7 +16,8 @@ dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]
 GR00T-N1.7 packs, also with --emulated DIR in place of --graphs DIR (the graphs on the CPU, slow):
 dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--record] [--steps N] [--seed S] [--stop-file PATH]
-dx_open_vla --pack DIR --graphs DIR --replay CALLS_DIR [--chunks N] [--check all|ends|none]";
+dx_open_vla --pack DIR --graphs DIR --replay CALLS_DIR [--chunks N] [--check all|ends|none] [--stop-file PATH]
+dx_open_vla --pack DIR --graphs DIR --load-only";
 
 #[derive(Default)]
 struct Args {
@@ -34,6 +35,7 @@ struct Args {
     allow_generic_build: bool,
     stop_file: Option<PathBuf>,
     record: bool,
+    load_only: bool,
     replay: Option<PathBuf>,
     chunks: Option<usize>,
     check: Option<Check>,
@@ -46,6 +48,7 @@ impl Args {
         while let Some(flag) = args.next() {
             let switch = match flag.as_str() {
                 "--record" => Some(&mut options.record),
+                "--load-only" => Some(&mut options.load_only),
                 "--vision-profile" => Some(&mut options.vision_profile),
                 "--exact-host-math" => Some(&mut options.exact_host_math),
                 "--allow-generic-build" => Some(&mut options.allow_generic_build),
@@ -176,9 +179,9 @@ impl Model {
 }
 
 /// Submits a recorded chunk's calls again, compares the outputs and prints the times.
-fn replay(model: &mut Gr00t, dir: &Path, options: ReplayOptions) -> Result<()> {
+fn replay(model: &mut Gr00t, dir: &Path, options: ReplayOptions, stop: Option<&Path>) -> Result<()> {
     let calls = CallList::open(dir)?.calls().len();
-    let report = model.replay(dir, options)?;
+    let report = model.replay(dir, options, stop)?;
     println!("chunk,checked,wall_ms");
     for (i, (checked, wall)) in report.checked.iter().zip(&report.chunk_wall).enumerate() {
         println!("{i},{},{:.6}", u8::from(*checked), wall.as_secs_f64() * 1000.0);
@@ -190,7 +193,8 @@ fn replay(model: &mut Gr00t, dir: &Path, options: ReplayOptions) -> Result<()> {
         println!("{part},{:.6},{:.6}", t.wall_ms() / chunks, t.device_ms() / chunks);
     }
     let checked = report.checked.iter().filter(|c| **c).count();
-    eprintln!("dx_open_vla: {calls} calls, {} chunks, {checked} compared, no difference", options.chunks);
+    let result = if checked > 0 { "no difference" } else { "outputs not compared" };
+    eprintln!("dx_open_vla: {calls} calls, {} chunks, {checked} compared, {result}", options.chunks);
     Ok(())
 }
 
@@ -209,6 +213,7 @@ fn run() -> Result<bool> {
             || a.exact_host_math
             || a.emulated.is_some()
             || a.record
+            || a.load_only
             || a.replay.is_some()
             || a.chunks.is_some()
             || a.check.is_some()
@@ -226,8 +231,11 @@ fn run() -> Result<bool> {
         _ => return Err(usage()),
     };
     let gr00t = Gr00t::is_pack(&pack)?;
-    if !gr00t && (a.record || a.replay.is_some()) {
-        return Err(Error::invalid("--record and --replay need a GR00T-N1.7 pack"));
+    if !gr00t && (a.record || a.replay.is_some() || a.load_only) {
+        return Err(Error::invalid("--record, --replay and --load-only need a GR00T-N1.7 pack"));
+    }
+    if a.host.is_some() && (a.record || a.replay.is_some() || a.load_only) {
+        return Err(Error::invalid("--record, --replay and --load-only need graphs, not --host-fp32"));
     }
     if gr00t && (a.vision_profile || a.exact_host_math) {
         return Err(Error::invalid("--vision-profile and --exact-host-math are not available for GR00T-N1.7 packs"));
@@ -235,13 +243,25 @@ fn run() -> Result<bool> {
     if a.replay.is_none() && (a.chunks.is_some() || a.check.is_some()) {
         return Err(usage());
     }
+    if a.load_only {
+        let extra = a.output.is_some() || a.record || a.replay.is_some() || a.steps.is_some() || a.seed.is_some();
+        if extra || a.stop_file.is_some() || !a.observations.is_empty() {
+            return Err(usage());
+        }
+        let model = Gr00t::open(&pack, weights)?;
+        match model.residency() {
+            Some(r) => println!("graphs={} device_bytes={} mapped_bytes={}", r.graphs, r.device_bytes, r.mapped_bytes),
+            None => println!("loaded without a device"),
+        }
+        return Ok(true);
+    }
     if let Some(calls) = a.replay {
-        let extra = a.output.is_some() || a.record || a.steps.is_some() || a.seed.is_some() || a.stop_file.is_some();
+        let extra = a.output.is_some() || a.record || a.steps.is_some() || a.seed.is_some();
         if extra || !a.observations.is_empty() {
             return Err(usage());
         }
         let options = ReplayOptions { check: a.check.unwrap_or_default(), chunks: a.chunks.unwrap_or(1) };
-        replay(&mut Gr00t::open(&pack, weights)?, &calls, options)?;
+        replay(&mut Gr00t::open(&pack, weights)?, &calls, options, a.stop_file.as_deref())?;
         return Ok(true);
     }
     let output = a.output.ok_or_else(usage)?;

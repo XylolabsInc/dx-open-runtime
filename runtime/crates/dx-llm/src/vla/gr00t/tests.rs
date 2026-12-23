@@ -328,7 +328,9 @@ fn observation_files_are_read_exactly_and_refused_when_damaged() {
         assert!(model.observation(&path).unwrap_err().to_string().contains("a.g17obs"));
         assert_ne!(id, 0);
     }
-    std::fs::write(dir.0.join("vla.txt"), "vla 1\nmodel smolvla\n").unwrap();
+    std::fs::write(dir.0.join("vla.txt"), "vla 1\nmodel gr00t-n1.7 # geometry below\n").unwrap();
+    assert!(Gr00t::is_pack(&dir.0).unwrap());
+    std::fs::write(dir.0.join("vla.txt"), "vla 1\n# model gr00t-n1.7\nmodel smolvla\n").unwrap();
     assert!(!Gr00t::is_pack(&dir.0).unwrap());
     std::fs::remove_file(dir.0.join("vla.txt")).unwrap();
     assert!(Gr00t::is_pack(&dir.0).is_err());

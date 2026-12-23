@@ -90,11 +90,15 @@ pub(super) fn replay(
     graphs: &[Graph],
     dir: &Path,
     options: ReplayOptions,
+    stop: Option<&Path>,
 ) -> Result<ReplayReport> {
     let list = CallList::open(dir)?;
     let owners: Vec<&Graph> = graphs.iter().flat_map(|g| g.tiles.iter().map(move |_| g)).collect();
     let mut output = Vec::new();
     let run = |call: &call_list::Call, input: &[u8], outputs: &mut Vec<Vec<u8>>| {
+        if stop.is_some_and(Path::exists) {
+            return Err(Error::runtime(format!("stop file present, stopped before call {}", call.index)));
+        }
         let graph = owners[call.first_graph];
         let index = call.first_graph - graph.first;
         let tile = match (shared(graph), index, call.tiles) {
@@ -154,7 +158,7 @@ mod tests {
                 assert!(list.calls().iter().all(|c| c.part == Part::Dit && c.input_bytes == 4 * planes * K));
                 assert_eq!(list.calls().iter().flat_map(|c| &c.output_bytes).sum::<usize>(), 4 * 4 * 4 * N);
 
-                let report = p.replay(&dir.0, ReplayOptions { chunks: 2, ..Default::default() }).unwrap();
+                let report = p.replay(&dir.0, ReplayOptions { chunks: 2, ..Default::default() }, None).unwrap();
                 assert_eq!(report.checked, [true; 2]);
             }
         }
@@ -170,7 +174,7 @@ mod tests {
             p.run(0, &layout.ops()[0], &rows(5)[..500], &mut Timing::default()).unwrap();
             p.end_recording(true).unwrap();
             assert!(CallList::open(&dir.0).unwrap().calls().iter().all(|c| c.input_bytes == 4 * 2 * K));
-            p.replay(&dir.0, ReplayOptions::default()).unwrap();
+            p.replay(&dir.0, ReplayOptions::default(), None).unwrap();
         }
     }
 
@@ -182,13 +186,20 @@ mod tests {
         p.run(0, &layout.ops()[0], &rows(4), &mut Timing::default()).unwrap();
         p.end_recording(true).unwrap();
 
+        let stop = dir.0.join("stop");
+        p.replay(&dir.0, ReplayOptions::default(), Some(&stop)).unwrap();
+        std::fs::write(&stop, "").unwrap();
+        let err = p.replay(&dir.0, ReplayOptions::default(), Some(&stop)).unwrap_err().to_string();
+        assert!(err.contains("stopped before call 0"), "{err}");
+        assert!(p.residency().is_none());
+
         // the same files, but another weight in use
         p.device.change_weight(2);
-        let err = p.replay(&dir.0, ReplayOptions::default()).unwrap_err().to_string();
+        let err = p.replay(&dir.0, ReplayOptions::default(), None).unwrap_err().to_string();
         assert!(err.contains("call 2") && err.contains("hash mismatch"), "{err}");
 
         let (_other, _, mut swapped) = emulated(&[64; 4], 2, [8, 0], true).unwrap();
-        let err = swapped.replay(&dir.0, ReplayOptions::default()).unwrap_err().to_string();
+        let err = swapped.replay(&dir.0, ReplayOptions::default(), None).unwrap_err().to_string();
         assert!(err.contains("not the recorded one"), "{err}");
 
         let file = std::fs::read_dir(&pack.0).unwrap().map(|e| e.unwrap().path());
@@ -196,7 +207,7 @@ mod tests {
         let mut bytes = std::fs::read(&file).unwrap();
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&file, bytes).unwrap();
-        let err = p.replay(&dir.0, ReplayOptions::default()).unwrap_err().to_string();
+        let err = p.replay(&dir.0, ReplayOptions::default(), None).unwrap_err().to_string();
         assert!(err.contains("not the recorded one"), "{err}");
     }
 

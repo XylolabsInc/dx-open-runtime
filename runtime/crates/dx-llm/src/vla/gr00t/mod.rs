@@ -92,7 +92,7 @@ impl Gr00t {
     pub fn is_pack(pack: &Path) -> Result<bool> {
         let path = pack.join("vla.txt");
         let text = std::fs::read_to_string(&path).map_err(|e| super::pack::file_error(&path, &e))?;
-        Ok(text.lines().any(|line| line.split_whitespace().eq(["model", "gr00t-n1.7"])))
+        Ok(super::pack::records(&text).any(|(_, fields)| fields == ["model", "gr00t-n1.7"]))
     }
 
     pub fn open(pack: &Path, weights: Weights<'_>) -> Result<Self> {
@@ -189,9 +189,15 @@ impl Gr00t {
         chunk
     }
 
-    /// Submit the calls recorded in `dir` to the graphs in use and compare the outputs.
-    pub fn replay(&mut self, dir: &Path, options: ReplayOptions) -> Result<ReplayReport> {
-        self.projections.replay(dir, options)
+    /// Submit the calls recorded in `dir` to the graphs in use and compare the outputs. Once the
+    /// file `stop` exists, the replay ends with an error before its next call.
+    pub fn replay(&mut self, dir: &Path, options: ReplayOptions, stop: Option<&Path>) -> Result<ReplayReport> {
+        self.projections.replay(dir, options, stop)
+    }
+
+    /// What the loaded graphs take on the device; none without a device.
+    pub fn residency(&self) -> Option<dx_rt::Residency> {
+        self.projections.residency()
     }
 
     pub fn infer(&mut self, obs: &Gr00tObservation, options: InferenceOptions) -> Result<ActionChunk> {
