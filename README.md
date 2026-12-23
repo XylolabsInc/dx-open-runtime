@@ -22,20 +22,15 @@ bundles and runs them through the
 [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) kernel driver.
 It comes as command-line tools, a C library and a Python module.
 
-| Tool | Use |
-| --- | --- |
-| `dx_open_rt` | Device checks (`--info`, `--caps`, `--dma-test`, `--recover`), graph inspection and single-graph inference |
-| `dx_open_llm` | Text LLM decoding (Qwen, Llama, MiniCPM, LFM2.5, LFM3 packs) |
-| `dx_open_vlm` | VLM and hybrid decoders (Qwen3-VL, Qwen3.5, Gemma 4, Nemotron-H) |
-| `dx_open_vision` | Gemma 4 image patches to soft-token embeddings for `dx_open_vlm` |
-| `dx_open_vla` | SmolVLA and Pi05 action chunks |
-| `dx_open_tts` | Qwen3-TTS codec frames |
-| `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
-| `dx_open_rnnt` | Offline FastConformer RNN-T speech recognition (Nemotron 3.5 ASR) |
-| `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
-| `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
+## Quickstart with agents
 
-## Quickstart for humans
+```sh
+claude "Set up https://github.com/XylolabsInc/dx-open-runtime by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
 
 On Linux x86-64 you need curl, tar and a CPU with AVX2 and FMA. This installs the tools in `~/.local/bin` and prints a profile of a made-up decode run, so it works without a card:
 
@@ -52,21 +47,22 @@ Breakdown  : total=39.02 ms | NPU FW=10.56 ms (27.1%) | ...
 
 With a DX-M1 in the machine, install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with `dx_open_rt --info`. Then clone this repository and [run an LLM](#run-an-llm-on-the-dx-m1). One process can use the card at a time.
 
-To build from source, install Rust 1.100 or newer and a C compiler, clone this repository and run `./scripts/install.sh`. Its `--help` lists the options for the C library and the Python module, and the [runtime README](runtime/README.md) covers every tool.
+To build from source, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. Its `--help` lists the options for the C library and the Python module, and the [runtime README](runtime/README.md) covers every tool.
 
-## Quickstart for agents
+## Tools
 
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/dx-open-runtime for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-8ac2289b8d983a4753735bcb03b34b1419b5459a03d0f3a73ed1a3f62dc5b335
-Ask me before you use sudo, install a driver or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
+| Tool | Use |
+| --- | --- |
+| `dx_open_rt` | Device checks (`--info`, `--caps`, `--dma-test`, `--recover`), graph inspection and single-graph inference |
+| `dx_open_llm` | Text LLM decoding (Qwen, Llama, MiniCPM, LFM2.5, LFM3 packs) |
+| `dx_open_vlm` | VLM and hybrid decoders (Qwen3-VL, Qwen3.5, Gemma 4, Nemotron-H) |
+| `dx_open_vision` | Gemma 4 image patches to soft-token embeddings for `dx_open_vlm` |
+| `dx_open_vla` | SmolVLA and Pi05 action chunks |
+| `dx_open_tts` | Qwen3-TTS codec frames |
+| `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
+| `dx_open_rnnt` | Offline FastConformer RNN-T speech recognition (Nemotron 3.5 ASR) |
+| `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
+| `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
 ## Run an LLM on the DX-M1
 

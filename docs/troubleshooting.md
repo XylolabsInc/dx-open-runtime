@@ -44,4 +44,4 @@ dx_open_rt --info
 dx_open_rt --caps
 ```
 
-Follow with a known-good byte comparison. Do not clear a fence by reloading `dxrt_driver` (skips DMA reset and firmware reboot). If recovery fails, isolate the board and save kernel logs (a warm host reboot left inference hung in earlier tests; [ABI 4 recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)).
+Follow with a known-good byte comparison. Do not clear a fence by reloading `dxrt_driver` (skips DMA reset and firmware reboot). If recovery fails, isolate the board and save kernel logs (a warm host reboot can leave inference hung; [ABI 4 recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)).

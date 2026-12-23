@@ -7,7 +7,7 @@ Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2
 
 ## Build
 
-[`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#quickstart-for-humans)). To build with Cargo directly:
+[`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#slowstart-for-humans)). To build with Cargo directly:
 
 ```sh
 cargo build --release --locked --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
@@ -124,7 +124,7 @@ dx_open_vla --score smolvla/eval --out actions
 
 Check the exit code before using an action file. A run clears the earlier outputs of the observations it names, but a usage error leaves them in place. A run whose input has the name of one of its outputs is refused.
 
-If `SHA256SUMS` (the format of `sha256sum`) is in the pack folder, or in the folder above it and names files of the pack, every pack and graph file is checked against it before the device opens. A changed, missing or unlisted file stops the run. Without `SHA256SUMS` the command prints a warning and runs.
+If `SHA256SUMS` (the format of `sha256sum`) is in the pack folder, or in the folder above it and names files of the pack, every pack and graph file is compared with it before the device opens. A changed, missing or unlisted file stops the run. Without `SHA256SUMS` the command prints a warning and runs.
 
 Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 graphs, `--score REF_DIR`, `--host-fp32 FILE`, `--vision-profile`, `--stop-file PATH`, and `--allow-generic-build` (`DX_ALLOW_GENERIC_BUILD=1` on x86-64 without AVX2/FMA). Details: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
 
