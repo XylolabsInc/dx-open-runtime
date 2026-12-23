@@ -43,7 +43,7 @@ built on them. Running anything on the card needs dx-open-driver; the profiler
 and the bundle checks work without one.
 
 ```sh
-git clone --branch v0.5.0 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+git clone --branch v0.6.0 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
 cd dx-open-runtime
 ```
 
