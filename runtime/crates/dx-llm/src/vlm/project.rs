@@ -404,11 +404,7 @@ impl Projector {
                 if is_fused {
                     row.copy_from_slice(src);
                 } else {
-                    let mul = 1.0 + shift;
-                    for (c, v) in row.iter_mut().enumerate() {
-                        let z = zero.get(c).copied().unwrap_or(0.0);
-                        *v = (mul * (src[c] - z)) * (out_s[c] * gain[r]);
-                    }
+                    super::rescale_output(src, zero, out_s, 1.0 + shift, gain[r], row);
                     if let Some(w) = weights.filter(|_| k > 0) {
                         for &c in &order[r * iw..r * iw + k] {
                             let v = x[r * iw + c];
@@ -438,6 +434,30 @@ impl Projector {
 mod tests {
     use super::*;
     use dx_rt::Tensor;
+
+    #[test]
+    fn rescaled_rows_equal_the_formula_with_and_without_zero_points() {
+        let n = 37;
+        let mut raw: Vec<f32> = (0..n).map(|j| ((j * 37 % 181) as f32 - 90.0) / 90.0).collect();
+        raw[..5].copy_from_slice(&[-0.0, 0.0, f32::INFINITY, f32::MIN_POSITIVE, 1e30]);
+        let scale: Vec<f32> = (0..n).map(|j| 0.125 + (j % 8) as f32 * 0.25).collect();
+        let zeros: Vec<f32> = (0..n).map(|j| (j % 5) as f32 * 0.01 - 0.02).collect();
+        for zero in [&[][..], &zeros[..n - 9], &zeros[..]] {
+            for shift in [0.0f32, 0.03] {
+                let (mul, gain, mut got) = (1.0 + shift, 1.7f32, vec![0.0; n]);
+                super::super::rescale_output(&raw, zero, &scale, mul, gain, &mut got);
+                for c in 0..n {
+                    let want = (mul * (raw[c] - zero.get(c).copied().unwrap_or(0.0))) * (scale[c] * gain);
+                    assert_eq!(
+                        got[c].to_bits(),
+                        want.to_bits(),
+                        "value {c}, {} zero points, shift {shift}",
+                        zero.len()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn direct_fp32_rows_equal_legacy_transpose_and_padding() {

@@ -1473,6 +1473,9 @@ impl Projector {
     }
 }
 
+/// `(shift_mul * (raw - zero)) * (out_scale * gain)` per value. The case without zero points has its own loops: with one
+/// loop for both, the compiler loads the missing values with an all-zero mask from an address that does not exist. Each
+/// such load (8 values) takes about 100 ns on x86-64.
 #[inline]
 fn rescale_output(raw: &[f32], zero: &[f32], out_scale: &[f32], shift_mul: f32, gain: f32, dst: &mut [f32]) {
     if zero.is_empty() && shift_mul == 1.0 {

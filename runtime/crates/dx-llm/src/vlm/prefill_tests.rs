@@ -1213,3 +1213,38 @@ fn legacy_prefill_fused_ffn_rejects_non_float_or_untransposed_io() {
     assert!(err_fixed.is_some(), "I8 blocked fused prefill FFN must be rejected at plan time");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Each row's own gain, the zero points and the shift must reach the unpacking of a prompt call.
+#[test]
+fn prompt_rows_use_their_gain_zero_points_and_shift() {
+    let f = Fixture::new(false, Sets::Legacy);
+    let mut proj = f.open(1).proj;
+    let g = (0..proj.graphs.len())
+        .find(|&g| matches!(proj.row_io[g], Some(project::Input::Float)) && proj.outlier_k[g] == 0)
+        .unwrap();
+    let (iw, ow, n) = (proj.graphs[g].input, proj.graphs[g].output, 3);
+    let x: Vec<f32> = (0..n * iw).map(|j| ((j * 37 % 181) as f32 - 90.0) / 90.0 * [0.5, 3.0, 40.0][j / iw]).collect();
+    let zeros: Vec<f32> = (0..ow).map(|c| (c % 5) as f32 * 0.01 - 0.02).collect();
+    let scales = proj.scales[proj.scale_off[g]..][..iw + ow].to_vec();
+    let (in_s, out_s) = scales.split_at(iw);
+    proj.zero.resize(proj.graphs.len(), Vec::new());
+    proj.shift.resize(proj.graphs.len(), 0.0);
+    for (zero, shift) in [(vec![], 0.0f32), (vec![], 0.25), (zeros.clone(), 0.0), (zeros, 0.25)] {
+        (proj.zero[g], proj.shift[g]) = (zero.clone(), shift);
+        let mut y = vec![0.0; n * ow];
+        proj.run_qwen_batch(g, &x, n, &mut y, None, &mut Timing::default()).unwrap();
+        for r in 0..n {
+            let scaled: Vec<f32> = x[r * iw..][..iw].iter().zip(in_s).map(|(v, s)| v * s).collect();
+            let gain = scaled.iter().fold(1.0e-8f32, |m, v| m.max(v.abs()));
+            let input = |c: usize| (scaled[c] / gain + shift) / (1.0 + shift);
+            for c in 0..ow {
+                // What the mock device computes.
+                let raw = 0.1 * input((c * 17 + 7) % iw) - 0.05 * input(c % iw);
+                let want = (1.0 + shift) * (raw - zero.get(c).copied().unwrap_or(0.0)) * out_s[c] * gain;
+                let got = y[r * ow + c];
+                assert!((got - want).abs() <= 2e-6 * gain, "row {r} value {c} shift {shift}: {got}, not {want}");
+            }
+        }
+    }
+    fs::remove_dir_all(&f.dir).ok();
+}
