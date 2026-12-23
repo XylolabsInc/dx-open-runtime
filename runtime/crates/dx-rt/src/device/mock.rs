@@ -327,7 +327,35 @@ impl MockDevice {
         Ok(())
     }
 
+    /// The driver's own checks of a plan's device ranges (`fast_validate`, patch 0002).
+    fn plan_fits(&self, plan: &Plan) -> bool {
+        let limit = self.card.lock().unwrap().memory.len() as u64;
+        let graphs = &plan.graph[..plan.count as usize];
+        let start = u64::from(plan.input_offset);
+        let end = start + u64::from(plan.input_bytes) + graphs.iter().map(|g| u64::from(g.output_arena)).sum::<u64>();
+        let aligned = |v: u32| v.is_multiple_of(64);
+        plan.input_offset > 0
+            && plan.input_bytes > 0
+            && aligned(plan.input_offset | plan.input_bytes)
+            && end <= limit
+            && graphs.iter().all(|g| {
+                let (list, weight) = (u64::from(g.cmd_offset), u64::from(g.weight_offset));
+                let (list_end, weight_end) = (list + 960 * u64::from(g.commands), weight + u64::from(g.weight_bytes));
+                g.commands > 0
+                    && g.weight_bytes > 0
+                    && g.output_bytes > 0
+                    && g.output_bytes <= g.output_arena
+                    && aligned(g.cmd_offset | g.weight_offset | g.output_arena)
+                    && list_end.max(weight_end) <= limit
+                    && !(list < end && list_end > start)
+                    && !(weight < end && weight_end > start)
+            })
+    }
+
     pub fn install_plan(&mut self, plan: &Plan, io: Option<(Host, Host)>) -> io::Result<()> {
+        if !self.plan_fits(plan) {
+            return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        }
         self.card.lock().unwrap().calls.push(Call::InstallPlan);
         let (input, output) = match io {
             Some((in_h, out_h)) => (in_h, out_h),
@@ -352,6 +380,12 @@ impl MockDevice {
             },
         );
         Ok(())
+    }
+
+    /// Input offset, input bytes and graphs of an installed plan.
+    pub fn installed_plan(&self, slot: u32) -> (usize, usize, Vec<dx_uapi::FastGraph>) {
+        let s = &self.installed[&slot];
+        (s.input_offset, s.input_bytes, s.graphs.clone())
     }
 
     fn read_host_slice(&self, host: Host, len: usize) -> Vec<u8> {

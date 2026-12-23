@@ -903,7 +903,7 @@ fn run(args: &[String]) -> Result<()> {
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
 dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--profile] [--ignore-eos]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--batch-packed] [--batch-tails] [--profile] [--ignore-eos]
 dx_open_llm --ling3-plan PACK";
 
 /// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
@@ -1039,8 +1039,10 @@ fn run_ling3(args: &[String]) -> Result<()> {
     if profile && sim {
         return Err(Error::invalid("hardware profiling requires a DX-M1 card"));
     }
-    let batch = args.iter().any(|a| a == "--batch");
-    let own = ["--verify-tables", "--profile", "--batch"];
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let packed = has("--batch-packed");
+    let groups = dx_llm::ling3::device::Groups { batch: packed || has("--batch"), packed, tails: has("--batch-tails") };
+    let own = ["--verify-tables", "--profile", "--batch", "--batch-packed", "--batch-tails"];
     let args: Vec<String> = args.iter().filter(|a| !own.contains(&a.as_str())).cloned().collect();
     let [pack, rest @ ..] = &args[..] else { return Err(Error::invalid(LING3_USAGE)) };
     let o = ling3_options(rest, true)?;
@@ -1054,7 +1056,7 @@ fn run_ling3(args: &[String]) -> Result<()> {
         }
         None => None,
     };
-    let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false, verify, batch)?;
+    let (cfg, weights, mut npu) = dx_llm::ling3::device::open_with(&path, dx_rt_default_spin(), false, verify, groups)?;
     npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     if !sim {

@@ -505,6 +505,20 @@ pub trait Device {
         }
         Ok(())
     }
+    /// Whether the `n` graphs from `first` can run as one group in which each has an input of its own.
+    fn joins(&self, _first: usize, _n: usize) -> bool {
+        false
+    }
+    /// The graphs from `first` side by side, graph `first + j` on `inputs[j]`; `outs[j]` values go to `out` in order.
+    /// Only for graphs that [`Device::joins`] accepts.
+    fn run_joined(&mut self, first: usize, outs: &[usize], inputs: &[Vec<f32>], out: &mut [f32]) -> Result<()> {
+        let mut at = 0;
+        for (j, (n, x)) in outs.iter().zip(inputs).enumerate() {
+            self.run(first + j, x, &mut out[at..at + n])?;
+            at += n;
+        }
+        Ok(())
+    }
     /// Bytes a call of `graph` spans from its input offset: its input and its output region.
     fn extent(&self, graph: usize) -> Result<u64>;
     /// Run `graph` rebound to `row` with `upload` (its input, then carried bytes) at arena `at`.
@@ -636,6 +650,13 @@ pub struct SessionDevice {
     /// Where a group of head shards runs: apart from the experts, so that each place holds outputs of one layout.
     head_io: u64,
     written: Written,
+    /// Command lists of packed groups in the arena: by graph, its place in the group and the group's size. The lists of
+    /// one group fit only each other, so each one names its group.
+    lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    /// Where packed expert groups run.
+    packed_io: u64,
+    /// Where the group of a projection and its split-off rows runs, by the first graph.
+    joined: HashMap<usize, u64>,
     /// Table offsets in the arena, ascending.
     tables: Vec<u64>,
     input: Vec<u8>,
@@ -663,22 +684,56 @@ impl SessionDevice {
         self.input.clear();
         self.input.extend(input.iter().flat_map(|v| v.to_le_bytes()));
         self.input.resize(bytes, 0);
-        let sent: &Arc<[u8]> = &Arc::from(&self.input[..]);
+        self.send_group(io, members, outs, &vec![0..bytes; members.len()], out)
+    }
+
+    /// The group on `self.input`, of which member `j` reads the bytes `reads[j]`. It runs packed when every member
+    /// has a command list for its place.
+    fn send_group(
+        &mut self,
+        io: u64,
+        members: &[(usize, Option<u64>)],
+        outs: &[usize],
+        reads: &[std::ops::Range<usize>],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let packed = self.packed(members);
+        let sent: Arc<[u8]> = Arc::from(&self.input[..]);
+        // What each member reads: with inputs of their own, one may repeat while another changes.
+        let own =
+            |r: &std::ops::Range<usize>| if r.len() == sent.len() { sent.clone() } else { Arc::from(&sent[r.clone()]) };
+        let inputs: Vec<Arc<[u8]>> = reads.iter().map(own).collect();
         let (trace, tables, written, mut at) = (&mut self.trace, &self.tables, &mut self.written, 0);
         let start = std::time::Instant::now();
-        let us = self.session.arena_batch(io, members, sent, |j, y| {
+        let read = |j: usize, y: &[u8]| {
             let (graph, row) = members[j];
             finite(graph, y, &mut out[at..at + outs[j]])?;
-            written.check((io, j), (graph, row), sent, &y[..4 * outs[j]])?;
+            written.check((io, j), (graph, row), &inputs[j], &y[..4 * outs[j]])?;
             at += outs[j];
             if let Some(t) = trace {
                 let at = row.map(|row| row - tables.iter().rev().find(|&&b| b <= row).copied().unwrap_or(0));
-                t.write(graph, at, sent, y)?;
+                t.write(graph, at, &inputs[j], y)?;
             }
             Ok(())
-        })?;
+        };
+        let us = match packed {
+            Some(packed) => self.session.arena_packed(io, &packed, &sent, read)?,
+            None => self.session.arena_batch(io, members, &sent, read)?,
+        };
         self.count(members[0].0, start, us as u32);
         Ok(())
+    }
+
+    /// `members` with their command lists, if exactly this group was packed.
+    fn packed(&self, members: &[(usize, Option<u64>)]) -> Option<Vec<dx_rt::PackedMember>> {
+        let list = |(j, m): (usize, &(usize, Option<u64>))| self.lists.get(&(m.0, j, members.len())).copied();
+        let of = |(group, _)| group;
+        let group = list((0, members.first()?)).map(of)?;
+        let member = |(j, &(graph, row))| {
+            let (_, cmds) = list((j, &(graph, row))).filter(|l| l.0 == group)?;
+            Some(dx_rt::PackedMember { graph, row, cmds })
+        };
+        members.iter().enumerate().map(member).collect()
     }
 
     fn count(&mut self, graph: usize, start: std::time::Instant, device_us: u32) {
@@ -753,12 +808,33 @@ impl Device for SessionDevice {
 
     fn run_many(&mut self, members: &[(usize, Option<u64>)], input: &[f32], outs: &mut [f32]) -> Result<()> {
         let n = outs.len() / members.len().max(1);
-        self.group(self.io, members, &vec![n; members.len()], input, outs)
+        // Packed groups have a place of their own: the scratch of a lone call would lie on their outputs.
+        let io = if self.packed(members).is_some() { self.packed_io } else { self.io };
+        self.group(io, members, &vec![n; members.len()], input, outs)
     }
 
     fn run_shards(&mut self, first: usize, outs: &[usize], input: &[f32], out: &mut [f32]) -> Result<()> {
         let members: Vec<_> = (first..first + outs.len()).map(|g| (g, None)).collect();
         self.group(self.head_io, &members, outs, input, out)
+    }
+
+    fn joins(&self, first: usize, n: usize) -> bool {
+        let members: Vec<_> = (first..first + n).map(|g| (g, None)).collect();
+        self.joined.contains_key(&first) && self.packed(&members).is_some()
+    }
+
+    fn run_joined(&mut self, first: usize, outs: &[usize], inputs: &[Vec<f32>], out: &mut [f32]) -> Result<()> {
+        let io = *self.joined.get(&first).ok_or_else(|| Error::invalid("these graphs do not run as a group"))?;
+        let members: Vec<_> = (first..first + outs.len()).map(|g| (g, None)).collect();
+        let mut reads = Vec::with_capacity(outs.len());
+        self.input.clear();
+        for (j, x) in inputs.iter().enumerate() {
+            let at = self.input.len();
+            self.input.extend(x.iter().flat_map(|v| v.to_le_bytes()));
+            self.input.resize(at + self.io_bytes(first + j)?.0, 0);
+            reads.push(at..self.input.len());
+        }
+        self.send_group(io, &members, outs, &reads, out)
     }
 
     fn extent(&self, graph: usize) -> Result<u64> {
@@ -1139,6 +1215,30 @@ impl<D: Device> DeviceNpu<D> {
         Ok(())
     }
 
+    /// Whether `shards` can run as one group on an input each.
+    fn joins(&self, shards: &[(Bound, usize)]) -> bool {
+        shards.len() > 1
+            && shards.windows(2).all(|w| w[1].0.graph == w[0].0.graph + 1)
+            && self.dev.joins(shards[0].0.graph, shards.len())
+    }
+
+    /// `x` through row shards with input scales of their own, in one group.
+    fn joined(&mut self, shards: &[(Bound, usize)], x: &[f32], out: &mut [f32]) -> Result<()> {
+        let (mut inputs, mut gains) = (Vec::with_capacity(shards.len()), Vec::with_capacity(shards.len()));
+        for (b, _) in shards {
+            gains.push(self.encode(&b.enc, x));
+            inputs.push(self.xin.clone());
+        }
+        let rows: Vec<usize> = shards.iter().map(|(_, n)| *n).collect();
+        self.dev.run_joined(shards[0].0.graph, &rows, &inputs, out)?;
+        let mut at = 0;
+        for (n, gain) in rows.iter().zip(gains) {
+            out[at..at + n].iter_mut().for_each(|v| *v *= gain);
+            at += n;
+        }
+        Ok(())
+    }
+
     /// The routed experts `ids` and the shared expert (kept for [`Proj::Shared`]) in one group.
     fn batched_experts(&mut self, layer: usize, t: &Table, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()> {
         let mut members = Vec::with_capacity(ids.len() + 1);
@@ -1225,10 +1325,14 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
         let mut row = std::mem::take(&mut self.qrow);
         row.resize(if reorder { out.len() } else { 0 }, 0.0);
         let y = if reorder { &mut row[..] } else { &mut *out };
-        let mut at = 0;
-        for (b, n) in shards {
-            self.call(b, None, x, &mut y[at..at + n])?;
-            at += n;
+        if self.joins(&shards) {
+            self.joined(&shards, x, y)?;
+        } else {
+            let mut at = 0;
+            for (b, n) in shards {
+                self.call(b, None, x, &mut y[at..at + n])?;
+                at += n;
+            }
         }
         if reorder {
             self.q_rows.to_per_head(&self.mla, &row, out);
@@ -1378,6 +1482,167 @@ impl GroupRoom {
     }
 }
 
+/// Which calls [`open_with`] runs side by side. Everything is off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Groups {
+    /// A layer's routed experts with its shared expert, and the head's shards.
+    pub batch: bool,
+    /// The expert groups keep their outputs next to each other, so that no scratch is copied back. Needs `batch`.
+    pub packed: bool,
+    /// A projection in one group with its split-off rows, packed the same way.
+    pub tails: bool,
+}
+
+/// Command lists for packed groups, collected before the session exists.
+struct Lists<'a> {
+    files: &'a [PathBuf],
+    models: &'a [dx_rt::Model],
+    /// `(graph, place in the group, size of the group)`, and the list's offset in `bytes`.
+    at: HashMap<(usize, usize, usize), (usize, u64)>,
+    bytes: Vec<u8>,
+    groups: usize,
+}
+
+impl Lists<'_> {
+    /// Add a group of `graphs` whose inputs start at `inputs`; returns its arena bytes behind its `sent` input bytes.
+    fn add(&mut self, graphs: &[usize], inputs: &[u64], sent: u64) -> Result<u64> {
+        let members: Vec<_> = graphs.iter().zip(inputs).map(|(&g, &i)| (&self.models[g], i)).collect();
+        let places = dx_rt::packed_places(&members);
+        let mut made = Vec::with_capacity(graphs.len());
+        let mut own = (usize::MAX, Vec::new());
+        for (&g, &place) in graphs.iter().zip(&places) {
+            let m = &self.models[g];
+            if own.0 != g {
+                let mut list = vec![0; m.rmap.size as usize];
+                dxnn::Container::open(self.files[g].as_path())
+                    .and_then(|mut f| {
+                        // Sets where the payload begins.
+                        dxnn::parse(&mut f)?;
+                        f.read(m.rmap, &mut list)
+                    })
+                    .map_err(bad)?;
+                own = (g, list);
+            }
+            let list = dx_rt::packed_commands(&own.1, m, place)
+                .map_err(|e| bad(format!("{}: {}", self.files[g].display(), e.message)))?;
+            made.push((list, place.output));
+        }
+        let room = members.iter().map(|(m, _)| u64::from(m.output_arena)).sum();
+        dx_rt::check_packed(&made.iter().map(|(l, at)| (&l[..], *at)).collect::<Vec<_>>(), sent, room)?;
+        for (j, (&g, (list, _))) in graphs.iter().zip(&made).enumerate() {
+            self.at.insert((g, j, graphs.len()), (self.groups, self.bytes.len() as u64));
+            self.bytes.extend_from_slice(list);
+            self.bytes.resize(self.bytes.len().next_multiple_of(64), 0);
+        }
+        self.groups += 1;
+        Ok(room)
+    }
+}
+
+/// The packed groups of `m`, as [`open_with`] runs them.
+#[derive(Default)]
+struct PackedGroups {
+    lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    bytes: Vec<u8>,
+    /// Each joined projection's first graph, and which of `places` its group takes.
+    joined: Vec<(usize, usize)>,
+    /// Arena bytes of every place: one for each layout of outputs (see [`Written`]).
+    places: Vec<u64>,
+    /// Arena bytes of an expert group.
+    experts: u64,
+    /// Window bytes of the largest joined group.
+    window: u64,
+}
+
+/// The groups `groups` asks for; `routed` is how many routed experts a group has (0: none runs).
+fn packed_groups(
+    m: &Manifest,
+    models: &[dx_rt::Model],
+    cfg: &Config,
+    routed: usize,
+    groups: Groups,
+) -> Result<PackedGroups> {
+    let files = m.graphs();
+    let mut lists = Lists { files: &files, models, at: HashMap::new(), bytes: Vec::new(), groups: 0 };
+    let mut out = PackedGroups::default();
+    let (mut layouts, mut expert_layout) = (Vec::new(), None);
+    // Session indices, counted as [`DeviceNpu::new`] does: one file may serve several layers.
+    let mut next = 0;
+    for (li, l) in m.layers.iter().enumerate() {
+        let mut shared = Vec::new();
+        for (p, gs) in &l.proj {
+            let first = next;
+            next += gs.len();
+            if *p == Proj::Shared {
+                shared.extend(gs.iter().enumerate().map(|(j, g)| (first + j, g)));
+            }
+            if !groups.tails || gs.len() != 2 {
+                continue;
+            }
+            let two = [&models[first], &models[first + 1]];
+            let row = |g: &dx_rt::Model| Shape::of(g, (p.widths(cfg).0, g.output_bytes as usize / 4)).plain;
+            if !gs.iter().all(|g| matches!(g.input, Input::Plus { .. })) || !two.iter().all(|g| row(g)) {
+                continue;
+            }
+            let sent = u64::from(two[0].input_bytes) + u64::from(two[1].input_bytes);
+            let room = sent + lists.add(&[first, first + 1], &[0, two[0].input_bytes.into()], sent)?;
+            let layout = (sent, two[0].output_bytes, two[1].output_bytes, room);
+            let place = layouts.iter().position(|&l| l == layout).unwrap_or_else(|| {
+                layouts.push(layout);
+                out.places.push(room.next_multiple_of(ALIGN));
+                layouts.len() - 1
+            });
+            let back = two.iter().map(|g| u64::from(g.output_bytes).next_multiple_of(64)).sum::<u64>();
+            out.window = out.window.max(sent + back);
+            out.joined.push((first, place));
+        }
+        let Some(e) = &l.experts else { continue };
+        let expert = next;
+        next += 1 + usize::from(e.slots.is_some());
+        if !groups.packed || routed == 0 {
+            continue;
+        }
+        let mut graphs = vec![expert; routed];
+        // As [`DeviceNpu::batched_experts`] adds the shared one: from the table, or a graph on the same planes.
+        match shared[..] {
+            [] => graphs.push(expert),
+            [(at, g)] if g.input == (Input::TwoPlane { inv_x: e.inv_x, k: e.k }) => graphs.push(at),
+            _ => {}
+        }
+        // All layers' groups share one place, which must hold outputs of one layout (see [`Written`]).
+        let layout: Vec<_> = graphs.iter().map(|&g| (models[g].output_bytes, models[g].output_arena)).collect();
+        if *expert_layout.get_or_insert_with(|| layout.clone()) != layout {
+            return Err(bad(format!(
+                "layer {li}: packed groups need the same experts and shared expert in every layer"
+            )));
+        }
+        let sent = models[expert].input_bytes.into();
+        let room = lists.add(&graphs, &vec![0; graphs.len()], sent)?;
+        out.experts = out.experts.max((sent + room).next_multiple_of(ALIGN));
+    }
+    (out.lists, out.bytes) = (lists.at, lists.bytes);
+    Ok(out)
+}
+
+/// Write the command lists of `m`'s packed groups to `out`, for checks without a device: `gGGG-JofN.cmd` is what
+/// graph `GGG` runs at place `J` of a group of `N`. Returns how many there are.
+pub fn write_packed_lists(manifest: &Path, out: &Path) -> Result<usize> {
+    let m = Manifest::load(manifest)?.without_slots();
+    let cfg = Config::load(&m.checkpoint)?.truncated(m.layers.len())?;
+    let plan = dx_rt::SessionPlan::open(&m.graphs())?;
+    let all = Groups { batch: true, packed: true, tails: true };
+    // As many routed experts as [`GroupRoom::new`] lets into a group.
+    let routed = Some(cfg.num_experts_per_tok).filter(|n| (2..dx_rt::MAX_BATCH).contains(n)).unwrap_or(0);
+    let g = packed_groups(&m, plan.models(), &cfg, routed, all)?;
+    for (&(graph, j, n), &(_, at)) in &g.lists {
+        let len = dx_rt::COMMAND_BYTES as usize * plan.models()[graph].commands as usize;
+        let path = out.join(format!("g{graph:03}-{j}of{n}.cmd"));
+        std::fs::write(&path, &g.bytes[at as usize..][..len])
+            .map_err(|e| Error::system(&path.display().to_string(), &e))?;
+    }
+    Ok(g.lists.len())
+}
+
 fn small_window(need: u64, have: u64) -> Error {
     bad(format!("batched calls need an execution window of {need} bytes, and these graphs get {have}"))
 }
@@ -1395,8 +1660,24 @@ pub fn open(
     verify: bool,
     batch: bool,
 ) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
-    if slot_calls && batch {
+    open_with(manifest, spin_us, slot_calls, verify, Groups { batch, ..Groups::default() })
+}
+
+/// [`open`] with a choice of groups. The packed ones run changed copies of the graphs' command lists, which take
+/// arena room that [`memory`] does not count (about 6.9 MB for Ling-3.0-tiny).
+pub fn open_with(
+    manifest: &Path,
+    spin_us: u32,
+    slot_calls: bool,
+    verify: bool,
+    groups: Groups,
+) -> Result<(Config, HostWeights, DeviceNpu<SessionDevice>)> {
+    let batch = groups.batch;
+    if slot_calls && groups != Groups::default() {
         return Err(bad("slot calls and batched calls exclude each other"));
+    }
+    if groups.packed && !batch {
+        return Err(bad("packed expert groups need batched calls"));
     }
     let m = Manifest::load(manifest)?;
     let m = if slot_calls { m } else { m.without_slots() };
@@ -1448,6 +1729,14 @@ pub fn open(
             return Err(small_window(room.largest(), window));
         }
     }
+    let packed = packed_groups(&m, models, &cfg, room.routed, groups)?;
+    let packed_io = end;
+    end += packed.experts;
+    let places: Vec<u64> = packed.places.iter().map(|&bytes| (end, end += bytes).0).collect();
+    let joined = packed.joined.iter().map(|&(first, place)| (first, places[place])).collect::<HashMap<_, _>>();
+    let lists = packed.lists.into_iter().map(|(k, (group, at))| (k, (group, end + at))).collect();
+    let stored = if packed.bytes.is_empty() { Vec::new() } else { vec![(end, packed.bytes)] };
+    end += stored.iter().map(|(_, b)| (b.len() as u64).next_multiple_of(ALIGN)).sum::<u64>();
     let regions = if slot_calls {
         let mut list = 0u64;
         let mut slots = None;
@@ -1470,12 +1759,15 @@ pub fn open(
     } else {
         None
     };
-    let arena = dx_rt::Arena { bytes: end, files: layout.tables, ..Default::default() };
+    let arena = dx_rt::Arena { bytes: end, files: layout.tables, tables: stored };
     let session = plan.with_arena(arena).with_weight_verification(verify).load(dx_rt::Submission::Fast, spin_us)?;
     // The driver may have mapped less than the graphs can use.
     let r = session.residency();
     if (r.mapped_bytes as u64) < ALIGN + room.largest() && batch {
         return Err(small_window(room.largest(), (r.mapped_bytes as u64).saturating_sub(ALIGN)));
+    }
+    if !joined.is_empty() && ((r.mapped_bytes as u64) < ALIGN + packed.window || r.batch_capacity < 2) {
+        return Err(small_window(packed.window, (r.mapped_bytes as u64).saturating_sub(ALIGN)));
     }
     if (r.batch_capacity as usize) < room.members() {
         return Err(bad(format!(
@@ -1498,6 +1790,9 @@ pub fn open(
         output: Vec::new(),
         head_io,
         written: Written::default(),
+        lists,
+        packed_io,
+        joined,
     };
     let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;
     npu.set_batch(room.routed, room.shards > 0);
@@ -1638,6 +1933,9 @@ mod tests {
         slot_commands: Option<usize>,
         /// Member counts of the groups that ran side by side.
         groups: Vec<usize>,
+        /// Whether graphs with inputs of their own run as a group, and how many such groups ran.
+        joins: bool,
+        joined: usize,
     }
 
     fn overlap((a, al): (u64, u64), (b, bl): (u64, u64)) -> bool {
@@ -1696,6 +1994,19 @@ mod tests {
             let mut at = 0;
             for (j, n) in rows.iter().enumerate() {
                 self.run(first + j, input, &mut out[at..at + n])?;
+                at += n;
+            }
+            Ok(())
+        }
+        fn joins(&self, first: usize, n: usize) -> bool {
+            self.joins && first + n <= self.graphs.len()
+        }
+        fn run_joined(&mut self, first: usize, outs: &[usize], inputs: &[Vec<f32>], out: &mut [f32]) -> Result<()> {
+            self.joined += 1;
+            assert_eq!(outs.len(), inputs.len());
+            let mut at = 0;
+            for (j, (n, x)) in outs.iter().zip(inputs).enumerate() {
+                self.run(first + j, x, &mut out[at..at + n])?;
                 at += n;
             }
             Ok(())
@@ -1938,6 +2249,96 @@ mod tests {
         let ga = a.generate(&mut dev, &[5, 9], 5, None, |_, _| {}).unwrap();
         let gb = b.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
         assert_eq!(ga, gb);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opens the pack in `LING3_PACK` on a mock card of the DX-M1's size with every choice of groups and runs each
+    /// kind of call of every layer once. The mock refuses the plans the driver would refuse.
+    #[test]
+    #[ignore = "needs a real pack in LING3_PACK and 10 GB of memory"]
+    fn a_real_pack_opens_with_every_choice_of_groups() {
+        let path = PathBuf::from(std::env::var("LING3_PACK").unwrap());
+        let m = Manifest::load(&path).unwrap().without_slots();
+        for (packed, tails, batch) in
+            [(false, false, false), (false, false, true), (true, false, true), (false, true, false), (true, true, true)]
+        {
+            let (card, _guard) = dx_rt_test::MockCard::install(0xfb00_0000, dx_uapi::FAST_V2_MAX_MAPPING);
+            {
+                let mut c = card.lock().unwrap();
+                (c.exec_inf_us, c.device_memory) = (Some(5), true);
+            }
+            let (cfg, _, mut npu) = open_with(&path, 0, false, false, Groups { batch, packed, tails }).unwrap();
+            let d = &npu.dev;
+            let lists = if packed { 23 * 9 } else { 0 } + if tails { 48 } else { 0 };
+            assert_eq!(d.lists.len(), lists);
+            {
+                // Every record of every list reached card memory whole.
+                let c = card.lock().unwrap();
+                let base = c.uploads.iter().map(|u| u64::from(u.0)).min().unwrap();
+                for (&(graph, ..), &(_, at)) in &d.lists {
+                    let n = d.session.model(graph).unwrap().commands as usize;
+                    for r in c.memory[(base + at) as usize..][..960 * n].as_chunks::<960>().0 {
+                        let w = |i: usize| u32::from_le_bytes(r[4 * i..4 * i + 4].try_into().unwrap());
+                        assert!(w(0) != 0 && (0..237).fold(0, |a, i| a ^ w(i)) == w(237));
+                    }
+                }
+            }
+            if packed {
+                // The routed experts of one layer with the shared one of another do not fit each other.
+                let at = |li: usize| npu.tables[li].as_ref().unwrap().graph;
+                let own = |li: usize| npu.proj[li][&Proj::Shared][0].0.graph;
+                let group = |a: usize, b: usize| [vec![(at(a), None); 8], vec![(own(b), None)]].concat();
+                assert!(d.packed(&group(1, 1)).is_some() && d.packed(&group(1, 2)).is_none());
+                assert!(d.packed(&group(1, 1)[..8]).is_none() && d.packed(&[]).is_none());
+            }
+            let execs = card.lock().unwrap().executed_slots.len();
+            let mut x = vec![0.0; cfg.hidden_size];
+            for (li, l) in m.layers.iter().enumerate() {
+                x.fill(1.0 + li as f32);
+                if l.experts.is_some() {
+                    let mut out = vec![0.0; 8 * cfg.hidden_size];
+                    npu.experts(li, &[127, 0, 64, 3, 90, 17, 41, 126], &x, &mut out).unwrap();
+                    npu.proj(li, Proj::Shared, &x, &mut out[..cfg.hidden_size]).unwrap();
+                }
+                for (p, _) in l.proj.iter().filter(|(p, _)| *p != Proj::Shared) {
+                    let (k, n) = p.widths(&cfg);
+                    npu.proj(li, *p, &vec![1.0 + li as f32; k], &mut vec![0.0; n]).unwrap();
+                }
+            }
+            npu.head(&x, &mut vec![0.0; cfg.vocab_size]).unwrap();
+            // 306 single calls a token; a group is one.
+            let calls = card.lock().unwrap().executed_slots.len() - execs;
+            assert_eq!(calls, 306 - if batch { 23 * 8 + 19 } else { 0 } - if tails { 24 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_member_is_compared_with_its_own_input() {
+        let (one, two): ([Arc<[u8]>; 2], Arc<[u8]>) = ([Arc::from([1; 64]), Arc::from([2; 64])], Arc::from([3; 64]));
+        let mut w = Written::default();
+        w.check((0, 0), (4, None), &one[0], &[7; 128]).unwrap();
+        w.check((0, 1), (5, None), &one[1], &[8; 128]).unwrap();
+        // The first graph gets the same input again and rightly gives the same output; the second one's changed.
+        w.check((0, 0), (4, None), &one[0], &[7; 128]).unwrap();
+        assert!(w.check((0, 1), (5, None), &two, &[8; 128]).is_err());
+    }
+
+    #[test]
+    fn a_projection_and_its_split_rows_run_as_one_group() {
+        let dir = scratch("joined");
+        let cfg = tiny_config();
+        let (m, mut fake, _, bases) = pack_with(&dir, false, false);
+        fake.joins = true;
+        let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let (m, fake, _, bases) = pack_with(&dir, false, false);
+        let mut serial = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let mut a = Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap();
+        let mut b = Runner::new(cfg.clone(), tiny_weights(&cfg), 32, 1).unwrap();
+        for &t in &[1u32, 7, 3, 12] {
+            assert_eq!(a.step(&mut dev, t).unwrap(), b.step(&mut serial, t).unwrap());
+        }
+        // Layer 0's input projection is the only one in two parts; their scales differ. The head goes through its own path.
+        assert_eq!((dev.device().joined, serial.device().joined), (4, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

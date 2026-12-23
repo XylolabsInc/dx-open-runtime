@@ -33,6 +33,16 @@ pub struct ArenaCall {
 /// Most members of one [`Session::arena_batch`].
 pub const MAX_BATCH: usize = dx_uapi::MAX_OPS;
 
+/// One member of [`Session::arena_packed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedMember {
+    pub graph: usize,
+    /// Rebind the full WEIGHT region to a span inside the arena.
+    pub row: Option<u64>,
+    /// Arena offset of the member's own command list: [`super::packed_commands`] for its place in this group.
+    pub cmds: u64,
+}
+
 /// Bytes of one command record.
 pub const COMMAND_BYTES: u64 = 960;
 
@@ -289,7 +299,7 @@ impl Session {
         input: u64,
         members: &[(usize, Option<u64>)],
         upload: &[u8],
-        mut read: impl FnMut(usize, &[u8]) -> Result<()>,
+        read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
         if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
@@ -342,21 +352,98 @@ impl Session {
         if PAGE + extent > self.device.os.window_len() as u64 {
             return Err(Error::runtime("arena batch I/O exceeds the execution window"));
         }
+        self.run_group(&plan, &spans, upload, read)
+    }
+
+    /// [`Session::arena_batch`] with the outputs next to each other, so that only they are copied back: every member
+    /// runs a command list of its own, stored in the arena, that keeps its scratch behind all outputs
+    /// (see [`super::packed_places`]). `upload` holds the members' inputs; which part a member reads is in its list.
+    /// The caller answers for the lists: they must be made for this order of these graphs.
+    pub fn arena_packed(
+        &mut self,
+        input: u64,
+        members: &[PackedMember],
+        upload: &[u8],
+        read: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        if self.is_in_flight() {
+            return Err(Error::runtime("previous request incomplete"));
+        }
+        let state = self.arena.as_ref().ok_or_else(|| Error::invalid("session has no arena"))?;
+        if state.failed {
+            return Err(Error::runtime("an arena call previously failed"));
+        }
+        if members.len() < 2 || members.len() > self.batch_capacity as usize {
+            return Err(Error::invalid(format!(
+                "a packed group takes 2 to {} members, not {}",
+                self.batch_capacity,
+                members.len()
+            )));
+        }
+        let sent = u32::try_from(upload.len()).map_err(|_| Error::invalid("packed group input too large"))?;
+        let mut plan = Plan::default();
+        let mut spans = Vec::with_capacity(members.len());
+        let (mut at, mut scratch) = (u64::from(sent), 0);
+        for (i, p) in members.iter().enumerate() {
+            let g = self.graphs.get(p.graph).ok_or_else(|| Error::range("graph index out of range"))?;
+            let m = &g.model;
+            let binding = ArenaBinding { cmds: Some(p.cmds), input_bytes: Some(sent), ..Default::default() };
+            let call = ArenaCall { graph: p.graph, input, row: p.row };
+            let mut one = call.plan(m, &g.request, state, self.spin, (true, true), binding)?;
+            // The driver puts the next output this far behind; the member's scratch lies further back.
+            let len = u64::from(m.output_bytes).next_multiple_of(64);
+            one.graph[0].output_arena = len as u32;
+            if i == 0 {
+                plan = one;
+            } else {
+                plan.graph[i] = one.graph[0];
+            }
+            spans.push((at as usize, m.output_bytes as usize));
+            at += len;
+            scratch += u64::from(m.output_arena) - len;
+        }
+        plan.count = members.len() as u32;
+        // The driver keeps commands and weights clear of the last member's region, so that one covers all scratch.
+        let last = &mut plan.graph[members.len() - 1].output_arena;
+        *last = u32::try_from(u64::from(*last) + scratch).map_err(|_| Error::invalid("packed group too large"))?;
+        let extent = at + scratch;
+        span(input, extent, state.bytes)?;
+        for p in members {
+            let m = &self.graphs[p.graph].model;
+            let (weight, list) = (u64::from(m.weight.size), COMMAND_BYTES * u64::from(m.commands));
+            if p.row.is_some_and(|row| overlaps(row, weight, input, extent)) || overlaps(p.cmds, list, input, extent) {
+                return Err(Error::invalid("arena row or command list overlaps the packed group's I/O"));
+            }
+        }
+        if PAGE + at > self.device.os.window_len() as u64 {
+            return Err(Error::runtime("packed group I/O exceeds the execution window"));
+        }
+        self.run_group(&plan, &spans, upload, read)
+    }
+
+    /// Run a checked group plan. `spans`: every member's output, counted from the input.
+    fn run_group(
+        &mut self,
+        plan: &Plan,
+        spans: &[(usize, usize)],
+        upload: &[u8],
+        mut read: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
         host_mut(&mut self.device.os, Host::Window(PAGE as usize), upload.len()).copy_from_slice(upload);
-        for &(at, len) in &spans {
+        for &(at, len) in spans {
             host_mut(&mut self.device.os, Host::Window(PAGE as usize + at), len).fill(0xFF);
         }
         let slot = plan.slot;
         // Both stay set after any error below: no later call of any kind runs in this session.
         self.arena.as_mut().unwrap().failed = true;
         self.pending = true;
-        self.device.install(&plan, None)?;
+        self.device.install(plan, None)?;
         self.device.execute(slot, true)?;
         if let Some(c) = &mut self.output_check {
             c.skip_call();
         }
         let mut us = 0;
-        for i in 0..members.len() {
+        for i in 0..spans.len() {
             us += u64::from(self.device.result(i)?.inf_time);
         }
         for (i, &(at, len)) in spans.iter().enumerate() {

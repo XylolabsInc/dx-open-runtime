@@ -722,6 +722,61 @@ fn an_arena_batch_output_the_caller_refuses_ends_the_session() {
     assert!(s.arena_batch(256, &members, &[9; 64], |_, _| Ok(())).is_err());
 }
 
+#[test]
+fn a_packed_group_puts_outputs_together_and_scratch_last() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let files = f.graphs(&[(b"first weights", 1), (b"second weights", 1)]);
+    let arena = Arena { bytes: 4 * PAGE, ..Default::default() };
+    let mut s = SessionPlan::open(&files).unwrap().with_arena(arena).load(Submission::Fast, 0).unwrap();
+    let base = s.arena.as_ref().unwrap().base;
+    // 64 of its 128 OUTPUT bytes are scratch in the first graph, none in the second.
+    s.graphs[0].model.output_bytes = 64;
+    let lists = 2 * PAGE;
+    let members = [
+        PackedMember { graph: 0, row: Some(1024), cmds: lists },
+        PackedMember { graph: 1, row: None, cmds: lists + 960 },
+        PackedMember { graph: 0, row: None, cmds: lists + 1920 },
+    ];
+    let mut seen = Vec::new();
+    let read = |i: usize, y: &[u8]| {
+        assert!(y.iter().all(|&b| b == 0xFF));
+        seen.push((i, y.len()));
+        Ok(())
+    };
+    // Inputs of 64 bytes each, two of them in one upload.
+    assert_eq!(s.arena_packed(256, &members, &[9; 128], read).unwrap(), 15);
+    assert_eq!(seen, [(0, 64), (1, 128), (2, 64)]);
+    {
+        let slot = *card.lock().unwrap().executed_slots.last().unwrap();
+        let (at, sent, g) = s.device.os.installed_plan(slot);
+        assert_eq!((g.len(), at, sent), (3, base as usize + 256, 128));
+        assert_eq!(g.iter().map(|g| g.output_bytes).collect::<Vec<_>>(), [64, 128, 64]);
+        // Next outputs follow at once; the last region covers the scratch of all: 64 + 0 + 64.
+        assert_eq!(g.iter().map(|g| g.output_arena).collect::<Vec<_>>(), [64, 128, 64 + 128]);
+        assert_eq!(g.iter().map(|g| u64::from(g.cmd_offset) - base - lists).collect::<Vec<_>>(), [0, 960, 1920]);
+        assert_eq!(u64::from(g[0].weight_offset), base + 1024);
+    }
+    let execs = card.lock().unwrap().executed_slots.len();
+    let mut run =
+        |input: u64, members: &[PackedMember], n: usize| s.arena_packed(input, members, &[9; 128][..n], |_, _| Ok(()));
+    let with = |i: usize, f: fn(&mut PackedMember)| {
+        let mut m = members;
+        f(&mut m[i]);
+        m
+    };
+    assert!(run(256, &members[..1], 128).is_err());
+    assert!(run(256, &members, 32).is_err());
+    assert!(run(4 * PAGE - 256, &members, 128).is_err());
+    // I/O from 256 to 768: a list or a row under the last member's scratch is refused for every member.
+    assert!(run(256, &with(0, |m| m.cmds = 704), 128).is_err());
+    assert!(run(256, &with(2, |m| m.cmds = 704), 128).is_err());
+    assert!(run(256, &with(0, |m| m.row = Some(704)), 128).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+    run(256, &with(0, |m| m.row = Some(768)), 128).unwrap();
+}
+
 /// Three graphs with inputs and outputs of different sizes, on a card whose device memory keeps every byte.
 fn checked_session(f: &Fixture) -> (Arc<Mutex<MockCard>>, Session) {
     let card = MockCard::fresh();

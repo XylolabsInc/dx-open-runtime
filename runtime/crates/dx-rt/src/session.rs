@@ -33,6 +33,8 @@ use std::time::Duration;
 mod arena;
 #[path = "session/output_check.rs"]
 mod output_check;
+#[path = "session/packed.rs"]
+mod packed;
 #[path = "session/resident.rs"]
 mod resident;
 #[cfg(test)]
@@ -41,7 +43,8 @@ mod tests;
 #[path = "session/verify.rs"]
 mod verify;
 use arena::ArenaState;
-pub use arena::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, MAX_BATCH};
+pub use arena::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, MAX_BATCH, PackedMember};
+pub use packed::{Place, check_packed, packed_commands, packed_places};
 pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
 use verify::{ArenaTables, SharedWeights};
