@@ -9,7 +9,7 @@
 
 use crate::multimodal::{PromptPlan, Splice};
 use crate::sample::{Mt19937_64, sample};
-use crate::{Engine, Error, Result, Timing, ms};
+use crate::{Engine, Error, KvDtype, Numerics, Result, Timing, ms};
 use dx_profiler::{HostOpKind, Profiler};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -149,6 +149,30 @@ pub fn number<T: std::str::FromStr>(text: &str) -> Result<T> {
         Some(b'+') | None => Err(Error::invalid(format!("invalid number: {text}"))),
         _ => text.parse().map_err(|_| Error::invalid(format!("invalid number: {text}"))),
     }
+}
+
+/// Marks how the C library rounds the functions that the host math calls. glibc 2.39 and 2.43 differ
+/// in the last bit of some values, and so do the logits of decoders that call them.
+fn math_fingerprint() -> String {
+    let points = (0..8192).map(|i| std::hint::black_box((i as f32 - 6144.0) * 0.003_1));
+    let bits = points.flat_map(|x| [x.exp().to_bits(), x.tanh().to_bits()]);
+    format!("{:08x}", bits.fold(0x811c_9dc5_u32, |h, b| (h ^ b).wrapping_mul(0x0100_0193)))
+}
+
+/// Write `run.json` into the output folder: the host arithmetic that a second run needs to give
+/// the same logits, and whether a card or the simulator ran the graphs.
+pub fn write_run_info(output: &Path, tool: &str, numerics: Numerics, kv_dtype: KvDtype, prefill: bool) -> Result<()> {
+    let info = serde_json::json!({
+        "tool": tool,
+        "device": if dx_rt::SIMULATED { "simulated" } else { "card" },
+        "arch": std::env::consts::ARCH,
+        "libm": math_fingerprint(),
+        "numerics": numerics.name(),
+        "kv_dtype": kv_dtype.name(),
+        "prefill": prefill,
+    });
+    let path = output.join("run.json");
+    std::fs::write(&path, format!("{info:#}\n")).map_err(write_err(&path))
 }
 
 fn create(path: &Path) -> Result<BufWriter<File>> {

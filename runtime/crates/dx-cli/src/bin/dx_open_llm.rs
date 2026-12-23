@@ -5,7 +5,7 @@
 #[path = "../version.rs"]
 mod version;
 
-use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt};
+use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt, write_run_info};
 use dx_llm::multimodal::{
     AudioPreset, AudioSpec, EmbedSpec, MediaInputs, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
     parse_splice_arg,
@@ -454,6 +454,7 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         reference: o.reference.clone(),
         profiler: profiler.clone(),
     };
+    write_run_info(&options.output, env!("CARGO_BIN_NAME"), o.numerics, o.kv_dtype, o.prefill)?;
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;

@@ -145,6 +145,15 @@ impl Numerics {
             _ => Err(Error::invalid("numerics must be default, compat-3.0 or fast")),
         }
     }
+
+    /// The name [`Numerics::parse`] reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Compat30 => "compat-3.0",
+            Self::Fast => "fast",
+        }
+    }
 }
 
 /// KV-cache storage precision for host attention.
@@ -171,6 +180,15 @@ impl KvDtype {
             "bf16" => Ok(Self::Bf16),
             "int8" => Ok(Self::Int8),
             _ => Err(Error::invalid("kv-dtype must be fp32, bf16 or int8")),
+        }
+    }
+
+    /// The name [`KvDtype::parse`] reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
         }
     }
 }

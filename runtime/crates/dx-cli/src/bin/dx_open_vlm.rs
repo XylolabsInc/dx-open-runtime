@@ -7,6 +7,7 @@
 #[path = "../version.rs"]
 mod version;
 
+use dx_llm::driver::write_run_info;
 use dx_llm::multimodal::{
     AudioPreset, AudioSpec, EmbedSpec, MediaInputs, PromptPlan, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
     parse_splice_arg,
@@ -605,6 +606,8 @@ fn run() -> Result<()> {
     if o.verify_shared_weights {
         m.proj.post_load_weight_report()?.check("post_load")?;
     }
+    let numerics = if o.fast_math { Numerics::Fast } else { Numerics::Default };
+    write_run_info(&o.output, env!("CARGO_BIN_NAME"), numerics, o.kv_dtype, o.prefill)?;
     for rep in 0..o.repeat {
         for ids in &o.ids {
             run_prompt(&mut m, &o, ids, &splices, rep)?;
