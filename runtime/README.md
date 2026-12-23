@@ -7,7 +7,7 @@ Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2
 
 ## Build
 
-[`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#quickstart-for-agents)). To build with Cargo directly:
+[`scripts/install.sh`](../scripts/install.sh) builds and installs the tools (see the [README](../README.md#quickstart)). To build with Cargo directly:
 
 ```sh
 cargo build --release --locked --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
