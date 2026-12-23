@@ -266,7 +266,7 @@ dependencies = [
 [[package]]
 name = "dxcc-command"
 version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=c22184ba0c32c1bb14bcaae7e258a4f602ab803c#c22184ba0c32c1bb14bcaae7e258a4f602ab803c"
+source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
 dependencies = [
  "thiserror",
 ]
@@ -274,7 +274,7 @@ dependencies = [
 [[package]]
 name = "dxcc-container"
 version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=c22184ba0c32c1bb14bcaae7e258a4f602ab803c#c22184ba0c32c1bb14bcaae7e258a4f602ab803c"
+source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -284,7 +284,7 @@ dependencies = [
 [[package]]
 name = "dxcc-sim"
 version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=c22184ba0c32c1bb14bcaae7e258a4f602ab803c#c22184ba0c32c1bb14bcaae7e258a4f602ab803c"
+source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
 dependencies = [
  "anyhow",
  "clap",
@@ -299,7 +299,7 @@ dependencies = [
 [[package]]
 name = "dxcc-target"
 version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=c22184ba0c32c1bb14bcaae7e258a4f602ab803c#c22184ba0c32c1bb14bcaae7e258a4f602ab803c"
+source = "git+https://github.com/XylolabsInc/dx-open-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
 dependencies = [
  "dxcc-command",
  "thiserror",
