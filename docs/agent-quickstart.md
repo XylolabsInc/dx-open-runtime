@@ -55,7 +55,7 @@ cargo build --release --locked --manifest-path runtime/Cargo.toml
 ./scripts/install.sh
 ```
 
-`install.sh` reuses that build, copies the nine tools to `$PREFIX/bin` and
+`install.sh` reuses that build, copies the ten tools to `$PREFIX/bin` and
 runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 `dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
 without Rust, `./scripts/install.sh --prebuilt --version v0.5.0` installs the
