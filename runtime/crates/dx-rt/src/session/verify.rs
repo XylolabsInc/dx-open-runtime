@@ -154,6 +154,12 @@ impl Session {
     /// legacy file using the session's original planning hashes.
     pub fn close_and_verify_shared_weights(mut self) -> Result<SharedWeightReport> {
         let weights = self.shared_weights.take();
+        if cfg!(all(not(test), feature = "sim")) {
+            return match weights {
+                Some(weights) => weights.verify(&mut self.device, &mut self.weight_readback),
+                None => Ok(SharedWeightReport::default()),
+            };
+        }
         drop(self);
         match weights {
             Some(weights) => weights.verify(&mut Device::open()?, &mut None),

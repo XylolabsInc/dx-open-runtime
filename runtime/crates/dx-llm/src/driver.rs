@@ -227,8 +227,12 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
     let mut trace = if options.trace && reference.is_none() && !ids_trace { Some(create(&trace_path)?) } else { None };
     // The token each predicting position is scored against.
     let target = |position: usize| prompt.get(position + 1).or(truth.last()).copied().unwrap_or(-1);
-    writeln!(csv, "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms,host_cpu_ms,since_prompt_ms")
-        .map_err(write_err(&csv_path))?;
+    let columns = if dx_rt::SIMULATED {
+        "pos,stage,sim_wall_ms,npu_est_ms,sim_runtime_ms,prediction,sim_head_ms,head_npu_est_sum_ms,host_cpu_ms,sim_since_prompt_ms"
+    } else {
+        "pos,stage,wall_ms,npu_ms,runtime_ms,prediction,head_ms,head_npu_sum_ms,host_cpu_ms,since_prompt_ms"
+    };
+    writeln!(csv, "{columns}").map_err(write_err(&csv_path))?;
     engine.prepare_prompt(&prompt)?;
     let prompt_start = Instant::now();
     let mut next = -1;

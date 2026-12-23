@@ -4,28 +4,17 @@
 use super::*;
 use crate::mock::{Call, DropEvent, MEM_SIZE, MockCard};
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::process::Command as ProcessCommand;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[path = "test_graph.rs"]
+mod test_graph;
+use test_graph::{Fixture, write_graph_with_commands};
 
 const RMAP: [u8; 960] = [3; 960];
 
-struct Fixture(PathBuf);
-
 impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "dx-rt-weights-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
     fn graphs(&self, weights: &[(&[u8], u32)]) -> Vec<PathBuf> {
         weights
             .iter()
@@ -39,65 +28,15 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 fn write_graph(path: &Path, weights: &[u8], rows: u32) {
-    let memory = |name: &str, bytes| format!(r#"{{"name":"{name}","type":"DRAM","offset":0,"size":{bytes}}}"#);
-    let tensor = |name: &str, channels, region: &str| {
-        format!(
-            r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{region},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
-        )
-    };
-    let input = memory("INPUT", rows as usize * 64);
-    let output = memory("OUTPUT", rows as usize * 128);
-    let weight = memory("WEIGHT", weights.len());
-    let rmap = memory("RMAP", RMAP.len());
-    let temp = memory("TEMP", 0);
-    let graph =
-        r#"{"graphs":[{"name":"linear","device":"NPU"}],"toposort_order":["linear"],"inputs":["x"],"outputs":["y"]}"#;
-    let info = format!(
-        r#"{{"name":"linear","version":{{"npu":"M1A_4K"}},"counts":{{"cmd":1}},"memory":[{rmap},{weight},{input},{output},{temp}],"inputs":[{}],"outputs":[{}]}}"#,
-        tensor("x", 16, &input),
-        tensor("y", 32, &output)
-    );
-    let mut size = 0;
-    let mut section = |kind: &str, len| {
-        let offset = size;
-        size += len;
-        format!(r#"{{"type":"{kind}","offset":{offset},"size":{len}}}"#)
-    };
-    let graph_meta = section("str", graph.len());
-    let info_meta = section("str", info.len());
-    let weight_blob = section("bytes", weights.len());
-    let rmap_blob = section("bytes", RMAP.len());
-    let mut offset = 32;
-    let header = loop {
-        let text = format!(
-            r#"{{"version":9,"schema_version":1,"payload_offset":{offset},"payload_size":{size},"hw_config":{{"chip_version":"M1A","mac":4}},"data":{{"graph_info":{graph_meta},"compiled_data":{{"M1A_4K":{{"linear":{{"rmap_info":{info_meta},"rmap":{rmap_blob},"weight":{weight_blob}}}}}}}}}}}"#
-        );
-        if offset == 32 + text.len() {
-            break text;
-        }
-        offset = 32 + text.len();
-    };
-    let mut file = fs::File::create(path).unwrap();
-    for word in [u32::from_le_bytes(*b"DXNN"), 9, header.len() as u32, 0, dxnn::crc32(header.as_bytes()), 0, 0, 0] {
-        file.write_all(&word.to_le_bytes()).unwrap();
-    }
-    for bytes in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights, &RMAP] {
-        file.write_all(bytes).unwrap();
-    }
+    write_graph_with_commands(path, weights, rows, [16, 32], &RMAP, 0);
 }
 
 fn upload_to_mock(plan: &SessionPlan, mem_size: u64) -> Result<(Vec<ResidentGraph>, u64)> {
     let mut graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
     let top = place_graphs(&mut graphs, &plan.weights, mem_size)?;
     let mut device = Device::open()?;
-    upload_graphs(&mut graphs, &plan.paths, &plan.weights, |bytes, offset| device.upload(bytes, offset))?;
+    upload_graphs(&mut graphs, &plan.paths, &plan.weights, &mut device)?;
     Ok((graphs, top))
 }
 

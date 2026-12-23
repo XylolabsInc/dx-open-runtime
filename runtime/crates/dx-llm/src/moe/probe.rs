@@ -30,6 +30,7 @@ pub const ABS: f32 = 5e-4;
 pub const REL: f32 = 5e-4;
 /// Cosine floor of every call against dxcc-sim.
 pub const COS: f64 = 0.99999;
+pub(super) const NPU_TIME_FIELD: &str = if dx_rt::SIMULATED { "npu_est_us" } else { "fw_us" };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -185,13 +186,13 @@ pub fn drive(
             let offset = TABLE + u64::from(id) * calls.stride;
             let upload = (j == 0).then(|| &x[r * ib..(r + 1) * ib]);
             out.fill(0.);
-            let fw = call(offset, upload, bytemuck::cast_slice_mut(&mut out))?;
+            let us = call(offset, upload, bytemuck::cast_slice_mut(&mut out))?;
             outputs.extend_from_slice(bytemuck::cast_slice(&out));
             let want = &expect[k * n..(k + 1) * n];
             let c = compare(&out, want);
             diffs += usize::from(!c.ok);
             emit(format!(
-                "call {k} row={r} token={} id={id} weight=+{offset} input={} fw_us={fw} exact={}/{} max_abs={:.3e} cos={:.8} {}",
+                "call {k} row={r} token={} id={id} weight=+{offset} input={} {NPU_TIME_FIELD}={us} exact={}/{} max_abs={:.3e} cos={:.8} {}",
                 row.token,
                 if upload.is_some() { "upload" } else { "kept" },
                 c.exact,

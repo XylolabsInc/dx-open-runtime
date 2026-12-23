@@ -10,6 +10,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+sim = ["dx-uapi/lazy-mapping"]
+
 [dependencies]
 dx-uapi.workspace = true
 dxnn.workspace = true

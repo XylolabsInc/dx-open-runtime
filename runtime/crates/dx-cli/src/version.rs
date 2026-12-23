@@ -7,7 +7,8 @@
 pub fn printed(tool: &str) -> bool {
     let asked = std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V");
     if asked {
-        println!("{tool}, dx-open-runtime {}", env!("DX_OPEN_BUILD"));
+        let build = option_env!("DX_OPEN_BUILD").unwrap_or("not a release (commit unknown)");
+        println!("{tool}, dx-open-runtime {build}");
     }
     asked
 }

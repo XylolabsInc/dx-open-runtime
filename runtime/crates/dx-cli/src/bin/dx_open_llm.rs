@@ -20,7 +20,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
+const USAGE: &str = concat!(
+    env!("CARGO_BIN_NAME"),
+    " --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
             [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
             [--plan] [--embed [--planes 1|2] [--pack-texts]] [--continuation-only]
@@ -33,7 +35,8 @@ const USAGE: &str = "dx_open_llm --pack DIR --graphs DIR --output DIR --ids FILE
             [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
             [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]
             [--profile TRACE.json] [--profile-summary] [--profile-json SUMMARY.json] [--profile-label LABEL] [--peak-bw-gbs GB/s]
-";
+"
+);
 
 #[derive(Debug)]
 struct Options {
@@ -422,8 +425,9 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         None
     };
     let r = engine.residency();
+    let load = if dx_rt::SIMULATED { "sim_load_ms" } else { "load_ms" };
     println!(
-        "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} head_shards={} batch_capacity={} ctx={} fp32_kv_bytes={}",
+        "{load}={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} head_shards={} batch_capacity={} ctx={} fp32_kv_bytes={}",
         start.elapsed().as_secs_f64() * 1000.0,
         r.graphs,
         r.device_bytes,
@@ -623,7 +627,13 @@ fn embed_packed(engine: &mut dense::Decoder, o: &Options, output: &std::path::Pa
     let lens: Vec<usize> = texts.iter().map(Vec::len).collect();
     let mut frames = dense::pack_frames(&lens, rows);
     frames.extend((0..texts.len()).filter(|&t| lens[t] > rows).map(|t| vec![t]));
-    let mut csv = String::from("frame,texts,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms\n");
+    let sim = dx_rt::SIMULATED;
+    let wall = if sim { "sim_wall_ms" } else { "wall_ms" };
+    let mut csv = String::from(if sim {
+        "frame,texts,tokens,sim_wall_ms,npu_est_ms,sim_runtime_ms,host_ms\n"
+    } else {
+        "frame,texts,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms\n"
+    });
     let mut total = 0.0;
     for (i, frame) in frames.iter().enumerate() {
         let parts: Vec<&[i64]> = frame.iter().map(|&t| texts[t].as_slice()).collect();
@@ -653,11 +663,11 @@ fn embed_packed(engine: &mut dense::Decoder, o: &Options, output: &std::path::Pa
             timing.device,
             timing.runtime
         );
-        println!("frame={i} texts={} tokens={tokens} wall_ms={wall_ms:.3}", frame.len());
+        println!("frame={i} texts={} tokens={tokens} {wall}={wall_ms:.3}", frame.len());
     }
     let path = output.join("frames.csv");
     std::fs::write(&path, csv).map_err(|e| Error::system(&path.display().to_string(), &e))?;
-    println!("packed texts={} frames={} wall_ms={total:.3}", texts.len(), frames.len());
+    println!("packed texts={} frames={} {wall}={total:.3}", texts.len(), frames.len());
     Ok(())
 }
 
@@ -680,8 +690,10 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
         None
     };
     let r = engine.residency();
+    let sim = dx_rt::SIMULATED;
+    let load = if sim { "sim_load_ms" } else { "load_ms" };
     println!(
-        "load_ms={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} prefill_rows={} ctx={} embed_dim={}",
+        "{load}={:.3} graphs={} device_bytes={} pinned_buffers={}/{} mapped_bytes={} spin_us={} prefill_rows={} ctx={} embed_dim={}",
         start.elapsed().as_secs_f64() * 1000.0,
         r.graphs,
         r.device_bytes,
@@ -715,17 +727,27 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
         let emb_path = output.join(format!("{stem}.embed.f32"));
         let bytes: Vec<u8> = vec.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(&emb_path, &bytes).map_err(|e| Error::system(&emb_path.display().to_string(), &e))?;
-        let tok_per_s = if wall_ms > 0.0 { tokens.len() as f64 / (wall_ms / 1000.0) } else { 0.0 };
         let host_ms = (wall_ms - timing.runtime).max(0.0);
         let csv_path = output.join(format!("{stem}.csv"));
-        let csv = format!(
-            "prompt,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms,tok_per_s\n{stem},{},{wall_ms:.3},{:.3},{:.3},{host_ms:.3},{tok_per_s:.2}\n",
-            tokens.len(),
-            timing.device,
-            timing.runtime,
-        );
+        let count = tokens.len();
+        let rate = (!sim).then(|| if wall_ms > 0.0 { count as f64 / (wall_ms / 1000.0) } else { 0.0 });
+        let csv = if let Some(tok_per_s) = rate {
+            format!(
+                "prompt,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms,tok_per_s\n{stem},{count},{wall_ms:.3},{:.3},{:.3},{host_ms:.3},{tok_per_s:.2}\n",
+                timing.device, timing.runtime,
+            )
+        } else {
+            format!(
+                "prompt,tokens,sim_wall_ms,npu_est_ms,sim_runtime_ms,host_ms\n{stem},{count},{wall_ms:.3},{:.3},{:.3},{host_ms:.3}\n",
+                timing.device, timing.runtime,
+            )
+        };
         std::fs::write(&csv_path, csv).map_err(|e| Error::system(&csv_path.display().to_string(), &e))?;
-        println!("done={stem} prompt_tokens={} wall_ms={wall_ms:.3} tok_per_s={tok_per_s:.2}", tokens.len());
+        if let Some(tok_per_s) = rate {
+            println!("done={stem} prompt_tokens={count} wall_ms={wall_ms:.3} tok_per_s={tok_per_s:.2}");
+        } else {
+            println!("done={stem} prompt_tokens={count} sim_wall_ms={wall_ms:.3}");
+        }
     }
     if let Some(p) = profiler {
         if let Some(path) = &o.profile_trace {
@@ -808,6 +830,9 @@ fn run(args: &[String]) -> Result<()> {
         return run_ling3_sim(&args[2..]);
     }
     let o = parse(args)?;
+    if dx_rt::SIMULATED && (o.profile_trace.is_some() || o.profile_summary || o.profile_json.is_some()) {
+        return Err(Error::invalid("hardware profiling requires a DX-M1 card"));
+    }
     if o.embed {
         let graphs = o.graphs.as_deref().expect("validated");
         // Reject before selecting the default resident decoder, which bypasses the embed loader.
@@ -964,6 +989,9 @@ fn ling3_prompts(
         let n = out.len().saturating_sub(1).max(1) as f64;
         let line: Vec<String> = out.iter().map(u32::to_string).collect();
         println!("{}: {}", path.display(), line.join(" "));
+        if tag == "ling3" && dx_rt::SIMULATED {
+            continue;
+        }
         eprintln!(
             "{tag}: {} prompt tokens, {} generated, TTFT {ttft:.1} ms, {:.2} ms/token decode ({:.2} in NPU calls), \
              {wall:.0} ms wall",
@@ -1007,6 +1035,10 @@ fn run_ling3(args: &[String]) -> Result<()> {
     }
     let verify = args.iter().any(|a| a == "--verify-tables");
     let profile = args.iter().any(|a| a == "--profile");
+    let sim = dx_rt::SIMULATED;
+    if profile && sim {
+        return Err(Error::invalid("hardware profiling requires a DX-M1 card"));
+    }
     let batch = args.iter().any(|a| a == "--batch");
     let own = ["--verify-tables", "--profile", "--batch"];
     let args: Vec<String> = args.iter().filter(|a| !own.contains(&a.as_str())).cloned().collect();
@@ -1025,7 +1057,9 @@ fn run_ling3(args: &[String]) -> Result<()> {
     let (cfg, weights, mut npu) = dx_llm::ling3::device::open(&path, dx_rt_default_spin(), false, verify, batch)?;
     npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
-    eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
+    if !sim {
+        eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
+    }
     if !npu.has_head() {
         eprintln!("ling3: the pack has no head; logits are zero and the tokens mean nothing");
     }
@@ -1082,19 +1116,20 @@ fn run_ling3_sim(args: &[String]) -> Result<()> {
     r
 }
 
-fn main() -> ExitCode {
-    if version::printed("dx_open_llm") {
+pub(crate) fn main() -> ExitCode {
+    let tool = env!("CARGO_BIN_NAME");
+    if version::printed(tool) {
         return ExitCode::SUCCESS;
     }
-    if let Err(e) = dx_llm::build_info::check("dx_open_llm", false) {
-        eprintln!("dx_open_llm: {e}");
+    if let Err(e) = dx_llm::build_info::check(tool, false) {
+        eprintln!("{tool}: {e}");
         return ExitCode::from(2);
     }
     let args: Vec<String> = std::env::args().collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("dx_open_llm: {e}");
+            eprintln!("{tool}: {e}");
             ExitCode::from(1)
         }
     }

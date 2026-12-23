@@ -122,7 +122,7 @@ impl SessionPlan {
         if PAGE + arena > top {
             return Err(Error::runtime("resident arena overlaps weights"));
         }
-        upload_graphs(&mut graphs, &self.paths, &self.weights, |buf, at| device.upload(buf, at))?;
+        upload_graphs(&mut graphs, &self.paths, &self.weights, &mut device)?;
         // Match the alignment and transfer ceiling of graph uploads. A
         // caller can stream ordinary, unaligned slices of large tables.
         let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;

@@ -96,6 +96,17 @@ impl ResidentGraph {
         let vector = VectorIo::new(&model);
         Self { model, request: Request::default(), input: Host::Window(0), output: Host::Window(0), vector }
     }
+
+    fn descriptor(&self) -> FastGraph {
+        FastGraph {
+            cmd_offset: self.request.cmd_offset,
+            commands: self.model.commands,
+            weight_offset: self.request.weight_offset,
+            weight_bytes: self.model.weight.size,
+            output_bytes: self.model.output_bytes,
+            output_arena: self.model.output_arena,
+        }
+    }
 }
 
 /// Where an FP32 projection's logical vectors sit in its transfer areas.
@@ -144,7 +155,7 @@ fn upload_graphs(
     graphs: &mut [ResidentGraph],
     paths: &[PathBuf],
     weights: &WeightLayout,
-    mut upload: impl FnMut(&[u8], u32) -> Result<()>,
+    device: &mut Device,
 ) -> Result<()> {
     let pid = std::process::id();
     let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
@@ -152,16 +163,18 @@ fn upload_graphs(
         let mut file = reopen(path, &g.model)?;
         g.request.proc_id = pid;
         g.request.model_cmds = g.model.commands;
+        #[cfg(all(not(test), feature = "sim"))]
+        device.os.remember_graph(path, &g.model, g.descriptor());
         for (at, len) in chunks(g.model.rmap.size) {
             let bytes = &mut staging.as_mut_slice()[..len];
             read_chunk(&mut file, g.model.rmap, at, bytes)?;
-            upload(bytes, g.request.cmd_offset + at)?;
+            device.upload(bytes, g.request.cmd_offset + at)?;
         }
         if weights.owners[i] == i {
             for (at, len) in chunks(g.model.weight.size) {
                 let bytes = &mut staging.as_mut_slice()[..len];
                 weights.read_weight(i, &mut file, g.model.weight, at, bytes)?;
-                upload(bytes, g.request.weight_offset + at)?;
+                device.upload(bytes, g.request.weight_offset + at)?;
             }
         }
     }
@@ -512,7 +525,7 @@ impl Session {
         } else {
             None
         };
-        upload_graphs(&mut self.graphs, paths, weights, |bytes, offset| self.device.upload(bytes, offset))?;
+        upload_graphs(&mut self.graphs, paths, weights, &mut self.device)?;
         let tables = match (&arena, arena_base) {
             (Some(a), Some(base)) => self.upload_arena(a, base)?,
             _ => ArenaTables::default(),
@@ -808,8 +821,8 @@ impl Session {
     /// Enable or disable per-dispatch driver ioctl timing for profiling.
     /// Disabled by default so unprofiled runs incur zero clock calls and zero timing-state writes.
     pub fn set_exec_timing(&mut self, enabled: bool) {
-        self.exec_timing = enabled;
-        if !enabled {
+        self.exec_timing = enabled && !cfg!(all(not(test), feature = "sim"));
+        if !self.exec_timing {
             self.last_exec = None;
         }
     }
@@ -877,15 +890,7 @@ impl Session {
     }
 
     fn descriptor(&self, index: usize) -> FastGraph {
-        let g = &self.graphs[index];
-        FastGraph {
-            cmd_offset: g.request.cmd_offset,
-            commands: g.model.commands,
-            weight_offset: g.request.weight_offset,
-            weight_bytes: g.model.weight.size,
-            output_bytes: g.model.output_bytes,
-            output_arena: g.model.output_arena,
-        }
+        self.graphs[index].descriptor()
     }
 
     /// Registered buffers for the graphs `select` picks. Returns whether every buffer is pinned.

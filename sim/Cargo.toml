@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+[workspace]
+resolver = "3"
+
+[package]
+name = "dx_open_llm_sim"
+description = "Run DX-M1 LLM packs with host simulation"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+dx-rt = { path = "../runtime/crates/dx-rt", features = ["sim"] }
+dx-llm = { path = "../runtime/crates/dx-llm" }
+dx-profiler = { path = "../runtime/crates/dx-profiler" }
+dxcc-sim = { git = "https://github.com/XylolabsInc/dx-open-compiler", rev = "c22184ba0c32c1bb14bcaae7e258a4f602ab803c" }
+
+[dev-dependencies]
+dx-uapi = { path = "../runtime/crates/dx-uapi" }
+dxnn = { path = "../runtime/crates/dxnn" }
+
+[lints.rust]
+unsafe_code = "deny"

@@ -20,7 +20,7 @@ mod os {
     pub(crate) use crate::mock::{BufferId, Host, MockDevice as OsDevice, host_page_size};
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "sim")))]
 mod os {
     pub(crate) use dx_uapi::{BufferId, Device as OsDevice, Host};
 
@@ -28,6 +28,18 @@ mod os {
         Ok(dx_uapi::page_size().map_err(|e| crate::Error::system("page size", &e))? as u64)
     }
 }
+
+#[cfg(all(not(test), feature = "sim"))]
+#[path = "device/sim.rs"]
+mod os;
+#[cfg(feature = "sim")]
+pub mod sim;
+
+// Keep the session unit tests on the mock and test simulated plans directly.
+#[cfg(all(test, feature = "sim"))]
+#[path = "device/sim.rs"]
+#[allow(dead_code)]
+mod sim_device;
 
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
@@ -45,14 +57,23 @@ use dx_uapi::Direction;
 use std::path::Path;
 use std::time::Instant;
 
+/// Whether the runtime was built to use host simulation.
+pub const SIMULATED: bool = cfg!(feature = "sim");
+
 /// Open the device and report its identity.
 pub fn device_info() -> Result<DeviceInfo> {
+    if SIMULATED {
+        return Err(Error::runtime("device identity requires a DX-M1 card"));
+    }
     Ok(device::Device::open()?.info)
 }
 
 /// Clear a fenced device: reboot its firmware (`DXRT_CMD_RECOVERY`) and wait until IDENTIFY
 /// answers again. Refuses while other processes have `device` open unless `force` is set.
 pub fn recover(device: &Path, force: bool) -> Result<DeviceInfo> {
+    if SIMULATED {
+        return Err(Error::runtime("RECOVERY requires a DX-M1 card"));
+    }
     device::recover(device, force)
 }
 
@@ -84,6 +105,9 @@ pub struct DmaResult {
 
 /// Round-trip 4 MiB through the top 64 MiB of device memory and check it bit for bit.
 pub fn dma_test() -> Result<DmaResult> {
+    if SIMULATED {
+        return Err(Error::runtime("DMA measurements require a DX-M1 card"));
+    }
     const BYTES: u32 = 4 << 20;
     let mut d = device::Device::open()?;
     if d.info.mem_size < 64 << 20 {

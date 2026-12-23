@@ -2517,7 +2517,8 @@ impl Decoder {
         let r = session.residency();
         if decode {
             eprintln!(
-                "prefill_swap_ms={:.3} decode_device_bytes={} decode_graphs={} decode_batch_capacity={}",
+                "{}prefill_swap_ms={:.3} decode_device_bytes={} decode_graphs={} decode_batch_capacity={}",
+                if dx_rt::SIMULATED { "sim_" } else { "" },
                 ms(start),
                 r.device_bytes,
                 r.graphs,

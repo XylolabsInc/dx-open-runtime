@@ -8,7 +8,7 @@ use std::path::Path;
 
 pub(crate) use crate::os::{BufferId, Host, OsDevice, host_page_size};
 
-pub(crate) const DEVICE: &str = "/dev/dxrt0";
+const DEVICE: &str = if crate::SIMULATED { "simulated DX-M1" } else { "/dev/dxrt0" };
 
 /// Result of mapping the execution window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +110,9 @@ pub(crate) fn recover(path: &Path, force: bool) -> Result<DeviceInfo> {
 
 impl Device {
     pub fn open() -> Result<Self> {
-        let os = OsDevice::open(Path::new(DEVICE)).map_err(|e| Error::system(DEVICE, &e))?;
-        os.try_lock().map_err(|e| Error::system("lock /dev/dxrt0", &e))?;
+        let path = DEVICE;
+        let os = OsDevice::open(Path::new(path)).map_err(|e| Error::system(path, &e))?;
+        os.try_lock().map_err(|e| Error::system(&format!("lock {path}"), &e))?;
         let info = identify(&os)?;
         Ok(Self { os, info, scheduled: false, bound: 0, executions: 0 })
     }
@@ -159,6 +160,11 @@ impl Device {
 
     pub fn install(&mut self, plan: &Plan, io: Option<(Host, Host)>) -> Result<()> {
         self.os.install_plan(plan, io).map_err(|e| Error::system("FAST_PLAN", &e))
+    }
+
+    #[cfg(all(not(test), feature = "sim"))]
+    pub fn install_bound(&mut self, plan: &Plan, original: u32) -> Result<()> {
+        self.os.install_bound_plan(plan, original).map_err(|e| Error::system("FAST_PLAN", &e))
     }
 
     /// Plans started so far.

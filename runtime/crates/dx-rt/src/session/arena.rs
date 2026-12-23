@@ -260,7 +260,10 @@ impl Session {
         }
         let slot = plan.slot;
         self.arena.as_mut().unwrap().failed = true;
+        #[cfg(not(all(not(test), feature = "sim")))]
         self.device.install(&plan, None)?;
+        #[cfg(all(not(test), feature = "sim"))]
+        self.device.install_bound(&plan, g.request.cmd_offset)?;
         self.device.execute(slot, false)?;
         let response = self.device.result(0)?;
         if let Some(c) = &mut self.output_check {

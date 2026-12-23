@@ -69,6 +69,26 @@ unsafe impl Send for DmaBuffer {}
 impl DmaBuffer {
     const HUGE: usize = 2 << 20;
 
+    /// Reserve zero-filled anonymous memory without faulting its pages in advance.
+    #[cfg(feature = "lazy-mapping")]
+    pub fn lazy(bytes: usize) -> io::Result<Self> {
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: the mapping is private, zero-filled and owned exclusively by this buffer.
+        unsafe {
+            let p = libc::mmap(
+                core::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            Ok(Self { ptr: checked_mapping(p, bytes)?, len: bytes, mmap_len: bytes })
+        }
+    }
+
     pub fn new(bytes: usize) -> io::Result<Self> {
         let size = bytes.max(1);
         if size >= (1 << 20)

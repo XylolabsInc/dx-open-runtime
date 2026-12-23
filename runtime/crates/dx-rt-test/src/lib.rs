@@ -34,6 +34,8 @@ pub use session_plan::{SessionMemory, SessionPlan};
 
 use std::path::Path;
 
+pub const SIMULATED: bool = false;
+
 pub fn inspect(model: &Path) -> Result<Model> {
     Ok(dxnn::inspect(model)?)
 }

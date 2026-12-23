@@ -27,7 +27,7 @@
 //!                   calls 4
 //! ```
 
-use super::probe::compare;
+use super::probe::{NPU_TIME_FIELD, compare};
 use crate::{Error, Result};
 use dx_rt::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, SessionPlan, Submission};
 use dx_uapi::PAGE;
@@ -153,7 +153,7 @@ pub fn drive_stale(
     for k in 0..iterations {
         let which = k % 2;
         out.fill(0.);
-        let fw = step(which, k == 0, bytemuck::cast_slice_mut(&mut out))?;
+        let us = step(which, k == 0, bytemuck::cast_slice_mut(&mut out))?;
         outputs.extend_from_slice(bytemuck::cast_slice(&out));
         let (per, stale) = verdict(&out, want[which], Some(want[1 - which]), slots);
         let ok = per.iter().all(|c| c.ok);
@@ -165,7 +165,7 @@ pub fn drive_stale(
             let worst = per.iter().map(|c| c.max_abs).fold(0f32, f32::max);
             let cos = per.iter().map(|c| c.cos).fold(1f64, f64::min);
             emit(format!(
-                "stale call {k} list={which} fw_us={fw} max_abs={worst:.3e} cos_min={cos:.8} {}",
+                "stale call {k} list={which} {NPU_TIME_FIELD}={us} max_abs={worst:.3e} cos_min={cos:.8} {}",
                 if ok {
                     "MATCH"
                 } else if stale {
@@ -203,7 +203,7 @@ pub fn drive_wide(
     let mut r = Report::default();
     for k in 0..calls {
         out.fill(0.);
-        let fw = step(k == 0, bytemuck::cast_slice_mut(&mut out))?;
+        let us = step(k == 0, bytemuck::cast_slice_mut(&mut out))?;
         outputs.extend_from_slice(bytemuck::cast_slice(&out));
         let (per, _) = verdict(&out, want, None, slots);
         let ok = per.iter().all(|c| c.ok);
@@ -211,7 +211,7 @@ pub fn drive_wide(
         r.diffs += usize::from(!ok);
         for (s, c) in per.iter().enumerate() {
             emit(format!(
-                "wide call {k} slot={s} id={} units={} weight=+{} fw_us={fw} exact={}/{} max_abs={:.3e} cos={:.8} {}",
+                "wide call {k} slot={s} id={} units={} weight=+{} {NPU_TIME_FIELD}={us} exact={}/{} max_abs={:.3e} cos={:.8} {}",
                 ids[s],
                 ids[s] * stride / 64,
                 TABLE + ids[s] * stride,
