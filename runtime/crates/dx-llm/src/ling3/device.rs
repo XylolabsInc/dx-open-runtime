@@ -2312,6 +2312,222 @@ mod tests {
         }
     }
 
+    /// A pack of three KDA layers, two of them with experts, that [`open_with`] can load: a checkpoint, graphs with scratch
+    /// and real command lists, and expert tables. The first two bytes of all weights differ (see `MockCard::follow_lists`).
+    fn small_pack(dir: &Path) -> PathBuf {
+        let mut config: Value = serde_json::from_str(TINY).unwrap();
+        // 16 heads, so that the 16 split-off rows of `kda_in` are a graph of their own.
+        config["num_attention_heads"] = 16.into();
+        std::fs::create_dir_all(dir.join("hf")).unwrap();
+        std::fs::write(dir.join("hf/config.json"), config.to_string()).unwrap();
+        let cfg = Config::load(&dir.join("hf")).unwrap();
+        let (h, width, heads) = (cfg.hidden_size, cfg.kda_shape().width(), cfg.kda_shape().heads);
+
+        let (mut entries, mut data) = (serde_json::Map::new(), Vec::new());
+        let mut tensor = |name: String, n: usize, bf16: bool| {
+            let bytes: Vec<u8> = values(data.len() as u32, n, 0.5, 1.0).iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bytes = if bf16 { bytes[..2 * n].to_vec() } else { bytes };
+            let at = [data.len(), data.len() + bytes.len()];
+            let dtype = if bf16 { "BF16" } else { "F32" };
+            entries.insert(name, serde_json::json!({"dtype": dtype, "shape": [n], "data_offsets": at}));
+            data.extend(bytes);
+        };
+        tensor("model.word_embeddings.weight".into(), cfg.vocab_size * h, true);
+        tensor("model.norm.weight".into(), h, false);
+        for i in 0..3 {
+            let mut at = |name: &str, n| tensor(format!("model.layers.{i}.{name}"), n, false);
+            for q in ["q", "k", "v"] {
+                at(&format!("attention.{q}_conv1d.weight"), width * cfg.kda_shape().taps);
+            }
+            at("attention.A_log", heads);
+            at("attention.dt_bias", width);
+            at("attention.o_norm.weight", width / heads);
+            at("input_layernorm.weight", h);
+            at("post_attention_layernorm.weight", h);
+            if cfg.is_moe(i) {
+                at("mlp.gate.weight", cfg.num_experts * h);
+                at("mlp.gate.expert_bias", cfg.num_experts);
+            }
+        }
+        let head = Value::Object(entries).to_string();
+        let file = [&(head.len() as u64).to_le_bytes(), head.as_bytes(), &data].concat();
+        std::fs::write(dir.join("hf/model.safetensors"), file).unwrap();
+
+        let mut made = 0u16;
+        let mut weights = || {
+            made += 1;
+            [&made.to_le_bytes()[..], &[0; 126]].concat()
+        };
+        let mut graph = |name: String, k: usize, n: usize, scratch: usize| {
+            crate::test_dxnn::write_scratch_dxnn(&dir.join(&name), 4 * k, 4 * n, scratch, &weights());
+            name
+        };
+        let scaled = |name: String, k: usize, seed: u32, offset: f32| {
+            let scales = format!("{name}.json");
+            let text = serde_json::json!({ "in_scale": values(seed, k, 0.5, offset) }).to_string();
+            std::fs::write(dir.join(&scales), text).unwrap();
+            serde_json::json!({"graph": name, "scales": scales, "bits": 6})
+        };
+        let planes = |name: String| serde_json::json!({"graph": name, "inv_x": 9.5, "k": 256.0, "bits": 4});
+        let mut layers = Vec::new();
+        for i in 0..3u32 {
+            // The two parts of `kda_in` have clearly different scales, so that each reads another first value.
+            let main = scaled(graph(format!("l{i}_qkv.dxnn"), h, 5 * width, 128), h, 10 * i + 1, 1.0);
+            let tail = scaled(graph(format!("l{i}_qkv_tail.dxnn"), h, heads, 192), h, 10 * i + 2, 3.0);
+            let out = scaled(graph(format!("l{i}_o.dxnn"), width, h, 64), width, 10 * i + 3, 1.0);
+            let mut l = serde_json::json!({"kda_in": [main, tail], "out": out});
+            if cfg.is_moe(i as usize) {
+                l["shared"] = planes(graph(format!("l{i}_shared.dxnn"), 2 * h, h, 192));
+                l["experts"] = planes(graph(format!("l{i}_experts.dxnn"), 2 * h, h, 192));
+                let (table, index) = (format!("l{i}_table.bin"), format!("l{i}_index.json"));
+                let rows: Vec<u8> = (0..=cfg.num_experts as u16)
+                    .flat_map(|e| [&(1000 * i as u16 + e).to_le_bytes()[..], &[0; 126]].concat())
+                    .collect();
+                std::fs::write(dir.join(&table), rows).unwrap();
+                let name = |e| if e == cfg.num_experts { "shared".into() } else { format!("e{e:03}") };
+                let entry = |e| serde_json::json!({"source": name(e), "offset": 128 * e});
+                let entries: Vec<Value> = (0..=cfg.num_experts).map(entry).collect();
+                std::fs::write(dir.join(&index), serde_json::json!({ "experts": entries }).to_string()).unwrap();
+                (l["experts"]["table"], l["experts"]["index"]) = (table.into(), index.into());
+            } else {
+                l["dense"] = planes(graph(format!("l{i}_mlp.dxnn"), 2 * h, h, 192));
+            }
+            layers.push(l);
+        }
+        let path = dir.join("ling3.json");
+        let pack = serde_json::json!({"version": 2, "checkpoint": "hf", "layers": layers, "head": []});
+        std::fs::write(&path, pack.to_string()).unwrap();
+        path
+    }
+
+    type SmallNpu =
+        (std::sync::Arc<std::sync::Mutex<dx_rt_test::MockCard>>, dx_rt_test::MockGuard, DeviceNpu<SessionDevice>);
+
+    /// `path` opened with `groups` on a card that follows command lists.
+    fn small_npu(path: &Path, groups: Groups) -> SmallNpu {
+        let (card, guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            (c.exec_inf_us, c.device_memory, c.follow_lists) = (Some(5), true, true);
+        }
+        let npu = open_with(path, 0, false, true, groups).unwrap().2;
+        (card, guard, npu)
+    }
+
+    /// The expert ids the small pack's tests call.
+    const IDS: [usize; 4] = [11, 0, 6, 3];
+
+    /// Two rounds of every call of the small pack, the experts of each layer first.
+    fn small_round(npu: &mut DeviceNpu<SessionDevice>) -> Vec<Vec<f32>> {
+        let mut outs = Vec::new();
+        for (round, li) in (0..2).flat_map(|r| (0..3).map(move |li| (r, li))) {
+            let x = values(100 + 10 * round + li as u32, 128, 0.4, 0.1);
+            let mut call = |p: Proj, k: usize, n: usize| {
+                let mut y = vec![0.0; n];
+                npu.proj(li, p, &x[..k], &mut y).unwrap();
+                outs.push(y);
+            };
+            call(Proj::KdaIn, 32, 656);
+            call(Proj::Out, 128, 32);
+            if li == 0 {
+                call(Proj::Dense, 32, 32);
+                continue;
+            }
+            let mut y = vec![0.0; 4 * 32];
+            npu.experts(li, &IDS, &x[..32], &mut y).unwrap();
+            outs.push(y);
+            let mut y = vec![0.0; 32];
+            npu.proj(li, Proj::Shared, &x[..32], &mut y).unwrap();
+            outs.push(y);
+        }
+        outs
+    }
+
+    #[test]
+    fn a_small_pack_gives_the_same_outputs_with_every_choice_of_groups() {
+        let dir = scratch("small-pack");
+        let path = small_pack(&dir);
+        let mut want: Option<Vec<Vec<f32>>> = None;
+        // Every choice that `open_with` takes: packed groups need batched calls.
+        for (batch, packed, tails) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let (card, _guard, mut npu) = small_npu(&path, Groups { batch, packed, tails });
+            let before = card.lock().unwrap().executed_slots.len();
+            let got = small_round(&mut npu);
+            // Alone: three graphs a layer of attention, one dense, and five experts in each of two layers.
+            let calls = 2 * (9 + 1 + 10 - if batch { 8 } else { 0 } - if tails { 3 } else { 0 });
+            assert_eq!(
+                card.lock().unwrap().executed_slots.len() - before,
+                calls,
+                "batch {batch} packed {packed} tails {tails}"
+            );
+            let want = want.get_or_insert_with(|| got.clone());
+            for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(a, b, "output {i} with batch {batch} packed {packed} tails {tails}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_of_different_groups_are_not_combined() {
+        let dir = scratch("small-mixed");
+        let path = small_pack(&dir);
+        let (_card, _guard, npu) = small_npu(&path, Groups { batch: true, packed: true, tails: true });
+        let experts = |a: usize, b: usize| {
+            let routed = npu.tables[a].as_ref().unwrap().graph;
+            [vec![(routed, None); 4], vec![(npu.proj[b][&Proj::Shared][0].0.graph, None)]].concat()
+        };
+        let pair = |a: usize, b: usize| {
+            vec![(npu.proj[a][&Proj::KdaIn][0].0.graph, None), (npu.proj[b][&Proj::KdaIn][1].0.graph, None)]
+        };
+        for li in [1, 2] {
+            assert!(npu.dev.packed(&experts(li, li)).is_some() && npu.dev.packed(&pair(li, li)).is_some());
+            assert!(npu.dev.packed(&experts(li, 3 - li)).is_none() && npu.dev.packed(&pair(li, 3 - li)).is_none());
+        }
+        // Part of a group, and nothing.
+        assert!(npu.dev.packed(&experts(1, 1)[..4]).is_none() && npu.dev.packed(&[]).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lone expert call writes its scratch where a packed group at the same place keeps its second output. On the outputs of a packed group
+    /// it would hide a member that reports success without writing: the bytes there would be neither old nor right.
+    #[test]
+    fn a_lone_call_does_not_hide_an_unwritten_packed_output() {
+        let dir = scratch("small-unwritten");
+        let path = small_pack(&dir);
+        // The card's outputs follow the first input value, so it must differ from call to call.
+        let input = |first: f32| [&[first][..], &[0.25; 31]].concat();
+        for (lone, unwritten) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (card, _guard, mut npu) = small_npu(&path, Groups { batch: true, packed: true, tails: false });
+            let mut y = vec![0.0; 4 * 32];
+            npu.experts(1, &IDS, &input(0.5), &mut y).unwrap();
+            let t = npu.tables[1].clone().unwrap();
+            if lone {
+                let planes = [input(-0.5), vec![0.0; 32]].concat();
+                npu.dev.run_rebound(t.graph, t.rows[7], &planes, &mut [0.0; 32]).unwrap();
+            }
+            if unwritten {
+                // The second routed expert writes nothing in the next group.
+                let mut c = card.lock().unwrap();
+                let base = c.uploads.iter().map(|u| u.0).min().unwrap();
+                c.short_write = Some((base + t.rows[IDS[1]] as u32, 0));
+            }
+            let r = npu.experts(1, &IDS, &input(1.0), &mut y);
+            assert_eq!(r.is_err(), unwritten, "lone {lone}: {r:?}");
+            if let Err(e) = r {
+                assert!(e.message.contains("as an earlier call wrote them"), "{}", e.message);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_member_is_compared_with_its_own_input() {
         let (one, two): ([Arc<[u8]>; 2], Arc<[u8]>) = ([Arc::from([1; 64]), Arc::from([2; 64])], Arc::from([3; 64]));

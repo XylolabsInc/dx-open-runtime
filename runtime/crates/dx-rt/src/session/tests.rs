@@ -777,6 +777,28 @@ fn a_packed_group_puts_outputs_together_and_scratch_last() {
     run(256, &with(0, |m| m.row = Some(768)), 128).unwrap();
 }
 
+#[test]
+fn a_packed_group_must_fit_the_execution_window() {
+    let f = Fixture::new();
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let files = f.graphs(&[(b"first weights", 1), (b"second weights", 1)]);
+    let arena = Arena { bytes: 64 * PAGE, ..Default::default() };
+    let mut s = SessionPlan::open(&files).unwrap().with_arena(arena).load(Submission::Fast, 0).unwrap();
+    // Two outputs of 128 bytes follow the upload, all of it behind the page of results.
+    let window = s.device.os.window_len();
+    let most = window - PAGE as usize - 2 * 128;
+    let lists = 48 * PAGE;
+    assert!((window as u64) < lists, "the arena must have room for more than the window");
+    let members = [0, 1].map(|graph| PackedMember { graph, row: None, cmds: lists + 960 * graph as u64 });
+    let execs = card.lock().unwrap().executed_slots.len();
+    let e = s.arena_packed(0, &members, &vec![9; most + 64], |_, _| Ok(())).unwrap_err();
+    assert!(e.message.contains("exceeds the execution window"), "{}", e.message);
+    // Refused before anything ran, so the session goes on.
+    assert_eq!(card.lock().unwrap().executed_slots.len(), execs);
+    assert_eq!(s.arena_packed(0, &members, &vec![9; most], |_, _| Ok(())).unwrap(), 10);
+}
+
 /// Three graphs with inputs and outputs of different sizes, on a card whose device memory keeps every byte.
 fn checked_session(f: &Fixture) -> (Arc<Mutex<MockCard>>, Session) {
     let card = MockCard::fresh();

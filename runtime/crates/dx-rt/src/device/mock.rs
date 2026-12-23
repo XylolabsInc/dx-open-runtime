@@ -70,6 +70,9 @@ pub struct MockCard {
     /// Window plans go through device memory: the input is copied in, every graph fills its output with FP32
     /// values made from its input and WEIGHT offset, and the outputs are copied back.
     pub device_memory: bool,
+    /// With `device_memory`: the graphs of a plan run side by side and follow the command lists the plan names. Each
+    /// reads its first input value where its list loads INPUT, all outputs are written, then all scratch.
+    pub follow_lists: bool,
     /// The next runs of this graph (by WEIGHT offset) write only this many output bytes.
     pub short_write: Option<(u32, usize)>,
     pub eval: Option<EvalFn>,
@@ -131,6 +134,7 @@ impl MockCard {
             fail_waits_remaining: 0,
             bad_member: None,
             device_memory: false,
+            follow_lists: false,
             short_write: None,
             eval: None,
             open_files: 0,
@@ -182,6 +186,46 @@ pub(crate) struct MockDevice {
     buffers: Vec<DmaBuffer>,
     installed: BTreeMap<u32, InstalledSlot>,
     in_flight: Option<u32>,
+}
+
+/// The device side of [`MockCard::follow_lists`]. Reads the INPUT loads (words 134 to 136) and the stores (139 to 141) of
+/// one segment. Output value `i` is the graph's first input value, plus the first two bytes of its weights, plus `i`.
+fn follow_lists(card: &mut MockCard, s: &InstalledSlot) {
+    let word = |m: &[u8], at: usize| u32::from_le_bytes(m[at..at + 4].try_into().unwrap());
+    let mut out = s.input_offset + s.input_bytes;
+    let mut scratch = Vec::new();
+    for g in &s.graphs {
+        let (mut x, mut stores) = (None, Vec::new());
+        for c in 0..g.commands as usize {
+            let w = |i: usize| word(&card.memory, g.cmd_offset as usize + 960 * c + 4 * i);
+            let load = w(134) >> 16;
+            if load != 0 && load & 0x8000 == 0 {
+                x = Some(f32::from_bits(word(&card.memory, s.input_offset + 64 * w(136) as usize)));
+            }
+            if w(139) != 0 {
+                stores.push((64 * w(141) as usize, 64 * (w(139) & 0xFFFF) as usize));
+            }
+        }
+        let at = g.weight_offset as usize;
+        let x =
+            x.expect("a list that loads INPUT") + f32::from(u16::from_le_bytes([card.memory[at], card.memory[at + 1]]));
+        for (to, len) in stores {
+            if to >= g.output_bytes as usize {
+                scratch.push((out + to, len));
+                continue;
+            }
+            let len = card.short_write.filter(|w| w.0 == g.weight_offset).map_or(len, |w| w.1.min(len));
+            for (i, v) in card.memory[out + to..][..len].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *v = (x + (to / 4 + i) as f32).to_le_bytes();
+            }
+        }
+        out += g.output_arena as usize;
+    }
+    for (n, (to, len)) in scratch.into_iter().enumerate() {
+        for (i, v) in card.memory[to..][..len].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *v = (-1.0 - (1000 * n + i) as f32).to_le_bytes();
+        }
+    }
 }
 
 fn busy() -> io::Error {
@@ -431,6 +475,12 @@ impl MockDevice {
         let Some(s) = self.installed.get(&slot).cloned().filter(|_| card.device_memory) else { return };
         let (at, mut out) = (s.input_offset, s.input_offset + s.input_bytes);
         card.memory[at..out].copy_from_slice(&self.window[page..page + s.input_bytes]);
+        if card.follow_lists {
+            follow_lists(&mut card, &s);
+            self.window[page + s.input_bytes..][..s.output_bytes]
+                .copy_from_slice(&card.memory[out..][..s.output_bytes]);
+            return;
+        }
         // The value depends on the graph and on the first input value, so every call writes something new.
         let x = f32::from_le_bytes(card.memory[at..at + 4].try_into().unwrap());
         for g in &s.graphs {

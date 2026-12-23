@@ -17,6 +17,49 @@ pub(crate) fn write_dxnn_tensors(
     weights: &[u8],
     command_bytes: u32,
 ) {
+    write_dxnn_regions(path, rows, inputs, outputs, 0, weights, command_bytes, &[]);
+}
+
+/// A graph of one FP32 row in and one out, `scratch` bytes behind the output, and two real command records: load INPUT
+/// and store the scratch, then store the output. All three sizes in bytes must be multiples of 64.
+pub(crate) fn write_scratch_dxnn(path: &Path, input: usize, output: usize, scratch: usize, weights: &[u8]) {
+    let unit = |bytes: usize| (bytes / 64) as u32;
+    let one = |bytes: usize| 0x4001_0000 | unit(bytes);
+    let records: [&[(usize, u32)]; 2] = [
+        &[
+            (0, 0x820),
+            (134, one(input)),
+            (135, unit(input)),
+            (139, one(scratch)),
+            (140, unit(scratch)),
+            (141, unit(output)),
+        ],
+        &[(0, 0x2008), (139, one(output)), (140, unit(output))],
+    ];
+    let commands: Vec<u8> = records
+        .iter()
+        .flat_map(|set| {
+            let mut words = [0u32; 240];
+            set.iter().for_each(|&(i, v)| words[i] = v);
+            words[237] = words[..237].iter().fold(0, |a, b| a ^ b);
+            words.into_iter().flat_map(u32::to_le_bytes)
+        })
+        .collect();
+    write_dxnn_regions(path, 1, &[input / 4], &[output / 4], scratch, weights, commands.len() as u32, &commands);
+}
+
+/// `scratch`: bytes of the OUTPUT region behind the output tensors. `commands`: the start of the command section.
+#[allow(clippy::too_many_arguments)]
+fn write_dxnn_regions(
+    path: &Path,
+    rows: usize,
+    inputs: &[usize],
+    outputs: &[usize],
+    scratch: usize,
+    weights: &[u8],
+    command_bytes: u32,
+    commands: &[u8],
+) {
     let memory = |region: &str, offset, bytes| {
         format!(r#"{{"name":"{region}","type":"DRAM","offset":{offset},"size":{bytes}}}"#)
     };
@@ -25,7 +68,7 @@ pub(crate) fn write_dxnn_tensors(
             r#"{{"name":"{name}","dtype":"FLOAT32","dtype_encoded":"FLOAT32","layout":"ALIGNED","align_unit":16,"scale":null,"bias":null,"transpose":"CHANNEL_FIRST_TO_LAST","memory":{memory},"shape":[1,{channels},1,{rows}],"shape_encoded":[1,1,{rows},{channels}]}}"#
         )
     };
-    let tensors = |prefix: &str, region, widths: &[usize]| {
+    let tensors = |prefix: &str, region, widths: &[usize], behind: usize| {
         let mut offset = 0;
         let mut names = Vec::new();
         let mut list = Vec::new();
@@ -36,10 +79,10 @@ pub(crate) fn write_dxnn_tensors(
             list.push(tensor(&name, width, &memory(region, offset, bytes)));
             offset += bytes;
         }
-        (names.join(","), list.join(","), memory(region, 0, offset))
+        (names.join(","), list.join(","), memory(region, 0, offset + behind))
     };
-    let (input_names, inputs, input) = tensors("x", "INPUT", inputs);
-    let (output_names, outputs, output) = tensors("y", "OUTPUT", outputs);
+    let (input_names, inputs, input) = tensors("x", "INPUT", inputs, 0);
+    let (output_names, outputs, output) = tensors("y", "OUTPUT", outputs, scratch);
     let rmap = memory("RMAP", 0, command_bytes as usize);
     let weight = memory("WEIGHT", 0, weights.len());
     let temp = memory("TEMP", 0, 0);
@@ -82,7 +125,7 @@ pub(crate) fn write_dxnn_tensors(
     for word in [u32::from_le_bytes(*b"DXNN"), 9, header.len() as u32, 0, crc, 0, 0, 0] {
         file.write_all(&word.to_le_bytes()).unwrap();
     }
-    for data in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights] {
+    for data in [header.as_bytes(), graph.as_bytes(), info.as_bytes(), weights, commands] {
         file.write_all(data).unwrap();
     }
     file.set_len((offset + payload_size) as u64).unwrap();
