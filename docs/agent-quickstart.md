@@ -42,11 +42,11 @@ grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && echo avx2-fma-ok  #
 rustc --version               # rustc 1.100.0 or newer (rust-version in runtime/Cargo.toml)
 git --version; cc --version | head -1   # any git and C compiler
 df -Pk /tmp | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'  # disk-ok
-dkms status -m dxm1-open      # needs the device: dxm1-open/3.2.2, <kernel>, x86_64: installed
+dkms status -m dxm1-open      # needs the device: dxm1-open/3.2.3, <kernel>, x86_64: installed
 ```
 
 The last line checks for [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
-3.2.2. DEEPX's stock driver also works, but only through the slower legacy
+3.2.3; 3.2.2 works too. DEEPX's stock driver also works, but only through the slower legacy
 submission path. `--with-python` below also needs Python 3.11+ and
 `maturin` 1.9 or newer.
 
@@ -97,7 +97,7 @@ so stop if `fuser` prints a PID:
 ```sh
 test -c /dev/dxrt0 && echo device-ok   # device-ok
 sudo fuser /dev/dxrt0                  # no output
-"$PREFIX/bin/dx_open_rt" --info        # one line with firmware and memory; fw=2.7.6 is the tested firmware
+"$PREFIX/bin/dx_open_rt" --info        # one line with firmware and memory; 2.7.6 and 2.8.1 are tested
 "$PREFIX/bin/dx_open_rt" --caps        # exec_abi=... ops=... plans=... max_mapping=...
 "$PREFIX/bin/dx_open_rt" --dma-test    # 4 MiB bit-exact write_GB/s=... read_GB/s=...
 ```
