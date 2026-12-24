@@ -3,9 +3,7 @@
 
 # Nemotron-H FP32 checkpoint gate
 
-Run from the repository root on x86-64 Linux. The exporter uses native Transformers `NemotronHForCausalLM` on CPU PyTorch and requires Transformers 5.27.1+ (5.22.1 clamps Mamba2 `time_step_limit` to `(time_step_min, inf)` instead of this checkpoint's `[0, infinity)`, which the exporter rejects).
-
-The pinned BF16 checkpoint widens to 15,894,227,328 bytes of FP32 parameters (14.80 GiB), and the runtime maps 14,244,765,696 bytes of FP32 projections (13.27 GiB) plus BF16 embeddings and host state. Run export and comparison sequentially with at least 32 GiB RAM and 32 GiB free space on a disk-backed temporary directory.
+Compares `dx_open_vlm --host-fp32` with Transformers on the CPU. It needs x86-64 Linux, 32 GiB of RAM, 32 GiB free on a disk-backed temporary directory and Transformers 5.27.1 or newer. Run it from the repository root:
 
 ```sh
 set -eu
@@ -48,6 +46,6 @@ cargo build --locked --release --manifest-path runtime/Cargo.toml -p dx-cli --bi
   --output "$NEMOTRON_GATE/traces" --ctx 2048 --threads 16 --max-abs 2e-3 --max-rms 2e-4
 ```
 
-The exporter pins `dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f` ([checkpoint config](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/blob/dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f/config.json), [WikiText-2 test split](https://huggingface.co/datasets/Salesforce/wikitext/tree/d2aad4e8c2e761345360926487e081c41c50d1e1/wikitext-2-raw-v1/test)) and supports a pre-staged Hub cache via `--cache-dir` and `--local-files-only`. WikiText-2 cases take the next tokens in the window (or an explicit second line in the IDs file, whose last ID labels the final row) as continuation targets; chat cases use greedy Transformers continuations.
+The exporter uses the [checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16/blob/dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f/config.json) at `dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f` and the [WikiText-2 test split](https://huggingface.co/datasets/Salesforce/wikitext/tree/d2aad4e8c2e761345360926487e081c41c50d1e1/wikitext-2-raw-v1/test). `--cache-dir` with `--local-files-only` uses a Hub cache you already have.
 
-The checker runs the FP32 backend token by token, with `p16`, with `p128`, and with both sizes, checking every prompt and cached decode row for expected shape, finite logits, max absolute error `<= 2e-3`, per-row RMS error `<= 2e-4`, and identical argmax. Any failed row or missing trace exits nonzero.
+The checker runs token by token, with 16 rows, with 128 rows and with both. Every logit row must be finite, within `2e-3` maximum and `2e-4` RMS error, and have the same argmax. Otherwise it exits nonzero.

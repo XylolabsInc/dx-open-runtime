@@ -5,7 +5,7 @@
 
 ## vs stock DX-RT
 
-The hosts use an AMD Ryzen 5 9600X (6C/12T), AMD B850, a 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), and Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic). The vision host has 64 GB DDR5-5200. The LLM and speech timing host has 32 GB DDR5-5200 (measurements from 2026-12-15 on). Accelerator: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s; 3.92 GiB LPDDR5, FW 2.7.6). Identical DXNN v9 graphs; `max_abs_diff = 0.000000` on LLM/vision, `0.00%` WER diff on speech (11.065 s clip vs DEEPX v0.4.3).
+Both runtimes ran the same DXNN v9 graphs and gave the same outputs; for speech the word error rate is the same. Host: AMD Ryzen 5 9600X (6C/12T), AMD B850, 2 TB NVMe SSD (PCIe 5.0 x4), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), with 64 GB DDR5-5200 for vision and 32 GB for LLM and speech. Card: DEEPX DX-M1 (4 GB, PCIe 3.0 x4), firmware 2.7.6.
 
 | Workload | Metric | Stock DX-RT | Open runtime | Speedup |
 | --- | --- | ---: | ---: | ---: |
@@ -13,6 +13,8 @@ The hosts use an AMD Ryzen 5 9600X (6C/12T), AMD B850, a 2 TB NVMe SSD (PCIe 5.0
 | [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | Decode (tokens/s) | 23.51 | 36.36 (`3.0.0`) | 1.55x |
 | Whisper (10) + SenseVoiceSmall | 11.065 s audio | 0.17 to 5.24 s | 0.164 to 4.590 s | 1.02 to 1.14x |
 | ResNet-50 / MobileNetV2 | FPS (1 stream) | 415.7 / 987.0 | 464.0 / 1,234.3 | 1.12 to 1.25x |
-| openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.6 | 95.6 / 98.5 | 1.20 to 1.24x |
+| openpilot Springbock / Super Leicht 2 | FPS (1 stream) | 79.5 / 79.5 | 95.6 / 98.5 | 1.20 to 1.24x |
 
-See [performance measurements](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md) for the test conditions.
+The speech row compares with DEEPX v0.4.3. The vision rows are 100 synchronous requests after 10 warmups, without file I/O and model load: DX-RT 3.5.0 (Python) on driver 2.7.0 against `dxm1-open 3.0.0` with the C++ runtime.
+
+[LLM and VLM speed](docs/performance.md)

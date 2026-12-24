@@ -1,0 +1,68 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
+# VLM text decode and prompt prefill
+
+`dx_open_vlm` runs projections and the LM head on the DX-M1; embeddings, norms, RoPE, attention, recurrent state and token selection run on the host. `kind` in `dims.txt` selects the decoder:
+
+| `kind` | Models | Notes |
+| --- | --- | --- |
+| `qwen3` | Qwen3-VL | split or fused FFNs, `--outliers` for down projections |
+| `qwen35` | Qwen3.5 | attention cache plus Gated DeltaNet state |
+| `gemma4` | Gemma 4 | BF16 per-layer embeddings, separate global and sliding attention, shared caches |
+| `nemotron_h` | Nemotron-H | [NEMOTRON_H.md](../runtime/NEMOTRON_H.md) |
+
+LFM3-VL runs with [`dx_open_llm --lfm3`](llm-decode.md#lfm3-decoder).
+
+| Pack table | Record |
+| --- | --- |
+| `graphs.txt` | `NAME IN OUT` |
+| `ffn.txt` | `lLL_ffn D F`, a fused FFN; `--no-fused-ffn` ignores it |
+| `graph_map.txt` | `NAME FILE [BITS]`, another file for a graph |
+| `raw.txt` | graphs that take the normalized input directly and return real outputs |
+
+## Multimodal input and encoders
+
+`dx_open_vlm` (`qwen3`, `qwen35`, `gemma4`) and `dx_open_llm` (dense, `--lfm3`) take image and audio embeddings in place of placeholder tokens, in decode and in batched prefill.
+
+| Options | Input |
+| --- | --- |
+| `--embeds FILE --splice-token ID`, or `--splice ID:FILE` (repeatable) | embeddings as `.f32`, `.bf16` or `.npy` |
+| `--deepstack LAYER:FILE` (repeatable) | Qwen3-VL visual features for a layer; belongs to the `--splice` or `--embeds` before it |
+| `--vision-graph FILE --image FILE [--image-token ID] [--vision-preset qwen3-vl\|lfm3-vl\|lfm25-vl\|gemma4\|siglip]` | `.ppm` or a normalized tensor |
+| `--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset qwen3-asr\|whisper\|gemma4]` | `.wav` or a Mel tensor |
+
+An encoder runs first and frees its device memory before the decoder loads. It follows the `IoHints` in the graph's `xylo_ext`, if there are any. Give each image and layer its own filename:
+
+```sh
+--splice 151655:front-embeds.f32 --deepstack 0:front-layer-00.f32 --deepstack 1:front-layer-01.f32 \
+--splice 151656:side-embeds.f32 --deepstack 0:side-layer-00.f32 --deepstack 1:side-layer-01.f32
+```
+
+Published encoders:
+
+- [Qwen3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/Qwen3-VL-2B-Vision-DEEPX): 448 x 448 input, four FP32 outputs of 196 x 2,048 (image embeddings and three DeepStack features).
+- [LFM3-VL-2B-Vision-DEEPX](https://huggingface.co/Xylolabs/LFM3-VL-2B-Vision-DEEPX): 384 x 384 input, 144 x 2,048 embeddings.
+
+DeepStack with dense mega graphs needs a boundary after layer 0: export `l00_mega.dxnn` with only the residual output, `l01_qkv.dxnn` with the next projection, and a `balanced.f32` with one scale block per standalone QKV, starting with layer 0. Such packs cannot have batched prefill graphs. Keep a fully fused `l00_mega.dxnn` in another graph directory.
+
+## Prompt graph sets
+
+`--prefill` runs the prompt in chunks of a fixed number of rows and the head on the last row.
+
+| Path | Files |
+| --- | --- |
+| Dense `dx_open_llm` | `pXX_{qkv,o,mlp_in,mlp_out}` (usually 16 rows), optional `balanced_prefill.f32`; with `--prefill-dir`, prompt and decode graphs above about 3.82 GiB together are loaded in turn |
+| `dx_open_llm --lfm3` | 32- or 128-row `pXX` graphs or tiles, optional `prefill_scales.f32`; `pXX_ffn_tT_J` with `pffn_manifest.json` for fused FFN slices |
+| VLM | `prefill.txt` with `NAME_pS IN OUT S` (usually 16 rows) and `scales_prefill.f32` |
+| Qwen VLM, 128 rows | `prefill128.txt` and `scales_prefill128.f32`; needs registered buffers |
+
+When a pack has `prefill.txt` and `prefill128.txt`, full chunks of 128 tokens use the 128-row graphs. `--prefill-split-rows T` sends a shorter rest to the 16-row graphs if it has fewer than `T` tokens (default 64; `0` uses only 128 rows, `129` only 16). 128-row graphs are faster for long prompts and slower for short ones ([timings](performance.md#prompt-size-and-graph-size)).
+
+Qwen3.5 updates its recurrent state token by token (`--prefill-reference`, the default). `--prefill-chunked` does it in tiles of 16 rows, which lowers the time to the first token slightly but can change a token when two are nearly tied.
+
+## Accuracy checks
+
+Compare a pack with an FP32 reference on the same token IDs, with the options you deploy. `--trace` feeds the reference continuation (line 2 of the IDs file) and writes FP32 logits. With a reference folder it writes KL, top-1 agreement and NLL to `<stem>.stats` instead: `--ref DIR` in `dx_open_vlm`, `--ref-topk DIR` in `dx_open_llm`, with `<stem>.lp16` and `<stem>.arg` in `DIR`. `--continuation-only` leaves out the prompt rows. `dx_open_vlm --fp32 dense.bf16` runs the projections on the host from BF16 weights, to check the host side alone.
+
+[LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) on the card has a KL of 0.0474 (WikiText-2) and 0.0360 (chat) with decode graphs, and 0.0310 and 0.0283 with prefill graphs. All 8 greedy chat answers match FP32 at a limit of 384 tokens.

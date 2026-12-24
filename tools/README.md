@@ -3,11 +3,11 @@
 
 # Model preparation tools
 
-Optional [DX-COM 2.5.1](https://developer.deepx.ai/tech-docs/DXNN-SDK/DX-COM/02_06_Execution_of_DX-COM/) export scripts and driver/parity probes. Not needed at inference time.
+You don't need these tools to run a model. The export scripts use [DX-COM 2.5.1](https://developer.deepx.ai/tech-docs/DXNN-SDK/DX-COM/02_06_Execution_of_DX-COM/).
 
 ## Vision models
 
-Requires `dx-com`, PyTorch, TorchVision, ONNX, NumPy, Pillow (plus Ultralytics + `yolo11n.pt` for YOLO), with [Imagenette 320](https://github.com/fastai/imagenette) and [COCO128/COCO8](https://docs.ultralytics.com/datasets/detect/coco128/) under `data/`:
+Needs `dx-com`, PyTorch, TorchVision, ONNX, NumPy and Pillow (for YOLO also Ultralytics and `yolo11n.pt`), and [Imagenette 320](https://github.com/fastai/imagenette) and [COCO128/COCO8](https://docs.ultralytics.com/datasets/detect/coco128/) under `data/`:
 
 ```sh
 python3 tools/compile_vision.py resnet50 data /tmp/dxm1-models/resnet50
@@ -17,7 +17,7 @@ python3 tools/compile_vision.py yolo11n data /tmp/dxm1-models/yolo11n
 
 ## LFM3-1.7B
 
-Exports and compiles 114 single-subgraph DXNN v9 graphs with no CPU fallback (18 SmoothQuant-aligned LM-head shards for `EXEC_BATCH`) and compares logits and greedy outputs across all eight fixtures against PyTorch FP32:
+Exports the model, compares the host runtime with PyTorch FP32 on eight fixtures, and compiles and packages the 114 graphs:
 
 ```sh
 python3 tools/lfm3/reference.py /path/to/LFM3-1.7B /tmp/lfm3-work
@@ -37,7 +37,7 @@ python3 tools/lfm3/compile.py package --work /tmp/lfm3-work --head-shards 18 --m
 
 ## Ling-3.0 host ops
 
-`ling3/host_fixtures.py` writes the records `dx_llm::ling3` is tested against: a KDA step, MLA in the publisher's non-absorbed form and the group-limited router, computed in float64 from inputs rounded to float32. Needs PyTorch and NumPy (and `safetensors` with `--ckpt`):
+`ling3/host_fixtures.py` writes the reference values for the `dx_llm::ling3` tests. Needs PyTorch and NumPy, and `safetensors` with `--ckpt`:
 
 ```sh
 python3 tools/ling3/host_fixtures.py   # runtime/crates/dx-llm/tests/data/ling3_host.golden
@@ -50,7 +50,7 @@ cargo run --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-buil
 
 ## Weight layout probe
 
-Reproduces DX-COM INT8 pointwise weight packing (`4608 + floor(o / 64) * 576 * 64 + i * 64 + (o mod 64)`) and runs weight swaps on DX-M1:
+Checks the INT8 weight order of a DX-COM graph by swapping weights between two graphs and running them on the card:
 
 ```sh
 python3 tools/probe_weights.py /tmp/dxm1-probe --fixtures
@@ -62,16 +62,11 @@ done
 
 ## DX-M1 dispatch benchmark
 
-Build `dx-rt` probe examples:
+Build the `dx-rt` examples and run them on an idle card:
 
 ```sh
 cargo build --release --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build \
   --examples -p dx-rt
-```
-
-Run on an idle device with exclusive access (default is synchronous; prints output hash and latency percentiles):
-
-```sh
 /tmp/dx-build/release/examples/dispatch_bench --iters 100 --spin-us 2000 graph.dxnn
 /tmp/dx-build/release/examples/dispatch_bench --async --host-us 100 --batch 5 graph.dxnn
 /tmp/dx-build/release/examples/dispatch_bench --async --teardown --iters 5 long-graph.dxnn
@@ -79,26 +74,31 @@ Run on an idle device with exclusive access (default is synchronous; prints outp
 /tmp/dx-build/release/examples/dispatch_bench --sg --async large.dxnn
 ```
 
-- `--async`: compares every output byte against an untimed sync reference while running CPU work (`--host-us`, default 50 µs, included in wall time) between submit and wait.
-- `--batch N`: shared-input plan repeated `N` times (`N > 3` exercises refill on wait).
-- `--teardown`: forks children to close one mapped fd and `SIGKILL` another directly after submit; requires a fresh sync session to succeed afterward.
-- `--window-4m` / `--sg`: require `fast_trace=1`; `--window-4m` maps 4 MiB (`fast_opt` bit 2); `--sg` uses a `> 4 MiB` and `<= 32 MiB` registered transfer (`fast_opt` bit 9 / `0x200`, off by default; compare hash against bit-9-clear dmaengine). Both fail on zero polled blocks. Without an IOMMU that merges mappings, a buffer `> 4 MiB` spans more than 1024 pages; `--huge` backs registered buffers with THP (`madvise`, 2 MiB rounded) to fit `fast_sg_max_blocks`.
+It prints latency percentiles and a hash of the outputs.
+
+| Option | Effect |
+| --- | --- |
+| `--async` | submit and wait separately, with `--host-us` of CPU work in between (default 50), and compare every output byte with a synchronous run |
+| `--batch N` | run the graph `N` times on one shared input |
+| `--teardown` | close or kill a client right after a submission, then check that a new session works |
+| `--window-4m` | use the 4 MiB window; needs the driver parameters `fast_trace=1` and `fast_opt` bit 2 |
+| `--sg` | use a registered transfer of more than 4 and at most 32 MiB; needs `fast_trace=1` and `fast_opt` bit 9 (`0x200`, off by default) |
+| `--huge` | use huge pages for registered buffers, for `--sg` on hosts without an IOMMU |
 
 ## DX-M1 driver checks
 
-Run on an idle device after loading `dxrt_driver`:
+Run on an idle card after loading `dxrt_driver`:
 
 ```sh
 /tmp/dx-build/release/examples/map_probe 20
 /tmp/dx-build/release/examples/chain_test --rounds 20 l00_operator_out.dxnn l02_operator_out.dxnn
 ```
 
-- `map_probe`: opens 20 sessions mapping `FAST_CAPS.max_mapping` (`<= 1 MiB`, as 3.1.0-era clients do; all must succeed) and probes `FAST_CAPS_V2` (`ENOMEM` allowed, since 3.2 retries smaller windows).
-- `chain_test`: compares `EXEC_CHAIN` (2 to 8 equal-boundary graphs) byte for byte against sequential `EXEC_SYNC` and rejects plain or single-plan chains.
+`map_probe` opens 20 sessions with the 1 MiB window, which must all succeed, and tries the 4 MiB window, where `ENOMEM` is allowed. `chain_test` compares chains of 2 to 8 graphs with equal input and output sizes byte for byte with single runs.
 
 ## C++ parity
 
-`tools/parity.sh` builds `cpp-runtime-3.0.0` (`-DDX_OPEN_NATIVE=ON`), `dx_open_vlm` at `cpp-runtime-3.2.2` (OpenMP), and the Rust workspace, then compares DX-M1 outputs byte for byte (exits 1 on diff):
+`tools/parity.sh` builds the C++ runtime 3.0.0 (3.2.2 for `dx_open_vlm`) and the Rust workspace and compares their outputs on the card byte for byte. It exits with 1 on a difference:
 
 ```sh
 tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
@@ -108,16 +108,17 @@ tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
   vlm:/models/qwen35/pack:/models/qwen35/graphs:/models/qwen35/en_capital.ids:320:prefill
 ```
 
-- `vision:MODEL:INPUT_DIR:FRAMES`: compares `dx_open_rt --run` files.
-- `llm:PACK:GRAPHS:IDS[:CTX]` / `lfm3:...` (`--compat-3.0`): compares teacher-forced logits (if line 2 exists) and 128 greedy tokens.
-- `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]`: compares traced logits and 64 greedy tokens (`OPTS`: comma list of `prefill`, `outliers`).
-- Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`).
+| Case | Compares |
+| --- | --- |
+| `vision:MODEL:INPUT_DIR:FRAMES` | output files of `dx_open_rt --run` |
+| `llm:PACK:GRAPHS:IDS[:CTX]`, `lfm3:...` (`--compat-3.0`) | 128 greedy tokens, and logits if the IDs file has a second line |
+| `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]` | logits and 64 greedy tokens; `OPTS` is a comma list of `prefill` and `outliers` |
 
-Dense byte-identity holds only against GCC 15.2 `-DDX_OPEN_NATIVE=ON` on Zen 5 ([host math](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md)).
+Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`). Dense outputs are identical only if GCC 15.2 builds the C++ side with `-DDX_OPEN_NATIVE=ON` on a Zen 5 host.
 
 ## Profiler report
 
-`tools/dx_profile_report.py` parses Perfetto / Chrome Trace JSON exported by `dx_open_llm --profile` or `dx_open_prof` and prints achieved LPDDR5 bandwidth (omitting `% peak` unless `--peak-bw-gbs <GB/s>` supplies a measured reference peak), top-10 hotspot graphs, top-10 host gaps, TPOT percentiles, and bottleneck classification:
+`tools/dx_profile_report.py` reads a trace from `dx_open_llm --profile` or `dx_open_prof` and prints the memory bandwidth, the ten slowest graphs, the ten longest host gaps, TPOT percentiles and the likely bottleneck:
 
 ```sh
 python3 tools/dx_profile_report.py trace.json --json summary.json [--peak-bw-gbs <GB/s>]

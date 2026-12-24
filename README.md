@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
   <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
 Rust runtime for the DEEPX DX-M1. It loads DXNN v9 graphs and `.dxpack`
@@ -150,14 +150,14 @@ Speed of the packs on Hugging Face with 128 tokens in and 128 greedy tokens out,
 
 The [DX-M1 page of npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#text-models) has the time to the first token, the accuracy and the conditions of each run.
 
-[Runtime comparisons](BENCHMARKS.md) · [Measurement conditions](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/performance.md)
+[Comparison with DX-RT](BENCHMARKS.md) · [More measurements](docs/performance.md)
 
 ## Documentation
 
-- [runtime/README.md](runtime/README.md): manual build, crates, and the flags of every tool
-- [docs/README.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/README.md): device interface, DXNN format, LLM and VLM decoding, quantization, performance
+- [runtime/README.md](runtime/README.md): manual build and the tools' flags
+- [docs/README.md](docs/README.md): all pages
 - [docs/troubleshooting.md](docs/troubleshooting.md): checks and the error table
-- [tools/README.md](tools/README.md): export scripts and driver probes
+- [tools/README.md](tools/README.md): export scripts and tests
 
 ## License
 

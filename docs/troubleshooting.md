@@ -5,7 +5,7 @@
 
 ## Check a known-good graph
 
-Run on an idle device with a known-good `.dxnn`, raw `<tensor>_<frame>.bin` inputs, and saved reference outputs ([`dx_open_rt.rs`](../runtime/crates/dx-cli/src/bin/dx_open_rt.rs), [vision CLI](../runtime/README.md#vision-and-openpilot)):
+`--info` and `--dma-test` can pass while inference hangs. Run a graph with inputs and saved outputs that you know are good, on an idle card:
 
 ```sh
 dx_open_rt --info
@@ -18,25 +18,26 @@ for expected in expected/*_0.bin; do
 done
 ```
 
-`--info` probes the mailbox; `--dma-test` writes and reads 4 MiB near top of DRAM (run only while idle). Both can pass during an inference hang, so require a byte-exact run. After a bad experimental graph, discard that session, keep failing artifacts/logs, and run the known-good graph in a fresh session ([`dx-rt`](../runtime/crates/dx-rt/src/lib.rs), [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler)).
+After a graph of your own fails, close the session and run the known-good graph in a new one.
 
 ## Interpret the first failure
 
 | Symptom | Check and action |
 | --- | --- |
-| Device missing, or `ENODEV` after removal | Confirm PCI enumeration, driver binding, and `/dev/dxrt0`; wait for ready and reopen ([thunderbolt-linux](https://github.com/XylolabsInc/dx-open-driver/tree/main/thunderbolt-linux)) |
-| Opening or mapping fails with `EACCES` or `EBUSY` | Check permissions (`dxnpu` udev rule) and competing holders; fast `mmap` is exclusive ([`device.rs`](../runtime/crates/dx-rt/src/device.rs), [device permissions](https://github.com/XylolabsInc/dx-open-driver#device-permissions)) |
-| `v3 driver required` or empty base capabilities | Confirm driver version and 4 KiB host pages; `Automatic` falls back to legacy combined ([`device.rs`](../runtime/crates/dx-rt/src/device.rs)) |
-| `registered prefill buffers unavailable`, or mapping `ENOMEM` | Check `ulimit -l`, registered I/O extent, and memory pressure; 128-row VLM needs registered buffers; ABI 4 4 MiB can `ENOMEM` while ABI 3 succeeds ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [DMA storage](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/dma-and-memory.md#choosing-storage)) |
-| `resident graphs exceed device memory` | Compare page-rounded weights/commands + arena against `--info`; use `--prefill-dir` bank swapping on dense packs ([`session.rs`](../runtime/crates/dx-rt/src/session.rs), [prompt sets](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)) |
-| `invalid preamble`, `header CRC mismatch`, `memory regions`, `encoding` | Inspect version, target, extents, and tensor layout ([dxnn-format.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/dxnn-format.md)) |
-| Reply fails and later calls on the same session return `EIO` | Session invalidated without device fence; reopen and run known-good graph ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)) |
-| Firmware reply or queue ACK times out, and new clients get `EIO` | Device fenced; stop clients and run `--recover` ([ABI 4](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)) |
-| DMA and inference succeed, but logits or answers differ | Match pack, scales, tokenizer, reference rows, mixer, threads, and `--fast-math`; inspect logits before sampling ([accuracy checks](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)) |
+| Device missing, or `ENODEV` after removal | Check that the card shows up on PCI, that the driver is bound and that `/dev/dxrt0` exists. Wait for `ready` and reopen ([Thunderbolt](https://github.com/XylolabsInc/dx-open-driver/tree/main/thunderbolt-linux)). |
+| Opening or mapping fails with `EACCES` | Add the `dxnpu` udev rule ([device permissions](https://github.com/XylolabsInc/dx-open-driver#device-permissions)). |
+| Opening or mapping fails with `EBUSY` | Another process uses the card. Stop it. |
+| `v3 driver required` or empty base capabilities | Check the driver version; the host needs 4 KiB pages. Without `--fast` the runtime uses the slower legacy path. |
+| `registered prefill buffers unavailable`, or mapping `ENOMEM` | Raise `ulimit -l` and free host memory. 128-row VLM graphs need registered buffers. The 4 MiB window can fail where the 1 MiB one works ([storage](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/dma-and-memory.md#choosing-storage)). |
+| `resident graphs exceed device memory` | Compare weights, commands and arena with `--info`. Dense packs can load prompt graphs separately with `--prefill-dir` ([prompt graphs](vlm-and-prefill.md#prompt-graph-sets)). |
+| `invalid preamble`, `header CRC mismatch`, `memory regions`, `encoding` | The file is damaged or not a supported DXNN v9 graph ([format](dxnn-format.md)). |
+| A reply fails and later calls of the same session return `EIO` | Only the session is lost. Reopen it and run the known-good graph. |
+| A reply or queue ACK times out and new clients get `EIO` | The driver has fenced the card. [Recover it](#recover-a-fenced-device). |
+| Inference works, but logits or answers differ | Compare pack, scales, tokenizer, reference rows, `--threads`, `--fast-math` and prefill options. Look at logits before sampling ([accuracy checks](vlm-and-prefill.md#accuracy-checks)). |
 
 ## Recover a fenced device
 
-Stop all clients first. `--recover` sends `DXRT_CMD_RECOVERY` without an initial `IDENTIFY` (this resets DMA and reboots the firmware), retries `IDENTIFY` for up to 5 s, and refuses to run while it can see another open holder. `sudo` usually drops `~/.local/bin` from `PATH`, so pass the full path. `--force` skips the holder check; use it only for a stale holder ([`device.rs`](../runtime/crates/dx-rt/src/device.rs)).
+Stop all clients, then reset the card's DMA and restart its firmware:
 
 ```sh
 sudo "$(command -v dx_open_rt)" --recover /dev/dxrt0
@@ -44,4 +45,6 @@ dx_open_rt --info
 dx_open_rt --caps
 ```
 
-Follow with a known-good byte comparison. Do not clear a fence by reloading `dxrt_driver` (skips DMA reset and firmware reboot). If recovery fails, isolate the board and save kernel logs (a warm host reboot can leave inference hung; [ABI 4 recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)).
+The full path is needed because `sudo` usually drops `~/.local/bin` from `PATH`. `--recover` refuses to run while another process has the card open; `--force` skips that check and is only for a stale holder. Then run the known-good graph and compare its output.
+
+Do not reload `dxrt_driver` instead; that skips the reset. If recovery fails, save the kernel log and stop using the card; a warm reboot can leave inference hung ([driver recovery](https://github.com/XylolabsInc/dx-open-driver/blob/main/docs/recovery-and-reset.md#session-failure-and-device-fence)).

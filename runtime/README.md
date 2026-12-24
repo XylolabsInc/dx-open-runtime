@@ -3,7 +3,7 @@
 
 # Runtime
 
-Rust workspace for DXNN v9 on DEEPX DX-M1 over `/dev/dxrt0` with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0/3.1.0 supported) and FW 2.7.6. Builds `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vision`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`, `libdx_open`, and Python `dx_open`.
+Works with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. The [tools](../README.md#tools) and [crates](../docs/architecture.md) have their own tables.
 
 ## Build
 
@@ -14,22 +14,9 @@ cargo build --release --locked --manifest-path runtime/Cargo.toml --target-dir /
 cargo test --locked --manifest-path runtime/Cargo.toml --target-dir /tmp/dx-build
 ```
 
-Run these from the repository root so Cargo picks up [`.cargo/config.toml`](../.cargo/config.toml), which targets `x86-64-v3` (AVX2 and FMA) on x86-64 Linux. Pass `RUSTFLAGS="-C target-cpu=native"` to build for the local CPU. A Raspberry Pi 5 builds natively with the same commands; a cross build with `--target aarch64-unknown-linux-gnu` writes to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`. The C header is [`crates/dx-capi/include/dx_open.h`](crates/dx-capi/include/dx_open.h).
-
-| Crate | Purpose |
-| --- | --- |
-| `dx-uapi` | Driver ABI mirror (legacy + ABI 3/4) and isolated OS/device `unsafe` layer. |
-| `dxnn` | DXNN v9 parser, JSON header subset, tensor encodings (`align_unit` 16-64). |
-| `dx-rt` | Multi-graph `Session` (DMA window / registered buffers) and `Runtime`. |
-| `dx-pack` | Zero-copy `.dxpack` (`DXPK` v1), `xylo_ext`, `SharedWeightPlanner`, ABI 4 `ExecChainScheduler`, hybrid DAG. |
-| `dx-profiler` | Perfetto / Chrome Trace exporter and LPDDR5 roofline/hotspot analyzer. |
-| `dx-llm` | Dense, LFM3, VLM, Nemotron-H, SmolVLA, and Qwen3-TTS decoders, host math, sampling. |
-| `dx-cli` | `dx_open_rt`, `dx_open_llm`, `dx_open_vlm`, `dx_open_vision`, `dx_open_vla`, `dx_open_tts`, `dx_open_ctc`, `dx_open_rnnt`, `dx_open_pack`, `dx_open_prof`. |
-| `dx-capi` / `dx-python` | C ABI (`libdx_open`) and PyO3 `dx_open` module. |
+Run these from the repository root so Cargo picks up [`.cargo/config.toml`](../.cargo/config.toml), which targets `x86-64-v3` (AVX2 and FMA) on x86-64 Linux. Pass `RUSTFLAGS="-C target-cpu=native"` to build for the local CPU. A Raspberry Pi 5 builds natively with the same commands; a cross build with `--target aarch64-unknown-linux-gnu` writes to `/tmp/dx-build/aarch64-unknown-linux-gnu/release/`.
 
 ## Device
-
-With `~/.local/bin` on `PATH`:
 
 ```sh
 dx_open_rt --info
@@ -37,7 +24,7 @@ dx_open_rt --caps
 dx_open_rt --dma-test
 ```
 
-On device-wide `EIO` after a timeout, close all clients and run `sudo "$(command -v dx_open_rt)" --recover [DEVICE]` (default `/dev/dxrt0`; `--force` for stale holders; do not reload `dxrt_driver`). See [troubleshooting.md](../docs/troubleshooting.md#recover-a-fenced-device).
+If every call returns `EIO` after a timeout, [recover the card](../docs/troubleshooting.md#recover-a-fenced-device).
 
 ## Vision and openpilot
 
@@ -60,8 +47,6 @@ python3 examples/openpilot.py decode driving outputs/outputs_0.bin
 
 ## LLM decoding
 
-Projections and LM-head shards stay resident in DX-M1 LPDDR5; embeddings, norms, RoPE, FP32 KV attention, ShortConv, SwiGLU, and sampling run on host CPU. Use `./scripts/run-llm.sh` for one-command Hugging Face download, tokenization, and decoding, or invoke `dx_open_llm` directly:
-
 ```sh
 # One-command HF download, tokenize, run, and decode
 ./scripts/run-llm.sh --model Xylolabs/LFM3-1.7B-DEEPX --prompt "Hello" --max-new 64
@@ -78,44 +63,50 @@ dx_open_llm --pack model/pack --graphs model/graphs --prefill --prefill-dir mode
 python3 examples/generate.py model/pack model/graphs --prompt 'The capital of France is'
 ```
 
-`--ids` reads prompt IDs from line 1 (line 2 = reference continuation for `--trace`), writing `<stem>.tokens` and `<stem>.csv` (`wall_ms`, `npu_ms`, `runtime_ms`, `head_ms`, `host_cpu_ms`). With `--trace`, it writes `<stem>.logits.f32`, unless `--ref-topk DIR` is given (which scores against `DIR/<stem>.lp16` + `.arg` and writes `<stem>.stats` instead).
+Line 1 of an `--ids` file has the prompt's token IDs, and line 2 a reference continuation for `--trace`. The outputs are `<stem>.tokens` and `<stem>.csv` ([columns](../docs/performance.md#rerunning-a-comparison)).
 
-Flags:
+| Flag | Effect |
+| --- | --- |
+| `--spin-us N` | how long to poll for a result before sleeping, 0 to 2000, default 250. use 2000 on driver 3.1.0 and newer |
+| `--fast`, `--v2`, `--split` | [submission path](../docs/device-interface.md#submission-paths) |
+| `--async-reap` | submit and wait separately (driver 3.2 and newer); off by default |
+| `--no-batch` | run graphs that share an input one after another |
+| `--threads N` | host threads; the results stay the same |
+| `--fast-math`, `--compat-3.0`, `--kv-dtype fp32\|bf16\|int8` | [host math](../docs/runtime-reference.md#host-math) |
+| `--prefill`, `--prefill-dir DIR` | [prompt graphs](../docs/vlm-and-prefill.md#prompt-graph-sets), optionally from another directory |
+| `--temperature T`, `--seed S` | sampling; `0` is greedy |
+| `--ignore-eos` (`--fixed-length`) | go on after the end-of-text token |
+| `--trace`, `--continuation-only`, `--ref-topk DIR` | logits or [accuracy](../docs/vlm-and-prefill.md#accuracy-checks) against a reference |
+| `--fp32 layers.f32` | run the projections on the host (`--lfm3`) |
+| `--plan` | print the device memory a pack needs, without a card (LFM3 and the experimental modes) |
+| `--verify-shared-weights` | check [shared weights](../docs/runtime-reference.md#weight-sharing) on the card |
+| `--profile TRACE.json`, `--profile-summary`, `--profile-json SUMMARY.json`, `--profile-label LABEL`, `--peak-bw-gbs GB/s` | [profiling](../docs/runtime-reference.md#profiler-traces); `dx_open_prof report TRACE.json` summarizes a trace later |
 
-- Execution: `--fast` (ABI 3), `--spin-us N` (`0..2000`, default `250`; `2000` on 3.1.0+), `--no-batch`, `--async-reap` (ABI 4 on 3.2+), `--threads N` (bit-exact).
-- Sharing & plan: `--verify-shared-weights` (`DX_VERIFY_SHARED_WEIGHTS=1`, `READ_MEM` check in `dx_open_llm`/`dx_open_vlm`), `DX_NO_WEIGHT_SHARE=1`, `--plan` (offline LFM3 footprint).
-- Prefill & eval: `--prefill`, `--prefill-dir DIR` (swaps banks > ~3.82 GiB), `--trace`, `--continuation-only` (with `--prefill --trace`, prefills prompt only and traces continuation via decode), `--ref-topk DIR` (`.lp16`/`.arg` -> `<stem>.stats`), `--fp32 layers.f32` (`--lfm3`).
-- Math & KV: `--ignore-eos` (`--fixed-length`), `--temperature T --seed S` (`0` = greedy), `--compat-3.0`, `--fast-math` (~1e-5 rel rounding; keeps FP32 KV default), `--kv-dtype fp32|bf16|int8` (dense `dx_open_llm`, plus Gemma-4 and Qwen3-VL in `dx_open_vlm`; `bf16`/`int8` experimental pending KL verification; `--lfm3`, Qwen3.5, and Nemotron-H accept `fp32` only).
-- Profiling: `--profile TRACE.json`, `--profile-summary`, `--profile-json SUMMARY.json`, `--profile-label LABEL`, `--peak-bw-gbs GB/s` (Perfetto JSON + LPDDR5 roofline; no profiler clock calls or timing-state writes when omitted). Offline: `dx_open_prof report TRACE.json [--peak-bw-gbs GB/s]` or `python3 tools/dx_profile_report.py TRACE.json`.
+[LLM decode](../docs/llm-decode.md) covers sharded packs, embeddings, Ling-3.0 and the experimental modes.
 
-Pack layouts, host math, profiler span semantics, and C++ 3.0 parity/migration notes live in [docs/runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
+## C, Python and Rust
 
-## C API
-
-Include [`dx_open.h`](crates/dx-capi/include/dx_open.h), link `-ldx_open` (`libdx_open.a -lm`): `DxSession`, `DxRuntime`, `DxLlm`. Example: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
-
-## Python API
-
-`import dx_open`: `Runtime`, `Session`, `Llm`, `device_info()`, `driver_capabilities()`, `inspect()`, `dma_test()`. Example: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
-
-## Rust API
-
-`dx_rt::Session::new(&["l00_qkv.dxnn"], Submission::Automatic, DEFAULT_SPIN_US)`. Example: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
+[Examples](../docs/runtime-reference.md#c-api) for `libdx_open` ([`dx_open.h`](crates/dx-capi/include/dx_open.h)), the Python module `dx_open` and the `dx-rt` crate are in the runtime reference.
 
 ## `dx_open_vlm`
-
-VLM and hybrid text decoders (`dims.txt`: `kind qwen3`, `qwen35`, `gemma4`, `nemotron_h`; [NEMOTRON_H.md](NEMOTRON_H.md), [vlm-and-prefill.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/vlm-and-prefill.md)).
 
 ```sh
 dx_open_vlm --pack qwen35/pack --graphs qwen35/graphs --ids prompt.ids \
   --prefill --threads 4 --max-new 128 --output results
 ```
 
-Flags: `--prefill`, `--prefill-split-rows T` (default `64`; `0` = 128-only, `129` = 16-only), `--prefill-reference`, `--prefill-chunked`, `--outliers`, `--no-fused-ffn`, `--verify-shared-weights`, `--trace [--continuation-only]` / `--ref DIR`, `--fp32 dense.bf16`, `ZOO_ZERO=1` / `ZOO_SHIFT=c` / `ZOO_SHIFT_ON=PATTERN`, `ffn.txt`, `graph_map.txt`.
+Most `dx_open_llm` flags work here too. Image and audio input, prompt graphs and accuracy checks are in [VLM and prefill](../docs/vlm-and-prefill.md).
+
+| Flag | Effect |
+| --- | --- |
+| `--prefill-split-rows T`, `--prefill-reference`, `--prefill-chunked` | [prompt graphs](../docs/vlm-and-prefill.md#prompt-graph-sets) |
+| `--outliers` | run the largest down inputs [on the host](../docs/quantization.md#int8-input-and-outliers) |
+| `--no-fused-ffn` | ignore the graphs in `ffn.txt` |
+| `--ref DIR`, `--fp32 dense.bf16` | [accuracy checks](../docs/vlm-and-prefill.md#accuracy-checks) |
+
+For experiments with the graph inputs there are `ZOO_ZERO=1`, `ZOO_SHIFT=c` and `ZOO_SHIFT_ON=PATTERN`.
 
 ## `dx_open_vla`
-
-SmolVLA action chunks (`vla.txt`: `model smolvla`; outputs 50 actions in dataset units as `NAME.{actions.f32,run.txt,timings.csv}`):
 
 ```sh
 dx_open_vla --pack smolvla/pack --graphs smolvla/graphs --obs obs/*.obs --out actions
@@ -126,17 +117,15 @@ Check the exit code before using an action file. A run clears the earlier output
 
 If `SHA256SUMS` (the format of `sha256sum`) is in the pack folder, or in the folder above it and names files of the pack, every pack and graph file is compared with it before the device opens. A changed, missing or unlisted file stops the run. Without `SHA256SUMS` the command prints a warning and runs.
 
-Supports `twoplane.txt`, `token_embed.bf16`, mixed FP32/`dxcc vla-row` INT8 graphs, `--score REF_DIR`, `--host-fp32 FILE`, `--vision-profile`, `--stop-file PATH`, and `--allow-generic-build` (`DX_ALLOW_GENERIC_BUILD=1` on x86-64 without AVX2/FMA). Details: [runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md).
+Files, scoring and the other options: [SmolVLA details](../docs/runtime-reference.md#smolvla-details).
 
 ## `dx_open_pack`
 
-`.dxpack` (`DXPK` v1) bundles run via `dx_open_pack` (`inspect`, `verify`, `plan`, `dry-run`, `run`); `dx_open_pack quant` reports graph weight widths and checks them against `xylo_ext` and `quant.json` ([runtime-reference.md](https://github.com/XylolabsInc/dx-open-runtime/blob/main/docs/runtime-reference.md)). Driver probes (`chain_test`, `map_probe`, `dispatch_bench`): [tools/README.md](../tools/README.md#dx-m1-dispatch-benchmark).
+`inspect`, `verify`, `plan`, `dry-run` and `run` work on `.dxpack` bundles; `inspect` also reads a `.dxnn`. `dx_open_pack quant` [prints and checks weight widths](../docs/runtime-reference.md#dx_open_pack-quant).
 
 ## `dx_open_tts`
 
-Qwen3-TTS 12 Hz speech codec decoder (Talker + 5-layer Code Predictor, 16 codebooks per frame) in one resident DX-M1 session. Supports both `1.7B` (with `small_to_mtp_projection`) and `0.6B` (identity projection) checkpoints across 3-graph-per-layer and fused `mega` layouts. Requires `dxm1-open` 3.2+ fast execution (`--fast`); legacy `--combined`/`--split` paths are rejected.
-
-Inputs: `pack/` (`tts.json`, `graphs.txt`, `host.f32`, `embed.bf16`, `scales.f32`), `graphs/` (`.dxnn`), and precomputed little-endian FP32 embedding rows (`--prompt-embeds`, `--trailing`, `--pad-embed`). Outputs: 16-codebook `codes.u16` (`[frames, 16]`) and `metrics.json` in `--output`; decode `codes.u16` to 24 kHz audio separately with the upstream 12 Hz speech tokenizer. Opt-in `--async-reap` (default off) stays synchronous at the default 250 us spin budget and activates only when the driver exposes async execution, `--spin-us` is at least 600, and the prior firmware estimate exceeds the spin budget:
+Turns prompt embeddings into Qwen3-TTS 12 Hz codec frames, for the `1.7B` and `0.6B` checkpoints. Needs driver 3.2 or newer.
 
 ```sh
 dx_open_tts --pack qwen3-tts/pack --graphs qwen3-tts/graphs --fast --plan
@@ -144,6 +133,8 @@ dx_open_tts --pack qwen3-tts/pack --graphs qwen3-tts/graphs \
   --prompt-embeds prompt_embeds.f32 --trailing trailing.f32 --pad-embed pad_embed.f32 \
   --max-frames 128 --fast --spin-us 2000 --output out
 ```
+
+The pack has `tts.json`, `graphs.txt`, `host.f32`, `embed.bf16` and `scales.f32`. The embedding inputs are little-endian FP32 rows. The output folder gets `codes.u16` (`[frames, 16]`) and `metrics.json`; decode the codes to 24 kHz audio with the upstream 12 Hz speech tokenizer. `--async-reap` has an effect only with `--spin-us` of at least 600.
 
 ## License
 
