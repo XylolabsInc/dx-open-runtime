@@ -117,8 +117,8 @@ Speed of the packs on Hugging Face with 128 tokens in and 128 greedy tokens out,
 | --- | ---: | ---: |
 | [PaddleOCR-VL-1.8](https://huggingface.co/Xylolabs/PaddleOCR-VL-1.8-DEEPX) (VLM) | 78.95 | 12.7 |
 | [Qwen3.5-0.8B](https://huggingface.co/Xylolabs/Qwen3.5-0.8B-DEEPX) (VLM) | 45.5 | 22.0 |
-| [MiniCPM5-1B](https://huggingface.co/Xylolabs/MiniCPM5-1B-DEEPX) | 44.20 | 22.6 |
 | [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | 42.28 | 23.6 |
+| [MiniCPM5-1B](https://huggingface.co/Xylolabs/MiniCPM5-1B-DEEPX) | 41.43 | 24.1 |
 | [Llama-3.2-1B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) (`w6/`) | 34.05 | 29.4 |
 | [Llama-3.2-1B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) (main build) | 28.20 | 35.5 |
 | [LFM2.5-1.2B-Instruct](https://huggingface.co/Xylolabs/LFM2.5-1.2B-Instruct-DEEPX) | 27.91 | 35.8 |
@@ -130,20 +130,20 @@ Speed of the packs on Hugging Face with 128 tokens in and 128 greedy tokens out,
 | [Qwen3.5-2B](https://huggingface.co/Xylolabs/Qwen3.5-2B-DEEPX) (VLM) | 21.27 | 47.0 |
 | [granite-docling-v2-2b](https://huggingface.co/Xylolabs/granite-docling-v2-2b-DEEPX) (VLM) | 20.96 | 47.7 |
 | [kanana-2-o-1.3b](https://huggingface.co/Xylolabs/kanana-2-o-1.3b-DEEPX) | 19.12 | 52.3 |
-| [MiniCPM5-2B](https://huggingface.co/Xylolabs/MiniCPM5-2B-DEEPX) | 17.97 | 55.6 |
+| [MiniCPM5-2B](https://huggingface.co/Xylolabs/MiniCPM5-2B-DEEPX) | 17.91 | 55.8 |
 | [LFM2.5-2.6B](https://huggingface.co/Xylolabs/LFM2.5-2.6B-DEEPX) | 13.30 | 75.2 |
 | [gemma-4-E2B-it](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX) (VLM) | 12.81 | 78.1 |
+| [Qwen2.5-3B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-3B-Instruct-DEEPX) | 11.49 | 87.0 |
 | [Qwen3-VL-4B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-4B-Instruct-DEEPX) (VLM) | 11.45 | 87.3 |
 | [Llama-3.2-3B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-3B-Instruct-DEEPX) | 11.42 | 87.6 |
 | [kanana-2-3b-instruct](https://huggingface.co/Xylolabs/kanana-2-3b-instruct-DEEPX) | 11.23 | 89.1 |
 | [Qwen3-4B](https://huggingface.co/Xylolabs/Qwen3-4B-DEEPX) (`t6/`) | 11.12 | 89.9 |
 | [Qwen2.5-Coder-3B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-Coder-3B-Instruct-DEEPX) | 11.10 | 90.1 |
-| [Qwen2.5-3B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-3B-Instruct-DEEPX) | 11.04 | 90.6 |
 | [Qwen3.5-4B](https://huggingface.co/Xylolabs/Qwen3.5-4B-DEEPX) (VLM) | 10.85 | 92.2 |
-| [Phi-4-mini-reasoning](https://huggingface.co/Xylolabs/Phi-4-mini-reasoning-DEEPX) | 10.55 | 94.8 |
 | [Nemotron-3-Nano-4B](https://huggingface.co/Xylolabs/Nemotron-3-Nano-4B-DEEPX) (`t6/`) | 10.53 | 95.0 |
 | [Phi-4-mini-instruct](https://huggingface.co/Xylolabs/Phi-4-mini-instruct-DEEPX) | 10.12 | 98.9 |
 | [Qwen3-4B-Thinking-2507](https://huggingface.co/Xylolabs/Qwen3-4B-Thinking-2507-DEEPX) | 9.77 | 102.3 |
+| [Phi-4-mini-reasoning](https://huggingface.co/Xylolabs/Phi-4-mini-reasoning-DEEPX) | 9.76 | 102.4 |
 | [gemma-4-E4B-it](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX) (VLM) | 9.42 | 106.1 |
 | [Qwen3-4B-Instruct-2507](https://huggingface.co/Xylolabs/Qwen3-4B-Instruct-2507-DEEPX) | 9.34 | 107.1 |
 | [Nemotron-3-Nano-4B](https://huggingface.co/Xylolabs/Nemotron-3-Nano-4B-DEEPX) (main build) | 9.16 | 109.2 |
