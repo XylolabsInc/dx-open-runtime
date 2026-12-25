@@ -47,7 +47,7 @@ Breakdown  : total=39.02 ms | NPU FW=10.56 ms (27.1%) | ...
 
 With a DX-M1 in the machine, install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with `dx_open_rt --info`. Then clone this repository and [run an LLM](#run-an-llm-on-the-dx-m1). One process can use the card at a time.
 
-To build from source, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. Its `--help` lists the options for the C library and the Python module, and the [runtime README](runtime/README.md) covers every tool.
+To build from source, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. Its `--help` lists the options for the C library and the Python module, and [runtime/README.md](runtime/README.md) and [docs/runtime-reference.md](docs/runtime-reference.md) cover the tools.
 
 ## Tools
 
@@ -70,7 +70,7 @@ Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
 first, with its [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions)
 if you run as a normal user. Then check the card, set up a Python environment
 for the download and tokenizer (on Debian and Ubuntu, install `python3-venv`
-first), and run a model from the
+first), clone this repository and run a model from the
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5):
 
 ```sh
@@ -79,6 +79,8 @@ dx_open_rt --caps
 python3 -m venv ~/.venvs/dx
 . ~/.venvs/dx/bin/activate
 pip install huggingface-hub "tokenizers<1"
+git clone --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+cd dx-open-runtime
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
 ```
 
