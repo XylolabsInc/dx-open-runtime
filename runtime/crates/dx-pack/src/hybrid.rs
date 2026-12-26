@@ -304,9 +304,9 @@ impl HybridGraphExecutor {
                     return Err(Error::invalid("Scatter expects [base, updates] or [base, indices, updates]"));
                 }
                 let idx_buf = if let Some(idxs) = self.host_param(indices_tensor)? {
-                    idxs.iter().map(|&v| v as usize).collect::<Vec<_>>()
+                    parse_scatter_indices(idxs)?
                 } else if inputs.len() >= 3 {
-                    inputs[1].data.iter().map(|&v| v as usize).collect::<Vec<_>>()
+                    parse_scatter_indices(&inputs[1].data)?
                 } else {
                     return Err(Error::invalid("Scatter requires indices_tensor or 3 inputs"));
                 };
@@ -349,6 +349,19 @@ impl HybridGraphExecutor {
             }
         }
     }
+}
+
+fn parse_scatter_indices(raw: &[f32]) -> Result<Vec<usize>> {
+    // `usize::MAX as f32` rounds up to 2^N (2^64 or 2^32), so `v >= usize::MAX as f32`
+    // rejects every value that would saturate `v as usize` to `usize::MAX`.
+    raw.iter()
+        .map(|&v| {
+            if !v.is_finite() || v < 0.0 || v.fract() != 0.0 || v >= usize::MAX as f32 {
+                return Err(Error::invalid("invalid Scatter index"));
+            }
+            Ok(v as usize)
+        })
+        .collect()
 }
 
 fn one_input<'a>(inputs: &'a [&'a TensorValue], name: &str) -> Result<&'a TensorValue> {
@@ -437,6 +450,16 @@ fn op_layer_norm(x: &TensorValue, eps: f32, weight: Option<&[f32]>, bias: Option
     if dim == 0 {
         return Err(Error::invalid("LayerNorm last dimension is zero"));
     }
+    if let Some(w) = weight
+        && w.len() < dim
+    {
+        return Err(Error::invalid(format!("LayerNorm needs {dim} weights, got {}", w.len())));
+    }
+    if let Some(b) = bias
+        && b.len() < dim
+    {
+        return Err(Error::invalid(format!("LayerNorm needs {dim} biases, got {}", b.len())));
+    }
     let mut out = vec![0.0f32; x.data.len()];
     for (src, dst) in x.data.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
         let mean = src.iter().map(|&v| f64::from(v)).sum::<f64>() / dim as f64;
@@ -476,8 +499,8 @@ fn op_rope(
         return Err(Error::invalid("RoPE head_dim must be positive and even"));
     }
     let dim = *x.shape.last().ok_or_else(|| Error::invalid("RoPE requires rank >= 1"))?;
-    if !dim.is_multiple_of(head_dim) {
-        return Err(Error::invalid(format!("RoPE last dim {dim} not divisible by head_dim {head_dim}")));
+    if dim == 0 || !dim.is_multiple_of(head_dim) {
+        return Err(Error::invalid(format!("RoPE last dim {dim} must be a positive multiple of {head_dim}")));
     }
     let half = head_dim / 2;
     let n_heads = dim / head_dim;
@@ -537,8 +560,8 @@ fn op_gated_glu(inputs: &[&TensorValue], _split_dim: Option<usize>, gelu: bool, 
     }
     let x = one_input(inputs, "GLU")?;
     let dim = *x.shape.last().ok_or_else(|| Error::invalid("GLU requires rank >= 1"))?;
-    if !dim.is_multiple_of(2) {
-        return Err(Error::invalid("GLU last dimension must be even when split from one tensor"));
+    if dim == 0 || !dim.is_multiple_of(2) {
+        return Err(Error::invalid("GLU last dimension must be positive and even when split from one tensor"));
     }
     let half = dim / 2;
     let mut out_shape = x.shape.clone();
@@ -571,6 +594,9 @@ fn op_softmax(x: &TensorValue, axis: i32, temperature: f32) -> Result<TensorValu
         return Err(Error::invalid("Softmax currently supports last axis only"));
     }
     let dim = x.shape[rank - 1];
+    if dim == 0 {
+        return Err(Error::invalid("Softmax last dimension is zero"));
+    }
     let mut out = Vec::with_capacity(x.data.len());
     for row in x.data.chunks_exact(dim) {
         out.extend(PrePostProcessor::softmax(row, temperature));
@@ -588,6 +614,18 @@ fn op_short_conv(
 ) -> Result<TensorValue> {
     if kernel_size == 0 || channels == 0 || !x.data.len().is_multiple_of(channels) {
         return Err(Error::invalid("ShortConv invalid kernel_size or channels"));
+    }
+    let expected_weight =
+        kernel_size.checked_mul(channels).ok_or_else(|| Error::invalid("ShortConv weight size overflow"))?;
+    if let Some(w) = weight
+        && w.len() < expected_weight
+    {
+        return Err(Error::invalid(format!("ShortConv needs {expected_weight} weights, got {}", w.len())));
+    }
+    if let Some(b) = bias
+        && b.len() < channels
+    {
+        return Err(Error::invalid(format!("ShortConv needs {channels} biases, got {}", b.len())));
     }
     let seq = x.data.len() / channels;
     let mut out = vec![0.0f32; x.data.len()];
@@ -648,16 +686,24 @@ fn op_concat(inputs: &[&TensorValue], axis: i32) -> Result<TensorValue> {
 fn op_scatter(base: &TensorValue, indices: &[usize], updates: &TensorValue, axis: i32) -> Result<TensorValue> {
     let mut out = base.data.clone();
     if axis == 0 && base.shape.len() >= 2 {
-        let row_len: usize = base.shape[1..].iter().product();
-        if updates.data.len() != indices.len() * row_len {
+        let row_len = base.shape[1..]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::invalid("Scatter row length overflow"))?;
+        if indices.len().checked_mul(row_len) != Some(updates.data.len()) {
             return Err(Error::invalid("Scatter updates length mismatch"));
         }
         for (i, &dst_row) in indices.iter().enumerate() {
-            let start = dst_row * row_len;
-            if start + row_len > out.len() {
+            if dst_row >= base.shape[0] {
                 return Err(Error::invalid("Scatter row index out of bounds"));
             }
-            out[start..start + row_len].copy_from_slice(&updates.data[i * row_len..(i + 1) * row_len]);
+            let Some(start) = dst_row.checked_mul(row_len) else {
+                return Err(Error::invalid("Scatter row index out of bounds"));
+            };
+            let Some(end) = start.checked_add(row_len).filter(|&end| end <= out.len()) else {
+                return Err(Error::invalid("Scatter row index out of bounds"));
+            };
+            out[start..end].copy_from_slice(&updates.data[i * row_len..(i + 1) * row_len]);
         }
     } else {
         if updates.data.len() != indices.len() {
