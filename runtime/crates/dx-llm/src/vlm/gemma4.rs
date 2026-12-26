@@ -4,7 +4,7 @@
 //! sharing between layers, GeGLU.
 
 use super::math::{Rope, RopeTable, attend, gelu_tanh, rms_in_place_mode, rms_mode};
-use super::{Common, Projector, for_heads};
+use super::{Common, Dims, Graph, Projector, for_heads};
 use crate::kernels::{attend_bf16_ring_scaled, attend_f32_ring_scaled, attend_q8_ring_scaled};
 use crate::multimodal::PromptPlan;
 use crate::pack::Table16;
@@ -37,6 +37,7 @@ struct Layer {
     g_pu: usize,
     /// Fused feed-forward graph replacing `gate_up` and `down` in decoding.
     g_ffn: Option<usize>,
+    g_decode: Option<usize>,
 }
 
 pub struct Gemma4 {
@@ -80,6 +81,8 @@ pub struct Gemma4 {
     probs: Vec<f32>,
     pg: Vec<f32>,
     pu: Vec<f32>,
+    decode_in: Vec<f32>,
+    decode_out: Vec<f32>,
     rope_s: Rope,
     rope_f: Rope,
 }
@@ -150,6 +153,7 @@ impl Gemma4 {
                 g_pg: id("ple_gate")?,
                 g_pu: id("ple_up")?,
                 g_ffn: proj.fused_ffn(i),
+                g_decode: proj.gemma4_decode_first.map(|g| g + i),
             };
             qkv_max = qkv_max.max(proj.graphs[y.g_qkv].output);
             gu_max = gu_max.max(proj.graphs[y.g_gu].output);
@@ -166,6 +170,10 @@ impl Gemma4 {
         let spin = Gemma4SpinPool::new(Arc::clone(&kv_store), h, hd.max(ghd), max_slots, threads);
         let (final_norm, inv_s, inv_f) = (c.take(dm)?, c.take(hd / 2)?, c.take(ghd / 2)?);
         c.finish()?;
+        let (decode_in, decode_out) = layers
+            .iter()
+            .filter_map(|y| y.g_decode)
+            .fold((0, 0), |(x, y), g| (x.max(proj.graphs[g].input), y.max(proj.graphs[g].output)));
         let rope_s_table = RopeTable::new(&inv_s[..hd / 2], context);
         let rope_f_table = RopeTable::new(&inv_f[..ghd / 2], context);
         Ok(Self {
@@ -209,6 +217,8 @@ impl Gemma4 {
             probs: vec![0.0; h * context],
             pg: vec![0.0; p],
             pu: vec![0.0; dm],
+            decode_in: vec![0.0; decode_in],
+            decode_out: vec![0.0; decode_out],
             rope_s: Rope::default(),
             rope_f: Rope::default(),
         })
@@ -263,13 +273,16 @@ impl Gemma4 {
         pool: Option<&ThreadPool>,
         l: usize,
         pos: usize,
+        start: bool,
         fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
         let eps = self.eps;
-        let rows = proj.graphs[self.layers[l].g_qkv].output;
-        rms_mode(fast, &self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
-        proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
+        if start || self.layers[l].g_decode.is_none() {
+            let rows = proj.graphs[self.layers[l].g_qkv].output;
+            rms_mode(fast, &self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
+            proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
+        }
         let (h, hd) = (self.h, self.layers[l].hd);
         let rope = if self.layers[l].full { &self.rope_f } else { &self.rope_s };
         qkv_post(&self.layers[l], &self.kv_store, &mut self.qkv, h, rope, pos, eps, fast, self.kv_dtype);
@@ -288,6 +301,24 @@ impl Gemma4 {
             pool,
         );
         let y = &self.layers[l];
+        if let Some(g) = y.g_decode {
+            let aw = h * hd;
+            let input = &mut self.decode_in[..proj.graphs[g].input];
+            if proj.graphs[y.g_o].input != aw {
+                return Err(Error::invalid("Gemma fused decode attention width"));
+            }
+            let offset = proj.scale_off[y.g_o];
+            let gain = crate::kernels::normalize(&self.att[..aw], &proj.scales[offset..offset + aw], &mut input[..aw]);
+            input[aw..aw + self.d].copy_from_slice(&self.hidden);
+            input[aw + self.d..aw + self.d + self.p].copy_from_slice(&self.ple_in[l * self.p..(l + 1) * self.p]);
+            input[aw + self.d + self.p..].fill(gain);
+            let output = &mut self.decode_out[..proj.graphs[g].output];
+            proj.run_raw(g, input, output, t)?;
+            let next_qkv = output.len() - self.d;
+            self.qkv[..next_qkv].copy_from_slice(&output[..next_qkv]);
+            self.hidden.copy_from_slice(&output[next_qkv..]);
+            return Ok(());
+        }
         proj.run(y.g_o, &self.att[..h * hd], &mut self.o, t)?;
         rms_in_place_mode(fast, &mut self.o, Some(&y.post_attn), eps);
         for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
@@ -340,6 +371,7 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
+        self.check_decode_prompt(plan)?;
         proj.run(self.g_ple, &self.emb, &mut self.ple_ctx, t)?;
         let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
         self.ple_combine(ple_token, &mut ctx, &mut pin, fast);
@@ -347,7 +379,7 @@ impl Gemma4 {
         self.hidden.copy_from_slice(&self.emb);
         self.set_ropes(pos);
         for l in 0..self.l {
-            self.decode_layer(proj, pool, l, pos, fast, t)?;
+            self.decode_layer(proj, pool, l, pos, l == 0, fast, t)?;
             if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
                 for (h, &v) in self.hidden.iter_mut().zip(ds) {
                     *h += v;
@@ -430,6 +462,13 @@ impl Gemma4 {
         self.forward_prepared(proj, pool, Some(ple_token), pos, plan, fast, t)?;
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head_argmax(&self.x, t)
+    }
+
+    fn check_decode_prompt(&self, plan: Option<&PromptPlan>) -> Result<()> {
+        if !self.decode_in.is_empty() && plan.is_some_and(PromptPlan::has_deepstack) {
+            return Err(Error::invalid("Gemma fused decode does not accept intermediate-layer splices"));
+        }
+        Ok(())
     }
 
     /// Layers before the first KV-shared one; only they fill KV caches.
@@ -603,6 +642,7 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<bool> {
+        self.check_decode_prompt(plan)?;
         let sq = proj.prefill_seq;
         if tokens.is_empty() || sq == 0 || !proj.has(&format!("ple_proj_p{sq}")) {
             return Ok(false);
@@ -620,8 +660,9 @@ impl Gemma4 {
         }
         let last = tokens.len() - 1;
         self.set_ropes(last);
-        for l in self.split()..self.l {
-            self.decode_layer(proj, pool, l, last, fast, t)?;
+        let first = self.split();
+        for l in first..self.l {
+            self.decode_layer(proj, pool, l, last, l == first, fast, t)?;
             if let Some(ds) = plan.and_then(|p| p.deepstack(last, l)) {
                 for (h, &v) in self.hidden.iter_mut().zip(ds) {
                     *h += v;
@@ -666,6 +707,76 @@ impl Gemma4 {
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         Ok(Some(proj.head_argmax(&self.x, t)?))
     }
+}
+
+/// Register the row-gain graphs and retain the QKV entry point of each decode path.
+pub(super) fn load_decode_plan(proj: &mut Projector, pack: &Path, prefill: bool) -> Result<()> {
+    let path = pack.join("gemma4_decode.txt");
+    let layout = std::fs::read_to_string(&path).map_err(|e| Error::system("read gemma4_decode.txt", &e))?;
+    let dims = Dims::open(&pack.join("dims.txt"))?;
+    if layout.trim() != "row-gain-v1" || dims.text("kind")? != "gemma4" || pack.join("ffn.txt").exists() {
+        return Err(Error::runtime("invalid Gemma fused decode layout"));
+    }
+    if std::env::var_os("ZOO_ZERO").is_some() || std::env::var_os("ZOO_SHIFT").is_some() {
+        return Err(Error::invalid("Gemma fused decode requires the original projection scales"));
+    }
+    let (layers, width, ple) = (dims.usize("layers")?, dims.usize("width")?, dims.usize("ple_dim")?);
+    let source = dims.list("kv_source")?;
+    let first_shared = source.iter().enumerate().take_while(|(layer, src)| *layer as i64 == **src).count();
+    if layers == 0 || source.len() != layers || first_shared != dims.usize("first_shared")? {
+        return Err(Error::runtime("invalid Gemma fused decode KV split"));
+    }
+    let first_fused = proj.graphs.len();
+    for layer in 0..layers {
+        let base = format!("l{layer:02}");
+        let o = proj.id(&format!("{base}_o"))?;
+        let qkv = proj.id(&format!("{base}_qkv"))?;
+        if layer != 0 && !(prefill && layer == first_shared) {
+            proj.graphs[qkv].skip = true;
+        }
+        for suffix in ["qkv", "o", "gate_up", "down", "ple_gate", "ple_up"] {
+            let g = proj.id(&format!("{base}_{suffix}"))?;
+            if proj.graphs[g].raw
+                || proj.outlier_k[g] > 0
+                || proj.sh(g) != 0.0
+                || proj.zero.get(g).is_some_and(|z| !z.is_empty())
+            {
+                return Err(Error::runtime(format!("incompatible projection for Gemma fused decode: {base}_{suffix}")));
+            }
+            if suffix != "qkv" {
+                proj.graphs[g].skip = true;
+            }
+        }
+        let next = if layer + 1 < layers { proj.graphs[proj.id(&format!("l{:02}_qkv", layer + 1))?].output } else { 0 };
+        let invalid_shape = || Error::invalid(format!("invalid Gemma fused graph dimensions for {base}"));
+        let input = proj.graphs[o]
+            .input
+            .checked_add(width)
+            .and_then(|n| n.checked_add(ple))
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(invalid_shape)?;
+        let output = width.checked_add(next).ok_or_else(invalid_shape)?;
+        let name = format!("{base}_row_gain");
+        if proj.index.insert(name.clone(), proj.graphs.len()).is_some() {
+            return Err(Error::runtime(format!("duplicate Gemma fused graph {name}")));
+        }
+        proj.graphs.push(Graph {
+            name,
+            input,
+            output,
+            padded: output,
+            head: false,
+            seq: 1,
+            fused: true,
+            skip: false,
+            raw: true,
+        });
+        proj.scale_off.push(0);
+        proj.outlier_k.push(0);
+        proj.outlier_wt.push(None);
+    }
+    proj.gemma4_decode_first = Some(first_fused);
+    Ok(())
 }
 
 /// q norm and RoPE in place for one `qkv` row; for a layer with its own cache, k norm and

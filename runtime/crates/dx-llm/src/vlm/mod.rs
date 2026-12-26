@@ -262,6 +262,7 @@ pub struct Projector {
     /// Session index of each graph; `None` for graphs left out of the session.
     sid: Vec<Option<usize>>,
     pub ffn_graphs: usize,
+    gemma4_decode_first: Option<usize>,
 }
 
 /// How a [`Projector`] runs its graphs.
@@ -431,7 +432,12 @@ impl Projector {
             order: Vec::new(),
             sid: Vec::new(),
             ffn_graphs: 0,
+            gemma4_decode_first: None,
         };
+        let fused_decode = std::env::var_os("DX_GEMMA4_FUSED_DECODE").as_deref() == Some("1".as_ref());
+        if fused_decode && (o.graphs.is_none() || o.dense.is_some() || o.host_fp32.is_some()) {
+            return Err(Error::invalid("DX_GEMMA4_FUSED_DECODE=1 requires device graphs"));
+        }
         if strict && o.dense.is_some() {
             return Err(Error::invalid("nemotron_h has an untied head; use --host-fp32 instead of --fp32"));
         }
@@ -603,6 +609,9 @@ impl Projector {
                 p.graphs[g].raw = true;
             }
             eprintln!("raw graphs={}", names.len());
+        }
+        if fused_decode {
+            gemma4::load_decode_plan(&mut p, pack, o.prefill)?;
         }
         let remap = match std::fs::read_to_string(pack.join("graph_map.txt")) {
             Ok(text) => {

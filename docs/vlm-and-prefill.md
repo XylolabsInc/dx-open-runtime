@@ -74,6 +74,14 @@ List each 16-row graph as `NAME_p16 IN OUT 16` in `pack/prefill.txt`. Include `p
 
 The E4B text decoder uses 3,525,488,640 bytes (3.28 GiB) of device memory with prefill and 3,511,566,336 bytes (3.27 GiB) without it. Byte-identical WEIGHT sections share the decode allocations. The additional memory covers command lists and the execution buffer. The BF16 embedding tables stay on the host. Omit `--prefill` to run token by token with the same pack.
 
+### Experimental Gemma 4 fused decode
+
+Set `DX_GEMMA4_FUSED_DECODE=1` for a device pack that supplies `pack/gemma4_decode.txt`
+with the value `row-gain-v1` and one `lLL_row_gain.dxnn` graph per layer. Keep
+`l00_qkv.dxnn` for token-by-token decode. With `--prefill`, also supply the QKV
+graph at `first_shared` and the ordinary prompt graphs. Use the pack's original
+projection scales. Intermediate-layer splices require the ordinary decode path.
+
 ## Accuracy checks
 
 Compare a pack with an FP32 reference on the same token IDs, with the options you deploy. `--trace` feeds the reference continuation (line 2 of the IDs file) and writes FP32 logits. With a reference folder it writes KL, top-1 agreement and NLL to `<stem>.stats` instead: `--ref DIR` in `dx_open_vlm`, `--ref-topk DIR` in `dx_open_llm`, with `<stem>.lp16` and `<stem>.arg` in `DIR`. `--continuation-only` leaves out the prompt rows. `dx_open_vlm --fp32 dense.bf16` runs the projections on the host from BF16 weights, to check the host side alone.
