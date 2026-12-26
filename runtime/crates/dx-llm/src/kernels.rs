@@ -405,6 +405,9 @@ pub(crate) fn attend_group_fast(
 #[inline]
 pub fn f32_to_bf16(x: f32) -> u16 {
     let u = x.to_bits();
+    if x.is_nan() {
+        return (u >> 16) as u16 | 0x0040;
+    }
     let r = u.wrapping_add(0x7fff + ((u >> 16) & 1));
     (r >> 16) as u16
 }
