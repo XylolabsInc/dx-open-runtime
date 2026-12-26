@@ -50,9 +50,9 @@ Text decoder without an image. For `Qwen3.5-0.8B`, `Qwen3-VL-2B-Instruct`, `Qwen
 | gemma-4-E2B-it | 2.68 GiB | 12.81 | 78.07 | 433.1 | 15.40 | 747.0 |
 | Qwen3-VL-4B-Instruct | 2.78 GiB | 11.45 | 87.31 | 1,635.7 | 11.40 | - |
 | Qwen3.5-4B | 2.96 GiB | 10.85 | 92.19 | - | 10.60 | - |
-| gemma-4-E4B-it | 3.27 GiB | 9.42 | 106.10 | 11,890 | 9.40 | - |
+| gemma-4-E4B-it | 3.28 GiB | 9.42 | 106.10 | 1,026.8 | 9.40 | 1,093 |
 
-`PaddleOCR-VL-1.8`, `granite-docling-v2-2b` and `gemma-4-E4B-it` have no prompt graphs and read the prompt token by token. DEEPX v0.4.3 alpha is ahead on decode for `gemma-4-E2B-it` (15.40 vs 12.81 tok/s, while the open runtime has lower TTFT at 433.1 vs 747.0 ms) and ahead on TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct` and `Qwen3.5-2B`.
+`PaddleOCR-VL-1.8` and `granite-docling-v2-2b` have no prompt graphs and read the prompt token by token. The TTFT of `gemma-4-E4B-it` is from v0.7.1 with `--prefill` (firmware 2.8.1, `dxm1-open` 3.2.3); token by token it is 12,139.1 ms. DEEPX v0.4.3 alpha is ahead on decode for `gemma-4-E2B-it` (15.40 vs 12.81 tok/s, while the open runtime has lower TTFT at 433.1 vs 747.0 ms) and ahead on TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct` and `Qwen3.5-2B`.
 
 ## Vision throughput (3 NPU cores)
 
