@@ -61,6 +61,19 @@ When a pack has `prefill.txt` and `prefill128.txt`, full chunks of 128 tokens us
 
 Qwen3.5 updates its recurrent state token by token (`--prefill-reference`, the default). `--prefill-chunked` does it in tiles of 16 rows, which lowers the time to the first token slightly but can change a token when two are nearly tied.
 
+### Gemma 4 prompt graphs
+
+With the [Gemma 4 E4B pack](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX), pass `--prefill` and point `--graphs` at the directory containing both sets of graphs:
+
+```sh
+dx_open_vlm --pack e4b/pack --graphs e4b/graphs --ids prompt.ids \
+  --prefill --ctx 512 --max-new 128 --fast --spin-us 2000 --fast-math --threads 4 --output out
+```
+
+List each 16-row graph as `NAME_p16 IN OUT 16` in `pack/prefill.txt`. Include `ple_proj_p16` and the QKV, attention output, FFN, PLE gate and PLE up graphs for each layer that owns its K/V in `dims.txt`. The fused `lLL_ffn_p16` entry has the model width in both dimension fields. Write the FP32 input and output scales in manifest order to `pack/scales_prefill.f32`, skipping the fused FFNs. The runtime uses the decode graphs for the shared-KV layers on the last row and for a final chunk of one token.
+
+The E4B text decoder uses 3,525,488,640 bytes (3.28 GiB) of device memory with prefill and 3,511,566,336 bytes (3.27 GiB) without it. Byte-identical WEIGHT sections share the decode allocations. The additional memory covers command lists and the execution buffer. The BF16 embedding tables stay on the host. Omit `--prefill` to run token by token with the same pack.
+
 ## Accuracy checks
 
 Compare a pack with an FP32 reference on the same token IDs, with the options you deploy. `--trace` feeds the reference continuation (line 2 of the IDs file) and writes FP32 logits. With a reference folder it writes KL, top-1 agreement and NLL to `<stem>.stats` instead: `--ref DIR` in `dx_open_vlm`, `--ref-topk DIR` in `dx_open_llm`, with `<stem>.lp16` and `<stem>.arg` in `DIR`. `--continuation-only` leaves out the prompt rows. `dx_open_vlm --fp32 dense.bf16` runs the projections on the host from BF16 weights, to check the host side alone.

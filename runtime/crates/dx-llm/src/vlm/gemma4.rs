@@ -357,6 +357,17 @@ impl Gemma4 {
         Ok(())
     }
 
+    fn prepare_token(&mut self, token: usize, pos: usize, plan: Option<&PromptPlan>) -> Result<usize> {
+        if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
+            self.emb.copy_from_slice(embed);
+            // Gemma-4 uses the pad ID for the PLE lookup of multimodal placeholder tokens.
+            Ok(0)
+        } else {
+            self.c.lookup(token, &mut self.emb, self.embed_scale)?;
+            Ok(token)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
@@ -370,15 +381,8 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
-        let ple_token = if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
-            self.emb.copy_from_slice(embed);
-            // Gemma-4 replaces multimodal placeholder tokens with pad (id 0) before the PLE lookup.
-            Some(0)
-        } else {
-            self.c.lookup(token, &mut self.emb, self.embed_scale)?;
-            Some(token)
-        };
-        self.forward_prepared(proj, pool, ple_token, pos, plan, fast, t)?;
+        let ple_token = self.prepare_token(token, pos, plan)?;
+        self.forward_prepared(proj, pool, Some(ple_token), pos, plan, fast, t)?;
         if predict {
             // The final softcap is monotonic; the scorer applies it, argmax does not need it.
             rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
@@ -422,15 +426,8 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<usize> {
-        let ple_token = if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
-            self.emb.copy_from_slice(embed);
-            // Gemma-4 replaces multimodal placeholder tokens with pad (id 0) before the PLE lookup.
-            Some(0)
-        } else {
-            self.c.lookup(token, &mut self.emb, self.embed_scale)?;
-            Some(token)
-        };
-        self.forward_prepared(proj, pool, ple_token, pos, plan, fast, t)?;
+        let ple_token = self.prepare_token(token, pos, plan)?;
+        self.forward_prepared(proj, pool, Some(ple_token), pos, plan, fast, t)?;
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head_argmax(&self.x, t)
     }
@@ -607,11 +604,19 @@ impl Gemma4 {
         t: &mut Timing,
     ) -> Result<bool> {
         let sq = proj.prefill_seq;
-        if sq == 0 || !proj.has(&format!("ple_proj_p{sq}")) {
+        if tokens.is_empty() || sq == 0 || !proj.has(&format!("ple_proj_p{sq}")) {
             return Ok(false);
         }
         for (i, chunk) in tokens.chunks(sq).enumerate() {
-            self.prefill_chunk(proj, pool, chunk, plan, i * sq, fast, t)?;
+            let start = i * sq;
+            if let [token] = chunk {
+                // A one-row tail only needs the decode graphs. The earlier chunks already filled
+                // the own-KV caches, and this call also runs the shared layers for the final row.
+                let ple_token = self.prepare_token(*token, start, plan)?;
+                self.forward_prepared(proj, pool, Some(ple_token), start, plan, fast, t)?;
+                return Ok(true);
+            }
+            self.prefill_chunk(proj, pool, chunk, plan, start, fast, t)?;
         }
         let last = tokens.len() - 1;
         self.set_ropes(last);
