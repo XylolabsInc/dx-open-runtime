@@ -434,8 +434,16 @@ impl Projector {
             ffn_graphs: 0,
             gemma4_decode_first: None,
         };
-        let fused_decode = std::env::var_os("DX_GEMMA4_FUSED_DECODE").as_deref() == Some("1".as_ref());
-        if fused_decode && (o.graphs.is_none() || o.dense.is_some() || o.host_fp32.is_some()) {
+        let device_graphs = o.graphs.is_some() && o.dense.is_none() && o.host_fp32.is_none();
+        let fused_decode = match std::env::var_os("DX_GEMMA4_FUSED_DECODE").as_deref() {
+            Some(value) => value == "1",
+            None if device_graphs => pack
+                .join("gemma4_decode.txt")
+                .try_exists()
+                .map_err(|error| Error::system("check gemma4_decode.txt", &error))?,
+            None => false,
+        };
+        if fused_decode && !device_graphs {
             return Err(Error::invalid("DX_GEMMA4_FUSED_DECODE=1 requires device graphs"));
         }
         if strict && o.dense.is_some() {

@@ -74,13 +74,14 @@ List each 16-row graph as `NAME_p16 IN OUT 16` in `pack/prefill.txt`. Include `p
 
 The E4B text decoder uses 3,525,488,640 bytes (3.28 GiB) of device memory with prefill and 3,511,566,336 bytes (3.27 GiB) without it. Byte-identical WEIGHT sections share the decode allocations. The additional memory covers command lists and the execution buffer. The BF16 embedding tables stay on the host. Omit `--prefill` to run token by token with the same pack.
 
-### Experimental Gemma 4 fused decode
+### Gemma 4 fused decode
 
-Set `DX_GEMMA4_FUSED_DECODE=1` for a device pack that supplies `pack/gemma4_decode.txt`
-with the value `row-gain-v1` and one `lLL_row_gain.dxnn` graph per layer. Keep
-`l00_qkv.dxnn` for token-by-token decode. With `--prefill`, also supply the QKV
+Device packs with `pack/gemma4_decode.txt` set to `row-gain-v1` use fused
+decode by default. Supply one `lLL_row_gain.dxnn` graph per layer and keep
+`l00_qkv.dxnn` for token-by-token decode. With `--prefill`, supply the QKV
 graph at `first_shared` and the ordinary prompt graphs. Use the pack's original
-projection scales. Intermediate-layer splices require the ordinary decode path.
+projection scales. For intermediate-layer splices, set `DX_GEMMA4_FUSED_DECODE=0`
+and supply the ordinary decode graphs.
 
 ## Accuracy checks
 
