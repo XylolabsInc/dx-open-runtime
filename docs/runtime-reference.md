@@ -244,9 +244,9 @@ Examples: [`bench_shared.rs`](../runtime/crates/dx-rt/examples/bench_shared.rs),
 - `--host-fp32 FILE` runs every projection on the host in FP32, `--vision-profile` writes times per vision kernel, and `--stop-file PATH` stops the run between observations once that file exists.
 - Builds for x86-64 without AVX2 and FMA need `--allow-generic-build` or `DX_ALLOW_GENERIC_BUILD=1`.
 
-## Migrating from 3.0
+## Migrating from C++
 
-The tools keep the names, commands and flags of the C++ runtime 3.0, and the LLM CSV has two more columns, `host_cpu_ms` and `since_prompt_ms`. The C and Rust APIs replace the C++ API, which is still in the tags `cpp-runtime-3.0.0` and `cpp-runtime-3.2.2`. Dense, vision and openpilot outputs match 3.0 byte for byte, LFM3 with `--compat-3.0`; [`parity.sh`](../tools/README.md#c-parity) compares the two.
+The tools keep the names, commands and flags of the earlier C++ runtime, and the LLM CSV has two more columns, `host_cpu_ms` and `since_prompt_ms`. The C and Rust APIs replace the C++ API (last C++ snapshot: tag `cpp-runtime-3.2.2`). Dense, vision and openpilot outputs match the C++ build byte for byte, LFM3 with `--compat-3.0`; [`parity.sh`](../tools/README.md#c-parity) compares the two.
 
 ## Trademarks
 

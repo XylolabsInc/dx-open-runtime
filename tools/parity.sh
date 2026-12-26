@@ -2,13 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 #
-# Compare the Rust runtime with the C++ runtime on a DX-M1: the 3.0 runtime (tag
-# cpp-runtime-3.0.0) for vision and LLM checks, and dx_open_vlm as of tag cpp-runtime-3.2.2
-# (the last C++ sources) for VLM checks. Builds both sides, runs every check with each, and
-# compares the output files byte for byte.
+# Compare the Rust runtime with the last C++ runtime (tag cpp-runtime-3.2.2, or prebuilt
+# C++ binaries) on a DX-M1. Builds both sides, runs every check with each, and compares
+# the output files byte for byte.
 #
-#   tools/parity.sh [--work DIR] [--wrap CMD] [--rust DIR] [--cpp DIR] [--cpp-llm PATH]
-#                   [--cpp-vlm PATH] CHECK...
+#   tools/parity.sh [--work DIR] [--wrap CMD] [--rust DIR] [--cpp DIR] [--cpp-ref REF]
+#                   [--cpp-llm PATH] [--cpp-vlm PATH] CHECK...
 #
 # CHECK is one of
 #   vision:MODEL:INPUT_DIR:FRAMES   dx_open_rt --run on FRAMES frames; every output file compared
@@ -22,11 +21,11 @@
 #
 # --work DIR      build and output directory (default /tmp/dx-parity)
 # --wrap CMD      prefix for every device command, such as a lock wrapper
-# --rust DIR      use prebuilt Rust dx_open_rt and dx_open_llm from DIR instead of cargo
-# --cpp DIR       use prebuilt C++ 3.0 dx_open_rt and dx_open_llm from DIR
-# --cpp-llm PATH  C++ dx_open_llm to compare with instead of the 3.0 build (for packs 3.0
-#                 cannot read)
-# --cpp-vlm PATH  prebuilt C++ dx_open_vlm instead of building tag cpp-runtime-3.2.2
+# --rust DIR      use prebuilt Rust dx_open_rt, dx_open_llm and dx_open_vlm from DIR
+# --cpp DIR       use prebuilt C++ dx_open_rt, dx_open_llm and dx_open_vlm from DIR
+# --cpp-ref REF   git ref to archive C++ sources from (default cpp-runtime-3.2.2)
+# --cpp-llm PATH  prebuilt C++ dx_open_llm to compare with
+# --cpp-vlm PATH  prebuilt C++ dx_open_vlm to compare with
 #
 # The C++ side is built as the dense bit-exactness claim requires: CMake with
 # -DDX_OPEN_NATIVE=ON (GCC 15.2 on a Zen 5 host for the documented results). Without CMake
@@ -36,6 +35,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 work=/tmp/dx-parity
 wrap=""
+cpp_ref="cpp-runtime-3.2.2"
 cpp_llm=""
 cpp_vlm=""
 rust_dir=""
@@ -45,66 +45,74 @@ while [ $# -gt 0 ]; do
     case $1 in
         --work) work=$2; shift 2 ;;
         --wrap) wrap=$2; shift 2 ;;
+        --cpp-ref) cpp_ref=$2; shift 2 ;;
         --cpp-llm) cpp_llm=$2; shift 2 ;;
         --cpp-vlm) cpp_vlm=$2; shift 2 ;;
         --rust) rust_dir=$2; shift 2 ;;
         --cpp) cpp_dir=$2; shift 2 ;;
-        -h|--help) sed -n '4,33p' "$0"; exit 0 ;;
+        -h|--help) sed -n '4,32p' "$0"; exit 0 ;;
         *) checks+=("$1"); shift ;;
     esac
 done
-[ ${#checks[@]} -gt 0 ] || { sed -n '4,33p' "$0"; exit 2; }
+[ ${#checks[@]} -gt 0 ] || { sed -n '4,32p' "$0"; exit 2; }
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 
-# C++ 3.0 from the tag, when a vision or LLM check needs it.
-cpp="$work/cpp"
-if ! printf '%s\n' "${checks[@]}" | grep -qv '^vlm:'; then
-    :
-elif [ -n "$cpp_dir" ]; then
-    mkdir -p "$cpp/build" && ln -sf "$cpp_dir/dx_open_rt" "$cpp_dir/dx_open_llm" "$cpp/build/"
-elif [ ! -x "$cpp/build/dx_open_rt" ]; then
-    rm -rf "$cpp" && mkdir -p "$cpp"
-    git -C "$repo" archive cpp-runtime-3.0.0 runtime | tar -x -C "$cpp"
-    if command -v cmake >/dev/null; then
-        cmake -S "$cpp/runtime" -B "$cpp/build" -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON >/dev/null
-        cmake --build "$cpp/build" --parallel >/dev/null
-    else
-        (cd "$cpp/runtime"
-         o="-O3 -DNDEBUG -std=c++20"
-         n="-march=native -fopenmp-simd -DDX_OPEN_SIMD"
-         g++ $o -c dx_open_rt.cpp -o dx_open_rt.o
-         g++ $o -c dx_open_rt_cli.cpp -o dx_open_rt_cli.o
-         g++ $o $n -c dx_open_llm.cpp -o dx_open_llm.o
-         g++ $o $n -ffp-contract=off -c lfm3.cpp -o lfm3.o
-         mkdir -p ../build
-         g++ dx_open_rt_cli.o dx_open_rt.o -o ../build/dx_open_rt
-         g++ dx_open_llm.o lfm3.o dx_open_rt.o -o ../build/dx_open_llm)
-    fi
-fi
-cpp_rt="$cpp/build/dx_open_rt"
-cpp_llm=${cpp_llm:-$cpp/build/dx_open_llm}
+need_rt=0
+need_llm=0
+need_vlm=0
+for check in "${checks[@]}"; do
+    case ${check%%:*} in
+        vision) need_rt=1 ;;
+        llm|lfm3) need_llm=1 ;;
+        vlm) need_vlm=1 ;;
+    esac
+done
 
-# C++ dx_open_vlm from the last C++ sources, when a VLM check needs it.
-if [ -z "$cpp_vlm" ] && printf '%s\n' "${checks[@]}" | grep -q '^vlm:'; then
-    v="$work/cpp322"
-    if [ ! -x "$v/build/dx_open_vlm" ]; then
-        rm -rf "$v" && mkdir -p "$v"
-        git -C "$repo" archive cpp-runtime-3.2.2 runtime | tar -x -C "$v"
+cpp="$work/cpp"
+if [ -n "$cpp_dir" ]; then
+    cpp_rt="$cpp_dir/dx_open_rt"
+    cpp_llm=${cpp_llm:-$cpp_dir/dx_open_llm}
+    cpp_vlm=${cpp_vlm:-$cpp_dir/dx_open_vlm}
+else
+    need_build=0
+    [ "$need_rt" = 1 ] && [ ! -x "$cpp/build/dx_open_rt" ] && need_build=1
+    [ "$need_llm" = 1 ] && [ -z "$cpp_llm" ] && [ ! -x "$cpp/build/dx_open_llm" ] && need_build=1
+    [ "$need_vlm" = 1 ] && [ -z "$cpp_vlm" ] && [ ! -x "$cpp/build/dx_open_vlm" ] && need_build=1
+    if [ "$need_build" = 1 ]; then
+        if ! git -C "$repo" rev-parse --verify --quiet "$cpp_ref^{tree}" >/dev/null; then
+            echo "parity.sh: git ref '$cpp_ref' not found; pass --cpp, --cpp-llm or --cpp-vlm" >&2
+            exit 2
+        fi
+        rm -rf "$cpp" && mkdir -p "$cpp"
+        git -C "$repo" archive "$cpp_ref" runtime | tar -x -C "$cpp"
         if command -v cmake >/dev/null; then
-            cmake -S "$v/runtime" -B "$v/build" -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON >/dev/null
-            cmake --build "$v/build" --parallel --target dx_open_vlm >/dev/null
+            cmake -S "$cpp/runtime" -B "$cpp/build" -DCMAKE_BUILD_TYPE=Release -DDX_OPEN_NATIVE=ON >/dev/null
+            cmake --build "$cpp/build" --parallel >/dev/null
         else
-            (cd "$v/runtime"
+            (cd "$cpp/runtime"
              o="-O3 -DNDEBUG -std=c++20"
              n="-march=native -fopenmp-simd -DDX_OPEN_SIMD"
              g++ $o -c dx_open_rt.cpp -o dx_open_rt.o
-             g++ $o $n -fopenmp -c dx_open_vlm.cpp -o dx_open_vlm.o
              mkdir -p ../build
-             g++ -fopenmp dx_open_vlm.o dx_open_rt.o -o ../build/dx_open_vlm)
+             if [ "$need_rt" = 1 ]; then
+                 g++ $o -c dx_open_rt_cli.cpp -o dx_open_rt_cli.o
+                 g++ dx_open_rt_cli.o dx_open_rt.o -o ../build/dx_open_rt
+             fi
+             if [ "$need_llm" = 1 ] && [ -z "$cpp_llm" ]; then
+                 g++ $o $n -c dx_open_llm.cpp -o dx_open_llm.o
+                 g++ $o $n -ffp-contract=off -c lfm3.cpp -o lfm3.o
+                 g++ dx_open_llm.o lfm3.o dx_open_rt.o -o ../build/dx_open_llm
+             fi
+             if [ "$need_vlm" = 1 ] && [ -z "$cpp_vlm" ]; then
+                 g++ $o $n -fopenmp -c dx_open_vlm.cpp -o dx_open_vlm.o
+                 g++ -fopenmp dx_open_vlm.o dx_open_rt.o -o ../build/dx_open_vlm
+             fi)
         fi
     fi
-    cpp_vlm="$v/build/dx_open_vlm"
+    cpp_rt="$cpp/build/dx_open_rt"
+    cpp_llm=${cpp_llm:-$cpp/build/dx_open_llm}
+    cpp_vlm=${cpp_vlm:-$cpp/build/dx_open_vlm}
 fi
 
 # Rust from this checkout.

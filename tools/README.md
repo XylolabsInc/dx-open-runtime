@@ -98,7 +98,7 @@ Run on an idle card after loading `dxrt_driver`:
 
 ## C++ parity
 
-`tools/parity.sh` builds the C++ runtime 3.0.0 (3.2.2 for `dx_open_vlm`) and the Rust workspace and compares their outputs on the card byte for byte. It exits with 1 on a difference:
+`tools/parity.sh` builds the last C++ runtime (`cpp-runtime-3.2.2`, or prebuilt binaries passed with `--cpp`, `--cpp-llm` or `--cpp-vlm`) and the Rust workspace and compares their outputs on the card byte for byte. It exits with 1 on a difference:
 
 ```sh
 tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
@@ -114,7 +114,7 @@ tools/parity.sh --wrap "flock /tmp/dxrt.lock" \
 | `llm:PACK:GRAPHS:IDS[:CTX]`, `lfm3:...` (`--compat-3.0`) | 128 greedy tokens, and logits if the IDs file has a second line |
 | `vlm:PACK:GRAPHS:IDS[:CTX[:OPTS]]` | logits and 64 greedy tokens; `OPTS` is a comma list of `prefill` and `outliers` |
 
-Flags: `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`). Dense outputs are identical only if GCC 15.2 builds the C++ side with `-DDX_OPEN_NATIVE=ON` on a Zen 5 host.
+Flags: `--cpp-ref REF`, `--cpp-llm PATH`, `--cpp-vlm PATH`, `--rust DIR`, `--cpp DIR`, `--work DIR` (default `/tmp/dx-parity`). Dense outputs are identical only if GCC 15.2 builds the C++ side with `-DDX_OPEN_NATIVE=ON` on a Zen 5 host.
 
 ## Profiler report
 
