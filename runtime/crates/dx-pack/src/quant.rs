@@ -586,7 +586,7 @@ pub struct QuantSummary {
 impl QuantSummary {
     /// Mean width of the weight tiles.
     pub fn bits_per_weight(&self) -> Option<f64> {
-        (self.weights > 0).then(|| self.fetched_bytes as f64 * 8.0 / self.weights as f64)
+        (self.weights > 0).then_some(self.fetched_bytes as f64 * 8.0 / self.weights as f64)
     }
 }
 

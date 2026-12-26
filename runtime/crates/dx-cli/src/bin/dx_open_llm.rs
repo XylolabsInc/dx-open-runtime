@@ -731,7 +731,7 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
         let host_ms = (wall_ms - timing.runtime).max(0.0);
         let csv_path = output.join(format!("{stem}.csv"));
         let count = tokens.len();
-        let rate = (!sim).then(|| if wall_ms > 0.0 { count as f64 / (wall_ms / 1000.0) } else { 0.0 });
+        let rate = (!sim).then_some(if wall_ms > 0.0 { count as f64 / (wall_ms / 1000.0) } else { 0.0 });
         let csv = if let Some(tok_per_s) = rate {
             format!(
                 "prompt,tokens,wall_ms,npu_fw_ms,npu_rt_ms,host_ms,tok_per_s\n{stem},{count},{wall_ms:.3},{:.3},{:.3},{host_ms:.3},{tok_per_s:.2}\n",

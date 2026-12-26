@@ -15,11 +15,6 @@ mod session_plan;
 #[path = "device/mock.rs"]
 pub(crate) mod mock;
 
-#[cfg(test)]
-mod os {
-    pub(crate) use crate::mock::{BufferId, Host, MockDevice as OsDevice, host_page_size};
-}
-
 #[cfg(all(not(test), not(feature = "sim")))]
 mod os {
     pub(crate) use dx_uapi::{BufferId, Device as OsDevice, Host};
@@ -131,4 +126,9 @@ pub fn dma_test() -> Result<DmaResult> {
     }
     let gbps = |ns: f64| f64::from(BYTES) / ns;
     Ok(DmaResult { write_gbps: gbps((mid - start).as_nanos() as f64), read_gbps: gbps((end - mid).as_nanos() as f64) })
+}
+
+#[cfg(test)]
+mod os {
+    pub(crate) use crate::mock::{BufferId, Host, MockDevice as OsDevice, host_page_size};
 }

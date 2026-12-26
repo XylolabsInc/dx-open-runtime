@@ -345,7 +345,7 @@ pub fn analyze_records(
     let aggregate_bw_gbs =
         if total_fw_us > 0.0 { (measured_dram_bytes as f64) / (total_fw_us * 1e-6) / 1e9 } else { 0.0 };
     let batch_wall_bw_gbs =
-        (total_batch_wall_us > 0.0).then(|| (batch_dram_bytes as f64) / (total_batch_wall_us * 1e-6) / 1e9);
+        (total_batch_wall_us > 0.0).then_some((batch_dram_bytes as f64) / (total_batch_wall_us * 1e-6) / 1e9);
     let aggregate_peak_bw_pct = peak_gbs.filter(|_| total_fw_us > 0.0).map(|p| (aggregate_bw_gbs / p) * 100.0);
 
     let mut top_host_gaps: Vec<HostGapHotspot> = Vec::new();
