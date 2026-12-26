@@ -144,6 +144,7 @@ pub struct Runner {
     state: Vec<State>,
     pool: Option<ThreadPool>,
     pos: usize,
+    corrupted: bool,
     hidden: Vec<f32>,
     normed: Vec<f32>,
     row: Vec<f32>,
@@ -183,6 +184,7 @@ impl Runner {
             state,
             pool: crate::pool(threads)?,
             pos: 0,
+            corrupted: false,
             hidden: vec![0.0; h],
             normed: vec![0.0; h],
             row: vec![0.0; widest],
@@ -224,10 +226,15 @@ impl Runner {
             }
         }
         self.pos = 0;
+        self.corrupted = false;
     }
 
-    /// One token through the model; returns its logits.
+    /// Run one token through the model and return its logits. Call `reset` after
+    /// a step fails while updating the layer state.
     pub fn step(&mut self, npu: &mut dyn Ling3Npu, id: u32) -> Result<&[f32]> {
+        if self.corrupted {
+            return Err(Error::runtime("previous step failed; call reset before continuing"));
+        }
         let start = Instant::now();
         let mut npu_ms = 0.0;
         let mut call = |f: &mut dyn FnMut() -> Result<()>| -> Result<()> {
@@ -253,6 +260,7 @@ impl Runner {
                 (HostMixer::Kda(w), State::Kda(st)) => {
                     let row = &mut self.row[..kshape.row()];
                     call(&mut || npu.proj(i, Proj::KdaIn, &self.normed, row))?;
+                    self.corrupted = true;
                     kda::step(kshape, w, st, row, &mut self.mixed[..kshape.width()], pool);
                     let o = &self.mixed[..kshape.width()];
                     call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
@@ -266,6 +274,7 @@ impl Runner {
                     call(&mut || npu.proj(i, Proj::MlaQ, &self.q_in, q))?;
                     let o = &mut self.mixed[..fold.out_width(&mshape)];
                     mla::step(mshape, w, cache, a, q, o, pool)?;
+                    self.corrupted = true;
                     let o = &self.mixed[..fold.out_width(&mshape)];
                     call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
                 }
@@ -288,6 +297,7 @@ impl Runner {
         }
         rms(&self.hidden, Some(&self.w.final_norm), &mut self.normed, eps);
         call(&mut || npu.head(&self.normed, &mut self.logits))?;
+        self.corrupted = false;
         self.pos += 1;
         self.timing = StepTiming { total: crate::ms(start), npu: npu_ms };
         Ok(&self.logits)
@@ -307,7 +317,7 @@ impl Runner {
         for &t in head {
             self.step(npu, t)?;
         }
-        let mut out = Vec::with_capacity(max_new);
+        let mut out = Vec::new();
         let mut next = last;
         for _ in 0..max_new {
             let tok = argmax(self.step(npu, next)?) as u32;
