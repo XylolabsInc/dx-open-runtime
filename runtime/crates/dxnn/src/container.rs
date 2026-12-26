@@ -66,6 +66,11 @@ impl Container {
 
     /// Validate the preamble, header CRC, version, payload extent and target NPU.
     pub fn header(&mut self) -> Result<Json> {
+        self.header_with_text().map(|(header, _)| header)
+    }
+
+    /// Validate the header and return its parsed fields together with the original JSON.
+    pub fn header_with_text(&mut self) -> Result<(Json, String)> {
         let mut prefix = [0u8; 32];
         self.read(Blob { offset: 0, size: 32 }, &mut prefix)?;
         let word =
@@ -86,7 +91,7 @@ impl Container {
         )?;
         let hw = j.get("hw_config")?;
         require(hw.get("chip_version")?.str()? == "M1A" && hw.get("mac")?.u32()? == 4, "expected M1A 4K")?;
-        Ok(j)
+        Ok((j, raw))
     }
 
     pub fn section(&self, j: &Json, kind: &str) -> Result<Blob> {

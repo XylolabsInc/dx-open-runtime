@@ -234,8 +234,8 @@ impl GraphQuant {
     /// Read a graph's command stream and `xylo_ext` quantization section.
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = Container::open(path).map_err(|e| Error::io(e.to_string()))?;
-        let header = file.header().map_err(|e| at(path, Error::format(e.to_string())))?;
-        let quant = xylo_ext_from_header(&mut file, &header).map_err(|e| at(path, e))?.and_then(|x| x.quant);
+        let (header, text) = file.header_with_text().map_err(|e| at(path, Error::format(e.to_string())))?;
+        let quant = xylo_ext_from_header(&mut file, &header, &text).map_err(|e| at(path, e))?.and_then(|x| x.quant);
         let (model, fetches) = read_fetches(&mut file, path)?;
         Ok(Self {
             path: path.to_owned(),
@@ -283,8 +283,9 @@ where
             continue;
         }
         let Ok(mut file) = Container::open(path) else { continue };
-        let Ok(header) = file.header() else { continue };
-        let Some(quant) = xylo_ext_from_header(&mut file, &header).map_err(|e| at(path, e))?.and_then(|x| x.quant)
+        let Ok((header, text)) = file.header_with_text() else { continue };
+        let Some(quant) =
+            xylo_ext_from_header(&mut file, &header, &text).map_err(|e| at(path, e))?.and_then(|x| x.quant)
         else {
             continue;
         };
