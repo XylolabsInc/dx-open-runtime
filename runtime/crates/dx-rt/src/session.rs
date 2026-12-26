@@ -959,7 +959,7 @@ impl Session {
         self.async_reap = enabled;
     }
 
-    /// True while a submission or async plan is in flight and host DMA memory must not be touched.
+    /// True while a request remains incomplete and host DMA memory must stay untouched.
     pub fn is_in_flight(&self) -> bool {
         self.pending || self.async_slot.is_some() || self.device.os.in_flight().is_some()
     }

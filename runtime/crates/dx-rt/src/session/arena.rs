@@ -226,7 +226,7 @@ impl Session {
     /// bytes are set to all ones (NaN), which shows an output that was not
     /// copied back. It does not show a graph that reports success without
     /// writing its output: the copy then returns what an earlier call left
-    /// in device memory. A failed call poisons later arena calls.
+    /// in device memory. If a request fails after submission starts, discard the session.
     pub fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
         self.arena_call_bound(call, ArenaBinding::default(), upload, read)
     }
@@ -274,6 +274,8 @@ impl Session {
         self.device.install(&plan, None)?;
         #[cfg(all(not(test), feature = "sim"))]
         self.device.install_bound(&plan, g.request.cmd_offset)?;
+        // A failed submission or completion leaves the DMA window fenced.
+        self.pending = true;
         self.device.execute(slot, false)?;
         let response = self.device.result(0)?;
         if let Some(c) = &mut self.output_check {
@@ -282,6 +284,7 @@ impl Session {
         if let Some(r) = read {
             r.copy_from_slice(&host(&self.device.os, Host::Window(PAGE as usize + input), output)[..output]);
         }
+        self.pending = false;
         self.arena.as_mut().unwrap().failed = false;
         Ok(response.inf_time)
     }
