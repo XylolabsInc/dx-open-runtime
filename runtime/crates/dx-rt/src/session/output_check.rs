@@ -76,7 +76,7 @@ impl Session {
         }
         if self.check_slot.is_none() {
             // Below the batch plan and the chain's plans, which count up behind the graphs'.
-            if self.top_slot <= self.graphs.len() + 1 + self.chain.len() {
+            if self.top_slot <= self.fast_count + 1 + self.chain.len() {
                 return Err(Error::runtime("no execution plan slot left for the output check"));
             }
             self.top_slot -= 1;

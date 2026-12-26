@@ -757,7 +757,7 @@ impl Session {
         let window = self.coherent[first..first + count].iter().all(|&c| c)
             && input + arena <= self.available
             && PAGE + extent <= self.device.os.window_len() as u64;
-        if self.top_slot < self.graphs.len() + 2 + self.chain.len() {
+        if self.top_slot < self.fast_count + 2 + self.chain.len() {
             return Err(Error::runtime("no execution plan slot left"));
         }
         let slot = self.top_slot - 1;
@@ -1406,7 +1406,7 @@ impl Session {
         let (slot_a, slot_b) = match self.chained_pairs.get(&(first, second)).copied() {
             Some(pair) => pair,
             None => {
-                if self.top_slot < self.graphs.len() + 3 + self.chain.len() {
+                if self.top_slot < self.fast_count + 3 + self.chain.len() {
                     return Err(Error::runtime("fast plan table full"));
                 }
                 let slot_b = (self.top_slot - 1) as u32;
@@ -1537,7 +1537,7 @@ impl Session {
         let slot = match self.raw_batches.get(&(first, count)) {
             Some(&slot) => slot,
             None => {
-                if self.top_slot < self.graphs.len() + 2 + self.chain.len() {
+                if self.top_slot < self.fast_count + 2 + self.chain.len() {
                     return Err(Error::runtime("no execution plan slot left"));
                 }
                 let slot = (self.top_slot - 1) as u32;
@@ -1593,7 +1593,7 @@ impl Session {
         }
         let mut direct = graphs.len() > 1
             && graphs.iter().all(|&i| self.coherent.get(i) == Some(&true))
-            && self.graphs.len() + 1 + graphs.len() <= self.top_slot;
+            && self.fast_count + 1 + graphs.len() <= self.top_slot;
         let (mut offset, mut arena_end) = (PAGE, PAGE);
         let mut previous: Option<&Model> = None;
         for &index in graphs {
@@ -1649,7 +1649,7 @@ impl Session {
             }
             return Ok(ChainResult { firmware_us: us, device_resident: false });
         }
-        let base = self.graphs.len() + 1; // The slot before is the shared-input batch plan.
+        let base = self.fast_count + 1; // The slot before is the shared-input batch plan.
         if self.chain != graphs {
             self.chain.clear();
             let mut offset = PAGE as u32;
@@ -1764,7 +1764,7 @@ impl Session {
             }
             return Ok(us);
         }
-        let slot = self.graphs.len() as u32;
+        let slot = self.fast_count as u32;
         if self.batch != Some((first, count)) {
             let mut plan = Plan {
                 slot,
@@ -1861,7 +1861,7 @@ impl Session {
             let us = self.run_shared_f32(first, count, input, &mut buf)?;
             return Ok((us, slice_argmax(&buf[..vocab])));
         }
-        let slot = self.graphs.len() as u32;
+        let slot = self.fast_count as u32;
         if self.batch != Some((first, count)) {
             let mut plan = Plan {
                 slot,
@@ -1983,7 +1983,7 @@ impl Session {
             }
             return Ok(us);
         }
-        let slot = self.graphs.len() as u32;
+        let slot = self.fast_count as u32;
         if self.batch != Some((first, count)) {
             let mut plan = Plan {
                 slot,
