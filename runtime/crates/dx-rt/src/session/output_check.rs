@@ -71,6 +71,9 @@ impl Session {
         if self.output_check.is_some() {
             return Ok(());
         }
+        if self.groups.iter().any(|g| g.compact) {
+            return Err(Error::runtime("the output check needs the original group layout"));
+        }
         if self.device.os.window_len() == 0 {
             return Err(Error::runtime("the output check needs execution ABI 3"));
         }

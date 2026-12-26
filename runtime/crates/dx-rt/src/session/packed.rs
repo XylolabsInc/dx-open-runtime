@@ -6,7 +6,12 @@
 //! of its command list in which the scratch addresses are moved behind the outputs of all members.
 //! A list can also read its input further into the group's input, so that members need not share one.
 
-use super::{Error, Model, Result};
+use super::{
+    Device, DmaBuffer, Error, FastGraph, Model, PAGE, ResidentGraph, Result, align_page, chunks, group_extent,
+    read_chunk, reopen,
+};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Words of a command record; the last one that counts is the XOR of all before it.
 const WORDS: usize = super::COMMAND_BYTES as usize / 4;
@@ -25,6 +30,112 @@ pub struct Place {
 /// Bytes of `m`'s output up to the next 64-byte unit; its scratch starts there.
 fn output_len(m: &Model) -> u64 {
     u64::from(m.output_bytes).next_multiple_of(64)
+}
+
+/// Upper bound on additional command storage for compacting a multirow group.
+pub(crate) fn compact_group_bytes(models: &[&Model]) -> u64 {
+    let Some((_, prefix)) = models.split_last() else { return 0 };
+    if !models[0].outputs.iter().any(|t| t.rows > 1)
+        || models.iter().any(|m| {
+            m.output_bytes == 0 || !m.output_arena.is_multiple_of(64) || output_len(m) > u64::from(m.output_arena)
+        })
+        || !prefix.iter().any(|m| output_len(m) < u64::from(m.output_arena))
+    {
+        return 0;
+    }
+    models.iter().map(|m| align_page(u64::from(m.rmap.size))).sum()
+}
+
+#[derive(Debug)]
+pub(super) struct CompactGroup {
+    pub(super) extent: u64,
+    pub(super) saved: u64,
+    pub(super) bytes: u64,
+    members: Vec<CompactMember>,
+}
+
+#[derive(Debug)]
+struct CompactMember {
+    list: Vec<u8>,
+    offset: u32,
+    arena: u32,
+}
+
+pub(super) fn prepare_groups(
+    paths: &[PathBuf],
+    graphs: &[ResidentGraph],
+    groups: &[(usize, usize)],
+    top: u64,
+    single_end: u64,
+) -> Result<BTreeMap<(usize, usize), CompactGroup>> {
+    let mut minimum = single_end;
+    let mut reserved = 0u64;
+    let mut compact = BTreeMap::new();
+    for &(first, count) in groups {
+        let io = group_extent(graphs, first, count, |g| &g.model)?;
+        minimum = minimum.max(PAGE + align_page(io.0 + io.1));
+        let models: Vec<_> = graphs[first..first + count].iter().map(|g| &g.model).collect();
+        if let Some(group) = CompactGroup::prepare(&paths[first..first + count], &models, io)? {
+            reserved = reserved.saturating_add(group.bytes);
+            compact.insert((first, count), group);
+        }
+    }
+    if minimum.checked_add(reserved).is_none_or(|end| end > top) {
+        compact.clear();
+    }
+    Ok(compact)
+}
+
+impl CompactGroup {
+    /// Prepare alternate command lists. Any unsupported list keeps the whole group in its original layout.
+    pub(super) fn prepare(
+        paths: &[PathBuf],
+        models: &[&Model],
+        (input, arena, extent): (u64, u64, u64),
+    ) -> Result<Option<Self>> {
+        let bytes = compact_group_bytes(models);
+        if bytes == 0 || arena > u64::from(u32::MAX) {
+            return Ok(None);
+        }
+        let unplaced: Vec<_> = models.iter().map(|&m| (m, 0)).collect();
+        let places = packed_places(&unplaced);
+        let last = models.last().expect("nonempty group");
+        let readback = places.last().expect("nonempty group").output + u64::from(last.output_bytes);
+        let mut members = Vec::with_capacity(models.len());
+        for (i, ((&m, path), place)) in models.iter().zip(paths).zip(&places).enumerate() {
+            let mut file = reopen(path, m)?;
+            let mut code = vec![0; m.rmap.size as usize];
+            read_chunk(&mut file, m.rmap, 0, &mut code)?;
+            let Ok(list) = packed_commands(&code, m, *place) else { return Ok(None) };
+            // The last descriptor reserves all scratch. The driver stops reading back at its output.
+            let len = if i + 1 == models.len() { arena - place.output } else { output_len(m) };
+            members.push(CompactMember { list, offset: 0, arena: len as u32 });
+        }
+        let lists: Vec<_> = members.iter().zip(places).map(|(m, p)| (m.list.as_slice(), p.output)).collect();
+        if check_packed(&lists, input, arena).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self { extent: readback, saved: extent - readback, bytes, members }))
+    }
+
+    pub(super) fn upload(&mut self, device: &mut Device, staging: &mut DmaBuffer, top: &mut u64) -> Result<()> {
+        for member in &mut self.members {
+            let size = member.list.len() as u32;
+            *top -= align_page(u64::from(size));
+            member.offset = *top as u32;
+            for (at, len) in chunks(size) {
+                let dst = &mut staging.as_mut_slice()[..len];
+                dst.copy_from_slice(&member.list[at as usize..at as usize + len]);
+                device.upload(dst, member.offset + at)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(&self, i: usize, desc: &mut FastGraph) {
+        desc.cmd_offset = self.members[i].offset;
+        desc.output_arena = self.members[i].arena;
+    }
 }
 
 /// The places of `members`, whose inputs start at `inputs`.
@@ -209,6 +320,23 @@ mod tests {
 
     fn model(commands: u32) -> Model {
         Model { commands, input_bytes: 256, output_bytes: 128, output_arena: 512, ..Default::default() }
+    }
+
+    fn output_tensor(rows: usize, bytes: u32) -> dxnn::Tensor {
+        let channels = (bytes as usize) / (4 * rows.max(1));
+        dxnn::Tensor {
+            name: "y".into(),
+            shape: vec![1, channels as u32, 1, rows as u32],
+            offset: 0,
+            bytes,
+            batch: 1,
+            rows,
+            channels,
+            stride: channels * 4,
+            dtype: dxnn::DType::F32,
+            transpose: false,
+            blocked: false,
+        }
     }
 
     fn record(set: &[(usize, u32)]) -> Vec<u8> {
@@ -448,5 +576,40 @@ mod tests {
         let load1 = record(&[(134, 0x4001_0001), (136, 0)]);
         let ok = packed_commands(&load1, &m, Place { input: (1 << 32) - 128, output: 0, scratch: 128 }).unwrap();
         assert_eq!(word(&ok, 0, 136), (((1u64 << 32) - 128) / 64) as u32);
+    }
+
+    #[test]
+    fn compact_group_bytes_refuses_zero_outputs_and_invalid_layouts() {
+        let multi = |out_bytes, out_arena| Model {
+            rmap: dxnn::Blob { size: 960, ..Default::default() },
+            output_bytes: out_bytes,
+            output_arena: out_arena,
+            outputs: vec![output_tensor(2, out_bytes)],
+            ..model(1)
+        };
+        let good = multi(128, 512);
+        let non64 = multi(100, 512);
+        let no_scratch = multi(128, 128);
+        let zero_out = multi(0, 512);
+        let bad_arena = multi(128, 500);
+        let over_arena = multi(256, 128);
+        let single_row = Model { outputs: vec![output_tensor(1, 128)], ..good.clone() };
+
+        assert_eq!(compact_group_bytes(&[&good, &good]), 2 * PAGE);
+        assert_eq!(compact_group_bytes(&[&non64, &non64]), 2 * PAGE);
+        assert_eq!(compact_group_bytes(&[&zero_out, &good]), 0);
+        assert_eq!(compact_group_bytes(&[&good, &zero_out]), 0);
+        assert_eq!(compact_group_bytes(&[&single_row, &good]), 0);
+        assert_eq!(compact_group_bytes(&[&no_scratch, &good]), 0);
+        assert_eq!(compact_group_bytes(&[&bad_arena, &good]), 0);
+        assert_eq!(compact_group_bytes(&[&over_arena, &good]), 0);
+        assert_eq!(compact_group_bytes(&[&good]), 0);
+        assert_eq!(compact_group_bytes(&[]), 0);
+
+        let rec = record(&[(139, 0x4001_0002), (141, 0)]);
+        let place = Place { input: 0, output: 0, scratch: 128 };
+        assert!(packed_commands(&rec, &zero_out, place).is_err());
+        assert!(packed_commands(&rec, &bad_arena, place).is_err());
+        assert!(packed_commands(&rec, &over_arena, place).is_err());
     }
 }

@@ -45,6 +45,7 @@ pub struct SessionPlan {
     pub(crate) weights: WeightLayout,
     pub(crate) verify_shared_weights: bool,
     pub(crate) arena: Option<crate::session::Arena>,
+    pub(crate) compact_prefill_outputs: bool,
 }
 
 impl SessionPlan {
@@ -63,7 +64,9 @@ impl SessionPlan {
         let paths: Vec<_> = paths.iter().map(|p| p.as_ref().to_owned()).collect();
         let models = paths.iter().map(|p| dxnn::inspect(p)).collect::<dxnn::Result<Vec<_>>>()?;
         let weights = WeightLayout::new(&paths, &models, share)?;
-        Ok(Self { paths, models, weights, verify_shared_weights: false, arena: None })
+        let enabled = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
+        let compact_prefill_outputs = enabled("DX_COMPACT_PREFILL_GROUPS") && !enabled("DX_CHECK_OUTPUTS");
+        Ok(Self { paths, models, weights, verify_shared_weights: false, arena: None, compact_prefill_outputs })
     }
 
     /// Read back shared weights and arena tables after upload and before mapping the execution window;
@@ -122,6 +125,10 @@ impl SessionPlan {
         for &(first, count) in groups {
             let (input, arena, _) = group_extent(&self.models, first, count, |m| m)?;
             memory.io_bytes = memory.io_bytes.max(align_page(input + arena));
+            if self.compact_prefill_outputs && self.arena.is_none() {
+                let models: Vec<_> = self.models[first..first + count].iter().collect();
+                memory.graph_bytes += crate::session::packed::compact_group_bytes(&models);
+            }
         }
         Ok(memory)
     }

@@ -981,3 +981,511 @@ fn the_output_check_covers_groups_and_shared_batches() {
         assert!(walk_groups(&mut s, 1).is_err());
     }
 }
+
+#[test]
+fn grouped_prefill_copies_only_outputs_and_preserves_rows() {
+    let f = Fixture::new();
+    let mut records = [[0u32; 240]; 2];
+    // Read a shared input, then write 128 bytes of output and 512 bytes of scratch.
+    records[0][134] = 0x4001_0002;
+    records[0][139] = 0x4001_0002;
+    records[1][139] = 0x4001_0008;
+    records[1][141] = 2;
+    for rec in &mut records {
+        rec[237] = rec[..237].iter().fold(0, |a, b| a ^ b);
+    }
+    let list: Vec<u8> = records.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    let files = [11, 23, 45].map(|weight| {
+        let path = f.0.join(format!("prefill-{weight}.dxnn"));
+        write_graph_with_commands(&path, &[weight, 0], 2, [16, 16], &list, 512);
+        path
+    });
+    let card = MockCard::fresh();
+    {
+        let mut state = card.lock().unwrap();
+        state.exec_inf_us = Some(5);
+        state.device_memory = true;
+        state.follow_lists = true;
+    }
+    let mut plan = SessionPlan::open(&files).unwrap();
+    let groups = [(0, 3)];
+    let plain = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    plan.compact_prefill_outputs = true;
+    assert_eq!(plan.memory_for(Submission::Fast, &groups, None).unwrap().graph_bytes, plain.graph_bytes + 3 * PAGE);
+    let mut s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+    for step in 0..4 {
+        let x = step as f32 - 2.0;
+        let (_, (readback, values)) = s
+            .run_group_with(
+                0,
+                |_, input| {
+                    input.fill(0);
+                    input[..4].copy_from_slice(&x.to_le_bytes());
+                    Ok(())
+                },
+                |_, data, offsets| {
+                    let values = offsets
+                        .iter()
+                        .flat_map(|&at| data[at..at + 128].as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes))
+                        .collect::<Vec<_>>();
+                    Ok((data.len(), values))
+                },
+            )
+            .unwrap();
+        let expected = [11.0, 23.0, 45.0].into_iter().flat_map(|w| (0..32).map(move |i| x + w + i as f32));
+        assert!(values.into_iter().eq(expected));
+        assert_eq!(readback, 3 * 128, "only useful output bytes should return");
+    }
+    assert_eq!(card.lock().unwrap().executed_slots.len(), 4);
+    card.lock().unwrap().bad_member = Some(1);
+    assert!(s.run_group_with::<()>(0, |_, _| Ok(()), |_, _, _| panic!("failed batch supplied output")).is_err());
+    card.lock().unwrap().bad_member = None;
+    assert!(s.run_group_with::<()>(0, |_, _| Ok(()), |_, _, _| unreachable!()).is_err());
+    assert_eq!(card.lock().unwrap().executed_slots.len(), 5);
+}
+
+fn command_record(set: &[(usize, u32)]) -> Vec<u8> {
+    let mut w = [0u32; 240];
+    w[0] = 0x2008;
+    for &(i, v) in set {
+        w[i] = v;
+    }
+    w[237] = w[..237].iter().fold(0, |a, b| a ^ b);
+    w.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// Three-record list exercising INPUT loads, strided and slot-2 scratch stores, SRAM copies (`0xD001`),
+/// slot-1/slot-2 primary (`0xC0xx`) and second-operand (`0x03xx`) scratch read-back, and slot-1/slot-2 output stores.
+/// Requires `out_units >= 2` and at least `8` scratch units (`512` bytes) behind the output.
+fn full_scratch_list(in_units: u32, out_units: u32) -> Vec<u8> {
+    assert!(out_units >= 2 && in_units <= 0xFFFF && out_units <= 0xFFFF);
+    [
+        command_record(&[
+            (134, 0x4001_0000 | in_units),
+            (136, 0),
+            (139, 0x4002_0001),
+            (140, 2),
+            (141, out_units),
+            (224, 0x4001_0002),
+            (226, out_units + 4),
+        ]),
+        command_record(&[
+            (134, 0xD001_0004),
+            (136, 77),
+            (219, 0xD001_0002),
+            (221, 91),
+            (126, 0x0301_0001),
+            (128, out_units + 4),
+            (211, 0x0301_0001),
+            (213, out_units + 2),
+            (139, 0x4001_0001),
+            (141, out_units + 6),
+        ]),
+        command_record(&[
+            (134, 0xC002_0001),
+            (135, 2),
+            (136, out_units),
+            (219, 0xC001_0002),
+            (221, out_units + 4),
+            (126, 0x0301_0001),
+            (128, out_units + 6),
+            (211, 0x0301_0001),
+            (213, out_units + 5),
+            (139, 0x4001_0001),
+            (141, 0),
+            (224, 0x4001_0000 | (out_units - 1)),
+            (226, 1),
+        ]),
+    ]
+    .concat()
+}
+
+fn read_card_word(mem: &[u8], cmd_offset: u32, record: usize, word_idx: usize) -> u32 {
+    let at = cmd_offset as usize + 960 * record + 4 * word_idx;
+    u32::from_le_bytes(mem[at..at + 4].try_into().unwrap())
+}
+
+fn patch_card_word(mem: &mut [u8], cmd_offset: u32, record: usize, word_idx: usize, value: u32, fix_checksum: bool) {
+    let rec = cmd_offset as usize + 960 * record;
+    mem[rec + 4 * word_idx..rec + 4 * word_idx + 4].copy_from_slice(&value.to_le_bytes());
+    if fix_checksum {
+        let mut xor = 0u32;
+        for i in 0..237 {
+            xor ^= u32::from_le_bytes(mem[rec + 4 * i..rec + 4 * i + 4].try_into().unwrap());
+        }
+        mem[rec + 4 * 237..rec + 4 * 238].copy_from_slice(&xor.to_le_bytes());
+    }
+}
+
+fn run_group_sample(s: &mut Session, x: f32, out_bytes: usize) -> Result<(usize, Vec<f32>)> {
+    let (_, res) = s.run_group_with(
+        0,
+        |_, input| {
+            input.fill(0);
+            input[..4].copy_from_slice(&x.to_le_bytes());
+            Ok(())
+        },
+        |_, data, offsets| {
+            let values = offsets
+                .iter()
+                .flat_map(|&at| data[at..at + out_bytes].as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes))
+                .collect::<Vec<_>>();
+            Ok((data.len(), values))
+        },
+    )?;
+    Ok(res)
+}
+
+#[test]
+fn compact_grouped_prefill_exercises_scratch_readback_slot2_strided_and_checksum() {
+    let f = Fixture::new();
+    let list = full_scratch_list(2, 2);
+    let files = [11u8, 23, 45].map(|weight| {
+        let path = f.0.join(format!("full-{weight}.dxnn"));
+        write_graph_with_commands(&path, &[weight, 0], 2, [16, 16], &list, 512);
+        path
+    });
+
+    let run_mode = |compact: bool| {
+        let card = MockCard::fresh();
+        {
+            let mut st = card.lock().unwrap();
+            st.exec_inf_us = Some(5);
+            st.device_memory = true;
+            st.follow_lists = true;
+        }
+        let mut plan = SessionPlan::open(&files).unwrap();
+        plan.compact_prefill_outputs = compact;
+        let mut s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+        assert_eq!(s.groups[0].compact, compact);
+        let mut samples = Vec::new();
+        let mut readback = 0;
+        for x in [-1.5f32, 0.25, 3.0] {
+            let (len, vals) = run_group_sample(&mut s, x, 128).unwrap();
+            readback = len;
+            samples.push(vals);
+        }
+        let in_rows = vec![1.5f32; 32];
+        let mut out_rows = vec![0.0f32; 96];
+        s.run_group_f32_rows(0, &in_rows, &mut out_rows).unwrap();
+        let weights: Vec<u32> = s.graphs.iter().map(|g| g.request.weight_offset).collect();
+        let execs = card.lock().unwrap().executed_slots.len();
+        (readback, samples, out_rows, weights, execs, card, s)
+    };
+
+    let (plain_len, plain_samples, plain_rows, plain_weights, plain_execs, _plain_card, plain_s) = run_mode(false);
+    drop(plain_s);
+    let (compact_len, compact_samples, compact_rows, compact_weights, compact_execs, card, mut s) = run_mode(true);
+
+    assert_eq!(plain_len, 2 * 640 + 128);
+    assert_eq!(compact_len, 3 * 128);
+    assert_eq!(compact_samples, plain_samples);
+    assert_eq!(compact_rows, plain_rows);
+    assert_eq!(compact_weights, plain_weights);
+    assert_eq!(compact_execs, plain_execs);
+    assert!(s.check_outputs(true).unwrap_err().message.contains("original group layout"));
+
+    let (_, _, installed) = s.device.os.installed_plan(s.groups[0].slot);
+    assert_eq!(installed.iter().map(|g| g.output_arena).collect::<Vec<_>>(), [128, 128, 3 * 640 - 256]);
+    {
+        let mem = &card.lock().unwrap().memory;
+        for g in &installed {
+            assert_eq!(read_card_word(mem, g.cmd_offset, 1, 136), 77, "slot-1 SRAM address must stay untouched");
+            assert_eq!(read_card_word(mem, g.cmd_offset, 1, 221), 91, "slot-2 SRAM address must stay untouched");
+        }
+    }
+    drop(s);
+
+    // Every single broken relocation or damaged checksum must fail execution under follow_lists.
+    let faults: [(&str, usize, usize, u32, bool); 7] = [
+        ("bad checksum", 0, 237, 0xDEAD_BEEF, false),
+        ("unrelocated slot-1 strided scratch load (134)", 2, 136, 2, true),
+        ("unrelocated slot-2 primary scratch load (219)", 2, 221, 6, true),
+        ("unrelocated slot-1 2nd-op scratch load (126)", 2, 128, 8, true),
+        ("unrelocated slot-2 2nd-op scratch load (211)", 2, 213, 7, true),
+        ("overlapping slot-1 strided scratch store (139)", 0, 141, 4, true),
+        ("overlapping slot-2 scratch store (224)", 0, 226, 6, true),
+    ];
+    for (label, rec, word_idx, bad_val, fix_sum) in faults {
+        let card = MockCard::fresh();
+        {
+            let mut st = card.lock().unwrap();
+            st.exec_inf_us = Some(5);
+            st.device_memory = true;
+            st.follow_lists = true;
+        }
+        let mut plan = SessionPlan::open(&files).unwrap();
+        plan.compact_prefill_outputs = true;
+        let mut s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+        let (_, _, installed) = s.device.os.installed_plan(s.groups[0].slot);
+        patch_card_word(&mut card.lock().unwrap().memory, installed[1].cmd_offset, rec, word_idx, bad_val, fix_sum);
+        assert!(run_group_sample(&mut s, 0.5, 128).is_err(), "fault must fail execution: {label}");
+    }
+}
+
+#[test]
+fn compact_group_window_smaller_than_arena_and_registered_buffers() {
+    // Subtest A: PAGE + input + compact.extent <= window < PAGE + input + arena.
+    // Compact group fits the coherent window directly; plain group must use registered buffers.
+    let f = Fixture::new();
+    let list_a = full_scratch_list(16, 16);
+    let mut files_a: Vec<PathBuf> = [11u8, 23, 45]
+        .into_iter()
+        .map(|w| {
+            let p = f.0.join(format!("win-{w}.dxnn"));
+            write_graph_with_commands(&p, &[w, 0], 16, [16, 16], &list_a, 65536);
+            p
+        })
+        .collect();
+    // Fourth graph sets single-graph window size to align_page(4096 + 4096 + 4096) = 12288.
+    let sizer = f.0.join("sizer.dxnn");
+    write_graph_with_commands(&sizer, &[99, 0], 64, [16, 16], &RMAP, 0);
+    files_a.push(sizer);
+
+    let run_case = |files: &[PathBuf], max_v1: u32, compact: bool, out_bytes: usize| {
+        let card = MockCard::fresh_with_mem(2 << 20, 0);
+        {
+            let mut st = card.lock().unwrap();
+            st.max_v1_mapping = max_v1;
+            st.exec_inf_us = Some(5);
+            st.device_memory = true;
+            st.follow_lists = true;
+        }
+        let mut plan = SessionPlan::open(files).unwrap();
+        plan.compact_prefill_outputs = compact;
+        let mut s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+        let (in_h, out_h, out_len) = s.device.os.installed_io(s.groups[0].slot);
+        let (readback, vals) = run_group_sample(&mut s, 2.25, out_bytes).unwrap();
+        let in_rows = vec![2.25f32; out_bytes / 4];
+        let mut out_rows = vec![0.0f32; 3 * (out_bytes / 4)];
+        s.run_group_f32_rows(0, &in_rows, &mut out_rows).unwrap();
+        let res = s.residency();
+        let is_compact = s.groups[0].compact;
+        (is_compact, in_h, out_h, out_len, readback, vals, out_rows, res)
+    };
+
+    let (p_cmp, p_in, p_out, p_len, p_rb, p_vals, p_rows, _p_res) = run_case(&files_a, 16 * 1024, false, 1024);
+    let (c_cmp, c_in, c_out, c_len, c_rb, c_vals, c_rows, c_res) = run_case(&files_a, 16 * 1024, true, 1024);
+    assert!(!p_cmp && c_cmp);
+    assert!(matches!(p_in, Host::Buffer(..)) && matches!(p_out, Host::Buffer(..)));
+    assert!(matches!(c_in, Host::Window(_)) && matches!(c_out, Host::Window(_)));
+    assert_eq!(c_res.mapped_bytes, 12288);
+    assert_eq!(c_res.dma_buffers, 0);
+    assert_eq!((p_len, c_len, p_rb, c_rb), (2 * 66560 + 1024, 3072, 2 * 66560 + 1024, 3072));
+    assert_eq!(c_vals, p_vals);
+    assert_eq!(c_rows, p_rows);
+
+    // Subtest B: PAGE + input + compact.extent > window -> compact group uses registered buffers of compact.extent.
+    let list_b = full_scratch_list(32, 32);
+    let files_b: Vec<PathBuf> = [11u8, 23, 45]
+        .into_iter()
+        .map(|w| {
+            let p = f.0.join(format!("buf-{w}.dxnn"));
+            write_graph_with_commands(&p, &[w, 0], 32, [16, 16], &list_b, 65536);
+            p
+        })
+        .collect();
+    let (p_cmp, p_in, p_out, p_len, p_rb, p_vals, p_rows, _p_res) = run_case(&files_b, 8192, false, 2048);
+    let (c_cmp, c_in, c_out, c_len, c_rb, c_vals, c_rows, c_res) = run_case(&files_b, 8192, true, 2048);
+    assert!(!p_cmp && c_cmp);
+    assert!(matches!(p_in, Host::Buffer(..)) && matches!(p_out, Host::Buffer(..)));
+    assert!(matches!(c_in, Host::Buffer(..)) && matches!(c_out, Host::Buffer(..)));
+    assert_eq!(c_res.mapped_bytes, 8192);
+    assert!(c_res.dma_buffers >= 2);
+    assert_eq!((p_len, c_len, p_rb, c_rb), (2 * 67584 + 2048, 6144, 2 * 67584 + 2048, 6144));
+    assert_eq!(c_vals, p_vals);
+    assert_eq!(c_rows, p_rows);
+}
+
+#[test]
+fn compact_group_fallback_paths_and_non_aligned_packed_output() {
+    let f = Fixture::new();
+    let good = full_scratch_list(2, 2);
+    let files = [11u8, 23, 45].map(|w| {
+        let p = f.0.join(format!("fb-{w}.dxnn"));
+        write_graph_with_commands(&p, &[w, 0], 2, [16, 16], &good, 512);
+        p
+    });
+
+    // 1. Unsupported command in one member (zero-length store / SRAM store / INPUT 2nd-op) keeps the whole group plain.
+    for (tag, bad_rec) in [
+        ("zero_len", command_record(&[(134, 0x4001_0002), (139, 0x4001_0000), (141, 2)])),
+        ("sram_store", command_record(&[(134, 0x4001_0002), (139, 0xD001_0002), (141, 2)])),
+        ("input_2nd", command_record(&[(134, 0x4001_0002), (126, 0x0101_0001), (139, 0x4001_0002)])),
+    ] {
+        let bad_path = f.0.join(format!("bad-{tag}.dxnn"));
+        write_graph_with_commands(&bad_path, &[99, 0], 2, [16, 16], &bad_rec, 512);
+        let mixed = [files[0].clone(), bad_path, files[2].clone()];
+        let card = MockCard::fresh();
+        card.lock().unwrap().exec_inf_us = Some(5);
+        let mut plan = SessionPlan::open(&mixed).unwrap();
+        let graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
+        let io = group_extent(&graphs, 0, 3, |g| &g.model).unwrap();
+        let refs: Vec<_> = graphs.iter().map(|g| &g.model).collect();
+        assert!(packed::CompactGroup::prepare(&mixed, &refs, io).unwrap().is_none(), "{tag}");
+        plan.compact_prefill_outputs = true;
+        let s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+        assert!(!s.groups[0].compact, "{tag} must fall back to plain group");
+        assert_eq!(s.groups[0].extent, 2 * 640 + 128);
+    }
+
+    // 2. Device memory fits the plain group but not minimum + reserved -> prepare_groups clears compaction.
+    let mut plain_plan = SessionPlan::open(&files).unwrap();
+    plain_plan.compact_prefill_outputs = false;
+    let plain_mem = plain_plan.memory_for(Submission::Fast, &[(0, 3)], None).unwrap().device_bytes();
+    let card_tight = MockCard::fresh_with_mem(plain_mem, 0);
+    {
+        let mut st = card_tight.lock().unwrap();
+        st.exec_inf_us = Some(5);
+        st.device_memory = true;
+        st.follow_lists = true;
+    }
+    let mut plan_tight = SessionPlan::open(&files).unwrap();
+    plan_tight.compact_prefill_outputs = true;
+    let mut s_tight = plan_tight.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+    assert!(!s_tight.groups[0].compact);
+    assert_eq!(run_group_sample(&mut s_tight, 1.0, 128).unwrap().0, 2 * 640 + 128);
+    drop(s_tight);
+
+    let card_room = MockCard::fresh_with_mem(plain_mem + 3 * PAGE, 0);
+    {
+        let mut st = card_room.lock().unwrap();
+        st.exec_inf_us = Some(5);
+        st.device_memory = true;
+        st.follow_lists = true;
+    }
+    let mut plan_room = SessionPlan::open(&files).unwrap();
+    plan_room.compact_prefill_outputs = true;
+    let mut s_room = plan_room.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+    assert!(s_room.groups[0].compact);
+    assert_eq!(run_group_sample(&mut s_room, 1.0, 128).unwrap().0, 3 * 128);
+    drop(s_room);
+
+    // 3. Persistent arena disables grouped-prefill compaction in both memory_for and load_with_groups.
+    let card_arena = MockCard::fresh();
+    card_arena.lock().unwrap().exec_inf_us = Some(5);
+    let arena = Arena { bytes: 4 * PAGE, ..Default::default() };
+    let mut plan_arena = SessionPlan::open(&files).unwrap().with_arena(arena);
+    plan_arena.compact_prefill_outputs = false;
+    let plain_arena_mem = plan_arena.memory_for(Submission::Fast, &[(0, 3)], None).unwrap();
+    plan_arena.compact_prefill_outputs = true;
+    assert_eq!(plan_arena.memory_for(Submission::Fast, &[(0, 3)], None).unwrap(), plain_arena_mem);
+    let mut s_arena = plan_arena.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+    assert!(!s_arena.groups[0].compact);
+
+    // 4. Non-64-aligned output_bytes (100 B -> output_len 128 B) through arena_packed.
+    s_arena.graphs[0].model.output_bytes = 100;
+    s_arena.graphs[1].model.output_bytes = 100;
+    let lists = 2 * PAGE;
+    let members = [
+        PackedMember { graph: 0, row: None, cmds: lists },
+        PackedMember { graph: 1, row: None, cmds: lists + 3 * 960 },
+    ];
+    let mut seen = Vec::new();
+    s_arena
+        .arena_packed(256, &members, &[9; 128], |i, y| {
+            seen.push((i, y.len()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [(0, 100), (1, 100)]);
+    let slot = *card_arena.lock().unwrap().executed_slots.last().unwrap();
+    let (_, _, g) = s_arena.device.os.installed_plan(slot);
+    let (_, _, out_len) = s_arena.device.os.installed_io(slot);
+    assert_eq!((g[0].output_bytes, g[0].output_arena, g[1].output_bytes), (100, 128, 100));
+    assert_eq!(out_len, 128 + 100);
+}
+
+#[test]
+fn compact_prefill_env_switch_parsing_and_off_invariance() {
+    const MARKER: &str = "DX_TEST_COMPACT_SWITCH";
+    const FIXTURE_DIR: &str = "DX_TEST_COMPACT_DIR";
+    if let Some(mode) = std::env::var_os(MARKER) {
+        let dir = PathBuf::from(std::env::var_os(FIXTURE_DIR).unwrap());
+        let files: Vec<PathBuf> = [11u8, 23, 45].into_iter().map(|w| dir.join(format!("sw-{w}.dxnn"))).collect();
+        let card = MockCard::fresh();
+        {
+            let mut st = card.lock().unwrap();
+            st.exec_inf_us = Some(5);
+            st.device_memory = true;
+            st.follow_lists = true;
+        }
+        let plan = SessionPlan::open(&files).unwrap();
+        let mem = plan.memory_for(Submission::Fast, &[(0, 3)], None).unwrap();
+        let mut s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
+        let mode = mode.to_string_lossy();
+        let want_compact = matches!(mode.as_ref(), "on" | "on_check0");
+        assert_eq!(s.groups[0].compact, want_compact, "mode={mode}");
+        if mode == "checked" {
+            assert!(s.outputs_checked().is_some());
+        }
+        let (readback, vals) = run_group_sample(&mut s, 0.75, 128).unwrap();
+        let res = s.residency();
+        let (at, sent, installed) = s.device.os.installed_plan(s.groups[0].slot);
+        let uploads_digest = {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for (off, bytes) in &card.lock().unwrap().uploads {
+                h.write_u32(*off);
+                h.write(bytes);
+            }
+            (card.lock().unwrap().uploads.len(), h.finish())
+        };
+        let vals_bits: Vec<u32> = vals.into_iter().map(f32::to_bits).collect();
+        println!("FINGERPRINT={mem:?}|{res:?}|{at}|{sent}|{installed:?}|{uploads_digest:?}|{readback}|{vals_bits:?}");
+        return;
+    }
+
+    let f = Fixture::new();
+    let list = full_scratch_list(2, 2);
+    for w in [11u8, 23, 45] {
+        write_graph_with_commands(&f.0.join(format!("sw-{w}.dxnn")), &[w, 0], 2, [16, 16], &list, 512);
+    }
+    let exe = std::env::current_exe().unwrap();
+    let name =
+        concat!(module_path!(), "::compact_prefill_env_switch_parsing_and_off_invariance").split_once("::").unwrap().1;
+    let run = |mode: &str, compact_env: Option<&str>, check_env: Option<&str>| {
+        let mut cmd = ProcessCommand::new(&exe);
+        cmd.args(["--exact", name, "--nocapture"])
+            .env(MARKER, mode)
+            .env(FIXTURE_DIR, &f.0)
+            .env_remove("DX_COMPACT_PREFILL_GROUPS")
+            .env_remove("DX_CHECK_OUTPUTS");
+        if let Some(v) = compact_env {
+            cmd.env("DX_COMPACT_PREFILL_GROUPS", v);
+        }
+        if let Some(v) = check_env {
+            cmd.env("DX_CHECK_OUTPUTS", v);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success() && stdout.contains("1 passed"), "mode={mode}\n{stdout}\n{stderr}");
+        let fp = stdout.lines().find_map(|l| l.strip_prefix("FINGERPRINT=")).unwrap().to_owned();
+        (fp, stderr)
+    };
+
+    let (fp_unset, err_unset) = run("unset", None, None);
+    let (fp_zero, err_zero) = run("zero", Some("0"), None);
+    let (fp_word, err_word) = run("non_one", Some("true"), None);
+    let (fp_empty, err_empty) = run("empty", Some(""), None);
+    let (_fp_checked, err_checked) = run("checked", Some("1"), Some("1"));
+    let (fp_on, err_on) = run("on", Some("1"), None);
+    let (fp_on_check0, err_on_check0) = run("on_check0", Some("1"), Some("0"));
+
+    // Switch off means nothing changes: unset, "0", "true", and "" are bit-for-bit identical.
+    assert_eq!(fp_unset, fp_zero);
+    assert_eq!(fp_unset, fp_word);
+    assert_eq!(fp_unset, fp_empty);
+    for (mode, err) in [("unset", &err_unset), ("zero", &err_zero), ("non_one", &err_word), ("empty", &err_empty)] {
+        assert_eq!(err, "", "switch-off mode {mode} must emit no stderr");
+    }
+    assert!(
+        !err_checked.contains("compact_prefill_groups="),
+        "DX_CHECK_OUTPUTS=1 must disable compaction: {err_checked}"
+    );
+    assert_eq!(fp_on, fp_on_check0);
+    assert_ne!(fp_on, fp_unset);
+    let want_log = "compact_prefill_groups=1 readback_bytes_saved_per_pass=1024 extra_command_bytes=12288";
+    assert!(err_on.contains(want_log), "unexpected stderr: {err_on}");
+    assert!(err_on_check0.contains(want_log), "unexpected stderr: {err_on_check0}");
+}

@@ -34,7 +34,7 @@ mod arena;
 #[path = "session/output_check.rs"]
 mod output_check;
 #[path = "session/packed.rs"]
-mod packed;
+pub(crate) mod packed;
 #[path = "session/resident.rs"]
 mod resident;
 #[cfg(test)]
@@ -296,10 +296,16 @@ struct Group {
     input: Host,
     output: Host,
     input_bytes: usize,
-    /// Bytes the driver writes back: every output arena but the last, then its output.
+    /// Bytes returned by the driver, including any gaps between outputs.
     extent: usize,
     /// Start of each member's output area within the output region.
     offsets: Vec<usize>,
+    compact: bool,
+}
+
+fn group_fits_window((input, arena, extent): (u64, u64, u64), compact: bool, device: u64, window: u64) -> bool {
+    let host_output = if compact { extent } else { arena };
+    input + arena <= device && PAGE + input + host_output <= window
 }
 
 /// Result of [`Session::run_chain`].
@@ -412,7 +418,7 @@ impl Session {
         pinned_io: Option<(Range<usize>, usize)>,
         require_abi4: bool,
     ) -> Result<Self> {
-        let SessionPlan { paths, models, weights, verify_shared_weights, arena } = plan;
+        let SessionPlan { paths, models, weights, verify_shared_weights, arena, compact_prefill_outputs } = plan;
         let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
@@ -463,7 +469,7 @@ impl Session {
             spin_us,
             fast_graphs,
             pinned_io.map(|(range, _)| range),
-            (verify_shared_weights, require_abi4, arena),
+            (verify_shared_weights, require_abi4, arena, compact_prefill_outputs),
         )?;
         Ok(s)
     }
@@ -475,7 +481,7 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        (verify_shared_weights, require_abi4, arena): (bool, bool, Option<Arena>),
+        (verify_shared_weights, require_abi4, arena, compact_prefill_outputs): (bool, bool, Option<Arena>, bool),
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
@@ -501,6 +507,14 @@ impl Session {
         }
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
+        let mut compact = if compact_prefill_outputs && fast && arena.is_none() {
+            packed::prepare_groups(paths, &self.graphs, &self.group_specs, top, activation_end)?
+        } else {
+            BTreeMap::new()
+        };
+        let compact_bytes = compact.values().map(|g| g.bytes).sum::<u64>();
+        let mut original_top = top;
+        let top = top - compact_bytes;
         self.shared_weights = SharedWeights::new(&self.graphs, weights);
         // The arena sits right below the command and weight blobs.
         let arena_base = match &arena {
@@ -513,7 +527,7 @@ impl Session {
         self.available = arena_base.unwrap_or(top) - PAGE;
         self.device_available = self.available;
         self.arena_end = activation_end;
-        self.used = weights.memory.device_bytes() + arena.as_ref().map_or(0, |a| a.bytes);
+        self.used = weights.memory.device_bytes() + compact_bytes + arena.as_ref().map_or(0, |a| a.bytes);
         if self.submission == Submission::Fast && !fast {
             return Err(Error::runtime("v3 driver required"));
         }
@@ -529,6 +543,13 @@ impl Session {
             None
         };
         upload_graphs(&mut self.graphs, paths, weights, &mut self.device)?;
+        if !compact.is_empty() {
+            let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
+            for group in compact.values_mut() {
+                group.upload(&mut self.device, &mut staging, &mut original_top)?;
+            }
+            debug_assert_eq!(original_top, top);
+        }
         let tables = match (&arena, arena_base) {
             (Some(a), Some(base)) => self.upload_arena(a, base)?,
             _ => ArenaTables::default(),
@@ -583,11 +604,12 @@ impl Session {
                 }
                 let any_coh = coherent[..fast_end].iter().any(|&c| c);
                 let mut group_ok = true;
-                let room = (top - PAGE).min(bytes.saturating_sub(PAGE));
                 for (first, count) in self.group_specs.clone() {
-                    let (input, arena, extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+                    let (input, arena, plain_extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+                    let packed = compact.get(&(first, count));
+                    let extent = packed.map_or(plain_extent, |g| g.extent);
                     let window = any_coh && coherent[first..first + count].iter().all(|&c| c);
-                    if !(window && input + arena <= room && PAGE + extent <= bytes) {
+                    if !(window && group_fits_window((input, arena, extent), packed.is_some(), top - PAGE, bytes)) {
                         let extent =
                             u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
                         self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
@@ -686,7 +708,14 @@ impl Session {
             }
         }
         for (first, count) in self.group_specs.clone() {
-            self.install_group(first, count)?;
+            self.install_group(first, count, compact.get(&(first, count)), paths)?;
+        }
+        if compact_prefill_outputs && !self.group_specs.is_empty() {
+            let saved = compact.values().map(|g| g.saved).sum::<u64>();
+            eprintln!(
+                "compact_prefill_groups={} readback_bytes_saved_per_pass={saved} extra_command_bytes={compact_bytes}",
+                compact.len()
+            );
         }
         if std::env::var_os("DX_CHECK_OUTPUTS").as_deref() == Some("1".as_ref()) {
             self.check_outputs(true)?;
@@ -746,17 +775,28 @@ impl Session {
         self.arena_end = end;
     }
 
-    fn install_group(&mut self, first: usize, count: usize) -> Result<()> {
+    fn install_group(
+        &mut self,
+        first: usize,
+        count: usize,
+        compact: Option<&packed::CompactGroup>,
+        _paths: &[PathBuf],
+    ) -> Result<()> {
         if self.device.info.num_dma_ch < 3 {
             return Err(Error::runtime("graph groups need three DMA channels"));
         }
-        let (input, arena, extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+        let (input, arena, plain_extent) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+        let extent = compact.map_or(plain_extent, |g| g.extent);
         if input + arena > self.device_available {
             return Err(Error::runtime("graph group exceeds the device activation space"));
         }
         let window = self.coherent[first..first + count].iter().all(|&c| c)
-            && input + arena <= self.available
-            && PAGE + extent <= self.device.os.window_len() as u64;
+            && group_fits_window(
+                (input, arena, extent),
+                compact.is_some(),
+                self.device_available,
+                self.device.os.window_len() as u64,
+            );
         if self.top_slot < self.fast_count + 2 + self.chain.len() {
             return Err(Error::runtime("no execution plan slot left"));
         }
@@ -769,8 +809,17 @@ impl Session {
             input_bytes: input as u32,
             ..Plan::default()
         };
-        for (p, graph) in plan.graph.iter_mut().zip(first..first + count) {
+        let mut offsets = Vec::with_capacity(count);
+        let mut at = 0usize;
+        for (i, (p, graph)) in plan.graph.iter_mut().zip(first..first + count).enumerate() {
             *p = self.descriptor(graph);
+            if let Some(group) = compact {
+                group.bind(i, p);
+                #[cfg(all(not(test), feature = "sim"))]
+                self.device.os.remember_graph(&_paths[graph], &self.graphs[graph].model, *p);
+            }
+            offsets.push(at);
+            at += p.output_arena as usize;
         }
         let (in_host, out_host) = if window {
             self.device.install(&plan, None)?;
@@ -788,12 +837,6 @@ impl Session {
             io
         };
         self.top_slot -= 1;
-        let mut offsets = Vec::with_capacity(count);
-        let mut at = 0usize;
-        for g in &self.graphs[first..first + count] {
-            offsets.push(at);
-            at += g.model.output_arena as usize;
-        }
         self.groups.push(Group {
             first,
             count,
@@ -803,6 +846,7 @@ impl Session {
             input_bytes: input as usize,
             extent: extent as usize,
             offsets,
+            compact: compact.is_some(),
         });
         self.account_arena(PAGE + align_page(input + arena));
         Ok(())
