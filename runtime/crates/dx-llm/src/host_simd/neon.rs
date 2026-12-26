@@ -242,3 +242,160 @@ pub(crate) fn bf16_scale_into(src: &[u16], dst: &mut [f32], scale: f32) {
         *o = f32::from_bits(u32::from(bits) << 16) * scale;
     }
 }
+
+/// Column-panel-tiled, bit-exact Gated DeltaNet recurrent step over `n` rows of one value head.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn deltanet_chunk_f32(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    qkv_stride: usize,
+    decays: &[f32],
+    betas: &[f32],
+    out: &mut [f32],
+    dk: usize,
+    dv: usize,
+) {
+    let n = decays.len().min(betas.len());
+    if n == 0 || dv == 0 {
+        return;
+    }
+    let out_need = n.checked_mul(dv).expect("deltanet out size overflow");
+    assert!(out.len() >= out_need, "deltanet out shorter than n * dv");
+    if dk == 0 {
+        out[..out_need].fill(0.0);
+        return;
+    }
+    let state_need = dk.checked_mul(dv).expect("deltanet state size overflow");
+    let last_off = (n - 1).checked_mul(qkv_stride).expect("deltanet qkv_stride overflow");
+    assert!(state.len() >= state_need, "deltanet state shorter than dk * dv");
+    assert!(q.len() >= last_off.checked_add(dk).expect("deltanet q size overflow"));
+    assert!(k.len() >= last_off.checked_add(dk).expect("deltanet k size overflow"));
+    assert!(v.len() >= last_off.checked_add(dv).expect("deltanet v size overflow"));
+
+    let mut j = 0usize;
+    // SAFETY: this module is compiled only when aarch64 NEON is enabled; the asserts above guarantee
+    // every `c * dv + j + lane` (< dk * dv), `r * qkv_stride + c` (< last_off + dk),
+    // `r * qkv_stride + j + lane` (< last_off + dv), and `r * dv + j + lane` (< n * dv) is in bounds.
+    unsafe {
+        let sp = state.as_mut_ptr();
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = out.as_mut_ptr();
+        let dp = decays.as_ptr();
+        let bp = betas.as_ptr();
+
+        while dv - j >= 16 {
+            for r in 0..n {
+                let vdecay = vdupq_n_f32(*dp.add(r));
+                let vbeta = vdupq_n_f32(*bp.add(r));
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let (mut m0, mut m1, mut m2, mut m3) =
+                    (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = vdupq_n_f32(*row_k.add(c));
+                    let r0 = vmulq_f32(vld1q_f32(ps), vdecay);
+                    let r1 = vmulq_f32(vld1q_f32(ps.add(4)), vdecay);
+                    let r2 = vmulq_f32(vld1q_f32(ps.add(8)), vdecay);
+                    let r3 = vmulq_f32(vld1q_f32(ps.add(12)), vdecay);
+                    vst1q_f32(ps, r0);
+                    vst1q_f32(ps.add(4), r1);
+                    vst1q_f32(ps.add(8), r2);
+                    vst1q_f32(ps.add(12), r3);
+                    m0 = vfmaq_f32(m0, r0, vkr);
+                    m1 = vfmaq_f32(m1, r1, vkr);
+                    m2 = vfmaq_f32(m2, r2, vkr);
+                    m3 = vfmaq_f32(m3, r3, vkr);
+                }
+                let pv = vp.add(r * qkv_stride + j);
+                m0 = vmulq_f32(vsubq_f32(vld1q_f32(pv), m0), vbeta);
+                m1 = vmulq_f32(vsubq_f32(vld1q_f32(pv.add(4)), m1), vbeta);
+                m2 = vmulq_f32(vsubq_f32(vld1q_f32(pv.add(8)), m2), vbeta);
+                m3 = vmulq_f32(vsubq_f32(vld1q_f32(pv.add(12)), m3), vbeta);
+                let (mut o0, mut o1, mut o2, mut o3) =
+                    (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = vdupq_n_f32(*row_k.add(c));
+                    let vqr = vdupq_n_f32(*row_q.add(c));
+                    let r0 = vfmaq_f32(vld1q_f32(ps), vkr, m0);
+                    let r1 = vfmaq_f32(vld1q_f32(ps.add(4)), vkr, m1);
+                    let r2 = vfmaq_f32(vld1q_f32(ps.add(8)), vkr, m2);
+                    let r3 = vfmaq_f32(vld1q_f32(ps.add(12)), vkr, m3);
+                    vst1q_f32(ps, r0);
+                    vst1q_f32(ps.add(4), r1);
+                    vst1q_f32(ps.add(8), r2);
+                    vst1q_f32(ps.add(12), r3);
+                    o0 = vfmaq_f32(o0, r0, vqr);
+                    o1 = vfmaq_f32(o1, r1, vqr);
+                    o2 = vfmaq_f32(o2, r2, vqr);
+                    o3 = vfmaq_f32(o3, r3, vqr);
+                }
+                let po = op.add(r * dv + j);
+                vst1q_f32(po, o0);
+                vst1q_f32(po.add(4), o1);
+                vst1q_f32(po.add(8), o2);
+                vst1q_f32(po.add(12), o3);
+            }
+            j += 16;
+        }
+        while dv - j >= 4 {
+            for r in 0..n {
+                let vdecay = vdupq_n_f32(*dp.add(r));
+                let vbeta = vdupq_n_f32(*bp.add(r));
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let mut m0 = vdupq_n_f32(0.0);
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = vdupq_n_f32(*row_k.add(c));
+                    let r0 = vmulq_f32(vld1q_f32(ps), vdecay);
+                    vst1q_f32(ps, r0);
+                    m0 = vfmaq_f32(m0, r0, vkr);
+                }
+                let pv = vp.add(r * qkv_stride + j);
+                m0 = vmulq_f32(vsubq_f32(vld1q_f32(pv), m0), vbeta);
+                let mut o0 = vdupq_n_f32(0.0);
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = vdupq_n_f32(*row_k.add(c));
+                    let vqr = vdupq_n_f32(*row_q.add(c));
+                    let r0 = vfmaq_f32(vld1q_f32(ps), vkr, m0);
+                    vst1q_f32(ps, r0);
+                    o0 = vfmaq_f32(o0, r0, vqr);
+                }
+                vst1q_f32(op.add(r * dv + j), o0);
+            }
+            j += 4;
+        }
+        for col in j..dv {
+            for r in 0..n {
+                let decay = *dp.add(r);
+                let beta = *bp.add(r);
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let mut m = 0.0f32;
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + col);
+                    let s = *ps * decay;
+                    *ps = s;
+                    m = s.mul_add(*row_k.add(c), m);
+                }
+                let delta = (*vp.add(r * qkv_stride + col) - m) * beta;
+                let mut o = 0.0f32;
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + col);
+                    let s = (*row_k.add(c)).mul_add(delta, *ps);
+                    *ps = s;
+                    o = s.mul_add(*row_q.add(c), o);
+                }
+                *op.add(r * dv + col) = o;
+            }
+        }
+    }
+}

@@ -2184,14 +2184,15 @@ impl Vlm {
             .collect::<Result<_>>()?;
         let plan = (!plan.is_empty()).then_some(plan);
         let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
-        let options =
-            prefill::Options { start: 0, split_rows: self.prefill_split_rows, reference: self.prefill_reference };
+        let options = prefill::Options {
+            start: 0,
+            split_rows: self.prefill_split_rows,
+            reference: self.prefill_reference,
+            chunked: self.prefill_chunked,
+        };
         match &mut self.model {
             Kind::Qwen3(m) => m.prefill_greedy(proj, pool, options, &ids, plan, fast, t),
-            Kind::Qwen35(m) => {
-                let options = prefill::Options { reference: options.reference || !self.prefill_chunked, ..options };
-                m.prefill_greedy(proj, pool, options, &ids, plan, fast, t)
-            }
+            Kind::Qwen35(m) => m.prefill_greedy(proj, pool, options, &ids, plan, fast, t),
             Kind::Gemma4(m) => m.prefill_greedy(proj, pool, &ids, plan, fast, t),
             Kind::NemotronH(m) => {
                 if plan.is_some() {
@@ -2243,14 +2244,15 @@ impl Vlm {
             .map(|&id| usize::try_from(id).map_err(|_| Error::invalid(format!("token id {id} out of range"))))
             .collect::<Result<_>>()?;
         let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
-        let options =
-            prefill::Options { start, split_rows: self.prefill_split_rows, reference: self.prefill_reference };
+        let options = prefill::Options {
+            start,
+            split_rows: self.prefill_split_rows,
+            reference: self.prefill_reference,
+            chunked: self.prefill_chunked,
+        };
         match &mut self.model {
             Kind::Qwen3(m) => m.prefill(proj, logits, pool, options, &ids, plan, fast, t),
-            Kind::Qwen35(m) => {
-                let options = prefill::Options { reference: options.reference || !self.prefill_chunked, ..options };
-                m.prefill(proj, logits, pool, options, &ids, plan, fast, t)
-            }
+            Kind::Qwen35(m) => m.prefill(proj, logits, pool, options, &ids, plan, fast, t),
             Kind::Gemma4(m) if start == 0 => m.prefill(proj, logits, pool, &ids, plan, fast, t),
             Kind::Gemma4(_) => Err(Error::invalid("Gemma-4 prefill starts at position 0")),
             Kind::NemotronH(m) if start == 0 => {

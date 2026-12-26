@@ -290,6 +290,166 @@ pub(crate) unsafe fn bf16_scale_into_avx2(src: &[u16], dst: &mut [f32], scale: f
     }
 }
 
+/// Column-panel-tiled, bit-exact Gated DeltaNet recurrent step over `n` rows of one value head.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn deltanet_chunk_f32_avx2(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    qkv_stride: usize,
+    decays: &[f32],
+    betas: &[f32],
+    out: &mut [f32],
+    dk: usize,
+    dv: usize,
+) {
+    let n = decays.len().min(betas.len());
+    if n == 0 || dv == 0 {
+        return;
+    }
+    let out_need = n.checked_mul(dv).expect("deltanet out size overflow");
+    assert!(out.len() >= out_need, "deltanet out shorter than n * dv");
+    if dk == 0 {
+        out[..out_need].fill(0.0);
+        return;
+    }
+    let state_need = dk.checked_mul(dv).expect("deltanet state size overflow");
+    let last_off = (n - 1).checked_mul(qkv_stride).expect("deltanet qkv_stride overflow");
+    assert!(state.len() >= state_need, "deltanet state shorter than dk * dv");
+    assert!(q.len() >= last_off.checked_add(dk).expect("deltanet q size overflow"));
+    assert!(k.len() >= last_off.checked_add(dk).expect("deltanet k size overflow"));
+    assert!(v.len() >= last_off.checked_add(dv).expect("deltanet v size overflow"));
+
+    let mut j = 0usize;
+    // SAFETY: AVX2+FMA is active per caller contract; the asserts above guarantee every
+    // `c * dv + j + lane` (< dk * dv), `r * qkv_stride + c` (< last_off + dk),
+    // `r * qkv_stride + j + lane` (< last_off + dv), and `r * dv + j + lane` (< n * dv) is in bounds.
+    unsafe {
+        let sp = state.as_mut_ptr();
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = out.as_mut_ptr();
+        let dp = decays.as_ptr();
+        let bp = betas.as_ptr();
+
+        while dv - j >= 32 {
+            for r in 0..n {
+                let vdecay = _mm256_set1_ps(*dp.add(r));
+                let vbeta = _mm256_set1_ps(*bp.add(r));
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let (mut m0, mut m1, mut m2, mut m3) =
+                    (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = _mm256_set1_ps(*row_k.add(c));
+                    let r0 = _mm256_mul_ps(_mm256_loadu_ps(ps), vdecay);
+                    let r1 = _mm256_mul_ps(_mm256_loadu_ps(ps.add(8)), vdecay);
+                    let r2 = _mm256_mul_ps(_mm256_loadu_ps(ps.add(16)), vdecay);
+                    let r3 = _mm256_mul_ps(_mm256_loadu_ps(ps.add(24)), vdecay);
+                    _mm256_storeu_ps(ps, r0);
+                    _mm256_storeu_ps(ps.add(8), r1);
+                    _mm256_storeu_ps(ps.add(16), r2);
+                    _mm256_storeu_ps(ps.add(24), r3);
+                    m0 = _mm256_fmadd_ps(r0, vkr, m0);
+                    m1 = _mm256_fmadd_ps(r1, vkr, m1);
+                    m2 = _mm256_fmadd_ps(r2, vkr, m2);
+                    m3 = _mm256_fmadd_ps(r3, vkr, m3);
+                }
+                let pv = vp.add(r * qkv_stride + j);
+                m0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pv), m0), vbeta);
+                m1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pv.add(8)), m1), vbeta);
+                m2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pv.add(16)), m2), vbeta);
+                m3 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pv.add(24)), m3), vbeta);
+                let (mut o0, mut o1, mut o2, mut o3) =
+                    (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = _mm256_set1_ps(*row_k.add(c));
+                    let vqr = _mm256_set1_ps(*row_q.add(c));
+                    let r0 = _mm256_fmadd_ps(vkr, m0, _mm256_loadu_ps(ps));
+                    let r1 = _mm256_fmadd_ps(vkr, m1, _mm256_loadu_ps(ps.add(8)));
+                    let r2 = _mm256_fmadd_ps(vkr, m2, _mm256_loadu_ps(ps.add(16)));
+                    let r3 = _mm256_fmadd_ps(vkr, m3, _mm256_loadu_ps(ps.add(24)));
+                    _mm256_storeu_ps(ps, r0);
+                    _mm256_storeu_ps(ps.add(8), r1);
+                    _mm256_storeu_ps(ps.add(16), r2);
+                    _mm256_storeu_ps(ps.add(24), r3);
+                    o0 = _mm256_fmadd_ps(r0, vqr, o0);
+                    o1 = _mm256_fmadd_ps(r1, vqr, o1);
+                    o2 = _mm256_fmadd_ps(r2, vqr, o2);
+                    o3 = _mm256_fmadd_ps(r3, vqr, o3);
+                }
+                let po = op.add(r * dv + j);
+                _mm256_storeu_ps(po, o0);
+                _mm256_storeu_ps(po.add(8), o1);
+                _mm256_storeu_ps(po.add(16), o2);
+                _mm256_storeu_ps(po.add(24), o3);
+            }
+            j += 32;
+        }
+        while dv - j >= 8 {
+            for r in 0..n {
+                let vdecay = _mm256_set1_ps(*dp.add(r));
+                let vbeta = _mm256_set1_ps(*bp.add(r));
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let mut m0 = _mm256_setzero_ps();
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = _mm256_set1_ps(*row_k.add(c));
+                    let r0 = _mm256_mul_ps(_mm256_loadu_ps(ps), vdecay);
+                    _mm256_storeu_ps(ps, r0);
+                    m0 = _mm256_fmadd_ps(r0, vkr, m0);
+                }
+                let pv = vp.add(r * qkv_stride + j);
+                m0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(pv), m0), vbeta);
+                let mut o0 = _mm256_setzero_ps();
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + j);
+                    let vkr = _mm256_set1_ps(*row_k.add(c));
+                    let vqr = _mm256_set1_ps(*row_q.add(c));
+                    let r0 = _mm256_fmadd_ps(vkr, m0, _mm256_loadu_ps(ps));
+                    _mm256_storeu_ps(ps, r0);
+                    o0 = _mm256_fmadd_ps(r0, vqr, o0);
+                }
+                _mm256_storeu_ps(op.add(r * dv + j), o0);
+            }
+            j += 8;
+        }
+        for col in j..dv {
+            for r in 0..n {
+                let decay = *dp.add(r);
+                let beta = *bp.add(r);
+                let row_q = qp.add(r * qkv_stride);
+                let row_k = kp.add(r * qkv_stride);
+                let mut m = 0.0f32;
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + col);
+                    let s = *ps * decay;
+                    *ps = s;
+                    m = s.mul_add(*row_k.add(c), m);
+                }
+                let delta = (*vp.add(r * qkv_stride + col) - m) * beta;
+                let mut o = 0.0f32;
+                for c in 0..dk {
+                    let ps = sp.add(c * dv + col);
+                    let s = (*row_k.add(c)).mul_add(delta, *ps);
+                    *ps = s;
+                    o = s.mul_add(*row_q.add(c), o);
+                }
+                *op.add(r * dv + col) = o;
+            }
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> Option<f32> {
     // SAFETY: guarded by runtime/compile-time AVX2+FMA feature check.
@@ -330,6 +490,29 @@ pub(crate) fn bf16_scale_into(src: &[u16], dst: &mut [f32], scale: f32) -> bool 
     if has_avx2_fma() {
         // SAFETY: guarded by runtime/compile-time AVX2+FMA feature check.
         unsafe { bf16_scale_into_avx2(src, dst, scale) };
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn deltanet_chunk_f32(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    qkv_stride: usize,
+    decays: &[f32],
+    betas: &[f32],
+    out: &mut [f32],
+    dk: usize,
+    dv: usize,
+) -> bool {
+    if has_avx2_fma() {
+        // SAFETY: guarded by runtime/compile-time AVX2+FMA feature check.
+        unsafe { deltanet_chunk_f32_avx2(state, q, k, v, qkv_stride, decays, betas, out, dk, dv) };
         true
     } else {
         false

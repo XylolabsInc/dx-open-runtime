@@ -300,6 +300,148 @@ fn bf16_scale_into_scalar(src: &[u16], dst: &mut [f32], scale: f32) {
     }
 }
 
+/// Column-panel-tiled, bit-exact Gated DeltaNet recurrent step over `n = min(decays.len(), betas.len())`
+/// rows of one value head (`state` is row-major `[dk, dv]`, `out` is contiguous `[n, dv]`, and row `r`
+/// of `q`, `k`, `v` begins at `r * qkv_stride`).
+///
+/// Each output column `j` is algebraically independent across passes and rows before `delta_gate`, so
+/// tiling across `j` keeps the active column panel in L1D and `kvmem`/`out` accumulators in SIMD
+/// registers while executing the exact IEEE-754 operations and FMA order of the reference recurrence
+/// (0 ULP difference across AVX2+FMA, NEON, and scalar fallback).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn deltanet_chunk_f32(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    qkv_stride: usize,
+    decays: &[f32],
+    betas: &[f32],
+    out: &mut [f32],
+    dk: usize,
+    dv: usize,
+) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        neon::deltanet_chunk_f32(state, q, k, v, qkv_stride, decays, betas, out, dk, dv);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2::deltanet_chunk_f32(state, q, k, v, qkv_stride, decays, betas, out, dk, dv) {
+            return;
+        }
+        deltanet_chunk_f32_scalar(state, q, k, v, qkv_stride, decays, betas, out, dk, dv);
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    {
+        deltanet_chunk_f32_scalar(state, q, k, v, qkv_stride, decays, betas, out, dk, dv);
+    }
+}
+
+/// Single-row convenience wrapper around [`deltanet_chunk_f32`].
+#[inline]
+pub fn deltanet_step_f32(
+    state: &mut [f32],
+    qi: &[f32],
+    ki: &[f32],
+    vi: &[f32],
+    decay: f32,
+    beta: f32,
+    out: &mut [f32],
+) {
+    let dv = vi.len().min(out.len());
+    if dv == 0 {
+        return;
+    }
+    let dk = qi.len().min(ki.len()).min(state.len() / dv);
+    deltanet_chunk_f32(state, qi, ki, vi, 0, &[decay], &[beta], &mut out[..dv], dk, dv);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+#[allow(clippy::too_many_arguments)]
+fn deltanet_chunk_f32_scalar(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    qkv_stride: usize,
+    decays: &[f32],
+    betas: &[f32],
+    out: &mut [f32],
+    dk: usize,
+    dv: usize,
+) {
+    let n = decays.len().min(betas.len());
+    if n == 0 || dv == 0 {
+        return;
+    }
+    let out_need = n.checked_mul(dv).expect("deltanet out size overflow");
+    assert!(out.len() >= out_need, "deltanet out shorter than n * dv");
+    if dk == 0 {
+        out[..out_need].fill(0.0);
+        return;
+    }
+    let state_need = dk.checked_mul(dv).expect("deltanet state size overflow");
+    let last_off = (n - 1).checked_mul(qkv_stride).expect("deltanet qkv_stride overflow");
+    assert!(state.len() >= state_need, "deltanet state shorter than dk * dv");
+    assert!(q.len() >= last_off.checked_add(dk).expect("deltanet q size overflow"));
+    assert!(k.len() >= last_off.checked_add(dk).expect("deltanet k size overflow"));
+    assert!(v.len() >= last_off.checked_add(dv).expect("deltanet v size overflow"));
+
+    let mut j = 0usize;
+    while dv - j >= 8 {
+        for r in 0..n {
+            let decay = decays[r];
+            let beta = betas[r];
+            let qi = &q[r * qkv_stride..r * qkv_stride + dk];
+            let ki = &k[r * qkv_stride..r * qkv_stride + dk];
+            let vi = &v[r * qkv_stride + j..r * qkv_stride + j + 8];
+            let mut m = [0.0f32; 8];
+            for (row, &kr) in state[..state_need].chunks_exact_mut(dv).zip(ki) {
+                for (sv, mv) in row[j..j + 8].iter_mut().zip(&mut m) {
+                    *sv *= decay;
+                    *mv = sv.mul_add(kr, *mv);
+                }
+            }
+            for (mv, &vv) in m.iter_mut().zip(vi) {
+                *mv = (vv - *mv) * beta;
+            }
+            let mut o = [0.0f32; 8];
+            for ((row, &kr), &qr) in state[..state_need].chunks_exact_mut(dv).zip(ki).zip(qi) {
+                for ((sv, &mv), ov) in row[j..j + 8].iter_mut().zip(&m).zip(&mut o) {
+                    *sv = kr.mul_add(mv, *sv);
+                    *ov = sv.mul_add(qr, *ov);
+                }
+            }
+            out[r * dv + j..r * dv + j + 8].copy_from_slice(&o);
+        }
+        j += 8;
+    }
+    for col in j..dv {
+        for r in 0..n {
+            let decay = decays[r];
+            let beta = betas[r];
+            let qi = &q[r * qkv_stride..r * qkv_stride + dk];
+            let ki = &k[r * qkv_stride..r * qkv_stride + dk];
+            let mut m = 0.0f32;
+            for (row, &kr) in state[..state_need].chunks_exact_mut(dv).zip(ki) {
+                let s = row[col] * decay;
+                row[col] = s;
+                m = s.mul_add(kr, m);
+            }
+            let delta = (v[r * qkv_stride + col] - m) * beta;
+            let mut o = 0.0f32;
+            for ((row, &kr), &qr) in state[..state_need].chunks_exact_mut(dv).zip(ki).zip(qi) {
+                let s = kr.mul_add(delta, row[col]);
+                row[col] = s;
+                o = s.mul_add(qr, o);
+            }
+            out[r * dv + col] = o;
+        }
+    }
+}
+
 /// `2 * sqrt(2 / pi)` for the branchless identity `0.5 * x * (1 + tanh(y)) = x / (1 + exp(-2y))`.
 #[allow(clippy::excessive_precision)]
 const TWO_GELU_SCALE: f32 = 1.595_769_121_605_730_8;
@@ -421,7 +563,7 @@ pub fn softmax_fast_in_place(probs: &mut [f32]) {
         }
     }
     let mut peak = hi.into_iter().fold(f32::NEG_INFINITY, |m, v| if m < v { v } else { m });
-    let mut low = lo.into_iter().fold(f32::INFINITY, |m, v| if v < m { v } else { m });
+    let mut low = lo.into_iter().fold(f32::INFINITY, |m, v| if m < v { m } else { v });
     for &v in tail {
         if peak < v {
             peak = v;
@@ -916,6 +1058,139 @@ mod tests {
                 assert_eq!(simd4[j].to_bits(), scal4[j].to_bits(), "dim={dim} row {j}: dot4 mismatch");
                 assert_eq!(dot_f32_fast(&q, ks[j]).to_bits(), simd4[j].to_bits(), "dim={dim} row {j}: dot != dot4");
                 assert_eq!(dot_f32_fast(&q, ks[j]).to_bits(), dot_f32_scalar(&q, ks[j]).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn deltanet_chunk_and_step_are_bit_exact_across_simd_scalar_and_reference() {
+        let reference_step =
+            |state: &mut [f32], qi: &[f32], ki: &[f32], vi: &[f32], decay: f32, beta: f32, out: &mut [f32]| {
+                let dv = vi.len();
+                let mut kvmem = vec![0.0f32; dv];
+                for (row, &kr) in state.chunks_exact_mut(dv).zip(ki) {
+                    for (r, m) in row.iter_mut().zip(kvmem.iter_mut()) {
+                        *r *= decay;
+                        *m = r.mul_add(kr, *m);
+                    }
+                }
+                for (m, &vj) in kvmem.iter_mut().zip(vi) {
+                    *m = (vj - *m) * beta;
+                }
+                out.fill(0.0);
+                for ((row, &kr), &qr) in state.chunks_exact_mut(dv).zip(ki).zip(qi) {
+                    for ((r, &m), o) in row.iter_mut().zip(kvmem.iter()).zip(out.iter_mut()) {
+                        *r = kr.mul_add(m, *r);
+                        *o = r.mul_add(qr, *o);
+                    }
+                }
+            };
+
+        for (dk, dv) in
+            [(0usize, 8usize), (8, 0), (1, 1), (7, 13), (17, 31), (16, 32), (17, 33), (64, 64), (128, 128), (19, 131)]
+        {
+            for n in [1usize, 3, 16] {
+                let stride = 2 * dk + 2 * dv;
+                let init_state = seq(311 + dk as u32, dk * dv, 0.7);
+                let packed = seq(317 + dv as u32 + n as u32, n * stride, 0.9);
+                let decays: Vec<f32> = (0..n).map(|r| [0.0, 1e-6, 0.42, 0.9999, 1.0][r % 5]).collect();
+                let betas: Vec<f32> = (0..n).map(|r| [0.05, 0.5, 0.97, 0.25][r % 4]).collect();
+
+                let mut st_ref = init_state.clone();
+                let mut out_ref = vec![-7.0f32; n * dv];
+                if dv > 0 {
+                    for r in 0..n {
+                        let base = r * stride;
+                        reference_step(
+                            &mut st_ref,
+                            &packed[base..base + dk],
+                            &packed[base + dk..base + 2 * dk],
+                            &packed[base + 2 * dk + dv..base + 2 * dk + 2 * dv],
+                            decays[r],
+                            betas[r],
+                            &mut out_ref[r * dv..(r + 1) * dv],
+                        );
+                    }
+                }
+
+                let mut st_simd = init_state.clone();
+                let mut out_simd = vec![-7.0f32; n * dv];
+                let mut st_scal = init_state.clone();
+                let mut out_scal = vec![-7.0f32; n * dv];
+                let q_slice = &packed[..];
+                let k_slice = &packed[dk.min(packed.len())..];
+                let v_slice = &packed[(2 * dk + dv).min(packed.len())..];
+                deltanet_chunk_f32(
+                    &mut st_simd,
+                    q_slice,
+                    k_slice,
+                    v_slice,
+                    stride,
+                    &decays,
+                    &betas,
+                    &mut out_simd,
+                    dk,
+                    dv,
+                );
+                deltanet_chunk_f32_scalar(
+                    &mut st_scal,
+                    q_slice,
+                    k_slice,
+                    v_slice,
+                    stride,
+                    &decays,
+                    &betas,
+                    &mut out_scal,
+                    dk,
+                    dv,
+                );
+
+                assert_eq!(
+                    st_simd.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    st_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "state SIMD != ref for dk={dk} dv={dv} n={n}"
+                );
+                assert_eq!(
+                    st_scal.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    st_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "state scalar != ref for dk={dk} dv={dv} n={n}"
+                );
+                assert_eq!(
+                    out_simd.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "out SIMD != ref for dk={dk} dv={dv} n={n}"
+                );
+                assert_eq!(
+                    out_scal.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "out scalar != ref for dk={dk} dv={dv} n={n}"
+                );
+
+                // Single-row wrapper must leave trailing out elements untouched and match row 0 bit-for-bit.
+                if n == 1 {
+                    let mut st_step = init_state.clone();
+                    let mut out_step = vec![-99.0f32; dv + 5];
+                    deltanet_step_f32(
+                        &mut st_step,
+                        &packed[..dk],
+                        &packed[dk..2 * dk],
+                        &packed[2 * dk + dv..2 * dk + 2 * dv],
+                        decays[0],
+                        betas[0],
+                        &mut out_step,
+                    );
+                    assert_eq!(
+                        st_step.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        st_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "step state != ref for dk={dk} dv={dv}"
+                    );
+                    assert_eq!(
+                        out_step[..dv].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "step out != ref for dk={dk} dv={dv}"
+                    );
+                    assert!(out_step[dv..].iter().all(|&v| v == -99.0));
+                }
             }
         }
     }

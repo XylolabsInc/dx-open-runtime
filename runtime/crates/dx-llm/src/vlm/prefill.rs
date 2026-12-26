@@ -56,6 +56,7 @@ pub(super) struct Options {
     pub start: usize,
     pub split_rows: usize,
     pub reference: bool,
+    pub chunked: bool,
 }
 
 pub(super) struct PrefillSets {

@@ -15,6 +15,11 @@ use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
 
+/// Opt-in switch for the bit-exact cache-blocked host mixer and SIMD DeltaNet path.
+fn fast_host_enabled() -> bool {
+    std::env::var_os("DX_QWEN35_FAST_HOST").is_some_and(|v| v == "1")
+}
+
 struct Layer {
     full: bool,
     in_norm: Vec<f32>,
@@ -81,10 +86,21 @@ pub struct Qwen35 {
     rope: Rope,
     prefill: PrefillSets,
     delta: delta::Scratch,
+    fast_host: bool,
 }
 
 impl Qwen35 {
     pub fn open(pack: &Path, proj: &Projector, context: usize, workers: usize) -> Result<Self> {
+        Self::open_with_fast_host(pack, proj, context, workers, fast_host_enabled())
+    }
+
+    fn open_with_fast_host(
+        pack: &Path,
+        proj: &Projector,
+        context: usize,
+        workers: usize,
+        fast_host: bool,
+    ) -> Result<Self> {
         let mut c = Common::open(pack)?;
         let d = &c.dims;
         let (l, dm, f, h, kv, hd) = (
@@ -150,7 +166,7 @@ impl Qwen35 {
                     (c.take(conv_dim * k)?, c.take(hv)?, c.take(hv)?, c.take(dv)?);
                 y.state = prefault(hv * dk * dv, 0.0);
                 y.hist = prefault(k * conv_dim, 0.0);
-                if proj.prefill_seq > 0 {
+                if proj.prefill_seq > 0 || fast_host {
                     y.conv_taps = delta::transpose_taps(&y.conv_w, k);
                 }
                 state_bytes += (y.state.len() + y.hist.len()) as u64 * 4;
@@ -201,6 +217,7 @@ impl Qwen35 {
             rope: Rope::default(),
             prefill,
             delta,
+            fast_host,
         })
     }
 
@@ -223,10 +240,13 @@ impl Qwen35 {
         probs: &mut [f32],
         pos: usize,
         fast: bool,
+        fast_host: bool,
         pool: Option<&ThreadPool>,
     ) {
         if y.full {
             full_attn(s, y, input, core, rope, probs, pos, fast, pool);
+        } else if fast_host {
+            delta::run_exact_step(s, y, input, conv, core, pos, fast, pool);
         } else {
             linear_attn_mode(s, y, input, conv, core, pos, fast, pool);
         }
@@ -243,12 +263,24 @@ impl Qwen35 {
         t: &mut Timing,
     ) -> Result<()> {
         self.rope_table.fill(pos, &self.inv[..self.rot / 2], &mut self.rope);
-        let s = self.s;
+        let (s, fast_host) = (self.s, self.fast_host);
         for (l, y) in self.layers.iter_mut().enumerate() {
             rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
             let rows = proj.graphs[y.g_in].output;
             proj.run(y.g_in, &self.x, &mut self.input[..rows], t)?;
-            Self::mix(s, y, &self.input, &mut self.conv, &mut self.core, &self.rope, &mut self.probs, pos, fast, pool);
+            Self::mix(
+                s,
+                y,
+                &self.input,
+                &mut self.conv,
+                &mut self.core,
+                &self.rope,
+                &mut self.probs,
+                pos,
+                fast,
+                fast_host,
+                pool,
+            );
             let cols = proj.graphs[y.g_out].input;
             proj.run(y.g_out, &self.core[..cols], &mut self.o, t)?;
             for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
@@ -375,7 +407,9 @@ impl Qwen35 {
         if self.prefill.max_rows() == 0 {
             return Ok(false);
         }
-        if options.start == 0 {
+        let use_reference = options.reference || !options.chunked;
+        let use_fast_exact = self.fast_host && !options.reference && !options.chunked;
+        if options.start == 0 && !use_fast_exact {
             self.reset();
         }
         let (d, f, s) = (self.d, self.f, self.s);
@@ -389,9 +423,25 @@ impl Qwen35 {
                 let input = &mut p.input[..n * in_width];
                 let mixed = &mut p.mixed[..n * mix_width];
                 proj.run_qwen_batch(graphs.input, &p.norm[..n * d], n, input, pool, t)?;
-                if options.reference {
+                if use_fast_exact {
+                    if y.full {
+                        Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: true, fast }
+                            .run(
+                                input,
+                                (&y.q_norm, &y.k_norm),
+                                (&mut y.k, &mut y.v),
+                                mixed,
+                                &mut p.probs,
+                                &p.ropes[..n],
+                                p0,
+                                pool,
+                            );
+                    } else {
+                        self.delta.run_exact(s, y, input, mixed, p0, p0 == 0, fast, pool);
+                    }
+                } else if use_reference {
                     for (r, (x, m)) in input.chunks_exact(in_width).zip(mixed.chunks_exact_mut(mix_width)).enumerate() {
-                        Self::mix(s, y, x, &mut self.conv, m, &p.ropes[r], &mut self.probs, p0 + r, fast, pool);
+                        Self::mix(s, y, x, &mut self.conv, m, &p.ropes[r], &mut self.probs, p0 + r, fast, false, pool);
                     }
                 } else if y.full {
                     Attention { heads: s.h, kv: s.kv, hd: s.hd, eps: s.eps, context: s.context, gated: true, fast }
@@ -474,10 +524,37 @@ fn normalize_qk(q: &mut [f32], k: &mut [f32], dk: usize) {
     }
 }
 
+fn normalize_qk_mode(fast: bool, q: &mut [f32], k: &mut [f32], dk: usize) {
+    if fast {
+        for (qi, ki) in q.chunks_exact_mut(dk).zip(k.chunks_exact_mut(dk)) {
+            let qn = 1.0 / (crate::host_simd::sum_sq_f32(qi) + 1e-6).sqrt();
+            let kn = 1.0 / (crate::host_simd::sum_sq_f32(ki) + 1e-6).sqrt();
+            let qs = qn / (dk as f32).sqrt();
+            for v in qi.iter_mut() {
+                *v *= qs;
+            }
+            for v in ki.iter_mut() {
+                *v *= kn;
+            }
+        }
+    } else {
+        normalize_qk(q, k, dk);
+    }
+}
+
 fn delta_gate(out: &mut [f32], norm: &[f32], z: &[f32], eps: f32) {
     rms_in_place(out, Some(norm), eps);
     for (o, &z) in out.iter_mut().zip(z) {
         *o *= silu(z);
+    }
+}
+
+fn delta_gate_mode(fast: bool, out: &mut [f32], norm: &[f32], z: &[f32], eps: f32) {
+    if fast {
+        rms_in_place_mode(true, out, Some(norm), eps);
+        crate::host_simd::silu_mul_in_place_fast(out, z);
+    } else {
+        delta_gate(out, norm, z, eps);
     }
 }
 
@@ -647,4 +724,323 @@ fn full_attn(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{DEFAULT_PREFILL_SPLIT_ROWS, ProjectorOptions, math::argmax};
+    use super::*;
+    use crate::Submission;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempPack(PathBuf);
+
+    impl Drop for TempPack {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_qwen35_fixture() -> (TempPack, usize, usize) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qwen35-fast-host-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let (width, ffn, layers, vocab) = (128usize, 160usize, 3usize, 32usize);
+        let dims = format!(
+            "kind qwen35\nwidth {width}\nffn {ffn}\nlayers {layers}\nheads 4\nkv_heads 2\nhead_dim 8\n\
+             vocab {vocab}\neps 0.000001\neos 1 1\nrotary_dim 4\nlin_k_heads 2\nlin_v_heads 4\nlin_k_dim 8\n\
+             lin_v_dim 8\nconv_kernel 4\nlayer_types LFL\n"
+        );
+        let mut body = String::new();
+        let mut host = Vec::new();
+        let (mut matrix_len, mut base_scales) = (0usize, width + vocab);
+        for l in 0..layers {
+            host.resize(host.len() + 2 * width, 1.0);
+            let in_w = if l != 1 {
+                host.extend((0..256).map(|j| ((j * 37 % 59) as f32 - 15.0) / 48.0));
+                host.extend([0.2, -0.8, 0.38, 0.5, -0.31, -1.0, -0.49, -0.6]);
+                host.extend([1.0f32; 8]);
+                104
+            } else {
+                host.extend([1.0f32; 16]);
+                96
+            };
+            for (name, inp, out) in
+                [("in", width, in_w), ("out", 32, width), ("gate_up", width, 2 * ffn), ("down", ffn, width)]
+            {
+                writeln!(body, "l{l:02}_{name} {inp} {out}").unwrap();
+                matrix_len += inp * out;
+                base_scales += inp + out;
+            }
+        }
+        host.resize(host.len() + width, 1.0);
+        host.extend([0.93f32, 0.013]);
+        writeln!(body, "head00 {width} {vocab}").unwrap();
+        let write_f32 = |name: &str, values: &[f32]| {
+            fs::write(dir.join(name), values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        };
+        let write_bf16 = |name: &str, n: usize, mut seed: u32, scale: f32| {
+            let bytes: Vec<u8> = (0..n)
+                .flat_map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale;
+                    ((v.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect();
+            fs::write(dir.join(name), bytes).unwrap();
+        };
+        fs::write(dir.join("dims.txt"), format!("{dims}host_floats {}\n", host.len())).unwrap();
+        fs::write(dir.join("graphs.txt"), body).unwrap();
+        write_f32("host.f32", &host);
+        write_f32("scales.f32", &vec![2.0; base_scales]);
+        write_bf16("embed.bf16", width * vocab, 13, 0.3);
+        write_bf16("dense.bf16", matrix_len, 37, 0.09);
+        (TempPack(dir), vocab, width)
+    }
+
+    #[test]
+    fn fast_host_prefill_and_decode_are_bit_exact_with_reference_path() {
+        let (pack, vocab, width) = build_qwen35_fixture();
+        let open = |workers: usize, fast_host: bool| -> (Projector, Qwen35) {
+            let opts = ProjectorOptions {
+                graphs: None,
+                dense: Some(pack.0.join("dense.bf16")),
+                host_fp32: None,
+                prefill_size: None,
+                submission: Submission::Automatic,
+                spin_us: 0,
+                batch: false,
+                prefill: true,
+                outliers: false,
+                fused_ffn: false,
+                async_reap: false,
+            };
+            let proj = Projector::open(&pack.0, vocab, width, &opts).unwrap();
+            let mut m = Qwen35::open(&pack.0, &proj, 128, workers).unwrap();
+            if std::env::var_os("DX_QWEN35_FAST_HOST").is_none() {
+                assert!(!m.fast_host, "fast_host must be off by default");
+            }
+            m.fast_host = fast_host;
+            (proj, m)
+        };
+        let pool = crate::pool(4).unwrap();
+        let same =
+            |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let ids: [usize; 23] = [3, 15, 26, 5, 31, 11, 21, 8, 26, 2, 17, 2, 0, 16, 10, 5, 29, 3, 1, 27, 11, 7, 19];
+        let cont: [usize; 3] = [9, 22, 3];
+        let opts0 =
+            prefill::Options { start: 0, split_rows: DEFAULT_PREFILL_SPLIT_ROWS, reference: false, chunked: false };
+
+        for fast in [false, true] {
+            let (mut p_ref, mut m_ref) = open(1, false);
+            let (mut p_fast, mut m_fast) = open(4, true);
+            p_ref.set_fast(fast);
+            p_fast.set_fast(fast);
+
+            for len in [1usize, 3, 15, 16, 17, 23] {
+                // Poison state/hist before every start=0 prompt to prove lazy per-head reset matches eager reset().
+                for y in &mut m_fast.layers {
+                    y.state.fill(9.25);
+                    y.hist.fill(-4.5);
+                }
+                let prompt = &ids[..len];
+                let (mut l_ref, mut l_fast) = (vec![0.0; vocab], vec![0.0; vocab]);
+                assert!(
+                    m_ref
+                        .prefill(&mut p_ref, &mut l_ref, None, opts0, prompt, None, fast, &mut Timing::default())
+                        .unwrap()
+                );
+                assert!(
+                    m_fast
+                        .prefill(
+                            &mut p_fast,
+                            &mut l_fast,
+                            pool.as_ref(),
+                            opts0,
+                            prompt,
+                            None,
+                            fast,
+                            &mut Timing::default()
+                        )
+                        .unwrap()
+                );
+                assert!(same(&l_ref, &l_fast), "prefill logits mismatch fast={fast} len={len}");
+                for (l, (yr, yf)) in m_ref.layers.iter().zip(&m_fast.layers).enumerate() {
+                    assert!(same(&yr.state, &yf.state), "state mismatch layer={l} fast={fast} len={len}");
+                    assert!(same(&yr.hist, &yf.hist), "hist mismatch layer={l} fast={fast} len={len}");
+                    if yr.full {
+                        assert!(
+                            same(&yr.k[..len * 16], &yf.k[..len * 16]),
+                            "k mismatch layer={l} fast={fast} len={len}"
+                        );
+                        assert!(
+                            same(&yr.v[..len * 16], &yf.v[..len * 16]),
+                            "v mismatch layer={l} fast={fast} len={len}"
+                        );
+                    }
+                }
+                for (r, &tok) in cont.iter().enumerate() {
+                    let pos = len + r;
+                    m_ref
+                        .forward(&mut p_ref, None, &mut l_ref, tok, pos, None, true, fast, &mut Timing::default())
+                        .unwrap();
+                    m_fast
+                        .forward(
+                            &mut p_fast,
+                            pool.as_ref(),
+                            &mut l_fast,
+                            tok,
+                            pos,
+                            None,
+                            true,
+                            fast,
+                            &mut Timing::default(),
+                        )
+                        .unwrap();
+                    assert!(same(&l_ref, &l_fast), "decode logits mismatch fast={fast} len={len} step={r}");
+                }
+
+                // Greedy entry points must return identical first and continuation token IDs.
+                let g_ref = m_ref
+                    .prefill_greedy(&mut p_ref, None, opts0, prompt, None, fast, &mut Timing::default())
+                    .unwrap()
+                    .unwrap();
+                let g_fast = m_fast
+                    .prefill_greedy(&mut p_fast, pool.as_ref(), opts0, prompt, None, fast, &mut Timing::default())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(g_ref, g_fast, "prefill_greedy mismatch fast={fast} len={len}");
+                let d_ref =
+                    m_ref.forward_greedy(&mut p_ref, None, g_ref, len, None, fast, &mut Timing::default()).unwrap();
+                let d_fast = m_fast
+                    .forward_greedy(&mut p_fast, pool.as_ref(), g_fast, len, None, fast, &mut Timing::default())
+                    .unwrap();
+                assert_eq!(d_ref, d_fast, "forward_greedy mismatch fast={fast} len={len}");
+                assert_eq!(
+                    d_fast,
+                    argmax(&{
+                        let mut check = vec![0.0; vocab];
+                        m_ref
+                            .prefill(&mut p_ref, &mut check, None, opts0, prompt, None, fast, &mut Timing::default())
+                            .unwrap();
+                        m_ref
+                            .forward(&mut p_ref, None, &mut check, g_ref, len, None, true, fast, &mut Timing::default())
+                            .unwrap();
+                        check
+                    })
+                );
+            }
+
+            // Staged continuation (start = 16) must preserve state carried from chunk 0.
+            let opts16 = prefill::Options {
+                start: 16,
+                split_rows: DEFAULT_PREFILL_SPLIT_ROWS,
+                reference: false,
+                chunked: false,
+            };
+            let (mut l_ref, mut l_fast) = (vec![0.0; vocab], vec![0.0; vocab]);
+            m_ref.prefill(&mut p_ref, &mut l_ref, None, opts0, &ids[..16], None, fast, &mut Timing::default()).unwrap();
+            m_ref
+                .prefill(&mut p_ref, &mut l_ref, None, opts16, &ids[16..], None, fast, &mut Timing::default())
+                .unwrap();
+            m_fast
+                .prefill(&mut p_fast, &mut l_fast, pool.as_ref(), opts0, &ids[..16], None, fast, &mut Timing::default())
+                .unwrap();
+            m_fast
+                .prefill(
+                    &mut p_fast,
+                    &mut l_fast,
+                    pool.as_ref(),
+                    opts16,
+                    &ids[16..],
+                    None,
+                    fast,
+                    &mut Timing::default(),
+                )
+                .unwrap();
+            assert!(same(&l_ref, &l_fast), "staged prefill logits mismatch fast={fast}");
+
+            // The explicit reference setting must bypass the fast mixer's scratch.
+            m_fast.delta = delta::Scratch::new(m_fast.s, 0);
+            let forced = prefill::Options { reference: true, ..opts0 };
+            m_ref.prefill(&mut p_ref, &mut l_ref, None, forced, &ids, None, fast, &mut Timing::default()).unwrap();
+            m_fast
+                .prefill(&mut p_fast, &mut l_fast, pool.as_ref(), forced, &ids, None, fast, &mut Timing::default())
+                .unwrap();
+            assert!(same(&l_ref, &l_fast), "forced reference logits mismatch fast={fast}");
+        }
+    }
+
+    #[test]
+    fn decode_only_pack_populates_conv_taps_only_when_fast_host_enabled() {
+        let (pack, vocab, width) = build_qwen35_fixture();
+        let opts = ProjectorOptions {
+            graphs: None,
+            dense: Some(pack.0.join("dense.bf16")),
+            host_fp32: None,
+            prefill_size: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: false,
+            outliers: false,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        let mut p_ref = Projector::open(&pack.0, vocab, width, &opts).unwrap();
+        let mut p_fast = Projector::open(&pack.0, vocab, width, &opts).unwrap();
+        assert_eq!(p_ref.prefill_seq, 0);
+        assert_eq!(p_fast.prefill_seq, 0);
+
+        let mut m_ref = Qwen35::open_with_fast_host(&pack.0, &p_ref, 64, 1, false).unwrap();
+        let mut m_fast = Qwen35::open_with_fast_host(&pack.0, &p_fast, 64, 4, true).unwrap();
+        for y in &m_ref.layers {
+            assert!(y.conv_taps.is_empty(), "decode-only pack must not allocate conv_taps when fast_host=false");
+        }
+        for y in &m_fast.layers {
+            if y.full {
+                assert!(y.conv_taps.is_empty());
+            } else {
+                assert_eq!(y.conv_taps.len(), y.conv_w.len());
+                assert!(!y.conv_taps.is_empty());
+            }
+        }
+
+        let pool = crate::pool(4).unwrap();
+        let same =
+            |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        let tokens = [3usize, 15, 26, 5, 31, 11];
+        for fast in [false, true] {
+            p_ref.set_fast(fast);
+            p_fast.set_fast(fast);
+            let (mut l_ref, mut l_fast) = (vec![0.0; vocab], vec![0.0; vocab]);
+            for (pos, &tok) in tokens.iter().enumerate() {
+                m_ref
+                    .forward(&mut p_ref, None, &mut l_ref, tok, pos, None, true, fast, &mut Timing::default())
+                    .unwrap();
+                m_fast
+                    .forward(
+                        &mut p_fast,
+                        pool.as_ref(),
+                        &mut l_fast,
+                        tok,
+                        pos,
+                        None,
+                        true,
+                        fast,
+                        &mut Timing::default(),
+                    )
+                    .unwrap();
+                assert!(same(&l_ref, &l_fast), "decode-only logits mismatch fast={fast} pos={pos}");
+            }
+        }
+    }
 }
