@@ -37,7 +37,7 @@ Other published text packs without a DEEPX v0.4.3 figure (`kanana-2-o-1.3b` 19.1
 
 ## Released VLM text decoders
 
-Text decoder without an image. For `Qwen3.5-0.8B`, `Qwen3-VL-2B-Instruct`, `Qwen3.5-2B` and `gemma-4-E2B-it`, TTFT comes from `dx-open-runtime` v0.7.0 and decode speed from v0.5.0 (firmware 2.8.1, `dxm1-open` 3.2.2).
+Text decoder without an image. For `Qwen3.5-0.8B`, `Qwen3-VL-2B-Instruct` and `Qwen3.5-2B`, TTFT comes from `dx-open-runtime` v0.7.0 and decode speed from v0.5.0 (firmware 2.8.1, `dxm1-open` 3.2.2).
 
 | Pack | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -47,14 +47,16 @@ Text decoder without an image. For `Qwen3.5-0.8B`, `Qwen3-VL-2B-Instruct`, `Qwen
 | Qwen3-VL-2B-Instruct | 2.43 GiB | 22.63 | 44.18 | 616.6 | 21.90 | 349.0 |
 | Qwen3.5-2B | 2.72 GiB | 21.27 | 47.01 | 747.1 | 20.20 | 462.0 |
 | granite-docling-v2-2b | 1.62 GiB | 20.96 | 47.70 | 5,058 | - | - |
-| gemma-4-E2B-it | 2.68 GiB | 12.81 | 78.07 | 433.1 | 15.40 | 747.0 |
+| gemma-4-E2B-it | 2.69 GiB | 14.40 | 69.46 | 424.7 | 15.40 | 747.0 |
 | Qwen3-VL-4B-Instruct | 2.78 GiB | 11.45 | 87.31 | 1,635.7 | 11.40 | - |
 | Qwen3.5-4B | 2.98 GiB | 10.85 | 92.19 | 1,582.9 | 10.60 | 1,113 |
 | gemma-4-E4B-it | 3.28 GiB | 9.42 | 106.10 | 1,026.8 | 9.40 | 1,093 |
 
-`PaddleOCR-VL-1.8` and `granite-docling-v2-2b` have no prompt graphs and read the prompt token by token. The TTFT of `gemma-4-E4B-it` is from v0.7.1 with `--prefill` (firmware 2.8.1, `dxm1-open` 3.2.3); token by token it is 12,139.1 ms. DEEPX v0.4.3 alpha is ahead on decode for `gemma-4-E2B-it` (15.40 vs 12.81 tok/s, while the open runtime has lower TTFT at 433.1 vs 747.0 ms) and ahead on TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct`, `Qwen3.5-2B` and `Qwen3.5-4B`.
+`PaddleOCR-VL-1.8` and `granite-docling-v2-2b` have no prompt graphs and read the prompt token by token. The TTFT of `gemma-4-E4B-it` is from v0.7.1 with `--prefill` (firmware 2.8.1, `dxm1-open` 3.2.3); token by token it is 12,139.1 ms. DEEPX v0.4.3 alpha reports lower TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct`, `Qwen3.5-2B` and `Qwen3.5-4B`.
 
 The TTFT of `Qwen3.5-4B` is from v0.7.1 with `--prefill` too (median of 2 runs, same driver and firmware); token by token it is 10,475.5 ms. [Pack benchmarks](https://huggingface.co/Xylolabs/Qwen3.5-4B-DEEPX/blob/main/BENCHMARKS.md)
+
+On 26 December, a pre-v0.7.2 `dx_open_vlm` build with `--prefill` lowered Gemma-4-E2B's decode time from 78.40 to 69.46 ms/token. The first token took 424.7 ms, down from 428.6 ms. Each value is the median of two runs with 128 input and 128 greedy output tokens, on firmware 2.8.1 and `dxm1-open` 3.2.3. All six runs, including the two warm-ups, produced the same token IDs. DEEPX reports 15.40 tok/s and 747.0 ms TTFT on its PC host. [Pack benchmarks](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX/blob/main/BENCHMARKS.md)
 
 ## Vision throughput (3 NPU cores)
 
