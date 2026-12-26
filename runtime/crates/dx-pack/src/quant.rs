@@ -478,6 +478,13 @@ impl QuantFile {
     /// [`group_graphs`]) and hold only weight tiles of the group's width. Returns the summary over the
     /// groups and every problem found, in group order.
     pub fn check<P: AsRef<Path>>(&self, graph_dirs: &[P]) -> (QuantSummary, Vec<Error>) {
+        self.check_with(|name| group_graphs(graph_dirs, name))
+    }
+
+    /// Like [`QuantFile::check`], resolving each logical group name through `resolve`. Callers that
+    /// load sharded replacements (such as `<name>_s0.._sN.dxnn`) pass those exact shard paths so the
+    /// loaded shards are checked even if an unused `<name>.dxnn` sits beside them or is absent.
+    pub fn check_with(&self, mut resolve: impl FnMut(&str) -> Result<Vec<PathBuf>>) -> (QuantSummary, Vec<Error>) {
         let mut s = QuantSummary {
             method: self.method.clone(),
             imatrix: self.imatrix.as_ref().map(|i| i.sha256.clone()),
@@ -488,7 +495,7 @@ impl QuantFile {
         for (name, &bits) in &self.bits {
             s.groups += 1;
             *s.groups_by_bits.entry(bits).or_default() += 1;
-            let paths = match group_graphs(graph_dirs, name) {
+            let paths = match resolve(name) {
                 Ok(paths) => paths,
                 Err(e) => {
                     errors.push(e);
@@ -529,7 +536,12 @@ impl QuantFile {
 
     /// [`QuantFile::check`] that fails on the first problem (and counts the rest).
     pub fn verify<P: AsRef<Path>>(&self, graph_dirs: &[P]) -> Result<QuantSummary> {
-        let (summary, errors) = self.check(graph_dirs);
+        self.verify_with(|name| group_graphs(graph_dirs, name))
+    }
+
+    /// [`QuantFile::check_with`] that fails on the first problem (and counts the rest).
+    pub fn verify_with(&self, resolve: impl FnMut(&str) -> Result<Vec<PathBuf>>) -> Result<QuantSummary> {
+        let (summary, errors) = self.check_with(resolve);
         let mut errors = errors.into_iter();
         let Some(first) = errors.next() else { return Ok(summary) };
         let more = errors.count();
@@ -1215,6 +1227,39 @@ mod tests {
         let err = verify_load(&pack.0, &dirs, [graphs.0.join("l00_qkv.dxnn")]).unwrap_err();
         assert!(
             err.message.ends_with("p00_qkv.dxnn: command 0 PE0 fetches W8 weights; quant.json declares W6"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn quant_file_verify_with_checks_sharded_overrides_instead_of_unused_whole_graph() {
+        let dir = Dir::new("sharded_overrides");
+        let w6 = stream(&[&[(0, 3, 96)]]);
+        let w4 = stream(&[&[(0, 2, 64)]]);
+        let shards: Vec<PathBuf> = (0..3).map(|s| dir.0.join(format!("l00_ffn_s{s}.dxnn"))).collect();
+        for p in &shards {
+            write_graph(p, &w6, None);
+        }
+        let q = QuantFile::parse(&quant_json(r#""l00_ffn": 6"#, "")).unwrap();
+        // Standard group_graphs stays strict (unchanged) when only _sN shards exist.
+        assert!(q.verify(&[&dir.0]).is_err());
+        let summary = q
+            .verify_with(|name| if name == "l00_ffn" { Ok(shards.clone()) } else { group_graphs(&[&dir.0], name) })
+            .unwrap();
+        assert_eq!((summary.groups, summary.graphs), (1, 3));
+
+        // Even when an unused whole graph with matching W6 sits on disk, verify_with must inspect
+        // the overridden shards that are actually loaded and catch a W4 mismatch in shard 1.
+        write_graph(&dir.0.join("l00_ffn.dxnn"), &w6, None);
+        write_graph(&shards[1], &w4, None);
+        assert!(q.verify(&[&dir.0]).is_ok());
+        let err = q
+            .verify_with(|name| if name == "l00_ffn" { Ok(shards.clone()) } else { group_graphs(&[&dir.0], name) })
+            .unwrap_err();
+        assert!(
+            err.message.contains("l00_ffn_s1.dxnn")
+                && err.message.ends_with("fetches W4 weights; quant.json declares W6"),
             "{}",
             err.message
         );

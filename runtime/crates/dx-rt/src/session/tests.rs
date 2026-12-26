@@ -1322,7 +1322,7 @@ fn compact_group_fallback_paths_and_non_aligned_packed_output() {
         let graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
         let io = group_extent(&graphs, 0, 3, |g| &g.model).unwrap();
         let refs: Vec<_> = graphs.iter().map(|g| &g.model).collect();
-        assert!(packed::CompactGroup::prepare(&mixed, &refs, io).unwrap().is_none(), "{tag}");
+        assert!(packed::CompactGroup::prepare(&mixed, &refs, io, (true, false)).unwrap().is_none(), "{tag}");
         plan.compact_prefill_outputs = true;
         let s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
         assert!(!s.groups[0].compact, "{tag} must fall back to plain group");
@@ -1488,4 +1488,130 @@ fn compact_prefill_env_switch_parsing_and_off_invariance() {
     let want_log = "compact_prefill_groups=1 readback_bytes_saved_per_pass=1024 extra_command_bytes=12288";
     assert!(err_on.contains(want_log), "unexpected stderr: {err_on}");
     assert!(err_on_check0.contains(want_log), "unexpected stderr: {err_on_check0}");
+}
+
+#[test]
+fn grouped_decode_compacts_single_row_outputs_and_preserves_values() {
+    let f = Fixture::new();
+    let mut records = [[0u32; 240]; 2];
+    // Single-row decode graph: read 64 B input, write 64 B output and 512 B scratch behind it.
+    records[0][134] = 0x4001_0001;
+    records[0][139] = 0x4001_0001;
+    records[1][139] = 0x4001_0008;
+    records[1][141] = 1;
+    for rec in &mut records {
+        rec[237] = rec[..237].iter().fold(0, |a, b| a ^ b);
+    }
+    let list: Vec<u8> = records.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    let files = [11, 23, 45].map(|weight| {
+        let path = f.0.join(format!("decode-{weight}.dxnn"));
+        write_graph_with_commands(&path, &[weight, 0], 1, [16, 16], &list, 512);
+        path
+    });
+    let card = MockCard::fresh();
+    {
+        let mut state = card.lock().unwrap();
+        state.exec_inf_us = Some(5);
+        state.device_memory = true;
+        state.follow_lists = true;
+    }
+    let groups = [(0, 3)];
+    let plain = SessionPlan::open(&files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
+    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(true);
+    assert!(plan.compact_decode_groups());
+    let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    assert_eq!(planned.graph_bytes, plain.graph_bytes + 3 * PAGE);
+    let mut s = plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+    let live = s.residency();
+    assert_eq!(live.graph_bytes, planned.graph_bytes);
+    assert_eq!(PAGE + live.graph_bytes + live.io_bytes, live.device_bytes);
+    for step in 0..4 {
+        let x = step as f32 - 1.5;
+        let (_, (readback, values)) = s
+            .run_group_with(
+                0,
+                |_, input| {
+                    input.fill(0);
+                    input[..4].copy_from_slice(&x.to_le_bytes());
+                    Ok(())
+                },
+                |_, data, offsets| {
+                    let values = offsets
+                        .iter()
+                        .flat_map(|&at| data[at..at + 64].as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes))
+                        .collect::<Vec<_>>();
+                    Ok((data.len(), values))
+                },
+            )
+            .unwrap();
+        let expected = [11.0, 23.0, 45.0].into_iter().flat_map(|w| (0..16).map(move |i| x + w + i as f32));
+        assert!(values.into_iter().eq(expected));
+        assert_eq!(readback, 3 * 64, "only useful decode output bytes should return");
+    }
+}
+
+#[test]
+fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
+    let f = Fixture::new();
+    let mut records = [[0u32; 240]; 2];
+    // Unsupported second-operand INPUT load (0x0101_0001) forces CompactGroup::prepare to decline
+    // compaction at load time even though SessionPlan::memory_for conservatively reserves 3 * PAGE.
+    records[0][126] = 0x0101_0001;
+    records[0][134] = 0x4001_0001;
+    records[0][139] = 0x4001_0001;
+    records[1][139] = 0x4001_0008;
+    records[1][141] = 1;
+    for rec in &mut records {
+        rec[237] = rec[..237].iter().fold(0, |a, b| a ^ b);
+    }
+    let list: Vec<u8> = records.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    let files = [11, 23, 45].map(|weight| {
+        let path = f.0.join(format!("decode-fallback-{weight}.dxnn"));
+        write_graph_with_commands(&path, &[weight, 0], 1, [16, 16], &list, 512);
+        path
+    });
+    let groups = [(0, 3)];
+    let plain = SessionPlan::open(&files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
+    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(true);
+    let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    assert_eq!(planned.graph_bytes, plain.graph_bytes + 3 * PAGE);
+
+    let _card = MockCard::fresh();
+    let session = plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+    let live = session.residency();
+    assert_eq!(live.graph_bytes, plain.graph_bytes);
+    assert_eq!(PAGE + live.graph_bytes + live.io_bytes, live.device_bytes);
+    assert!(
+        live.device_bytes < PAGE + planned.graph_bytes,
+        "regression case: live device_bytes ({}) < PAGE + planned.graph_bytes ({})",
+        live.device_bytes,
+        PAGE + planned.graph_bytes
+    );
+
+    // Also test tight device memory where prepare_groups clears compact because minimum + reserved > top.
+    let mut good_records = [[0u32; 240]; 2];
+    good_records[0][134] = 0x4001_0001;
+    good_records[0][139] = 0x4001_0001;
+    good_records[1][139] = 0x4001_0008;
+    good_records[1][141] = 1;
+    for rec in &mut good_records {
+        rec[237] = rec[..237].iter().fold(0, |a, b| a ^ b);
+    }
+    let good_list: Vec<u8> = good_records.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    let tight_files = [11, 23, 45].map(|weight| {
+        let path = f.0.join(format!("decode-tight-{weight}.dxnn"));
+        write_graph_with_commands(&path, &[weight, 0], 1, [16, 16], &good_list, 512);
+        path
+    });
+    let tight_plain = SessionPlan::open(&tight_files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
+    let tight_plan = SessionPlan::open(&tight_files).unwrap().with_compact_decode_groups(true);
+    let tight_planned = tight_plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    assert_eq!(tight_planned.graph_bytes, tight_plain.graph_bytes + 3 * PAGE);
+    // Give the card enough room for the uncompacted session, but less than planned with +3 * PAGE.
+    let _tight_card = MockCard::fresh_with_mem(tight_plain.device_bytes() + PAGE, 0);
+    let tight_session = tight_plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+    let tight_live = tight_session.residency();
+    assert_eq!(tight_live.graph_bytes, tight_plain.graph_bytes);
+    assert_eq!(PAGE + tight_live.graph_bytes + tight_live.io_bytes, tight_live.device_bytes);
+    assert!(tight_live.device_bytes < PAGE + tight_planned.graph_bytes);
 }

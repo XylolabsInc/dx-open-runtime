@@ -1206,16 +1206,30 @@ mod tests {
         let planned = projector.device_storage.unwrap();
 
         // Live arena expansion past 3.5 GiB must fail without mutating stored budget.
-        let err = projector.apply_live_residency(3_758_354_432).unwrap_err();
+        let err = projector
+            .apply_live_residency(dx_rt::Residency {
+                device_bytes: 3_758_354_432,
+                graph_bytes: planned.graph_bytes,
+                io_bytes: 3_758_354_432 - PAGE - planned.graph_bytes,
+                ..Default::default()
+            })
+            .unwrap_err();
         assert!(err.to_string().contains("3.5 GiB residency limit"), "{err}");
         assert_eq!(projector.device_storage, Some(planned));
 
         // Live bytes below PAGE + graph_bytes must return an error instead of underflowing.
-        let err = projector.apply_live_residency(0).unwrap_err();
-        assert!(err.to_string().contains("below graph footprint"), "{err}");
+        let err = projector.apply_live_residency(dx_rt::Residency::default()).unwrap_err();
+        assert!(err.to_string().contains("live residency mismatch"), "{err}");
 
         // Valid live residency inside the limit updates io_bytes and reports exact margin.
-        projector.apply_live_residency(3_758_088_192).unwrap();
+        projector
+            .apply_live_residency(dx_rt::Residency {
+                device_bytes: 3_758_088_192,
+                graph_bytes: planned.graph_bytes,
+                io_bytes: 3_758_088_192 - PAGE - planned.graph_bytes,
+                ..Default::default()
+            })
+            .unwrap();
         let mut vlm = Vlm::open(&f.path, projector, 160, 1).unwrap();
         let budget = vlm.nemotron_budget().unwrap();
         assert_eq!((budget.device_total, budget.device_margin), (3_758_088_192, 8192));

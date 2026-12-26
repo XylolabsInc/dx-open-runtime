@@ -105,6 +105,8 @@ impl SessionPlan {
         if self.verify_shared_weights {
             return Err(Error::invalid("resident sessions do not support readback verification"));
         }
+        let graph_bytes = self.memory().graph_bytes;
+        let io_bytes = align_page(arena);
         let total = self.resident_bytes(arena)?;
         let mut device = Device::open()?;
         let caps = device.capabilities()?;
@@ -142,6 +144,8 @@ impl SessionPlan {
         let info = Residency {
             graphs: graphs.len(),
             device_bytes: total,
+            graph_bytes,
+            io_bytes,
             mapped_bytes: window as usize,
             spin_us,
             ..Default::default()

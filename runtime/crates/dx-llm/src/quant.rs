@@ -43,12 +43,33 @@ fn fp24_round(v: f32) -> f32 {
     f32::from_bits(bits.wrapping_add(0x7f + ((bits >> 8) & 1)) & !0xff)
 }
 
+fn fp24_round_wide(v: f64) -> f32 {
+    let bits = v.to_bits();
+    let bias = (FP24_F64_MASK >> 1) + ((bits >> FP24_F64_SHIFT) & 1);
+    f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32
+}
+
 /// Exact product of two FP24 values, rounded once. A rounded f32 product can land
 /// on an FP24 tie and round in the wrong direction.
 fn fp24_mul(a: f32, b: f32) -> f32 {
-    let bits = (f64::from(a) * f64::from(b)).to_bits();
-    let bias = (FP24_F64_MASK >> 1) + ((bits >> FP24_F64_SHIFT) & 1);
-    f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32
+    fp24_round_wide(f64::from(a) * f64::from(b))
+}
+
+fn fp24_flush(v: f32) -> f32 {
+    if v.is_subnormal() { 0.0f32.copysign(v) } else { v }
+}
+
+/// FP24 addition for the FFN's reduction of device-produced down-projection planes.
+pub(crate) fn fp24_add(a: f32, b: f32) -> f32 {
+    fp24_flush(fp24_round_wide(f64::from(fp24_flush(a)) + f64::from(fp24_flush(b))))
+}
+
+/// The down projection's final low-plane multiplier is 2^-8, so its product is exact
+/// except for underflow. DX-M1 rounds an underflowing nonzero product to positive zero.
+pub(crate) fn fp24_down(low: f32) -> f32 {
+    let low = fp24_flush(low);
+    let scaled = fp24_mul(low, 1.0 / 256.0);
+    if low != 0.0 && scaled.abs() < f32::MIN_POSITIVE { 0.0 } else { scaled }
 }
 
 fn encode_byte(value: f32) -> u8 {
@@ -68,9 +89,7 @@ pub(crate) use block::on_grid as device_input_block_on_grid;
 
 pub(crate) fn device_input_q_on_grid(v: f32, grid: RowInputConversion) -> u8 {
     let product = fp24_mul(fp24_trunc(v), grid.inv);
-    let bits = (f64::from(product) + f64::from(grid.off)).to_bits();
-    let bias = (FP24_F64_MASK >> 1) + ((bits >> FP24_F64_SHIFT) & 1);
-    encode_byte(f64::from_bits(bits.wrapping_add(bias) & !FP24_F64_MASK) as f32)
+    encode_byte(fp24_round_wide(f64::from(product) + f64::from(grid.off)))
 }
 
 #[derive(Clone, Copy, Debug)]

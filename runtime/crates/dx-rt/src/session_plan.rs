@@ -46,6 +46,7 @@ pub struct SessionPlan {
     pub(crate) verify_shared_weights: bool,
     pub(crate) arena: Option<crate::session::Arena>,
     pub(crate) compact_prefill_outputs: bool,
+    pub(crate) compact_decode_groups: bool,
 }
 
 impl SessionPlan {
@@ -66,7 +67,16 @@ impl SessionPlan {
         let weights = WeightLayout::new(&paths, &models, share)?;
         let enabled = |name| std::env::var_os(name).as_deref() == Some("1".as_ref());
         let compact_prefill_outputs = enabled("DX_COMPACT_PREFILL_GROUPS") && !enabled("DX_CHECK_OUTPUTS");
-        Ok(Self { paths, models, weights, verify_shared_weights: false, arena: None, compact_prefill_outputs })
+        let compact_decode_groups = enabled("DX_COMPACT_DECODE_GROUPS") && !enabled("DX_CHECK_OUTPUTS");
+        Ok(Self {
+            paths,
+            models,
+            weights,
+            verify_shared_weights: false,
+            arena: None,
+            compact_prefill_outputs,
+            compact_decode_groups,
+        })
     }
 
     /// Read back shared weights and arena tables after upload and before mapping the execution window;
@@ -74,6 +84,32 @@ impl SessionPlan {
     pub fn with_weight_verification(mut self, enabled: bool) -> Self {
         self.verify_shared_weights = enabled;
         self
+    }
+
+    /// Compact multirow (prefill) shared-input groups by relocating member scratch behind all outputs.
+    /// Off by default unless `DX_COMPACT_PREFILL_GROUPS=1` is set; disabled when `DX_CHECK_OUTPUTS=1`.
+    pub fn with_compact_prefill_outputs(mut self, enabled: bool) -> Self {
+        let check = std::env::var_os("DX_CHECK_OUTPUTS").as_deref() == Some("1".as_ref());
+        self.compact_prefill_outputs = enabled && !check;
+        self
+    }
+
+    /// Compact single-row (decode) shared-input groups by relocating member scratch behind all outputs.
+    /// Off by default unless `DX_COMPACT_DECODE_GROUPS=1` is set; disabled when `DX_CHECK_OUTPUTS=1`.
+    pub fn with_compact_decode_groups(mut self, enabled: bool) -> Self {
+        let check = std::env::var_os("DX_CHECK_OUTPUTS").as_deref() == Some("1".as_ref());
+        self.compact_decode_groups = enabled && !check;
+        self
+    }
+
+    /// Whether multirow (prefill) group compaction is active on this plan.
+    pub fn compact_prefill_outputs(&self) -> bool {
+        self.compact_prefill_outputs
+    }
+
+    /// Whether single-row (decode) group compaction is active on this plan.
+    pub fn compact_decode_groups(&self) -> bool {
+        self.compact_decode_groups
     }
 
     pub fn models(&self) -> &[Model] {
@@ -125,9 +161,13 @@ impl SessionPlan {
         for &(first, count) in groups {
             let (input, arena, _) = group_extent(&self.models, first, count, |m| m)?;
             memory.io_bytes = memory.io_bytes.max(align_page(input + arena));
-            if self.compact_prefill_outputs && self.arena.is_none() {
+            if (self.compact_prefill_outputs || self.compact_decode_groups) && self.arena.is_none() {
                 let models: Vec<_> = self.models[first..first + count].iter().collect();
-                memory.graph_bytes += crate::session::packed::compact_group_bytes(&models);
+                memory.graph_bytes += crate::session::packed::compact_group_bytes_for(
+                    &models,
+                    self.compact_prefill_outputs,
+                    self.compact_decode_groups,
+                );
             }
         }
         Ok(memory)

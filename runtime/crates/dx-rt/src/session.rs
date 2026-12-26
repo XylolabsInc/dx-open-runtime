@@ -77,6 +77,8 @@ const MAX_ADAPTIVE_REAP_US: u32 = 20_000;
 pub struct Residency {
     pub graphs: usize,
     pub device_bytes: u64,
+    pub graph_bytes: u64,
+    pub io_bytes: u64,
     pub dma_buffers: usize,
     pub pinned_buffers: usize,
     pub mapped_bytes: usize,
@@ -354,6 +356,19 @@ impl SessionPlan {
         check_pinned_io(&pinned, self.models.len())?;
         Session::open(self, submission, spin_us, 0, &[], Some((pinned, dma_budget)), false)
     }
+
+    /// Load with both shared-input groups and a range of registered buffers.
+    pub fn load_with_groups_and_pinned_io(
+        self,
+        submission: Submission,
+        spin_us: u32,
+        groups: &[(usize, usize)],
+        pinned: Range<usize>,
+        dma_budget: usize,
+    ) -> Result<Session> {
+        check_pinned_io(&pinned, self.models.len())?;
+        Session::open(self, submission, spin_us, 0, groups, Some((pinned, dma_budget)), false)
+    }
 }
 
 fn check_pinned_io(pinned: &Range<usize>, count: usize) -> Result<()> {
@@ -418,7 +433,15 @@ impl Session {
         pinned_io: Option<(Range<usize>, usize)>,
         require_abi4: bool,
     ) -> Result<Self> {
-        let SessionPlan { paths, models, weights, verify_shared_weights, arena, compact_prefill_outputs } = plan;
+        let SessionPlan {
+            paths,
+            models,
+            weights,
+            verify_shared_weights,
+            arena,
+            compact_prefill_outputs,
+            compact_decode_groups,
+        } = plan;
         let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
@@ -469,7 +492,7 @@ impl Session {
             spin_us,
             fast_graphs,
             pinned_io.map(|(range, _)| range),
-            (verify_shared_weights, require_abi4, arena, compact_prefill_outputs),
+            (verify_shared_weights, require_abi4, arena, compact_prefill_outputs, compact_decode_groups),
         )?;
         Ok(s)
     }
@@ -481,7 +504,13 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        (verify_shared_weights, require_abi4, arena, compact_prefill_outputs): (bool, bool, Option<Arena>, bool),
+        (verify_shared_weights, require_abi4, arena, compact_prefill_outputs, compact_decode_groups): (
+            bool,
+            bool,
+            Option<Arena>,
+            bool,
+            bool,
+        ),
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
@@ -507,8 +536,15 @@ impl Session {
         }
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
-        let mut compact = if compact_prefill_outputs && fast && arena.is_none() {
-            packed::prepare_groups(paths, &self.graphs, &self.group_specs, top, activation_end)?
+        let mut compact = if (compact_prefill_outputs || compact_decode_groups) && fast && arena.is_none() {
+            packed::prepare_groups(
+                paths,
+                &self.graphs,
+                &self.group_specs,
+                top,
+                activation_end,
+                (compact_prefill_outputs, compact_decode_groups),
+            )?
         } else {
             BTreeMap::new()
         };
@@ -710,10 +746,11 @@ impl Session {
         for (first, count) in self.group_specs.clone() {
             self.install_group(first, count, compact.get(&(first, count)), paths)?;
         }
-        if compact_prefill_outputs && !self.group_specs.is_empty() {
+        if (compact_prefill_outputs || compact_decode_groups) && !self.group_specs.is_empty() {
             let saved = compact.values().map(|g| g.saved).sum::<u64>();
+            let label = if compact_decode_groups { "compact_groups" } else { "compact_prefill_groups" };
             eprintln!(
-                "compact_prefill_groups={} readback_bytes_saved_per_pass={saved} extra_command_bytes={compact_bytes}",
+                "{label}={} readback_bytes_saved_per_pass={saved} extra_command_bytes={compact_bytes}",
                 compact.len()
             );
         }
@@ -1069,6 +1106,8 @@ impl Session {
         Residency {
             graphs: self.graphs.len(),
             device_bytes: self.used,
+            graph_bytes: self.used.saturating_sub(self.arena_end),
+            io_bytes: self.arena_end.saturating_sub(PAGE),
             dma_buffers: self.inputs.len() + self.outputs.len(),
             pinned_buffers: self.pinned,
             mapped_bytes: self.device.os.window_len(),

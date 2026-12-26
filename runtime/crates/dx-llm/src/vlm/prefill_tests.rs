@@ -1248,3 +1248,163 @@ fn prompt_rows_use_their_gain_zero_points_and_shift() {
     }
     fs::remove_dir_all(&f.dir).ok();
 }
+
+#[test]
+fn sharded_ffn_plan_validates_decode_and_s16_and_rejects_gaps_orphans_and_mismatches() {
+    let dir = std::env::temp_dir().join(format!("dx_llm_sharded_ffn_plan_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let (d, f, seq, vocab) = (64usize, 128usize, 4usize, 16usize);
+    let dims = format!(
+        "kind qwen35\nlayers 2\nwidth {d}\nffn {f}\nheads 2\nkv_heads 1\nhead_dim 32\n\
+         vocab {vocab}\neps 1e-6\nlin_k_heads 1\nlin_v_heads 2\nlin_k_dim 32\nlin_v_dim 32\n\
+         conv_kernel 4\nfull_interval 4\nrotary_dim 16\nlayer_types FF\nn_full 2\neos 1 2\n\
+         graphs 9\nhost_floats 384\n"
+    );
+    fs::write(dir.join("dims.txt"), dims).unwrap();
+    let mut graphs_txt = String::new();
+    let mut prefill_txt = String::new();
+    let mut ffn_txt = String::new();
+    for l in 0..2 {
+        writeln!(graphs_txt, "l{l:02}_in {d} 192").unwrap();
+        writeln!(graphs_txt, "l{l:02}_out 64 {d}").unwrap();
+        writeln!(graphs_txt, "l{l:02}_gate_up {d} 256").unwrap();
+        writeln!(graphs_txt, "l{l:02}_down {f} {d}").unwrap();
+        writeln!(prefill_txt, "l{l:02}_in_p{seq} {d} 192 {seq}").unwrap();
+        writeln!(prefill_txt, "l{l:02}_out_p{seq} 64 {d} {seq}").unwrap();
+        writeln!(prefill_txt, "l{l:02}_ffn_p{seq} {d} {d} {seq}").unwrap();
+        writeln!(ffn_txt, "l{l:02}_ffn {d} {f}").unwrap();
+    }
+    writeln!(graphs_txt, "head_00 {d} {vocab}").unwrap();
+    fs::write(dir.join("graphs.txt"), graphs_txt).unwrap();
+    fs::write(dir.join("prefill.txt"), prefill_txt).unwrap();
+    fs::write(dir.join("ffn.txt"), ffn_txt).unwrap();
+    let write_f32 = |name: &str, v: &[f32]| {
+        fs::write(dir.join(name), v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    };
+    write_f32("host.f32", &vec![1.0; 384]);
+    // 2 layers * (256 + 128 + 320 + 192) + head(80) = 1872.
+    write_f32("scales.f32", &vec![1.0; 1872]);
+    // 2 layers * (256 + 128) = 768.
+    write_f32("scales_prefill.f32", &vec![1.0; 768]);
+
+    let opts = ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: true,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: true,
+        async_reap: false,
+    };
+    let plan = |sharded: bool| {
+        Projector::plan_with_sharding(&dir, vocab, d, &opts, false, sharded, |path, g| {
+            let mut m = mock_f32_model(g, g.seq > 1);
+            if path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.contains("_s")) {
+                let out = &mut m.outputs[0];
+                out.channels *= 2;
+                out.bytes *= 2;
+                out.stride *= 2;
+                let axis = if out.shape.len() == 4 { 1 } else { out.shape.len() - 1 };
+                out.shape[axis] *= 2;
+                m.output_bytes *= 2;
+                m.output_arena *= 2;
+            }
+            Ok(m)
+        })
+    };
+
+    // Unsharded pack loads cleanly with zero groups.
+    let (proj, _) = plan(true).unwrap();
+    assert!(proj.ffn_groups.is_empty() && proj.ffn_shards.is_empty());
+
+    // Complete 3-shard set across both decode and S16 prefill layers registers 4 groups of 3.
+    let stems = ["l00_ffn", "l01_ffn", "l00_ffn_p4", "l01_ffn_p4"];
+    for stem in stems {
+        for s in 0..3 {
+            fs::write(dir.join(format!("{stem}_s{s}.dxnn")), b"").unwrap();
+        }
+    }
+    let (proj, paths) = plan(true).unwrap();
+    assert_eq!(proj.ffn_groups.len(), 4);
+    assert_eq!(proj.ffn_shards.len(), 4);
+    assert!(proj.ffn_groups.iter().all(|&(_, count)| count == 3));
+    assert!(paths.iter().any(|p| p.ends_with("l01_ffn_s2.dxnn")));
+    // Opt-in flag off ignores every _sN file.
+    let (unsharded, _) = plan(false).unwrap();
+    assert!(unsharded.ffn_groups.is_empty() && unsharded.ffn_shards.is_empty());
+
+    // Missing tail shard on layer 1 decode must fail (not silently drop a third of hidden channels).
+    fs::remove_file(dir.join("l01_ffn_s2.dxnn")).unwrap();
+    assert!(plan(true).unwrap_err().message.contains("inconsistent FFN shard count for l01_ffn"));
+
+    // Gap (_s0, _s1, _s3) must fail.
+    fs::write(dir.join("l01_ffn_s3.dxnn"), b"").unwrap();
+    assert!(plan(true).unwrap_err().message.contains("gap in sharded FFN"));
+    fs::remove_file(dir.join("l01_ffn_s3.dxnn")).unwrap();
+    fs::write(dir.join("l01_ffn_s2.dxnn"), b"").unwrap();
+
+    // Missing _s0 orphan (_s1, _s2 present) must fail rather than falling back to unsharded.
+    fs::remove_file(dir.join("l01_ffn_s0.dxnn")).unwrap();
+    assert!(plan(true).unwrap_err().message.contains("missing _s0"));
+    fs::write(dir.join("l01_ffn_s0.dxnn"), b"").unwrap();
+
+    // Decode 3 shards vs S16 2 shards mismatch must fail.
+    fs::remove_file(dir.join("l01_ffn_p4_s2.dxnn")).unwrap();
+    assert!(plan(true).unwrap_err().message.contains("FFN shard count mismatch between l01_ffn"));
+
+    // Sharded decode paired with unsharded S16 must fail.
+    for stem in ["l00_ffn_p4", "l01_ffn_p4"] {
+        for s in 0..3 {
+            let _ = fs::remove_file(dir.join(format!("{stem}_s{s}.dxnn")));
+        }
+    }
+    assert!(plan(true).unwrap_err().message.contains("FFN shard count mismatch"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_live_residency_handles_compaction_fallback_without_underflow() {
+    let f = Fixture::new(false, Sets::Legacy);
+    let (mut proj, _) =
+        Projector::plan_with_sharding(&f.dir, VOCAB, WIDTH, &f.options(), false, false, |_, g| Ok(mock_model(g)))
+            .unwrap();
+    let base_graphs = 500u64 << 20;
+    let compact_overhead = 7_500u64 << 10;
+    let planned =
+        dx_rt::SessionMemory { graph_bytes: base_graphs + compact_overhead, io_bytes: 8 << 20, shared_weight_bytes: 0 };
+    proj.check_device_memory(planned).unwrap();
+
+    // When compaction clears at load time, live device_bytes can be strictly below PAGE + planned.graph_bytes.
+    let live_io = 4u64 << 20;
+    let live_device = super::PAGE + base_graphs + live_io;
+    assert!(live_device < super::PAGE + planned.graph_bytes);
+    let live = dx_rt::Residency {
+        graphs: proj.graphs.len(),
+        device_bytes: live_device,
+        graph_bytes: base_graphs,
+        io_bytes: live_io,
+        ..Default::default()
+    };
+    proj.apply_live_residency(live).unwrap();
+    assert_eq!(proj.device_storage.unwrap().graph_bytes, base_graphs);
+    assert_eq!(proj.device_storage.unwrap().io_bytes, live_io);
+
+    // Residency exceeding the 3.5 GiB limit is still refused.
+    let over = dx_rt::Residency {
+        device_bytes: super::RESIDENT_LIMIT,
+        graph_bytes: super::RESIDENT_LIMIT - super::PAGE - live_io,
+        io_bytes: live_io,
+        ..live
+    };
+    assert!(proj.apply_live_residency(over).unwrap_err().message.contains("3.5 GiB residency limit"));
+
+    // Inconsistent Residency accounting is refused.
+    let bad = dx_rt::Residency { device_bytes: live_device + super::PAGE, ..live };
+    assert!(proj.apply_live_residency(bad).unwrap_err().message.contains("live residency mismatch"));
+}

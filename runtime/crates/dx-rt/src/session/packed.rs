@@ -33,9 +33,18 @@ fn output_len(m: &Model) -> u64 {
 }
 
 /// Upper bound on additional command storage for compacting a multirow group.
+#[allow(dead_code)]
 pub(crate) fn compact_group_bytes(models: &[&Model]) -> u64 {
+    compact_group_bytes_for(models, true, false)
+}
+
+/// Upper bound on additional command storage for compacting a group, opting in multirow (prefill)
+/// and single-row (decode) groups independently.
+pub(crate) fn compact_group_bytes_for(models: &[&Model], compact_multirow: bool, compact_single_row: bool) -> u64 {
     let Some((_, prefix)) = models.split_last() else { return 0 };
-    if !models[0].outputs.iter().any(|t| t.rows > 1)
+    let is_multirow = models[0].outputs.iter().any(|t| t.rows > 1);
+    let allowed = if is_multirow { compact_multirow } else { compact_single_row };
+    if !allowed
         || models.iter().any(|m| {
             m.output_bytes == 0 || !m.output_arena.is_multiple_of(64) || output_len(m) > u64::from(m.output_arena)
         })
@@ -67,6 +76,7 @@ pub(super) fn prepare_groups(
     groups: &[(usize, usize)],
     top: u64,
     single_end: u64,
+    (compact_multirow, compact_single_row): (bool, bool),
 ) -> Result<BTreeMap<(usize, usize), CompactGroup>> {
     let mut minimum = single_end;
     let mut reserved = 0u64;
@@ -75,7 +85,9 @@ pub(super) fn prepare_groups(
         let io = group_extent(graphs, first, count, |g| &g.model)?;
         minimum = minimum.max(PAGE + align_page(io.0 + io.1));
         let models: Vec<_> = graphs[first..first + count].iter().map(|g| &g.model).collect();
-        if let Some(group) = CompactGroup::prepare(&paths[first..first + count], &models, io)? {
+        if let Some(group) =
+            CompactGroup::prepare(&paths[first..first + count], &models, io, (compact_multirow, compact_single_row))?
+        {
             reserved = reserved.saturating_add(group.bytes);
             compact.insert((first, count), group);
         }
@@ -92,8 +104,9 @@ impl CompactGroup {
         paths: &[PathBuf],
         models: &[&Model],
         (input, arena, extent): (u64, u64, u64),
+        (compact_multirow, compact_single_row): (bool, bool),
     ) -> Result<Option<Self>> {
-        let bytes = compact_group_bytes(models);
+        let bytes = compact_group_bytes_for(models, compact_multirow, compact_single_row);
         if bytes == 0 || arena > u64::from(u32::MAX) {
             return Ok(None);
         }
@@ -361,6 +374,29 @@ mod tests {
         // The second graph has no scratch.
         assert_eq!(p.iter().map(|p| p.scratch).collect::<Vec<_>>(), [384, 768, 768]);
         assert_eq!(p[1].input, 256);
+    }
+
+    #[test]
+    fn single_row_groups_compact_only_when_opted_in() {
+        let mut m = model(2);
+        m.rmap.size = 1920;
+        m.outputs.push(dxnn::Tensor {
+            name: "y".into(),
+            shape: vec![1, 32],
+            offset: 0,
+            bytes: 128,
+            batch: 1,
+            rows: 1,
+            channels: 32,
+            stride: 128,
+            dtype: dxnn::DType::F32,
+            transpose: false,
+            blocked: false,
+        });
+        let group = [&m, &m, &m];
+        assert_eq!(compact_group_bytes(&group), 0);
+        assert_eq!(compact_group_bytes_for(&group, true, false), 0);
+        assert_eq!(compact_group_bytes_for(&group, false, true), 3 * PAGE);
     }
 
     #[test]

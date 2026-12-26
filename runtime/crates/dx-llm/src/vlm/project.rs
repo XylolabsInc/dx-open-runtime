@@ -422,6 +422,25 @@ impl Projector {
         if let Some(device) = &mut self.mock {
             return device.run(sg, n, fill, read);
         }
+        if let Some(&(sg_first, shard_count)) = self.ffn_shards.get(&g) {
+            let session = self.session.as_mut().expect("device projector");
+            self.ffn_low.resize(y.len(), 0.0);
+            let mut planes = super::ffn_shards::DownPlanes { width: ow, high: y, low: &mut self.ffn_low };
+            let us = if let Some(group_id) = session.group_of(sg_first) {
+                session.run_group_with(group_id, fill, |m, data, offsets| planes.group(m, data, offsets))?.0
+            } else {
+                let mut total_us = 0u64;
+                for s in 0..shard_count {
+                    let (r, ()) = session.run_raw_with(sg_first + s, fill, |m, data| planes.add(m, data, s == 0))?;
+                    total_us += u64::from(r.inf_time);
+                }
+                total_us
+            };
+            planes.finish();
+            time.runtime += ms(start);
+            time.device += us as f64 / 1000.0;
+            return Ok(());
+        }
         let session = self.session.as_mut().expect("device projector");
         let (r, ()) = session.run_raw_with(sg, fill, read)?;
         time.runtime += ms(start);

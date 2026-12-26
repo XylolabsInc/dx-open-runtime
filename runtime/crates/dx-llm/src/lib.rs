@@ -38,7 +38,8 @@ pub mod vlm;
 pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, SharedWeightReport, Submission};
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn flag(name: &str) -> bool {
@@ -217,6 +218,48 @@ where
         Ok(None) => Ok(()),
         Err(e) => Err(Error::new(ErrorKind::Model, e.message)),
     }
+}
+
+/// Like [`check_quant`], resolving any logical `quant.json` group name in `overrides` to the
+/// exact shard paths being loaded instead of falling back to `<name>.dxnn`.
+pub(crate) fn check_quant_with_overrides<I>(
+    pack: &Path,
+    graph_dirs: &[&Path],
+    graphs: I,
+    overrides: &BTreeMap<String, Vec<PathBuf>>,
+) -> Result<()>
+where
+    I: IntoIterator,
+    I::Item: AsRef<Path>,
+{
+    if overrides.is_empty() {
+        return check_quant(pack, graph_dirs, graphs);
+    }
+    check_graphs(graphs)?;
+    let file = pack.join(dx_pack::QUANT_FILE);
+    if !file.is_file() {
+        return Ok(());
+    }
+    let model_error = |e: dx_pack::Error| Error::new(ErrorKind::Model, e.message);
+    let quant = dx_pack::QuantFile::read(&file).map_err(model_error)?;
+    if quant.down_rotation.is_some() {
+        return Err(Error::new(
+            ErrorKind::Model,
+            format!(
+                "{} version {}: the pack rotates the down input on the NPU, which this loader does not run",
+                dx_pack::QUANT_FILE,
+                dx_pack::quant::QUANT_FILE_VERSION_DOWN_ROTATION
+            ),
+        ));
+    }
+    let summary = quant
+        .verify_with(|name| match overrides.get(name) {
+            Some(paths) => Ok(paths.clone()),
+            None => dx_pack::group_graphs(graph_dirs, name),
+        })
+        .map_err(model_error)?;
+    eprintln!("{summary}");
+    Ok(())
 }
 
 /// [`check_quant`] for the dense decoder, which runs a version-3 pack's on-NPU `down` rotation:
@@ -668,6 +711,26 @@ mod quant_tests {
         pack.write("quant.json", r#"{"version": 1, "bits": {"l00_o": 8}}"#);
         let err = check_quant(&pack.0, &[&graphs.0], [&graph]).unwrap_err();
         assert!(err.message.contains("neither l00_o.dxnn nor l00_o00.dxnn"), "{}", err.message);
+    }
+
+    #[test]
+    fn check_quant_with_overrides_resolves_sharded_groups() {
+        let pack = TestPack::new("quant-override-pack");
+        let graphs = TestPack::new("quant-override-graphs");
+        let shards: Vec<PathBuf> = (0..3).map(|s| graphs.0.join(format!("l00_ffn_s{s}.dxnn"))).collect();
+        for p in &shards {
+            test_dxnn::write_dxnn(p, 1, 16, 16, &[0; 64], 960);
+        }
+        pack.write("quant.json", r#"{"version": 1, "bits": {"l00_ffn": 6}}"#);
+        let overrides = BTreeMap::from([("l00_ffn".to_owned(), shards.clone())]);
+        let err = check_quant_with_overrides(&pack.0, &[&graphs.0], &shards, &overrides).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Model);
+        // Should inspect l00_ffn_s0.dxnn (failing on no weight tiles) rather than "neither l00_ffn.dxnn...".
+        assert!(
+            err.message.contains("l00_ffn_s0.dxnn: has no weight tiles; quant.json declares W6"),
+            "{}",
+            err.message
+        );
     }
 }
 

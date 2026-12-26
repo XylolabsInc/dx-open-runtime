@@ -30,6 +30,7 @@
 //! subtracts each graph's output for an all-zero input, and `ZOO_SHIFT=c` with
 //! `ZOO_SHIFT_ON=PATTERN` (default `_down`) feeds `(x + c) / (1 + c)` to the matching graphs.
 
+mod ffn_shards;
 mod gemma4;
 pub mod math;
 mod nemotron_h;
@@ -46,7 +47,7 @@ use crate::{Error, KvDtype, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{Residency, Session, SessionMemory, SessionPlan, Submission};
 use math::nth_element;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -261,6 +262,11 @@ pub struct Projector {
     order: Vec<usize>,
     /// Session index of each graph; `None` for graphs left out of the session.
     sid: Vec<Option<usize>>,
+    /// Installed shared-input groups `(first_sid, shard_count)` for sharded fused FFNs.
+    ffn_groups: Vec<(usize, usize)>,
+    /// Logical fused FFN graph index -> `(first_sid, shard_count)` when sharded (`DX_VLM_SHARDED_FFN=1`).
+    ffn_shards: HashMap<usize, (usize, usize)>,
+    ffn_low: Vec<f32>,
     pub ffn_graphs: usize,
     gemma4_decode_first: Option<usize>,
 }
@@ -309,16 +315,27 @@ impl Projector {
             return Ok(p);
         }
         if let Some(dir) = &o.graphs {
-            crate::check_quant(pack, &[dir], &paths)?;
+            if p.ffn_shards.is_empty() {
+                crate::check_quant(pack, &[dir], &paths)?;
+            } else {
+                let mut overrides = BTreeMap::new();
+                for (&g, &(first_sid, shard_count)) in &p.ffn_shards {
+                    overrides.insert(p.graphs[g].name.clone(), paths[first_sid..first_sid + shard_count].to_vec());
+                }
+                crate::check_quant_with_overrides(pack, &[dir], &paths, &overrides)?;
+            }
         }
         let plan = p.plan_device(&paths, strict, o.submission)?.with_weight_verification(verify_shared_weights);
-        let mut session = if let Some(range) = p.pinned_graphs() {
-            plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?
-        } else {
-            plan.load(o.submission, o.spin_us)?
+        let mut session = match (p.ffn_groups.is_empty(), p.pinned_graphs()) {
+            (true, Some(range)) => plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?,
+            (true, None) => plan.load(o.submission, o.spin_us)?,
+            (false, Some(range)) => {
+                plan.load_with_groups_and_pinned_io(o.submission, o.spin_us, &p.ffn_groups, range, project::DMA_BUDGET)?
+            }
+            (false, None) => plan.load_with_groups(o.submission, o.spin_us, &p.ffn_groups)?,
         };
         session.set_async_reap(o.async_reap);
-        p.apply_live_residency(session.residency().device_bytes)?;
+        p.apply_live_residency(session.residency())?;
         p.session = Some(session);
         if std::env::var_os("ZOO_ZERO").is_some() {
             p.zero_offsets()?;
@@ -352,23 +369,45 @@ impl Projector {
     }
 
     fn plan_device(&mut self, paths: &[PathBuf], strict: bool, submission: Submission) -> Result<SessionPlan> {
-        let plan = SessionPlan::open(paths)?;
-        let memory = plan.memory_for(submission, &[], self.pinned_graphs().as_ref())?;
+        let mut plan = SessionPlan::open(paths)?;
+        if !self.ffn_groups.is_empty() {
+            if ffn_shards::compact_decode_enabled() {
+                plan = plan.with_compact_decode_groups(true);
+            }
+            if ffn_shards::compact_prefill_enabled() {
+                plan = plan.with_compact_prefill_outputs(true);
+            }
+        }
+        let memory = plan.memory_for(submission, &self.ffn_groups, self.pinned_graphs().as_ref())?;
         if !strict {
             eprintln!("planned_device_bytes={}", memory.device_bytes());
+        }
+        if !self.ffn_groups.is_empty() {
+            eprintln!(
+                "sharded_ffn_groups={} compact_decode_groups={} compact_prefill_groups={}",
+                self.ffn_groups.len(),
+                usize::from(plan.compact_decode_groups()),
+                usize::from(plan.compact_prefill_outputs()),
+            );
         }
         self.check_device_memory(memory)?;
         Ok(plan)
     }
 
-    fn apply_live_residency(&mut self, device_bytes: u64) -> Result<()> {
+    fn apply_live_residency(&mut self, residency: Residency) -> Result<()> {
         if let Some(mut memory) = self.device_storage {
-            let base = PAGE
-                .checked_add(memory.graph_bytes)
+            let total = PAGE
+                .checked_add(residency.graph_bytes)
+                .and_then(|v| v.checked_add(residency.io_bytes))
                 .ok_or_else(|| Error::runtime("device memory accounting overflow"))?;
-            memory.io_bytes = device_bytes.checked_sub(base).ok_or_else(|| {
-                Error::runtime(format!("live residency ({device_bytes} bytes) below graph footprint ({base} bytes)"))
-            })?;
+            if total != residency.device_bytes {
+                return Err(Error::runtime(format!(
+                    "live residency mismatch: device_bytes={} != PAGE + graph_bytes({}) + io_bytes({})",
+                    residency.device_bytes, residency.graph_bytes, residency.io_bytes
+                )));
+            }
+            memory.graph_bytes = residency.graph_bytes;
+            memory.io_bytes = residency.io_bytes;
             self.check_device_memory(memory)?;
         }
         Ok(())
@@ -390,6 +429,19 @@ impl Projector {
         width: usize,
         o: &ProjectorOptions,
         strict: bool,
+        inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
+    ) -> Result<(Self, Vec<PathBuf>)> {
+        Self::plan_with_sharding(pack, vocab, width, o, strict, ffn_shards::enabled(), inspect)
+    }
+
+    /// Like [`Projector::plan`], with explicit control over sharded fused FFN discovery.
+    fn plan_with_sharding(
+        pack: &Path,
+        vocab: usize,
+        width: usize,
+        o: &ProjectorOptions,
+        strict: bool,
+        sharded_ffn: bool,
         mut inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
     ) -> Result<(Self, Vec<PathBuf>)> {
         let mut p = Self {
@@ -431,6 +483,9 @@ impl Projector {
             outlier_graphs: 0,
             order: Vec::new(),
             sid: Vec::new(),
+            ffn_groups: Vec::new(),
+            ffn_shards: HashMap::new(),
+            ffn_low: Vec::new(),
             ffn_graphs: 0,
             gemma4_decode_first: None,
         };
@@ -629,6 +684,30 @@ impl Projector {
             }
             Err(_) => HashMap::new(),
         };
+        let resolve_path = |g: &Graph| match remap.get(&g.name) {
+            Some(file) if file.is_absolute() => file.clone(),
+            Some(file) => graph_dir.join(file),
+            None => graph_dir.join(format!("{}.dxnn", g.name)),
+        };
+        let mut discovered_shards = if sharded_ffn {
+            let specs: Vec<ffn_shards::FusedGraphSpec> = p
+                .graphs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, g)| {
+                    !g.skip && g.fused && !p.pack128.as_ref().is_some_and(|pk| pk.graphs.contains(&idx))
+                })
+                .map(|(idx, g)| ffn_shards::FusedGraphSpec {
+                    graph_idx: idx,
+                    name: g.name.clone(),
+                    seq: g.seq,
+                    base_path: resolve_path(g),
+                })
+                .collect();
+            ffn_shards::discover_all(&specs)?
+        } else {
+            HashMap::new()
+        };
         let mut paths = Vec::new();
         let (mut batch_in, mut batch_out) = (0, 0);
         p.row_io.resize(p.graphs.len(), None);
@@ -637,16 +716,34 @@ impl Projector {
                 p.sid.push(None);
                 continue;
             }
-            p.sid.push(Some(paths.len()));
-            let path = match remap.get(&g.name) {
-                Some(file) if file.is_absolute() => file.clone(),
-                Some(file) => graph_dir.join(file),
-                None => graph_dir.join(format!("{}.dxnn", g.name)),
-            };
-            let m = inspect(&path, g)?;
+            let first_sid = paths.len();
+            p.sid.push(Some(first_sid));
+            let path = resolve_path(g);
             let s = g.seq;
             let rows128 = p.pack128.as_ref().is_some_and(|pack| pack.graphs.contains(&idx));
-            let row_io = project::row_layout(g, &m, p.pack128.as_ref(), idx);
+            let shard_paths = discovered_shards.remove(&idx);
+            let sharded = shard_paths.is_some();
+            let (m, inspect_path) = if let Some(shards) = shard_paths {
+                let mut models = Vec::with_capacity(shards.len());
+                for sp in &shards {
+                    models.push(inspect(sp, g)?);
+                }
+                ffn_shards::validate_shard_models(&g.name, &models, g.output, s)?;
+                p.ffn_shards.insert(idx, (first_sid, shards.len()));
+                p.ffn_groups.push((first_sid, shards.len()));
+                let first_path = shards[0].clone();
+                paths.extend(shards);
+                (models.swap_remove(0), first_path)
+            } else {
+                let m = inspect(&path, g)?;
+                paths.push(path.clone());
+                (m, path)
+            };
+            let row_io = if sharded {
+                (s > 1).then_some(project::Input::Float)
+            } else {
+                project::row_layout(g, &m, p.pack128.as_ref(), idx)
+            };
             let legacy = s > 0
                 && m.inputs.len() == 1
                 && m.inputs[0].dtype == dx_rt::DType::F32
@@ -656,15 +753,17 @@ impl Projector {
                 && m.outputs[0].elements() >= g.output * s
                 && m.outputs[0].elements() <= (g.output + 128) * s
                 && m.outputs[0].elements() % s == 0;
-            let ok = if g.fused && !rows128 && s > 1 {
+            let ok = if sharded {
+                true
+            } else if g.fused && !rows128 && s > 1 {
                 matches!(row_io, Some(project::Input::Float))
             } else {
                 row_io.is_some() || (!rows128 && legacy)
             };
             if !ok {
-                return Err(Error::runtime(format!("unexpected DXNN I/O in {}", path.display())));
+                return Err(Error::runtime(format!("unexpected DXNN I/O in {}", inspect_path.display())));
             }
-            g.padded = m.outputs[0].elements() / s;
+            g.padded = if sharded { g.output } else { m.outputs[0].elements() / s };
             if s > 1 {
                 if !rows128 && legacy {
                     batch_in = batch_in.max(g.input * s);
@@ -673,7 +772,6 @@ impl Projector {
                 p.row_io[idx] = row_io;
                 p.prefill_seq = if strict { p.prefill_seq.max(s) } else { s };
             }
-            paths.push(path);
         }
         p.batch_in = prefill::prefault(batch_in, 0.0);
         p.batch_out = prefill::prefault(batch_out, 0.0);
@@ -1294,6 +1392,29 @@ impl Projector {
             t.runtime += ms(start);
             return Ok(());
         }
+        if let Some(&(sg_first, shard_count)) = self.ffn_shards.get(&g) {
+            if y.len() != padded {
+                return Err(Error::invalid("sharded FFN requires a full output row"));
+            }
+            let session = self.session.as_mut().expect("device projector");
+            self.ffn_low.resize(y.len(), 0.0);
+            let mut planes = ffn_shards::DownPlanes { width: padded, high: y, low: &mut self.ffn_low };
+            let fill = |m: &dx_rt::Model, dst: &mut [u8]| ffn_shards::write_f32_decode_input(m, x, dst);
+            let us = if let Some(group_id) = session.group_of(sg_first) {
+                session.run_group_with(group_id, fill, |m, data, offsets| planes.group(m, data, offsets))?.0
+            } else {
+                let mut total_us = 0u64;
+                for s in 0..shard_count {
+                    let (r, ()) = session.run_raw_with(sg_first + s, fill, |m, data| planes.add(m, data, s == 0))?;
+                    total_us += u64::from(r.inf_time);
+                }
+                total_us
+            };
+            planes.finish();
+            t.device += us as f64 / 1000.0;
+            t.runtime += ms(start);
+            return Ok(());
+        }
         let session = self.session.as_mut().expect("device projector");
         let (r, ()) =
             session.run_f32_with(sg, |dst| dst.copy_from_slice(x), |out| y.copy_from_slice(&out[..y.len()]))?;
@@ -1532,6 +1653,7 @@ impl std::fmt::Debug for Projector {
             .field("batch_head", &self.batch_head)
             .field("prefill_seq", &self.prefill_seq)
             .field("outlier_graphs", &self.outlier_graphs)
+            .field("ffn_groups", &self.ffn_groups.len())
             .finish_non_exhaustive()
     }
 }
