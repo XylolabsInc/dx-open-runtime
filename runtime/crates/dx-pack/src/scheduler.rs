@@ -3,9 +3,9 @@
 //! ABI 4 (`dxm1-open 3.2.2`) execution chain scheduler lowering [`ExecChainSpec`] into concrete
 //! zero-copy LPDDR5 plan slots, `EXEC_CHAIN` groups, and 3-core `EXEC_SUBMIT` async stages.
 
-use crate::format::{PAGE_ALIGN, align_up};
+use crate::format::PAGE_ALIGN;
 use crate::planner::MemoryPlan;
-use crate::schema::{CoreSchedule, ExecChainSpec};
+use crate::schema::{BufferAlias, ChainStep, CoreSchedule, ExecChainSpec};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -98,155 +98,90 @@ impl ExecChainScheduler {
         let allow_async_submit = self.driver_abi_version >= 4 && async_cfg.is_some_and(|p| p.use_exec_submit);
 
         // Index aliases by destination step for fast zero-copy input binding.
-        let mut alias_by_dst: BTreeMap<u32, &crate::schema::BufferAlias> = BTreeMap::new();
-        let mut alias_by_src: BTreeMap<u32, &crate::schema::BufferAlias> = BTreeMap::new();
+        let mut alias_by_dst: BTreeMap<u32, &BufferAlias> = BTreeMap::new();
+        let mut alias_by_src: BTreeMap<u32, &BufferAlias> = BTreeMap::new();
         for a in &spec.aliases {
             alias_by_dst.insert(a.dst_step, a);
             alias_by_src.insert(a.src_step, a);
         }
 
-        // First assign each step its concrete LPDDR5 input and output activation offsets.
-        let mut step_out_addr: BTreeMap<u32, u64> = BTreeMap::new();
+        // First assign each step its LPDDR5 input and output activation offsets.
+        let mut step_outputs = BTreeMap::new();
         let mut lowered_aliases = Vec::new();
         let mut host_copies_eliminated_bytes = 0u64;
         let mut arena_cursor = PAGE_ALIGN;
-        let mut arena_high_water = PAGE_ALIGN;
-
-        // Group adjacent ThreeCoreBatch steps sharing the same batch_group into one plan slot.
-        let mut slots: Vec<ScheduledPlanSlot> = Vec::new();
-        let mut i = 0usize;
+        let mut slots = Vec::new();
+        let mut i = 0;
         while i < spec.steps.len() {
             let step = &spec.steps[i];
-            let binding = mem
-                .graph(&step.graph_name)
-                .ok_or_else(|| Error::invalid(format!("exec_chain references unknown graph '{}'", step.graph_name)))?;
-
-            // Coalesce consecutive ThreeCoreBatch members of the same batch_group.
-            if let CoreSchedule::ThreeCoreBatch { batch_group } = &step.schedule {
-                let mut end = i + 1;
-                while end < spec.steps.len() {
-                    if let CoreSchedule::ThreeCoreBatch { batch_group: g2 } = &spec.steps[end].schedule
-                        && g2 == batch_group
-                    {
-                        end += 1;
-                    } else {
-                        break;
-                    }
+            let (end, three_core_batch, pipeline_stage) = match &step.schedule {
+                CoreSchedule::ThreeCoreBatch { batch_group } => {
+                    let following = spec.steps[i + 1..].iter().take_while(|s| {
+                        matches!(&s.schedule, CoreSchedule::ThreeCoreBatch { batch_group: group } if group == batch_group)
+                    });
+                    (i + 1 + following.count(), true, None)
                 }
-                let batch_steps = &spec.steps[i..end];
-                let (input_offset, aliased_in) = resolve_input_offset(
-                    step.step_id,
-                    &alias_by_dst,
-                    &step_out_addr,
-                    arena_cursor,
-                    &mut lowered_aliases,
-                    &mut host_copies_eliminated_bytes,
-                );
-                let mut max_in = 0u32;
-                let mut total_out_arena = 0u32;
-                let mut step_ids = Vec::with_capacity(batch_steps.len());
-                let mut graph_names = Vec::with_capacity(batch_steps.len());
-                let mut cmd_offsets = Vec::with_capacity(batch_steps.len());
-                let mut weight_offsets = Vec::with_capacity(batch_steps.len());
-                for bs in batch_steps {
-                    let b = mem.graph(&bs.graph_name).ok_or_else(|| {
-                        Error::invalid(format!("exec_chain references unknown graph '{}'", bs.graph_name))
-                    })?;
-                    max_in = max_in.max(b.input_bytes);
-                    total_out_arena = total_out_arena.saturating_add(b.output_arena);
-                    step_ids.push(bs.step_id);
-                    graph_names.push(bs.graph_name.clone());
-                    cmd_offsets.push(b.cmd_offset);
-                    weight_offsets.push(b.weight_offset);
-                }
-                let output_offset = input_offset + u64::from(max_in);
-                let mut out_cursor = output_offset;
-                for bs in batch_steps {
-                    let b = mem.graph(&bs.graph_name).unwrap();
-                    step_out_addr.insert(bs.step_id, out_cursor);
-                    out_cursor += u64::from(b.output_arena);
-                }
-                arena_high_water = arena_high_water.max(output_offset + u64::from(total_out_arena));
-                arena_cursor = align_up(output_offset + u64::from(total_out_arena), 64);
-
-                let skip_in = step.skip_in || aliased_in;
-                let last_bs = &batch_steps[batch_steps.len() - 1];
-                let skip_out = last_bs.skip_out || alias_by_src.get(&last_bs.step_id).is_some_and(|a| a.zero_copy);
-                let mut flags = 0u32;
-                if skip_in {
-                    flags |= PLAN_FLAG_SKIP_IN;
-                }
-                if skip_out {
-                    flags |= PLAN_FLAG_SKIP_OUT;
-                }
-                let slot_id = slots.len() as u32;
-                slots.push(ScheduledPlanSlot {
-                    slot: slot_id,
-                    step_ids,
-                    graph_names,
-                    cmd_offsets,
-                    weight_offsets,
-                    input_offset,
-                    input_bytes: max_in,
-                    output_offset,
-                    output_bytes: total_out_arena,
-                    output_arena: total_out_arena,
-                    flags,
-                    spin_us: step.spin_us.unwrap_or(self.default_spin_us),
-                    three_core_batch: true,
-                    pipeline_stage: None,
-                });
-                i = end;
-                continue;
-            }
-
-            // Single-graph step (SingleCore or AsyncOverlap).
-            let (input_offset, aliased_in) = resolve_input_offset(
-                step.step_id,
-                &alias_by_dst,
-                &step_out_addr,
-                arena_cursor,
-                &mut lowered_aliases,
-                &mut host_copies_eliminated_bytes,
-            );
-            let output_offset = input_offset + u64::from(binding.input_bytes);
-            step_out_addr.insert(step.step_id, output_offset);
-            let step_end = output_offset + u64::from(binding.output_arena);
-            arena_high_water = arena_high_water.max(step_end);
-            arena_cursor = align_up(output_offset, 64);
-
-            let skip_in = step.skip_in || aliased_in;
-            let skip_out = step.skip_out || alias_by_src.get(&step.step_id).is_some_and(|a| a.zero_copy);
-            let mut flags = 0u32;
-            if skip_in {
-                flags |= PLAN_FLAG_SKIP_IN;
-            }
-            if skip_out {
-                flags |= PLAN_FLAG_SKIP_OUT;
-            }
-            let pipeline_stage = match step.schedule {
-                CoreSchedule::AsyncOverlap { pipeline_stage } => Some(pipeline_stage),
-                _ => None,
+                CoreSchedule::AsyncOverlap { pipeline_stage } => (i + 1, false, Some(*pipeline_stage)),
+                CoreSchedule::SingleCore => (i + 1, false, None),
             };
-            let slot_id = slots.len() as u32;
+            let steps = &spec.steps[i..end];
+            let bindings = steps
+                .iter()
+                .map(|s| {
+                    mem.graph(&s.graph_name).ok_or_else(|| {
+                        Error::invalid(format!("exec_chain references unknown graph '{}'", s.graph_name))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let input_bytes = bindings.iter().map(|b| b.input_bytes).max().unwrap();
+            let output_arena = bindings
+                .iter()
+                .try_fold(0u32, |n, b| n.checked_add(b.output_arena))
+                .ok_or_else(|| Error::invalid("ThreeCoreBatch output_arena overflow"))?;
+            let place =
+                place_step(steps, (input_bytes, output_arena), &alias_by_dst, &step_outputs, &slots, arena_cursor)?;
+            arena_cursor = arena_cursor.max(
+                place
+                    .end
+                    .checked_next_multiple_of(64)
+                    .ok_or_else(|| Error::invalid("activation arena offset overflow"))?,
+            );
+
+            let slot = slots.len();
+            let mut out = place.output;
+            for (s, binding) in steps.iter().zip(&bindings) {
+                step_outputs.insert(s.step_id, (out, slot));
+                out += u64::from(binding.output_arena);
+            }
+            // A batch has one input transfer and one output transfer. Its first and last
+            // members still carry the explicit skip flags, respectively.
+            let skip_in = step.skip_in || !place.aliases.is_empty();
+            let last = &spec.steps[end - 1];
+            let skip_out = last.skip_out || alias_by_src.get(&last.step_id).is_some_and(|a| a.zero_copy);
+            let flags = (if skip_in { PLAN_FLAG_SKIP_IN } else { 0 }) | (if skip_out { PLAN_FLAG_SKIP_OUT } else { 0 });
+            host_copies_eliminated_bytes = host_copies_eliminated_bytes.saturating_add(place.aliased_bytes);
+            lowered_aliases.extend(place.aliases);
             slots.push(ScheduledPlanSlot {
-                slot: slot_id,
-                step_ids: vec![step.step_id],
-                graph_names: vec![step.graph_name.clone()],
-                cmd_offsets: vec![binding.cmd_offset],
-                weight_offsets: vec![binding.weight_offset],
-                input_offset,
-                input_bytes: binding.input_bytes,
-                output_offset,
-                output_bytes: binding.output_bytes,
-                output_arena: binding.output_arena,
+                slot: slot as u32,
+                step_ids: steps.iter().map(|s| s.step_id).collect(),
+                graph_names: steps.iter().map(|s| s.graph_name.clone()).collect(),
+                cmd_offsets: bindings.iter().map(|b| b.cmd_offset).collect(),
+                weight_offsets: bindings.iter().map(|b| b.weight_offset).collect(),
+                input_offset: place.input,
+                input_bytes,
+                output_offset: place.output,
+                output_bytes: if three_core_batch { output_arena } else { bindings[0].output_bytes },
+                output_arena,
                 flags,
                 spin_us: step.spin_us.unwrap_or(self.default_spin_us),
-                three_core_batch: false,
+                three_core_batch,
                 pipeline_stage,
             });
-            i += 1;
+            i = end;
         }
+        let required_arena_bytes = (arena_cursor - PAGE_ALIGN)
+            .checked_next_multiple_of(PAGE_ALIGN)
+            .ok_or_else(|| Error::invalid("activation arena size overflow"))?;
 
         // Partition slots into EXEC_CHAIN groups of length <= max_chain.
         let mut groups = Vec::new();
@@ -286,7 +221,7 @@ impl ExecChainScheduler {
             slots,
             groups,
             aliases: lowered_aliases,
-            required_arena_bytes: align_up(arena_high_water.saturating_sub(PAGE_ALIGN), PAGE_ALIGN),
+            required_arena_bytes,
             host_copies_eliminated_bytes,
             uses_abi4_chain,
             uses_abi4_async_submit,
@@ -294,29 +229,78 @@ impl ExecChainScheduler {
     }
 }
 
-fn resolve_input_offset(
-    step_id: u32,
-    alias_by_dst: &BTreeMap<u32, &crate::schema::BufferAlias>,
-    step_out_addr: &BTreeMap<u32, u64>,
-    fallback_cursor: u64,
-    lowered_aliases: &mut Vec<LoweredAlias>,
-    host_copies_eliminated_bytes: &mut u64,
-) -> (u64, bool) {
-    if let Some(a) = alias_by_dst.get(&step_id)
-        && a.zero_copy
-        && let Some(&src_out) = step_out_addr.get(&a.src_step)
-    {
-        let addr = src_out + a.src_output_offset;
-        let input_base = addr.saturating_sub(a.dst_input_offset);
-        lowered_aliases.push(LoweredAlias {
-            src_step: a.src_step,
-            dst_step: a.dst_step,
-            lpddr5_address: addr,
-            byte_len: a.byte_len,
-            zero_copy: true,
-        });
-        *host_copies_eliminated_bytes += a.byte_len;
-        return (input_base, true);
+struct Placement {
+    input: u64,
+    output: u64,
+    end: u64,
+    aliases: Vec<LoweredAlias>,
+    aliased_bytes: u64,
+}
+
+fn place_step(
+    steps: &[ChainStep],
+    (input_bytes, output_arena): (u32, u32),
+    alias_by_dst: &BTreeMap<u32, &BufferAlias>,
+    step_outputs: &BTreeMap<u32, (u64, usize)>,
+    slots: &[ScheduledPlanSlot],
+    cursor: u64,
+) -> Result<Placement> {
+    let mut base = None;
+    let mut sources = Vec::new();
+    let mut aliases = Vec::new();
+    for s in steps {
+        if let Some(a) = alias_by_dst.get(&s.step_id)
+            && a.zero_copy
+            && let Some(&(src, slot)) = step_outputs.get(&a.src_step)
+        {
+            let address =
+                src.checked_add(a.src_output_offset).ok_or_else(|| Error::invalid("alias address overflow"))?;
+            let input = address
+                .checked_sub(a.dst_input_offset)
+                .filter(|&n| n >= PAGE_ALIGN)
+                .ok_or_else(|| Error::invalid("alias input_offset underflows arena base"))?;
+            if base.replace(input).is_some_and(|prev| prev != input) {
+                return Err(Error::invalid("ThreeCoreBatch members have conflicting input aliases"));
+            }
+            sources.push(slot);
+            aliases.push(LoweredAlias {
+                src_step: a.src_step,
+                dst_step: a.dst_step,
+                lpddr5_address: address,
+                byte_len: a.byte_len,
+                zero_copy: true,
+            });
+        }
     }
-    (fallback_cursor, false)
+    let input = base.unwrap_or(cursor);
+    let output = input.checked_add(u64::from(input_bytes)).ok_or_else(|| Error::invalid("output offset overflow"))?;
+    let end = output.checked_add(u64::from(output_arena)).ok_or_else(|| Error::invalid("output arena overflow"))?;
+    if let Some(&first) = sources.iter().min()
+        && output < end
+    {
+        let first_input = sources.iter().map(|&slot| slots[slot].input_offset).min().unwrap();
+        for (i, prev) in slots.iter().enumerate() {
+            if sources.contains(&i) {
+                continue;
+            }
+            // The producer's scratch may be reused. Preserve the full I/O and scratch of
+            // intervening slots, along with the logical buffers before the producer.
+            let span =
+                if i > first || prev.input_offset >= first_input { prev.output_arena } else { prev.output_bytes };
+            if output < prev.output_offset.saturating_add(u64::from(span)) && prev.input_offset < end {
+                return Err(Error::invalid("aliased step output overlaps a previously scheduled buffer"));
+            }
+        }
+    }
+
+    // Members may name the same bytes of the shared input. Count those bytes once.
+    let mut spans = aliases.iter().map(|a| (a.lpddr5_address, a.byte_len)).collect::<Vec<_>>();
+    spans.sort_unstable();
+    let (mut covered, mut aliased_bytes) = (0u64, 0u64);
+    for (start, len) in spans {
+        let end = start.checked_add(len).ok_or_else(|| Error::invalid("alias end overflow"))?;
+        aliased_bytes += end.saturating_sub(start.max(covered));
+        covered = covered.max(end);
+    }
+    Ok(Placement { input, output, end, aliases, aliased_bytes })
 }
