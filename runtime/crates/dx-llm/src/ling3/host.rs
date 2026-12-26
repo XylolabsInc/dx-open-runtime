@@ -48,7 +48,14 @@ impl Checkpoint {
             let v: Value =
                 serde_json::from_str(&text).map_err(|e| Error::invalid(format!("{}: {e}", index.display())))?;
             let map = v["weight_map"].as_object().ok_or_else(|| Error::invalid("index has no weight_map"))?;
-            let mut f: Vec<String> = map.values().filter_map(|x| x.as_str().map(String::from)).collect();
+            let mut f: Vec<String> = map
+                .values()
+                .map(|x| {
+                    x.as_str()
+                        .map(String::from)
+                        .ok_or_else(|| Error::invalid("index weight_map value must be a string"))
+                })
+                .collect::<Result<_>>()?;
             f.sort();
             f.dedup();
             f
@@ -59,24 +66,45 @@ impl Checkpoint {
         for name in files {
             let path = root.join(&name);
             let mut f = File::open(&path).map_err(io(&path))?;
+            let file_len = f.metadata().map_err(io(&path))?.len();
             let mut len = [0u8; 8];
             f.read_exact(&mut len).map_err(io(&path))?;
             let n = u64::from_le_bytes(len);
             if n > 1 << 30 {
                 return Err(Error::invalid(format!("{}: header of {n} bytes", path.display())));
             }
+            let data_base = 8 + n;
+            if data_base > file_len {
+                return Err(Error::invalid(format!(
+                    "{}: header of {n} bytes exceeds file length {file_len}",
+                    path.display()
+                )));
+            }
             let mut head = vec![0u8; n as usize];
             f.read_exact(&mut head).map_err(io(&path))?;
             let v: Value =
                 serde_json::from_slice(&head).map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
-            for (k, t) in v.as_object().into_iter().flatten().filter(|(k, _)| *k != "__metadata__") {
-                let off = t["data_offsets"].as_array().and_then(|o| Some((o.first()?.as_u64()?, o.get(1)?.as_u64()?)));
-                let shape =
-                    t["shape"].as_array().map(|s| s.iter().filter_map(|d| d.as_u64().map(|d| d as usize)).collect());
+            let obj = v
+                .as_object()
+                .ok_or_else(|| Error::invalid(format!("{}: header is not a JSON object", path.display())))?;
+            for (k, t) in obj.iter().filter(|(k, _)| *k != "__metadata__") {
+                let off = t["data_offsets"].as_array().and_then(|o| {
+                    let [start, end] = o.as_slice() else { return None };
+                    Some((start.as_u64()?, end.as_u64()?))
+                });
+                let shape = t["shape"].as_array().and_then(|s| {
+                    s.iter().map(|d| d.as_u64().and_then(|v| usize::try_from(v).ok())).collect::<Option<Vec<_>>>()
+                });
                 let (Some((a, b)), Some(shape), Some(dtype)) = (off, shape, t["dtype"].as_str()) else {
                     return Err(Error::invalid(format!("{}: bad entry {k}", path.display())));
                 };
-                let e = Entry { file: path.clone(), offset: 8 + n + a, bytes: b - a, dtype: dtype.into(), shape };
+                let Some(bytes) = b.checked_sub(a) else {
+                    return Err(Error::invalid(format!("{}: bad data_offsets for {k}", path.display())));
+                };
+                if b > file_len - data_base {
+                    return Err(Error::invalid(format!("{}: entry {k} exceeds file length", path.display())));
+                }
+                let e = Entry { file: path.clone(), offset: data_base + a, bytes, dtype: dtype.into(), shape };
                 entries.insert(k.clone(), e);
             }
         }
@@ -89,19 +117,25 @@ impl Checkpoint {
 
     fn raw(&self, name: &str) -> Result<(&Entry, Vec<u8>)> {
         let e = self.entries.get(name).ok_or_else(|| Error::invalid(format!("checkpoint has no {name}")))?;
-        let mut f = File::open(&e.file).map_err(io(&e.file))?;
-        f.seek(SeekFrom::Start(e.offset)).map_err(io(&e.file))?;
-        let mut b = vec![0u8; e.bytes as usize];
-        f.read_exact(&mut b).map_err(io(&e.file))?;
-        let n: usize = e.shape.iter().product();
         let width = match e.dtype.as_str() {
-            "BF16" => 2,
-            "F32" => 4,
+            "BF16" => 2usize,
+            "F32" => 4usize,
             d => return Err(Error::invalid(format!("{name}: dtype {d}"))),
         };
-        if b.len() != n * width {
-            return Err(Error::invalid(format!("{name}: {} bytes for {:?}", b.len(), e.shape)));
-        }
+        let expected = e
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(width))
+            .ok_or_else(|| Error::invalid(format!("{name}: shape overflow {:?}", e.shape)))?;
+        let bytes = usize::try_from(e.bytes)
+            .ok()
+            .filter(|&len| len == expected)
+            .ok_or_else(|| Error::invalid(format!("{name}: {} bytes for {:?}", e.bytes, e.shape)))?;
+        let mut f = File::open(&e.file).map_err(io(&e.file))?;
+        f.seek(SeekFrom::Start(e.offset)).map_err(io(&e.file))?;
+        let mut b = vec![0u8; bytes];
+        f.read_exact(&mut b).map_err(io(&e.file))?;
         Ok((e, b))
     }
 
