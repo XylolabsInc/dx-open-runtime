@@ -213,6 +213,9 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
     splices: &[Splice],
     rng: &mut Mt19937_64,
 ) -> Result<PromptResult> {
+    if !options.trace && (!options.temperature.is_finite() || options.temperature < 0.0) {
+        return Err(Error::invalid("temperature must be finite and >= 0"));
+    }
     let bad = || Error::runtime(format!("invalid data in {}", ids.display()));
     let text = std::fs::read_to_string(ids).map_err(|_| bad())?;
     let mut lines = text.split('\n');
@@ -228,7 +231,7 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
         prompt.extend_from_slice(&truth[..truth.len() - 1]);
     }
     let generated_steps = if options.trace { 0 } else { options.max_new.saturating_sub(1) };
-    if prompt.len() + generated_steps > engine.context() {
+    if prompt.len().checked_add(generated_steps).is_none_or(|n| n > engine.context()) {
         return Err(Error::invalid("prompt and generation exceed --ctx"));
     }
     if prompt.iter().any(|&t| t < 0 || t >= engine.vocab() as i64) {
@@ -468,7 +471,7 @@ pub fn generate<E: Engine + ?Sized>(
     if prompt.is_empty() || max_new == 0 || !temperature.is_finite() || temperature < 0.0 {
         return Err(Error::invalid("generate needs a prompt, max_new >= 1 and a finite temperature >= 0"));
     }
-    if prompt.len() + max_new - 1 > engine.context() {
+    if prompt.len().checked_add(max_new - 1).is_none_or(|n| n > engine.context()) {
         return Err(Error::invalid("prompt and generation exceed the context"));
     }
     if prompt.iter().any(|&t| t < 0 || t >= engine.vocab() as i64) {
@@ -556,7 +559,7 @@ pub fn generate_with<E: Engine + ?Sized>(
         }
         predict(engine, rng, prompt[last], last as i64)?
     };
-    let mut generated = Vec::new();
+    let mut generated = Vec::with_capacity(max_new);
     for i in 0..max_new {
         generated.push(next);
         if on_token(next).is_break() || (stop_at_eos && engine.stop(next)) || i + 1 == max_new {
