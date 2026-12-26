@@ -1353,8 +1353,8 @@ impl Projector {
         Ok(())
     }
 
-    /// Greedy vocabulary head: computes the exact argmax token ID directly over head shard
-    /// outputs without materializing or rescanning the full logit buffer.
+    /// Greedy vocabulary head: computes the exact argmax token ID. Only host FP32
+    /// materializes the full logit buffer.
     pub fn head_argmax(&mut self, x: &[f32], t: &mut Timing) -> Result<usize> {
         let start = Instant::now();
         let (first, count) = (self.head_first, self.head_count);
@@ -1386,6 +1386,15 @@ impl Projector {
                 );
             t.head_wall = ms(start);
             return Ok(best_idx);
+        }
+        if self.fp32.is_some() {
+            let vocab: usize = self.graphs[first..first + count].iter().map(|g| g.output).sum();
+            if vocab == 0 {
+                return Err(Error::runtime("missing head graphs"));
+            }
+            let mut logits = vec![0.0f32; vocab];
+            self.head(x, &mut logits, t)?;
+            return Ok(math::argmax(&logits));
         }
         let width = self.width;
         let in_so = self.scale_off[first];
