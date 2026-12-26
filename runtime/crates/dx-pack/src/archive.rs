@@ -6,7 +6,15 @@ use crate::format::{Compression, DxPackHeader, PAGE_ALIGN, TOC_ENTRY_SIZE, TocEn
 use crate::schema::{DXPACK_MANIFEST_VERSION, DxPackManifest, HostDType};
 use crate::{Error, Result};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::ops::Range;
 use std::path::Path;
+
+fn checked_range(offset: u64, len: u64, limit: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(offset).ok()?;
+    let end = usize::try_from(offset.checked_add(len)?).ok()?;
+    (end <= limit).then_some(start..end)
+}
 
 #[derive(Debug)]
 enum ArchiveBacking {
@@ -239,14 +247,11 @@ impl DxPackArchive {
             .find(|t| t.name == name)
             .ok_or_else(|| Error::invalid(format!("host tensor '{name}' not found")))?;
         let sec = self.section_bytes(entry.section_id)?;
-        let start = entry.offset_in_section as usize;
-        let end = start + entry.byte_len as usize;
-        if end > sec.len() {
-            return Err(Error::format(format!("host tensor '{name}' exceeds section bounds")));
-        }
+        let range = checked_range(entry.offset_in_section, entry.byte_len, sec.len())
+            .ok_or_else(|| Error::format(format!("host tensor '{name}' exceeds section bounds")))?;
         match sec {
-            Cow::Borrowed(b) => Ok(Cow::Borrowed(&b[start..end])),
-            Cow::Owned(v) => Ok(Cow::Owned(v[start..end].to_vec())),
+            Cow::Borrowed(b) => Ok(Cow::Borrowed(&b[range])),
+            Cow::Owned(v) => Ok(Cow::Owned(v[range].to_vec())),
         }
     }
 
@@ -307,34 +312,51 @@ impl DxPackArchive {
             .find(|g| g.name == graph_name)
             .ok_or_else(|| Error::invalid(format!("graph '{graph_name}' not found")))?;
         if g.weight_bytes == 0 {
+            if g.weight_refs.iter().any(|r| r.byte_len != 0 || r.graph_weight_offset != 0) {
+                return Err(Error::format(format!("graph '{graph_name}' has slices outside its empty weights")));
+            }
             return Ok(Vec::new());
         }
-        let pool_id = g
-            .weight_refs
-            .first()
-            .map(|r| r.pool_id)
-            .ok_or_else(|| Error::format(format!("graph '{graph_name}' missing weight_refs")))?;
-        let pool = self
-            .manifest
-            .weight_pools
-            .iter()
-            .find(|p| p.pool_id == pool_id)
-            .ok_or_else(|| Error::format(format!("missing weight pool {pool_id}")))?;
-        let pool_bytes = self.section_bytes(pool.section_id)?;
-        let mut out = vec![0u8; g.weight_bytes as usize];
-        let mut written = 0usize;
-        for r in &g.weight_refs {
-            let ps = r.pool_offset as usize;
-            let gs = r.graph_weight_offset as usize;
-            let len = r.byte_len as usize;
-            if ps + len > pool_bytes.len() || gs + len > out.len() {
-                return Err(Error::format(format!("graph '{graph_name}' weight slice out of bounds")));
+        let total = g.weight_bytes as usize;
+        let mut refs: Vec<_> = g.weight_refs.iter().collect();
+        refs.sort_unstable_by_key(|r| r.graph_weight_offset);
+        let mut pools = BTreeMap::new();
+        let mut pieces = Vec::with_capacity(refs.len());
+        let mut cursor = 0;
+        let out_of_bounds = || Error::format(format!("graph '{graph_name}' weight slice out of bounds"));
+        for r in refs {
+            let dst = checked_range(r.graph_weight_offset, r.byte_len, total).ok_or_else(out_of_bounds)?;
+            if dst.is_empty() {
+                continue;
             }
-            out[gs..gs + len].copy_from_slice(&pool_bytes[ps..ps + len]);
-            written += len;
+            if dst.start != cursor {
+                return Err(Error::format(format!(
+                    "graph '{graph_name}' weight slices overlap or leave a gap at byte {cursor}"
+                )));
+            }
+            let pool_bytes = match pools.entry(r.pool_id) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let pool = self
+                        .manifest
+                        .weight_pools
+                        .iter()
+                        .find(|p| p.pool_id == r.pool_id)
+                        .ok_or_else(|| Error::format(format!("missing weight pool {}", r.pool_id)))?;
+                    e.insert(self.section_bytes(pool.section_id)?)
+                }
+            };
+            let src = checked_range(r.pool_offset, r.byte_len, pool_bytes.len()).ok_or_else(out_of_bounds)?;
+            pieces.push((r.pool_id, src));
+            cursor = dst.end;
         }
-        if written != g.weight_bytes as usize {
-            return Err(Error::format(format!("graph '{graph_name}' weight bytes {written} != {}", g.weight_bytes)));
+        if cursor != total {
+            return Err(Error::format(format!("graph '{graph_name}' weight bytes {cursor} != {total}")));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|e| Error::runtime(format!("graph '{graph_name}' weights: {e}")))?;
+        for (id, range) in pieces {
+            out.extend_from_slice(&pools[&id][range]);
         }
         Ok(out)
     }
