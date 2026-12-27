@@ -29,7 +29,7 @@ const USAGE: &str = concat!(
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
             [--ignore-eos] [--prefill] [--prefill-dir DIR] [--compat-3.0 | --fast-math]
             [--kv-dtype fp32|bf16|int8] [--async-reap] [--threads N]
-            [--split|--v2|--fast] [--spin-us N] [--no-batch] [--verify-shared-weights]
+            [--split|--v2|--fast] [--spin-us N] [--no-batch] [--batch-packed] [--verify-shared-weights]
             [--image-embeds FILE] [--image-token-id N]
             [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
             [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
@@ -73,6 +73,7 @@ struct Options {
     submission: Submission,
     spin_us: u32,
     batch: bool,
+    batch_packed: bool,
     image_embeds: Option<PathBuf>,
     vis4: Option<PathBuf>,
     deepstack: Option<PathBuf>,
@@ -123,6 +124,7 @@ fn parse(args: &[String]) -> Result<Options> {
         submission: Submission::Automatic,
         spin_us: dx_rt_default_spin(),
         batch: true,
+        batch_packed: false,
         image_embeds: None,
         vis4: None,
         deepstack: None,
@@ -168,6 +170,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "--fast" => o.submission = Submission::Fast,
             "--v2" => o.submission = Submission::Combined,
             "--no-batch" => o.batch = false,
+            "--batch-packed" => o.batch_packed = true,
             "--verify-shared-weights" => o.verify_shared_weights = true,
             "--split" => o.submission = Submission::Split,
             "--profile-summary" => o.profile_summary = true,
@@ -275,8 +278,9 @@ fn parse(args: &[String]) -> Result<Options> {
     if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
         o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
-    if (o.hybrid && (o.resident_dir.is_some() || o.plan || o.lfm3))
+    if (o.hybrid && (o.resident_dir.is_some() || (o.plan && !o.batch_packed) || o.lfm3))
         || (o.lfm3 && o.resident_dir.is_some())
+        || (o.batch_packed && (o.resident_dir.is_some() || o.npu_attn.is_some() || o.embed))
         || (o.npu_attn.is_some() && (o.hybrid || o.lfm3 || o.resident_dir.is_some()))
         || ((o.npu_attn_group || o.npu_attn_layer) && o.npu_attn.is_none())
         || (o.npu_attn_group && o.npu_attn_layer)
@@ -863,11 +867,16 @@ fn run(args: &[String]) -> Result<()> {
     if o.npu_attn.is_some() {
         return run_npu_attn(&o, start);
     }
-    if !o.lfm3 && !o.hybrid && (o.plan || o.resident_dir.is_some() || default_resident(&o)?) {
+    if !o.lfm3 && !o.hybrid && !o.batch_packed && (o.plan || o.resident_dir.is_some() || default_resident(&o)?) {
         return run_resident(&o, start);
     }
     if o.plan {
-        let (graphs, bytes) = lfm3::plan(&pack, o.graphs.as_ref().expect("validated"), o.prefill, o.submission)?;
+        let paths = o.graphs.as_ref().expect("validated");
+        let (graphs, bytes) = if o.lfm3 {
+            lfm3::plan(&pack, paths, o.prefill, o.submission)?
+        } else {
+            dense::Decoder::plan_decode(&pack, paths, o.context as usize, o.submission)?
+        };
         println!("graphs={graphs} device_bytes={bytes}");
         return Ok(());
     }

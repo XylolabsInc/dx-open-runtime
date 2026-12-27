@@ -1007,7 +1007,7 @@ fn grouped_prefill_copies_only_outputs_and_preserves_rows() {
         state.device_memory = true;
         state.follow_lists = true;
     }
-    let mut plan = SessionPlan::open(&files).unwrap();
+    let mut plan = SessionPlan::open(&files).unwrap().with_compact_prefill_outputs(false);
     let groups = [(0, 3)];
     let plain = plan.memory_for(Submission::Fast, &groups, None).unwrap();
     plan.compact_prefill_outputs = true;
@@ -1322,7 +1322,7 @@ fn compact_group_fallback_paths_and_non_aligned_packed_output() {
         let graphs: Vec<_> = plan.models.iter().cloned().map(ResidentGraph::new).collect();
         let io = group_extent(&graphs, 0, 3, |g| &g.model).unwrap();
         let refs: Vec<_> = graphs.iter().map(|g| &g.model).collect();
-        assert!(packed::CompactGroup::prepare(&mixed, &refs, io, (true, false)).unwrap().is_none(), "{tag}");
+        assert!(packed::CompactGroup::prepare_existing(&mixed, &refs, io, (true, false)).unwrap().is_none(), "{tag}");
         plan.compact_prefill_outputs = true;
         let s = plan.load_with_groups(Submission::Fast, 0, &[(0, 3)]).unwrap();
         assert!(!s.groups[0].compact, "{tag} must fall back to plain group");
@@ -1449,6 +1449,7 @@ fn compact_prefill_env_switch_parsing_and_off_invariance() {
             .env(MARKER, mode)
             .env(FIXTURE_DIR, &f.0)
             .env_remove("DX_COMPACT_PREFILL_GROUPS")
+            .env_remove("DX_COMPACT_DECODE_GROUPS")
             .env_remove("DX_CHECK_OUTPUTS");
         if let Some(v) = compact_env {
             cmd.env("DX_COMPACT_PREFILL_GROUPS", v);
@@ -1516,8 +1517,9 @@ fn grouped_decode_compacts_single_row_outputs_and_preserves_values() {
         state.follow_lists = true;
     }
     let groups = [(0, 3)];
-    let plain = SessionPlan::open(&files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
-    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(true);
+    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(false);
+    let plain = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    let plan = plan.with_compact_decode_groups(true);
     assert!(plan.compact_decode_groups());
     let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
     assert_eq!(planned.graph_bytes, plain.graph_bytes + 3 * PAGE);
@@ -1551,6 +1553,46 @@ fn grouped_decode_compacts_single_row_outputs_and_preserves_values() {
 }
 
 #[test]
+fn packed_groups_keep_unsupported_and_over_budget_groups_plain() {
+    let fixture = Fixture::new();
+    let mut records = [[0u32; 240]; 2];
+    records[0][134] = 0x4001_0001;
+    records[0][139] = 0x4001_0001;
+    records[1][139] = 0x4001_0008;
+    records[1][141] = 1;
+    let paths: Vec<_> = (0..9)
+        .map(|index| {
+            let mut code = records;
+            // A reserved trailer is accepted by the original compact policy, but declines default packing.
+            if index == 3 {
+                code[0][238] = 1;
+            }
+            for record in &mut code {
+                record[237] = record[..237].iter().fold(0, |sum, word| sum ^ word);
+            }
+            let list: Vec<u8> = code.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+            let path = fixture.0.join(format!("packed-{index}.dxnn"));
+            write_graph_with_commands(&path, &[index + 1, 0], 1, [16, 16], &list, 512);
+            path
+        })
+        .collect();
+    let groups = [(3, 3), (0, 3), (6, 3)];
+    let plain =
+        SessionPlan::open(&paths).unwrap().with_compact_prefill_outputs(false).with_compact_decode_groups(false);
+    let plain_memory = plain.memory_for(Submission::Fast, &groups, None).unwrap();
+    let mut plan = plain;
+    plan.packed_groups = packed::PackedGroups::new(&paths, plan.models(), &groups, 3 * PAGE).unwrap();
+    let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    assert_eq!(planned.graph_bytes - plain_memory.graph_bytes, 3 * PAGE);
+    let _card = MockCard::fresh();
+    let session = plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+    assert_eq!(session.residency().graph_bytes, planned.graph_bytes);
+    for ((first, _), expected) in groups.into_iter().zip([1216, 192, 1216]) {
+        assert_eq!(session.group_output_extent(session.group_of(first).unwrap()), Some(expected));
+    }
+}
+
+#[test]
 fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
     let f = Fixture::new();
     let mut records = [[0u32; 240]; 2];
@@ -1571,8 +1613,9 @@ fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
         path
     });
     let groups = [(0, 3)];
-    let plain = SessionPlan::open(&files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
-    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(true);
+    let plan = SessionPlan::open(&files).unwrap().with_compact_decode_groups(false);
+    let plain = plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    let plan = plan.with_compact_decode_groups(true);
     let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
     assert_eq!(planned.graph_bytes, plain.graph_bytes + 3 * PAGE);
 
@@ -1603,8 +1646,9 @@ fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
         write_graph_with_commands(&path, &[weight, 0], 1, [16, 16], &good_list, 512);
         path
     });
-    let tight_plain = SessionPlan::open(&tight_files).unwrap().memory_for(Submission::Fast, &groups, None).unwrap();
-    let tight_plan = SessionPlan::open(&tight_files).unwrap().with_compact_decode_groups(true);
+    let tight_plan = SessionPlan::open(&tight_files).unwrap().with_compact_decode_groups(false);
+    let tight_plain = tight_plan.memory_for(Submission::Fast, &groups, None).unwrap();
+    let tight_plan = tight_plan.with_compact_decode_groups(true);
     let tight_planned = tight_plan.memory_for(Submission::Fast, &groups, None).unwrap();
     assert_eq!(tight_planned.graph_bytes, tight_plain.graph_bytes + 3 * PAGE);
     // Give the card enough room for the uncompacted session, but less than planned with +3 * PAGE.

@@ -46,6 +46,7 @@ pub struct SessionPlan {
     pub(crate) verify_shared_weights: bool,
     pub(crate) arena: Option<crate::session::Arena>,
     pub(crate) compact_prefill_outputs: bool,
+    pub(crate) packed_groups: crate::session::packed::PackedGroups,
     pub(crate) compact_decode_groups: bool,
 }
 
@@ -76,7 +77,21 @@ impl SessionPlan {
             arena: None,
             compact_prefill_outputs,
             compact_decode_groups,
+            packed_groups: Default::default(),
         })
+    }
+
+    /// Request packed output for these shared-input groups. Each group that fails validation or
+    /// exceeds the extra command budget keeps its original command lists and output layout.
+    pub fn with_packed_groups(mut self, groups: &[(usize, usize)], extra_command_budget: u64) -> Result<Self> {
+        if !groups.is_empty()
+            && std::env::var_os("DX_PACKED_GROUPS").as_deref() != Some("0".as_ref())
+            && std::env::var_os("DX_CHECK_OUTPUTS").as_deref() != Some("1".as_ref())
+        {
+            self.packed_groups =
+                crate::session::packed::PackedGroups::new(&self.paths, &self.models, groups, extra_command_budget)?;
+        }
+        Ok(self)
     }
 
     /// Read back shared weights and arena tables after upload and before mapping the execution window;
@@ -132,6 +147,7 @@ impl SessionPlan {
         pinned: Option<&Range<usize>>,
     ) -> Result<SessionMemory> {
         let mut memory = self.memory();
+        self.packed_groups.check_specs(groups)?;
         let count = self.models.len();
         let max_plans = FAST_MAX_PLANS as usize;
         let fast = matches!(submission, Submission::Fast | Submission::Automatic) && count <= max_plans;
@@ -161,13 +177,17 @@ impl SessionPlan {
         for &(first, count) in groups {
             let (input, arena, _) = group_extent(&self.models, first, count, |m| m)?;
             memory.io_bytes = memory.io_bytes.max(align_page(input + arena));
-            if (self.compact_prefill_outputs || self.compact_decode_groups) && self.arena.is_none() {
-                let models: Vec<_> = self.models[first..first + count].iter().collect();
-                memory.graph_bytes += crate::session::packed::compact_group_bytes_for(
-                    &models,
-                    self.compact_prefill_outputs,
-                    self.compact_decode_groups,
-                );
+            if self.arena.is_none() {
+                if let Some(bytes) = self.packed_groups.command_bytes(first, count) {
+                    memory.graph_bytes += bytes;
+                } else if self.compact_prefill_outputs || self.compact_decode_groups {
+                    let models: Vec<_> = self.models[first..first + count].iter().collect();
+                    memory.graph_bytes += crate::session::packed::compact_group_bytes_for(
+                        &models,
+                        self.compact_prefill_outputs,
+                        self.compact_decode_groups,
+                    );
+                }
             }
         }
         Ok(memory)

@@ -307,7 +307,7 @@ pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
 
 /// Device bytes needed to keep all graphs resident (checked against 3.5 GiB).
 pub fn resident_bytes(graphs: &[Projection]) -> Result<u64> {
-    Ok(session_plan(graphs, Submission::Automatic, &[])?.1)
+    Ok(session_plan(graphs, Submission::Automatic, &[], &[])?.1)
 }
 
 fn check_residency(bytes: u64) -> Result<()> {
@@ -321,6 +321,7 @@ fn session_plan(
     graphs: &[Projection],
     submission: Submission,
     groups: &[(usize, usize)],
+    packed: &[(usize, usize)],
 ) -> Result<(SessionPlan, u64)> {
     if graphs.is_empty() {
         return Err(Error::invalid("empty LFM3 graph list"));
@@ -341,8 +342,10 @@ fn session_plan(
             return Err(Error::runtime(format!("unexpected LFM3 DXNN I/O in {}", g.path.display())));
         }
     }
+    let plain_bytes = plan.memory_for(submission, groups, None)?.device_bytes();
+    check_residency(plain_bytes)?;
+    let plan = plan.with_packed_groups(packed, RESIDENT_LIMIT - 1 - plain_bytes)?;
     let bytes = plan.memory_for(submission, groups, None)?.device_bytes();
-    check_residency(bytes)?;
     Ok((plan, bytes))
 }
 
@@ -364,11 +367,21 @@ impl Backend {
         submission: Submission,
         spin_us: u32,
     ) -> Result<Self> {
-        Self::with_group_options(graphs, groups, DeviceOptions { submission, spin_us, verify_shared_weights: false })
+        Self::with_group_options(
+            graphs,
+            groups,
+            &[],
+            DeviceOptions { submission, spin_us, verify_shared_weights: false },
+        )
     }
 
-    fn with_group_options(graphs: &[Projection], groups: &[(usize, usize)], device: DeviceOptions) -> Result<Self> {
-        let (plan, _) = session_plan(graphs, device.submission, groups)?;
+    fn with_group_options(
+        graphs: &[Projection],
+        groups: &[(usize, usize)],
+        packed: &[(usize, usize)],
+        device: DeviceOptions,
+    ) -> Result<Self> {
+        let (plan, _) = session_plan(graphs, device.submission, groups, packed)?;
         let session = plan.with_weight_verification(device.verify_shared_weights).load_with_groups(
             device.submission,
             device.spin_us,
@@ -1007,12 +1020,16 @@ impl DeviceGraphs {
     fn groups(&self) -> Vec<(usize, usize)> {
         self.decode_groups.iter().chain(&self.prefill.specs).copied().collect()
     }
+
+    fn packed_groups(&self) -> Vec<(usize, usize)> {
+        self.prefill.ffn.iter().flatten().map(|ffn| (ffn.first, ffn.slices)).collect()
+    }
 }
 
 /// Graph count and device storage for the same resident set that inference loads.
 pub fn plan(pack: &Path, graph_dir: &Path, prefill_graphs: bool, submission: Submission) -> Result<(usize, u64)> {
     let selected = DeviceGraphs::select(pack, graph_dir, prefill_graphs)?;
-    let (_, bytes) = session_plan(&selected.plan.graphs, submission, &selected.groups())?;
+    let (_, bytes) = session_plan(&selected.plan.graphs, submission, &selected.groups(), &selected.packed_groups())?;
     Ok((selected.plan.graphs.len(), bytes))
 }
 
@@ -1080,6 +1097,7 @@ impl Lfm3 {
             (selection, scales, mega_o_scales, None)
         };
         let groups = selection.groups();
+        let packed = selection.packed_groups();
         let DeviceGraphs { plan, decode_groups, prefill } = selection;
         let mut layers = Vec::with_capacity(LAYERS);
         let (mut norm, mut offset, mut cache_bytes) = (0, 0, 0u64);
@@ -1151,7 +1169,7 @@ impl Lfm3 {
             cur_pos: None,
         };
         if model.dense.is_none() {
-            let backend = Backend::with_group_options(&model.plan.graphs, &groups, device)?;
+            let backend = Backend::with_group_options(&model.plan.graphs, &groups, &packed, device)?;
             model.ffn_slices = vec![None; model.plan.graphs.len()];
             for &(first, t) in &decode_groups {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
@@ -3030,10 +3048,10 @@ mod tests {
             Projection { path: p0, input: 4096 * 16, output: 4096 * 32, padded: 4096 * 32 },
             Projection { path: p1, input: 4096 * 16, output: 4096 * 32, padded: 4096 * 32 },
         ];
-        let (_, combined) = session_plan(&graphs, Submission::Combined, &[]).unwrap();
+        let (_, combined) = session_plan(&graphs, Submission::Combined, &[], &[]).unwrap();
         assert_eq!(combined, 3_757_830_144);
         for submission in [Submission::Automatic, Submission::Fast] {
-            let err = session_plan(&graphs, submission, &[]).unwrap_err();
+            let err = session_plan(&graphs, submission, &[], &[]).unwrap_err();
             assert!(err.to_string().contains("3.5 GiB limit"), "{err}");
         }
         assert!(check_residency(3_758_088_192).is_ok());

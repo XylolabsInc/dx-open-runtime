@@ -339,6 +339,17 @@ enum HeadMode {
 }
 
 impl DecodePlan {
+    fn packed_groups(&self) -> Vec<(usize, usize)> {
+        self.layers
+            .iter()
+            .filter(|layer| layer.ffn_shards == 3)
+            .map(|layer| {
+                let operators = if layer.shortconv { 1 } else { layer.qkv_shards + layer.o_shards };
+                (layer.first + operators, 3)
+            })
+            .collect()
+    }
+
     fn detect(folder: &Path, d: &Dimensions) -> Self {
         Self::build(folder, d, !flag("DX_NO_MEGA"), !flag("DX_NO_SHORTCONV"))
     }
@@ -1546,6 +1557,16 @@ impl Decoder {
         })
     }
 
+    /// Count the standalone decode bank, including eligible packed FFN2 command copies.
+    pub fn plan_decode(pack: &Path, graphs: &Path, context: usize, submission: Submission) -> Result<(usize, u64)> {
+        let dimensions = Dimensions::load(pack, context)?;
+        let decode = DecodePlan::detect(graphs, &dimensions);
+        decode.check_shards(graphs)?;
+        crate::check_quant(pack, &[graphs], &decode.paths)?;
+        let plan = SessionPlan::open(&decode.paths)?.with_packed_groups(&decode.packed_groups(), u64::MAX)?;
+        Ok((decode.paths.len(), plan.memory_for(submission, &decode.groups, None)?.device_bytes()))
+    }
+
     fn build(
         pack: &Path,
         graphs: &Path,
@@ -1558,6 +1579,7 @@ impl Decoder {
         let d = Dimensions::load(pack, context)?;
         let mut decode = DecodePlan::detect(graphs, &d);
         decode.check_shards(graphs)?;
+        let packed_groups = decode.packed_groups();
         let companion = match npu {
             Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
             None => None,
@@ -1669,7 +1691,7 @@ impl Decoder {
             plan.memory_for(device.submission, &decode.groups, None)?;
             let plan = match &companion {
                 Some(c) => plan.with_arena(c.arena()),
-                None => plan,
+                None => plan.with_packed_groups(&packed_groups, u64::MAX)?,
             };
             load(plan, &decode.groups)?
         } else {
@@ -1697,8 +1719,10 @@ impl Decoder {
                 if split {
                     pf_rows = pf.rows(&plan.models()[decode.paths.len()..], &d)?;
                 }
-                if co_resident(plan.memory_for(device.submission, groups, None)?) {
-                    co_plan = Some(plan);
+                let memory = plan.memory_for(device.submission, groups, None)?;
+                if co_resident(memory) {
+                    let budget = CO_RESIDENT_LIMIT - memory.device_bytes();
+                    co_plan = Some(plan.with_packed_groups(&packed_groups, budget)?);
                 }
             }
             if let Some(plan) = co_plan {
@@ -2502,6 +2526,7 @@ impl Decoder {
         let first = &self.prefill.loaded[usize::from(decode)];
         let plan = open_plan(paths, !first.is_empty())?;
         check_unchanged(paths, plan.models(), first)?;
+        let plan = if decode { plan.with_packed_groups(&self.decode.packed_groups(), u64::MAX)? } else { plan };
         plan.memory_for(self.device.submission, groups, None)?;
         let plan = plan.with_weight_verification(self.device.verify_shared_weights);
         let mut session = if groups.is_empty() {

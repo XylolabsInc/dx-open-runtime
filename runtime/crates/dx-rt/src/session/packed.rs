@@ -55,6 +55,12 @@ pub(crate) fn compact_group_bytes_for(models: &[&Model], compact_multirow: bool,
     models.iter().map(|m| align_page(u64::from(m.rmap.size))).sum()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checks {
+    Existing,
+    Packed,
+}
+
 #[derive(Debug)]
 pub(super) struct CompactGroup {
     pub(super) extent: u64,
@@ -70,44 +76,120 @@ struct CompactMember {
     arena: u32,
 }
 
+type GroupSpec = (usize, usize);
+
+#[derive(Debug, Default)]
+pub(crate) struct PackedGroups(BTreeMap<GroupSpec, Option<CompactGroup>>);
+
+impl PackedGroups {
+    pub(crate) fn new(paths: &[PathBuf], models: &[Model], groups: &[GroupSpec], mut budget: u64) -> Result<Self> {
+        let mut packed = BTreeMap::new();
+        for &(first, count) in groups {
+            let io = group_extent(models, first, count, |m| m)?;
+            let members: Vec<_> = models[first..first + count].iter().collect();
+            let bytes = compact_group_bytes_for(&members, true, true);
+            let group = if bytes != 0 && bytes <= budget {
+                CompactGroup::prepare(&paths[first..first + count], &members, io, (true, true), Checks::Packed)?
+            } else {
+                None
+            };
+            if let Some(group) = &group {
+                budget -= group.bytes;
+            }
+            if packed.insert((first, count), group).is_some() {
+                return Err(Error::invalid("duplicate packed graph group"));
+            }
+        }
+        Ok(Self(packed))
+    }
+
+    pub(crate) fn command_bytes(&self, first: usize, count: usize) -> Option<u64> {
+        self.0.get(&(first, count)).map(|g| g.as_ref().map_or(0, |g| g.bytes))
+    }
+
+    pub(super) fn requested(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn check_specs(&self, groups: &[GroupSpec]) -> Result<()> {
+        if self.0.keys().any(|g| !groups.contains(g)) {
+            return Err(Error::invalid("packed group is missing from the session's groups"));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn prepare_groups(
     paths: &[PathBuf],
     graphs: &[ResidentGraph],
-    groups: &[(usize, usize)],
-    top: u64,
-    single_end: u64,
-    (compact_multirow, compact_single_row): (bool, bool),
-) -> Result<BTreeMap<(usize, usize), CompactGroup>> {
+    groups: &[GroupSpec],
+    (top, single_end): (u64, u64),
+    compact_rows: (bool, bool),
+    (mut packed, max_packed_ops): (PackedGroups, usize),
+) -> Result<BTreeMap<GroupSpec, CompactGroup>> {
     let mut minimum = single_end;
     let mut reserved = 0u64;
     let mut compact = BTreeMap::new();
+    let mut candidates = Vec::new();
     for &(first, count) in groups {
         let io = group_extent(graphs, first, count, |g| &g.model)?;
         minimum = minimum.max(PAGE + align_page(io.0 + io.1));
-        let models: Vec<_> = graphs[first..first + count].iter().map(|g| &g.model).collect();
-        if let Some(group) =
-            CompactGroup::prepare(&paths[first..first + count], &models, io, (compact_multirow, compact_single_row))?
-        {
-            reserved = reserved.saturating_add(group.bytes);
-            compact.insert((first, count), group);
+        if let Some(group) = packed.0.remove(&(first, count)) {
+            if count <= max_packed_ops
+                && let Some(group) = group
+            {
+                candidates.push(((first, count), group));
+            }
+        } else if compact_rows.0 || compact_rows.1 {
+            let models: Vec<_> = graphs[first..first + count].iter().map(|g| &g.model).collect();
+            if let Some(group) =
+                CompactGroup::prepare(&paths[first..first + count], &models, io, compact_rows, Checks::Existing)?
+            {
+                reserved = reserved.saturating_add(group.bytes);
+                compact.insert((first, count), group);
+            }
         }
     }
-    if minimum.checked_add(reserved).is_none_or(|end| end > top) {
+    let mut remaining = top.saturating_sub(minimum);
+    if reserved > remaining {
         compact.clear();
+    } else {
+        remaining -= reserved;
+    }
+    for (spec, group) in candidates {
+        if group.bytes <= remaining {
+            remaining -= group.bytes;
+            compact.insert(spec, group);
+        }
     }
     Ok(compact)
 }
 
 impl CompactGroup {
+    #[cfg(test)]
+    pub(super) fn prepare_existing(
+        paths: &[PathBuf],
+        models: &[&Model],
+        io: (u64, u64, u64),
+        compact_rows: (bool, bool),
+    ) -> Result<Option<Self>> {
+        Self::prepare(paths, models, io, compact_rows, Checks::Existing)
+    }
+
     /// Prepare alternate command lists. Any unsupported list keeps the whole group in its original layout.
-    pub(super) fn prepare(
+    fn prepare(
         paths: &[PathBuf],
         models: &[&Model],
         (input, arena, extent): (u64, u64, u64),
-        (compact_multirow, compact_single_row): (bool, bool),
+        compact_rows: (bool, bool),
+        checks: Checks,
     ) -> Result<Option<Self>> {
-        let bytes = compact_group_bytes_for(models, compact_multirow, compact_single_row);
-        if bytes == 0 || arena > u64::from(u32::MAX) {
+        let bytes = compact_group_bytes_for(models, compact_rows.0, compact_rows.1);
+        if bytes == 0
+            || arena > u64::from(u32::MAX)
+            || (checks == Checks::Packed
+                && (input == 0 || !input.is_multiple_of(64) || PAGE + input + arena > u64::from(u32::MAX)))
+        {
             return Ok(None);
         }
         let unplaced: Vec<_> = models.iter().map(|&m| (m, 0)).collect();
@@ -119,13 +201,13 @@ impl CompactGroup {
             let mut file = reopen(path, m)?;
             let mut code = vec![0; m.rmap.size as usize];
             read_chunk(&mut file, m.rmap, 0, &mut code)?;
-            let Ok(list) = packed_commands(&code, m, *place) else { return Ok(None) };
+            let Ok(list) = relocate_commands(&code, m, *place, checks) else { return Ok(None) };
             // The last descriptor reserves all scratch. The driver stops reading back at its output.
             let len = if i + 1 == models.len() { arena - place.output } else { output_len(m) };
             members.push(CompactMember { list, offset: 0, arena: len as u32 });
         }
         let lists: Vec<_> = members.iter().zip(places).map(|(m, p)| (m.list.as_slice(), p.output)).collect();
-        if check_packed(&lists, input, arena).is_err() {
+        if validate_packed(&lists, input, arena, checks).is_err() {
             return Ok(None);
         }
         Ok(Some(Self { extent: readback, saved: extent - readback, bytes, members }))
@@ -170,6 +252,10 @@ pub fn packed_places(members: &[(&Model, u64)]) -> Vec<Place> {
 /// `place.output` and INPUT to the group's input, so only scratch and INPUT addresses change.
 /// Refuses a damaged record, a transfer outside the graph's regions and one that lies across the end of the output.
 pub fn packed_commands(list: &[u8], m: &Model, place: Place) -> Result<Vec<u8>> {
+    relocate_commands(list, m, place, Checks::Existing)
+}
+
+fn relocate_commands(list: &[u8], m: &Model, place: Place, checks: Checks) -> Result<Vec<u8>> {
     let bad = |i: usize, what: &str| Error::invalid(format!("command {i}: {what}"));
     if list.len() != m.commands as usize * 4 * WORDS || list.is_empty() {
         return Err(Error::invalid("a command list of another length than the graph's"));
@@ -193,7 +279,13 @@ pub fn packed_commands(list: &[u8], m: &Model, place: Place) -> Result<Vec<u8>> 
         if sum(&w) != w[CHECKSUM] {
             return Err(bad(i, "wrong checksum"));
         }
-        for (at, reads_input, units) in transfers(&w).map_err(|e| bad(i, &e.message))? {
+        if checks == Checks::Packed {
+            check_weight(&w, m.weight.size).map_err(|e| bad(i, &e.message))?;
+        }
+        for (at, reads_input, units) in transfers(&w, checks).map_err(|e| bad(i, &e.message))? {
+            if checks == Checks::Packed && !matches!(at, 128 | 136 | 141 | 213 | 221 | 226) {
+                return Err(bad(i, "unexpected relocated address word"));
+            }
             let (first, len) = (64 * u64::from(w[at]), 64 * units);
             let end = first.checked_add(len).ok_or_else(|| bad(i, "a transfer size overflows"))?;
             let by = if reads_input {
@@ -227,6 +319,10 @@ pub fn packed_commands(list: &[u8], m: &Model, place: Place) -> Result<Vec<u8>> 
 /// which no member may read, and `room` is what the group has for outputs and scratch.
 /// WEIGHT addresses are those of the graph's own list and are not looked at.
 pub fn check_packed(lists: &[(&[u8], u64)], sent: u64, room: u64) -> Result<()> {
+    validate_packed(lists, sent, room, Checks::Existing)
+}
+
+fn validate_packed(lists: &[(&[u8], u64)], sent: u64, room: u64, checks: Checks) -> Result<()> {
     let mut spans = Vec::new();
     for (member, &(list, output)) in lists.iter().enumerate() {
         let (records, []) = list.as_chunks::<{ 4 * WORDS }>() else {
@@ -240,7 +336,7 @@ pub fn check_packed(lists: &[(&[u8], u64)], sent: u64, room: u64) -> Result<()> 
             if w[..CHECKSUM].iter().fold(0, |a, b| a ^ b) != w[CHECKSUM] {
                 return Err(Error::invalid(format!("member {member} command {i}: wrong checksum")));
             }
-            for (at, reads_input, units) in transfers(&w)? {
+            for (at, reads_input, units) in transfers(&w, checks)? {
                 let (base, limit) = if reads_input { (0, sent) } else { (output, room) };
                 let first = base.checked_add(64 * u64::from(w[at]));
                 let span = first.and_then(|first| Some((first, first.checked_add(64 * units)?)));
@@ -275,7 +371,11 @@ pub fn check_packed(lists: &[(&[u8], u64)], sent: u64, room: u64) -> Result<()> 
 }
 
 /// The known DRAM transfers of a record: the address word, whether it reads INPUT, and the span in 64-byte units.
-fn transfers(w: &[u32; WORDS]) -> Result<Vec<(usize, bool, u64)>> {
+fn transfers(w: &[u32; WORDS], checks: Checks) -> Result<Vec<(usize, bool, u64)>> {
+    let strict = checks == Checks::Packed;
+    if strict && (!matches!(w[0], 0 | 0x8 | 0x800 | 0x808 | 0x820 | 0x2000 | 0x2008 | 0x2020) || w[238..] != [0, 0]) {
+        return Err(Error::invalid("unknown packed command class or reserved trailer"));
+    }
     let mut out = Vec::new();
     let mut add = |base: usize, count: u32, input: bool| -> Result<()> {
         let len = u64::from(w[base] & 0xFFFF);
@@ -283,7 +383,15 @@ fn transfers(w: &[u32; WORDS]) -> Result<Vec<(usize, bool, u64)>> {
             return Err(Error::invalid(format!("word {base}: zero transfer count or length, {:#010x}", w[base])));
         }
         let stride = u64::from(w[base + 1]);
-        let units = if count > 1 { u64::from(count - 1) * stride + len } else { len };
+        let mut units = u64::from(count - 1) * stride + len;
+        if strict {
+            if count > 1 && stride < len {
+                return Err(Error::invalid(format!("word {base}: overlapping transfer segments")));
+            }
+            if matches!(base, 134 | 219) {
+                units = units.max(stride);
+            }
+        }
         out.push((base + 2, input, units));
         Ok(())
     };
@@ -308,7 +416,7 @@ fn transfers(w: &[u32; WORDS]) -> Result<Vec<(usize, bool, u64)>> {
             continue;
         }
         let h = w[base] >> 16;
-        if !(0x0301..=0x03FF).contains(&h) {
+        if !(0x0301..=0x03FF).contains(&h) || (strict && h > 0x033F) {
             return Err(Error::invalid(format!("word {base}: unknown load of a second operand, {:#010x}", w[base])));
         }
         add(base, h & 0xFF, false)?;
@@ -325,6 +433,42 @@ fn transfers(w: &[u32; WORDS]) -> Result<Vec<(usize, bool, u64)>> {
         add(base, h & 0x3FFF, false)?;
     }
     Ok(out)
+}
+
+/// WEIGHT stays at its original base. Bound the weight, scale and bias sources as in the M1A compiler check.
+fn check_weight(w: &[u32; WORDS], bytes: u32) -> Result<()> {
+    let check = |at: usize, count: u32, stride: u32, len: u32| {
+        let end = u64::from(w[at]) + u64::from(count.saturating_sub(1)) * u64::from(stride) + u64::from(len);
+        if count == 0 || len == 0 || (count > 1 && stride < len) || end * 64 > u64::from(bytes) {
+            return Err(Error::invalid(format!("word {at}: transfer passes WEIGHT or has an invalid shape")));
+        }
+        Ok(())
+    };
+    for base in [130, 215] {
+        if w[base] == 0 || (w[0] == 0 && w[base] & !0xFFF == 0x5000 && w[base + 2] >= 0x400_0000) {
+            continue;
+        }
+        if w[base] & !0xFFF != 0x4000 {
+            return Err(Error::invalid(format!("word {base}: unknown weight descriptor")));
+        }
+        check(base + 2, w[base] & 0xFFF, w[base + 1] & 0xFFFF, w[base + 1] >> 16)?;
+    }
+    for base in [144, 150] {
+        if w[base] == 0 {
+            continue;
+        }
+        let step = w[base + 1];
+        if w[base] & 0xFFFF == 0 && w[13] & 0x1_0200 == 0x200 {
+            check(base + 2, step >> 28, (step >> 12) & 0xFFF, ((w[base] >> 16) & 0x1FFF) * 2)?;
+        } else {
+            let count = (step >> 24) / 0x11;
+            let stride = step & 0xFFF;
+            let len = w[base] & 0x3FFF;
+            check(base + 2, count, stride, len)?;
+            check(base + 4, count, stride, len)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

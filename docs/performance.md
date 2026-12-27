@@ -101,3 +101,9 @@ Keep graphs, prompt IDs and decode length the same, warm up both sides the same 
 ## Trademarks
 
 Independent community project; not affiliated with, endorsed by, or sponsored by DEEPX Co., Ltd. DEEPX and DX-M1 are trademarks or registered trademarks of DEEPX Co., Ltd.
+
+## Packed group readback
+
+The LFM3 decoder packs the outputs of eligible fused prompt FFN slices. The dense decoder does the same for eligible three-way FFN2 decode shards, including when the decode bank is loaded after prefill. Set `DX_PACKED_GROUPS=0` to disable this default. `--batch-packed` selects the group-capable decoder when the CLI would otherwise select its resident companion. Use `--batch-packed --plan` to inspect the standalone dense decode bank. LFM3 planning uses `--lfm3 --prefill --plan`.
+
+The runtime validates and relocates copies of the existing DXNN command lists. A group whose lists or memory budget fail the checks uses its original layout. The runtime reads the published DXNN files as-is. The existing `DX_COMPACT_PREFILL_GROUPS` and `DX_COMPACT_DECODE_GROUPS` controls apply independently to optional compaction. Set both to `0` as well when collecting all-plain measurements.

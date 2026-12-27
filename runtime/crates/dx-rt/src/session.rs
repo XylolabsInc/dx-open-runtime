@@ -441,7 +441,9 @@ impl Session {
             arena,
             compact_prefill_outputs,
             compact_decode_groups,
+            packed_groups,
         } = plan;
+        packed_groups.check_specs(groups)?;
         let graphs: Vec<_> = models.into_iter().map(ResidentGraph::new).collect();
         let device = Device::open()?;
         let n_graphs = graphs.len();
@@ -492,7 +494,13 @@ impl Session {
             spin_us,
             fast_graphs,
             pinned_io.map(|(range, _)| range),
-            (verify_shared_weights, require_abi4, arena, compact_prefill_outputs, compact_decode_groups),
+            (
+                verify_shared_weights,
+                require_abi4,
+                arena,
+                (compact_prefill_outputs, compact_decode_groups),
+                packed_groups,
+            ),
         )?;
         Ok(s)
     }
@@ -504,12 +512,12 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        (verify_shared_weights, require_abi4, arena, compact_prefill_outputs, compact_decode_groups): (
+        (verify_shared_weights, require_abi4, arena, compact_rows, packed_groups): (
             bool,
             bool,
             Option<Arena>,
-            bool,
-            bool,
+            (bool, bool),
+            packed::PackedGroups,
         ),
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
@@ -536,14 +544,20 @@ impl Session {
         }
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
-        let mut compact = if (compact_prefill_outputs || compact_decode_groups) && fast && arena.is_none() {
+        let packed_requested = packed_groups.requested();
+        let mut compact = if (compact_rows.0 || compact_rows.1 || packed_requested != 0) && fast && arena.is_none() {
+            let packed_ops = if caps.channels == 3 && self.device.info.num_dma_ch >= 3 && top <= u64::from(u32::MAX) {
+                caps.max_ops as usize
+            } else {
+                0
+            };
             packed::prepare_groups(
                 paths,
                 &self.graphs,
                 &self.group_specs,
-                top,
-                activation_end,
-                (compact_prefill_outputs, compact_decode_groups),
+                (top, activation_end),
+                compact_rows,
+                (packed_groups, packed_ops),
             )?
         } else {
             BTreeMap::new()
@@ -619,6 +633,19 @@ impl Session {
                 self.available,
                 pinned_io.as_ref(),
             );
+            if packed_requested != 0 {
+                for (&(first, count), group) in &compact {
+                    if first + count <= fast_end
+                        && !pinned_io.as_ref().is_some_and(|p| p.start < first + count && first < p.end)
+                    {
+                        let input = u64::from(self.graphs[first].model.input_bytes);
+                        let need = align_page(PAGE + input + group.extent);
+                        if need <= max_map {
+                            bytes = bytes.max(need);
+                        }
+                    }
+                }
+            }
             let mut mapped = false;
             loop {
                 for i in 0..fast_end {
@@ -746,9 +773,15 @@ impl Session {
         for (first, count) in self.group_specs.clone() {
             self.install_group(first, count, compact.get(&(first, count)), paths)?;
         }
-        if (compact_prefill_outputs || compact_decode_groups) && !self.group_specs.is_empty() {
+        if packed_requested != 0 || ((compact_rows.0 || compact_rows.1) && !self.group_specs.is_empty()) {
             let saved = compact.values().map(|g| g.saved).sum::<u64>();
-            let label = if compact_decode_groups { "compact_groups" } else { "compact_prefill_groups" };
+            let label = if packed_requested != 0 {
+                "packed_groups"
+            } else if compact_rows.1 {
+                "compact_groups"
+            } else {
+                "compact_prefill_groups"
+            };
             eprintln!(
                 "{label}={} readback_bytes_saved_per_pass={saved} extra_command_bytes={compact_bytes}",
                 compact.len()
@@ -900,6 +933,11 @@ impl Session {
     /// The group whose first graph is `first`, if one was installed.
     pub fn group_of(&self, first: usize) -> Option<usize> {
         self.groups.iter().position(|g| g.first == first)
+    }
+
+    /// Bytes read back by an installed group, including any gaps between its outputs.
+    pub fn group_output_extent(&self, id: usize) -> Option<usize> {
+        self.groups.get(id).map(|g| g.extent)
     }
 
     /// Enable or disable per-dispatch driver ioctl timing for profiling.
