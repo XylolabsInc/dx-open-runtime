@@ -72,7 +72,7 @@ dx_open_vlm --pack e4b/pack --graphs e4b/graphs --ids prompt.ids \
 
 List each 16-row graph as `NAME_p16 IN OUT 16` in `pack/prefill.txt`. Include `ple_proj_p16` and the QKV, attention output, FFN, PLE gate and PLE up graphs for each layer that owns its K/V in `dims.txt`. The fused `lLL_ffn_p16` entry has the model width in both dimension fields. Write the FP32 input and output scales in manifest order to `pack/scales_prefill.f32`, skipping the fused FFNs. The runtime uses the decode graphs for the shared-KV layers on the last row and for a final chunk of one token.
 
-The E4B text decoder uses 3,525,488,640 bytes (3.28 GiB) of device memory with prefill and 3,511,566,336 bytes (3.27 GiB) without it. Byte-identical WEIGHT sections share the decode allocations. The additional memory covers command lists and the execution buffer. The BF16 embedding tables stay on the host. Omit `--prefill` to run token by token with the same pack.
+The E4B text decoder uses 3,581,407,232 bytes (3.34 GiB) of device memory with prefill and the three-core graphs. The earlier pack uses 3,525,488,640 bytes (3.28 GiB) with prefill and 3,511,566,336 bytes (3.27 GiB) without it. Byte-identical WEIGHT sections share the decode allocations. The additional memory covers command lists and the execution buffer. The BF16 embedding tables stay on the host. Omit `--prefill` to run token by token with the same pack.
 
 ### Gemma 4 fused decode
 

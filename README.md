@@ -145,14 +145,14 @@ Speed of the published packs at batch 1. The pack runs and DEEPX used 128 prompt
 | [Qwen3-4B-Thinking-2507](https://huggingface.co/Xylolabs/Qwen3-4B-Thinking-2507-DEEPX) | published pack | 9.77 | 102.3 |
 | [Phi-4-mini-reasoning](https://huggingface.co/Xylolabs/Phi-4-mini-reasoning-DEEPX) | published pack | 9.76 | 102.4 |
 | [Qwen3-4B-Instruct-2507](https://huggingface.co/Xylolabs/Qwen3-4B-Instruct-2507-DEEPX) | published pack | 9.34 | 107.1 |
-| [gemma-4-E4B-it](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX) (VLM) | published pack | 9.28 | 107.78 |
+| [gemma-4-E4B-it](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX) (VLM) | published pack | 9.67 | 103.39 |
 | [Nemotron-3-Nano-4B](https://huggingface.co/Xylolabs/Nemotron-3-Nano-4B-DEEPX) (main build) | published pack | 9.16 | 109.2 |
 | [Qwen3-4B](https://huggingface.co/Xylolabs/Qwen3-4B-DEEPX) (main build) | published pack | 7.94 | 125.9 |
 | [Nanbeige4.3-3B](https://huggingface.co/Xylolabs/Nanbeige4.3-3B-DEEPX) | published pack | 4.28 | 233.5 |
 
 The [DX-M1 page of npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#text-models) has the time to the first token, the accuracy and the conditions of each run.
 
-Across 19 published packs, 11 have lower TPOT, 5 have lower TTFT, and 2 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
+Across 19 published packs, 12 have lower TPOT, 5 have lower TTFT, and 3 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
 
 [Comparison with DX-RT](BENCHMARKS.md) · [More measurements](docs/performance.md)
 
