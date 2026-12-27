@@ -10,6 +10,7 @@ The runtime needs a 64-bit little-endian host. Inspection and the host tests run
 | [`dx-uapi`](../runtime/crates/dx-uapi/src/lib.rs) | Driver ABI (legacy, ABI 3 and 4), ioctl and mmap calls, buffer ownership |
 | [`dxnn`](../runtime/crates/dxnn/src/lib.rs) | DXNN v9 parser and tensor encodings |
 | [`dx-rt`](../runtime/crates/dx-rt/src/lib.rs) | `Session` (several graphs resident on the card) and `Runtime` (one model with named buffers) |
+| [`dx-math`](../runtime/crates/dx-math/src/lib.rs) | Exponential function of Whisper's attention |
 | [`dx-llm`](../runtime/crates/dx-llm/src/lib.rs) | Pack loaders, decoders, encoders, host math, sampling |
 | [`dx-pack`](../runtime/crates/dx-pack/src/lib.rs) | `.dxpack` bundles, `xylo_ext`, weight-sharing and chain planners, hybrid CPU/NPU executor |
 | [`dx-profiler`](../runtime/crates/dx-profiler/src/lib.rs) | Perfetto and Chrome trace export, bandwidth and hotspot report |

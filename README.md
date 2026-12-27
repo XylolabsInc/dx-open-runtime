@@ -61,6 +61,7 @@ To build from source, install Rust 1.100 or newer and a C compiler, clone this r
 | `dx_open_tts` | Qwen3-TTS codec frames |
 | `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
 | `dx_open_rnnt` | Offline FastConformer RNN-T speech recognition (Nemotron 3.5 ASR) |
+| `dx_open_whisper` | Whisper speech recognition (large-v3-turbo and large-v3, three-core and legacy packs) |
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
@@ -79,7 +80,7 @@ dx_open_rt --caps
 python3 -m venv ~/.venvs/dx
 . ~/.venvs/dx/bin/activate
 pip install huggingface-hub "tokenizers<1"
-git clone --branch v0.7.3 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+git clone --branch v0.7.4 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
 cd dx-open-runtime
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
 ```

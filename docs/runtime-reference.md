@@ -121,6 +121,37 @@ The `.f32` files hold little-endian FP32 values in row-major order:
 | `biases.f32` | An output bias per graph in graph order, zeros where the model has none. `joint` has `vocab` values. |
 | `scales.f32` | One positive input scale per input channel in graph order. |
 
+### Whisper (`dx_open_whisper`)
+
+Runs Whisper `large-v3-turbo` and `large-v3` encoder and decoder graphs in one `dx_rt::Session` on one open device:
+
+```sh
+WHISPER_MODE=fast WHISPER_SPIN_US=2000 OMP_NUM_THREADS=6 \
+  dx_open_whisper run PACK AUDIO.f32 OUT --runs 1 --warmup 0
+```
+
+`AUDIO.f32` is raw little-endian FP32 mono 16 kHz PCM, non-empty and at most 30 s (480,000 samples). The run writes `OUT/ids.txt`, `OUT/encoder.f32` and `OUT/timing.json`, prints the selected `path=...` lines to stderr, and prints `timing.json` to stdout. `dx_open_whisper_sim` runs the same command on the simulated card without hardware.
+
+| File or folder | Contents |
+| --- | --- |
+| `manifest.txt` | model name, dimensions, prompt/suppress/EOT IDs, block-Hadamard sizes, cross-K/V groups, decoder graph paths and `host.f32` offsets |
+| `embed.f32`, `pos.f32`, `host.f32`, `mel_filters.f32` | token and position embeddings, decoder/encoder host parameters and `[201, n_mels]` mel filterbank |
+| `graphs/` | `dec.*` graphs (`dec.ckvg*` or `dec.lNN.ckv`, `dec.lNN.{qkv,o,cq,co,mlp\|fc1,fc2}`, `dec.headNN`); older packs also keep `enc.front` and `enc.lNN.{attn,mlp}` here |
+| `encoder/` (optional) | three-core encoder beside `graphs/`: `encoder/graphs/enc_lNN_{q,k,v,o,mlp}.dxnn` and `encoder/source/{conv1,conv2,position,final,lNN/*}.f32` |
+
+The tool picks the three-core encoder when `encoder/` is present and the legacy one-core encoder when `manifest.txt` lists `enc.front` and `enc.l*`. Three-core packs work with `dx_open_whisper` starting in v0.7.4. If there is no mapped execution ABI 3/4 window or the coherent window is smaller than the three-core batches need, the default path prints a message and runs the encoder chunks one after another on the same session without keeping the three-core arena in card memory.
+
+| Variable or option | Effect |
+| --- | --- |
+| `WHISPER_MODE=fast\|legacy\|split` | submission path (`fast` requires ABI 3/4 and registered large buffers; `legacy` uses legacy submission; `split` and `WHISPER_SPLIT=1` are accepted compatibility names for the retired split-session mode, print one line on stderr, and run in one session with automatic submission) |
+| `WHISPER_SPIN_US=N` | completion spin budget in microseconds (default 250) |
+| `OMP_NUM_THREADS=N`, `DX_HOST_THREADS=N` | host worker threads |
+| `WHISPER_NO_INPLACE=1` | disable in-place DMA buffer I/O on decoder and legacy encoder graphs (`1` on, `0` or unset off; any other value is an error) |
+| `DX_WHISPER_BATCH3=0` | run the three-core encoder graphs serially instead of in three-core batches (on by default; setting `1` requires three-core batches and fails if unavailable) |
+| `DX_WHISPER_FAST_HOST=0` | use the reference host code of the three-core encoder instead of the AVX-512 or AVX2 one, which is the default where the CPU has it. All give the same encoder values, bit for bit |
+| `DX_WHISPER_SIMD=avx2` | cap the three-core encoder's host SIMD path to AVX2 + FMA (`avx512` or `auto` leaves the highest level enabled; unknown values fall back to default detection with `reason=invalid_value` on `path=whisper_host` unless `unsupported_arch`, `unsupported_shape`, `no_avx2`, or `legacy_encoder` applies) |
+| `--runs N`, `--warmup N`, `--max-new N`, `--enc-only`, `--enc-file FILE`, `--force IDS.txt`, `--dump` | benchmark counts, decode limit, encoder-only or teacher-forced runs and tensor dumps (`mel.f32` and `enc_layer*.f32` on both three-core and legacy packs) |
+
 ## Host math
 
 | Option | Tools | Effect |
@@ -128,6 +159,8 @@ The `.f32` files hold little-endian FP32 values in row-major order:
 | `--fast-math` | `dx_open_llm`, `dx_open_vlm`, `dx_open_tts` | faster host sums and activations (AVX2 or NEON); results differ by about 1e-5 relative |
 | `--threads N` | LLM and VLM | attention and prefill on N host threads, same results |
 | `--kv-dtype fp32\|bf16\|int8` | dense `dx_open_llm`; Gemma 4 and Qwen3-VL in `dx_open_vlm` | KV cache type, default `fp32`. `bf16` and `int8` are experimental; their accuracy is not measured yet. Other decoders accept only `fp32`. |
+| `DX_QWEN35_FAST_HOST=0` | Qwen3.5 in `dx_open_vlm` | use the reference host path instead of the AVX2 or NEON one. On x86-64 both give the same values, bit for bit. |
+| `DX_VISION_FAST_ATTN=0` | `dx_open_vision` | use the reference attention instead of the tiled AVX-512, AVX2 or NEON one. On x86-64 both give the same values, bit for bit. |
 | `--compat-3.0` | `--lfm3` | arithmetic of the 3.0 runtime (C `dx_llm_set_numerics`, Python `Llm(..., numerics="compat-3.0")`) |
 
 LFM3 environment variables:
