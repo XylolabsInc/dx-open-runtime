@@ -31,7 +31,7 @@ impl PathReceipt {
     }
 
     pub(crate) fn fast(path: &'static str, request: PathSwitch, available: Result<&'static str, &'static str>) -> Self {
-        match (request.enabled(false), available) {
+        match (request.enabled(true), available) {
             (true, Ok(level)) => Self::switched(path, request, "fast", level, None),
             (true, Err(reason)) => Self::switched(path, request, "default", "reference", Some(reason)),
             (false, _) => Self::switched(path, request, "default", "reference", None),
