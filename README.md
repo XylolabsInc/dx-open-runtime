@@ -117,20 +117,20 @@ Speed of the published packs at batch 1. The pack runs and DEEPX used 128 prompt
 | --- | --- | ---: | ---: |
 | [PaddleOCR-VL-1.8](https://huggingface.co/Xylolabs/PaddleOCR-VL-1.8-DEEPX) (VLM) | published pack | 78.95 | 12.7 |
 | [Qwen3.5-0.8B](https://huggingface.co/Xylolabs/Qwen3.5-0.8B-DEEPX) (VLM) | published pack | 45.5 | 22.0 |
-| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | published pack | 42.28 | 23.6 |
-| [MiniCPM5-1B](https://huggingface.co/Xylolabs/MiniCPM5-1B-DEEPX) | published pack | 41.43 | 24.1 |
+| [Qwen3-0.6B](https://huggingface.co/Xylolabs/Qwen3-0.6B-DEEPX) | published pack | 41.62 | 24.0 |
+| [MiniCPM5-1B](https://huggingface.co/Xylolabs/MiniCPM5-1B-DEEPX) | published pack | 40.62 | 24.6 |
 | [Llama-3.2-1B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) (`w6/`) | published pack | 34.05 | 29.4 |
 | [Llama-3.2-1B-Instruct](https://huggingface.co/Xylolabs/Llama-3.2-1B-Instruct-DEEPX) (main build) | published pack | 28.20 | 35.5 |
 | [LFM2.5-1.2B-Instruct](https://huggingface.co/Xylolabs/LFM2.5-1.2B-Instruct-DEEPX/blob/05459fd329295c7878edadf9d64b0ebaa6cc0bd7/BENCHMARKS.md#L13) | published pack | 27.68 | 36.12 |
 | [LFM2.5-1.2B-Thinking](https://huggingface.co/Xylolabs/LFM2.5-1.2B-Thinking-DEEPX/blob/fefe7c0de1bb44b4dedbd47dde42143d0ea6aae1/BENCHMARKS.md#L13) | published pack | 27.72 | 36.07 |
 | [LFM3-1.7B](https://huggingface.co/Xylolabs/LFM3-1.7B-DEEPX) | published pack | 24.92 | 40.1 |
-| [Qwen3-1.7B](https://huggingface.co/Xylolabs/Qwen3-1.7B-DEEPX) (main build) | published pack | 23.9 | 41.8 |
-| [LFM3-VL-2B](https://huggingface.co/Xylolabs/LFM3-VL-2B-DEEPX) (VLM) | published pack | 23.55 | 42.5 |
-| [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-DEEPX) (VLM) | published pack | 22.6 | 44.2 |
-| [Qwen3.5-2B](https://huggingface.co/Xylolabs/Qwen3.5-2B-DEEPX) (VLM) | published pack | 21.27 | 47.0 |
+| [Qwen3-1.7B](https://huggingface.co/Xylolabs/Qwen3-1.7B-DEEPX) (main build) | published pack | 23.71 | 42.2 |
+| [LFM3-VL-2B](https://huggingface.co/Xylolabs/LFM3-VL-2B-DEEPX) (VLM) | published pack | 23.34 | 42.8 |
+| [Qwen3-VL-2B-Instruct](https://huggingface.co/Xylolabs/Qwen3-VL-2B-DEEPX) (VLM) | published pack | 22.42 | 44.6 |
+| [Qwen3.5-2B](https://huggingface.co/Xylolabs/Qwen3.5-2B-DEEPX) (VLM) | published pack | 21.15 | 47.3 |
 | [granite-docling-v2-2b](https://huggingface.co/Xylolabs/granite-docling-v2-2b-DEEPX) (VLM) | published pack | 20.96 | 47.7 |
 | [kanana-2-o-1.3b](https://huggingface.co/Xylolabs/kanana-2-o-1.3b-DEEPX) | published pack | 19.12 | 52.3 |
-| [MiniCPM5-2B](https://huggingface.co/Xylolabs/MiniCPM5-2B-DEEPX) | published pack | 17.91 | 55.8 |
+| [MiniCPM5-2B](https://huggingface.co/Xylolabs/MiniCPM5-2B-DEEPX) | published pack | 17.61 | 56.8 |
 | [gemma-4-E2B-it](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX) (VLM) | published pack | 14.40 | 69.46 |
 | [LFM2.5-2.6B](https://huggingface.co/Xylolabs/LFM2.5-2.6B-DEEPX/blob/14937dd777e0031e98cfe2cded919b4c097c8ab7/BENCHMARKS.md#L13) | published pack | 13.24 | 75.54 |
 | [Qwen2.5-3B-Instruct](https://huggingface.co/Xylolabs/Qwen2.5-3B-Instruct-DEEPX) | published pack | 11.49 | 87.0 |
@@ -152,7 +152,7 @@ Speed of the published packs at batch 1. The pack runs and DEEPX used 128 prompt
 
 The [DX-M1 page of npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#text-models) has the time to the first token, the accuracy and the conditions of each run.
 
-Across 19 published packs, 11 have lower TPOT, 4 have lower TTFT, and 2 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
+Across 19 published packs, 11 have lower TPOT, 5 have lower TTFT, and 2 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
 
 [Comparison with DX-RT](BENCHMARKS.md) · [More measurements](docs/performance.md)
 
