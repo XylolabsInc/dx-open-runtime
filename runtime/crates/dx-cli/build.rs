@@ -42,12 +42,24 @@ fn require_avx2() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=DX_OPEN_RELEASE");
     require_avx2();
     let mut build = "not a release (commit unknown)".to_owned();
     if let Some(root) = checkout() {
         let commit = git(&root, &["rev-parse", "HEAD"]).filter(|c| c.len() >= 12);
         let tags = git(&root, &["tag", "--points-at", "HEAD", "--list", "v[0-9]*", "--sort=-v:refname"]);
-        let tag = tags.as_deref().and_then(|t| t.lines().next()).unwrap_or("not a release");
+        let version = root.join("VERSION");
+        println!("cargo:rerun-if-changed={}", version.display());
+        let candidate = if std::env::var("DX_OPEN_RELEASE").as_deref() == Ok("1") {
+            Some(std::fs::read_to_string(version).expect("read VERSION for release build"))
+        } else {
+            None
+        };
+        let tag = tags
+            .as_deref()
+            .and_then(|t| t.lines().next())
+            .or(candidate.as_deref().map(str::trim))
+            .unwrap_or("not a release");
         build = format!("{tag} (commit {})", commit.as_deref().map_or("unknown", |c| &c[..12]));
         let branch = git(&root, &["symbolic-ref", "-q", "HEAD"]);
         for name in ["HEAD", "logs/HEAD", "packed-refs", "refs/tags"].into_iter().chain(branch.as_deref()) {
