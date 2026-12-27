@@ -3,7 +3,7 @@
 
 # Performance measurements
 
-TTFT is the time from prompt start to the first token, and TPOT is the mean time per later token. LLM and VLM rows use 128 input tokens and 128 greedy output tokens at batch 1, starting at 70 °C or below (runs that throttled below 1000 MHz or ended at 85 °C or above are left out). VLMs run without a picture. Model load and bank swaps are not part of TPOT.
+TTFT is the time from prompt start to the first token, and TPOT is the time per later token. LLM and VLM rows use 128 input tokens and 128 greedy output tokens at batch 1, starting at 70 °C or below (runs that throttled below 1000 MHz or ended at 85 °C or above are left out). VLMs run without a picture. Graph reloads fall after the first token. TPOT measures the decode steps.
 
 Hosts: AMD Ryzen 5 9600X (6C/12T), AMD B850, 2 TB NVMe SSD (PCIe 5.0 x4), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), with 64 GB (2x32 GB) DDR5-5200 on the primary benchmark and vision host and 32 GB DDR5-5200 on the secondary LLM and speech host (from 2026-12-15 on). Card: DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 3.92 GiB usable LPDDR5), firmware 2.7.6 or 2.8.1, `dxm1-open` 3.2.2 or 3.2.3. The DEEPX columns are the 10-run medians DEEPX published for its [v0.4.3 alpha](https://community.deepx.ai/t/dx-m1-llm-vlm-benchmark-results-alpha-dx-m1-llm-software-v0-4-3/88) on an Intel Core Ultra 7 265K.
 
@@ -13,25 +13,25 @@ The [README](../README.md#llm-and-vlm-benchmarks) lists every published pack, [B
 
 Published Hugging Face packs with a DEEPX v0.4.3 alpha figure, ordered by decode speed:
 
-| Pack | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3-0.6B | 0.57 GiB | 42.28 | 23.65 | 300.6 | 44.20 | 260.0 |
-| MiniCPM5-1B | 1.11 GiB | 41.43 | 24.14 | 396.3 | 37.80 | 259.0 |
-| Llama-3.2-1B-Instruct (`w6/`) | 0.89 GiB | 34.05 | 29.37 | 482.3 | 30.80 | 249.0 |
-| Llama-3.2-1B-Instruct (main build) | 1.18 GiB | 28.20 | 35.47 | 519.9 | 30.80 | 249.0 |
-| LFM2.5-1.2B-Instruct | 1.10 GiB | 27.91 | 35.83 | 418.7 | 33.20 | 188.0 |
-| LFM2.5-1.2B-Thinking | 2.06 GiB | 26.18 | 38.20 | 451.7 | 33.20 | 187.0 |
-| LFM3-1.7B | 2.41 GiB | 24.92 | 40.13 | 267.7 | 22.20 | 286.0 |
-| Qwen3-1.7B (main build) | - | 23.9 | 41.76 | 637 | 21.30 | 373.0 |
-| MiniCPM5-2B | 3.08 GiB | 17.91 | 55.82 | 973.8 | 16.30 | 527.0 |
-| LFM2.5-2.6B | 2.55 GiB | 13.30 | 75.20 | 1,201.6 | 15.00 | 380.0 |
-| Llama-3.2-3B-Instruct | 3.03 GiB | 11.42 | 87.56 | 1,298.5 | 12.60 | 590.0 |
-| Qwen3-4B (`t6/`) | 2.91 GiB | 11.12 | 89.90 | 1,583.8 | 11.30 | 803.0 |
-| Qwen3-4B (main build, INT8) | 3.76 GiB | 7.94 | 125.90 | 1,434.4 | 11.30 | 803.0 |
+| Pack | Build | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-0.6B | published pack | 0.57 GiB | 42.28 | 23.65 | 300.6 | 44.20 | 260.0 |
+| MiniCPM5-1B | published pack | 1.11 GiB | 41.43 | 24.14 | 396.3 | 37.80 | 259.0 |
+| Llama-3.2-1B-Instruct (`w6/`) | published pack | 0.89 GiB | 34.05 | 29.37 | 482.3 | 30.80 | 249.0 |
+| Llama-3.2-1B-Instruct (main build) | published pack | 1.18 GiB | 28.20 | 35.47 | 519.9 | 30.80 | 249.0 |
+| LFM2.5-1.2B-Instruct | published pack | 1.10 GiB | 27.68 | 36.12 | 318.1 | 33.20 | 188.0 |
+| LFM2.5-1.2B-Thinking | published pack | 1.10 GiB | 27.72 | 36.07 | 319.4 | 33.20 | 187.0 |
+| LFM3-1.7B | published pack | 2.41 GiB | 24.92 | 40.13 | 267.7 | 22.20 | 286.0 |
+| Qwen3-1.7B (main build) | published pack | - | 23.9 | 41.76 | 637 | 21.30 | 373.0 |
+| MiniCPM5-2B | published pack | 3.08 GiB | 17.91 | 55.82 | 973.8 | 16.30 | 527.0 |
+| LFM2.5-2.6B | published pack | 2.61 GiB | 13.24 | 75.54 | 832.5 | 15.00 | 380.0 |
+| Llama-3.2-3B-Instruct | published pack | 3.09 GiB | 11.39 | 87.79 | 967.1 | 12.60 | 590.0 |
+| Qwen3-4B (`t6/`) | published pack | 2.91 GiB | 11.12 | 89.90 | 1,583.8 | 11.30 | 803.0 |
+| Qwen3-4B (main build, INT8) | published pack | 3.76 GiB | 7.94 | 125.90 | 1,434.4 | 11.30 | 803.0 |
 
 All rows above except the `Qwen3-4B` main INT8 build stay resident in one 3.92 GiB bank together with their prompt graphs (the 2B to 4B packs share weights between prompt and decode graphs). `Qwen3-4B` main does not fit with its prompt graphs and swaps in its decode bank after the first token (3.23 s).
 
-On these accuracy-oriented packs, DEEPX v0.4.3 alpha is still faster on TTFT for every text model except `LFM3-1.7B`, and faster on decode for `Qwen3-0.6B`, `Llama-3.2-1B-Instruct` (main W8 build), `LFM2.5-1.2B`, `LFM2.5-2.6B`, `Llama-3.2-3B-Instruct` and `Qwen3-4B` (where DEEPX runs W6). Runs vary in firmware (2.7.6 or 2.8.1), driver (3.2.2 or 3.2.3), runtime version and trial count; each Hugging Face card names its exact conditions.
+Across 19 published packs, 11 have lower TPOT, 4 have lower TTFT, and 2 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
 
 Other published text packs without a DEEPX v0.4.3 figure (`kanana-2-o-1.3b` 19.12 tok/s, `Qwen2.5-3B-Instruct` 11.49 tok/s, `kanana-2-3b-instruct` 11.23 tok/s, `Qwen2.5-Coder-3B-Instruct` 11.10 tok/s, `Nemotron-3-Nano-4B` 10.53 tok/s `t6/` and 9.16 tok/s main, `Phi-4-mini-instruct` 10.12 tok/s, `Qwen3-4B-Thinking-2507` 9.77 tok/s, `Phi-4-mini-reasoning` 9.76 tok/s, `Qwen3-4B-Instruct-2507` 9.34 tok/s and `Nanbeige4.3-3B` 4.28 tok/s) are in the [README](../README.md#llm-and-vlm-benchmarks) and [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#text-models).
 
@@ -39,24 +39,26 @@ Other published text packs without a DEEPX v0.4.3 figure (`kanana-2-o-1.3b` 19.1
 
 Text decoder without an image. For `Qwen3.5-0.8B`, `Qwen3-VL-2B-Instruct` and `Qwen3.5-2B`, TTFT comes from `dx-open-runtime` v0.7.0 and decode speed from v0.5.0 (firmware 2.8.1, `dxm1-open` 3.2.2).
 
-| Pack | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| PaddleOCR-VL-1.8 | 0.34 GiB | 78.95 | 12.67 | 1,167 | - | - |
-| Qwen3.5-0.8B | 1.42 GiB | 45.48 | 21.99 | 243.4 | 39.80 | 372.0 |
-| LFM3-VL-2B | 2.61 GiB | 23.55 | 42.46 | 294.6 | 22.20 | 286.0 |
-| Qwen3-VL-2B-Instruct | 2.43 GiB | 22.63 | 44.18 | 616.6 | 21.90 | 349.0 |
-| Qwen3.5-2B | 2.72 GiB | 21.27 | 47.01 | 747.1 | 20.20 | 462.0 |
-| granite-docling-v2-2b | 1.62 GiB | 20.96 | 47.70 | 5,058 | - | - |
-| gemma-4-E2B-it | 2.69 GiB | 14.40 | 69.46 | 424.7 | 15.40 | 747.0 |
-| Qwen3-VL-4B-Instruct | 2.78 GiB | 11.45 | 87.31 | 1,635.7 | 11.40 | - |
-| Qwen3.5-4B | 2.98 GiB | 10.85 | 92.19 | 1,582.9 | 10.60 | 1,113 |
-| gemma-4-E4B-it | 3.28 GiB | 9.42 | 106.10 | 1,026.8 | 9.40 | 1,093 |
+| Pack | Build | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PaddleOCR-VL-1.8 | published pack | 0.34 GiB | 78.95 | 12.67 | 1,167 | - | - |
+| Qwen3.5-0.8B | published pack | 1.42 GiB | 45.48 | 21.99 | 243.4 | 39.80 | 372.0 |
+| LFM3-VL-2B | published pack | 2.61 GiB | 23.55 | 42.46 | 294.6 | 22.20 | 286.0 |
+| Qwen3-VL-2B-Instruct | published pack | 2.43 GiB | 22.63 | 44.18 | 616.6 | 21.90 | 349.0 |
+| Qwen3.5-2B | published pack | 2.72 GiB | 21.27 | 47.01 | 747.1 | 20.20 | 462.0 |
+| granite-docling-v2-2b | published pack | 1.62 GiB | 20.96 | 47.70 | 5,058 | - | - |
+| gemma-4-E2B-it | published pack | 2.69 GiB | 14.40 | 69.46 | 424.7 | 15.40 | 747.0 |
+| Qwen3-VL-4B-Instruct | published pack | 2.78 GiB | 11.45 | 87.31 | 1,635.7 | 11.40 | 751 |
+| Qwen3.5-4B | published pack | 2.98 GiB | 10.85 | 92.19 | 1,582.9 | 10.60 | 1,113 |
+| gemma-4-E4B-it | published pack | 3.28 GiB | 9.28 | 107.78 | 1,026.8 | 9.40 | 1,093 |
 
-`PaddleOCR-VL-1.8` and `granite-docling-v2-2b` have no prompt graphs and read the prompt token by token. The TTFT of `gemma-4-E4B-it` is from v0.7.1 with `--prefill` (firmware 2.8.1, `dxm1-open` 3.2.3); token by token it is 12,139.1 ms. DEEPX v0.4.3 alpha reports lower TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct`, `Qwen3.5-2B` and `Qwen3.5-4B`.
+`PaddleOCR-VL-1.8` and `granite-docling-v2-2b` read the prompt token by token. DEEPX v0.4.3 alpha reports lower TTFT for `LFM3-VL-2B`, `Qwen3-VL-2B-Instruct`, `Qwen3.5-2B` and `Qwen3.5-4B`.
 
-The TTFT of `Qwen3.5-4B` is from v0.7.1 with `--prefill` too (median of 2 runs, same driver and firmware); token by token it is 10,475.5 ms. [Pack benchmarks](https://huggingface.co/Xylolabs/Qwen3.5-4B-DEEPX/blob/main/BENCHMARKS.md)
+Qwen3.5-4B's decode figure uses 32 output tokens. Its first-token time uses the 16-row prompt graphs. Gemma 4 E4B's 27 December runs with the published graphs took 107.5 to 108.2 ms per output token. Its first-token time uses the 16-row prompt graphs.
 
 On 26 December, a pre-v0.7.2 `dx_open_vlm` build with `--prefill` lowered Gemma-4-E2B's decode time from 78.40 to 69.46 ms/token. The first token took 424.7 ms, down from 428.6 ms. Each value is the median of two runs with 128 input and 128 greedy output tokens, on firmware 2.8.1 and `dxm1-open` 3.2.3. All six runs, including the two warm-ups, produced the same token IDs. DEEPX reports 15.40 tok/s and 747.0 ms TTFT on its PC host. [Pack benchmarks](https://huggingface.co/Xylolabs/Gemma-4-E2B-DEEPX/blob/main/BENCHMARKS.md)
+
+On 27 December, two runs of v0.7.2 with the fused pack gave 69.68 ms per token and 425.5 ms TTFT, with the same 128 greedy output tokens in both runs.
 
 ## Vision throughput (3 NPU cores)
 
