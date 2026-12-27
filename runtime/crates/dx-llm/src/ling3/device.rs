@@ -2493,6 +2493,7 @@ mod tests {
         }
         // Part of a group, and nothing.
         assert!(npu.dev.packed(&experts(1, 1)[..4]).is_none() && npu.dev.packed(&[]).is_none());
+        drop(npu);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
