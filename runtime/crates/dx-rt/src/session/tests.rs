@@ -1866,3 +1866,32 @@ fn optional_packed_pair_leaves_single_dispatch_available_on_partial_allocation()
         ]
     );
 }
+
+#[test]
+fn optional_packed_pair_falls_back_when_the_driver_refuses_one_registration() {
+    for errno in [libc::EINVAL, libc::ENOSPC, libc::EIO] {
+        let fixture = Fixture::new();
+        let (plan, _) = prepare_pair(&fixture);
+        let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+        {
+            let mut card = card.lock().unwrap();
+            card.max_v1_mapping = 16 * 1024;
+            card.async_features = dx_uapi::FEATURE_ASYNC;
+            card.fail_registration = Some((2, errno));
+            card.exec_inf_us = Some(10);
+        }
+        let pair = 2 * LANE_BYTES as u32;
+        let loaded = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0);
+        if errno == libc::EIO {
+            assert_eq!(loaded.unwrap_err().errno(), Some(libc::EIO));
+            continue;
+        }
+        let mut session = loaded.unwrap();
+        assert_eq!(session.packed_arena_dma(pair, pair), None);
+        assert_eq!(session.residency().pinned_buffers, 1);
+        for _ in 0..2 {
+            let (response, ()) = session.run_raw_with(0, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+            assert_eq!(response.inf_time, 10);
+        }
+    }
+}

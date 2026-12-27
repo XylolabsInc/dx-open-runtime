@@ -1206,9 +1206,15 @@ impl Session {
             Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => return Ok(()),
             Err(error) => return Err(Error::system("DMA allocation", &error)),
         };
-        if self.device.pin(id, bytes, dir)? {
-            pool.insert(bytes, id);
-            self.pinned += 1;
+        match self.device.pin(id, bytes, dir) {
+            Ok(true) => {
+                pool.insert(bytes, id);
+                self.pinned += 1;
+            }
+            Ok(false) => {}
+            // The driver can refuse a buffer size or reach its per-file registration limit.
+            Err(error) if matches!(error.errno(), Some(libc::EINVAL | libc::ENOSPC)) => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }

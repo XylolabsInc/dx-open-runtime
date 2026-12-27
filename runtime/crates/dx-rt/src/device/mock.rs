@@ -63,6 +63,7 @@ pub struct MockCard {
     pub max_v2_mapping: u32,
     pub max_alloc_window: Option<usize>,
     pub fail_alloc_after: Option<usize>,
+    pub fail_registration: Option<(usize, i32)>,
     pub async_features: u32,
     pub exec_inf_us: Option<u32>,
     pub fail_next_wait: bool,
@@ -134,6 +135,7 @@ impl MockCard {
             max_v2_mapping,
             max_alloc_window: None,
             fail_alloc_after: None,
+            fail_registration: None,
             async_features: 0,
             exec_inf_us: None,
             fail_next_wait: false,
@@ -460,7 +462,14 @@ impl MockDevice {
     }
 
     pub fn register(&self, _id: BufferId, _bytes: usize, _dir: Direction) -> io::Result<()> {
-        self.message(Command::RegisterBuffer, 0)
+        self.message(Command::RegisterBuffer, 0)?;
+        let card = self.card.lock().unwrap();
+        if let Some((number, errno)) = card.fail_registration
+            && card.calls.iter().filter(|call| **call == Call::Message(Command::RegisterBuffer, 0)).count() == number
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
     }
 
     pub fn write_mem_from(&mut self, src: &[u8], _base: u64, offset: u32) -> io::Result<()> {
