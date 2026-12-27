@@ -61,12 +61,15 @@ pub struct MockCard {
     pub fast_caps_supported: bool,
     pub max_v1_mapping: u32,
     pub max_v2_mapping: u32,
+    pub max_alloc_window: Option<usize>,
+    pub fail_alloc_after: Option<usize>,
     pub async_features: u32,
     pub exec_inf_us: Option<u32>,
     pub fail_next_wait: bool,
     pub fail_waits_remaining: usize,
     /// Batch member whose completion record reports a failure.
     pub bad_member: Option<usize>,
+    pub skip_result: Option<usize>,
     /// Window plans go through device memory: the input is copied in, every graph fills its output with FP32
     /// values made from its input and WEIGHT offset, and the outputs are copied back.
     pub device_memory: bool,
@@ -129,11 +132,14 @@ impl MockCard {
             fast_caps_supported: true,
             max_v1_mapping: dx_uapi::FAST_MAX_MAPPING,
             max_v2_mapping,
+            max_alloc_window: None,
+            fail_alloc_after: None,
             async_features: 0,
             exec_inf_us: None,
             fail_next_wait: false,
             fail_waits_remaining: 0,
             bad_member: None,
+            skip_result: None,
             device_memory: false,
             follow_lists: false,
             short_write: None,
@@ -544,6 +550,9 @@ impl MockDevice {
         if card.open_files != 1 || card.mapped {
             return Err(busy());
         }
+        if card.max_alloc_window.is_some_and(|limit| bytes > limit) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
         self.window.resize(bytes, 0);
         card.mapped = true;
         Ok(())
@@ -704,8 +713,12 @@ impl MockDevice {
 
     fn write_mock_response(&mut self, slot: u32, inf_us: u32) {
         let count = self.installed.get(&slot).map_or(1, |spec| spec.graphs.len());
+        let skip = self.card.lock().unwrap().skip_result;
         let size = std::mem::size_of::<Response>();
         for (i, response) in self.window.chunks_exact_mut(size).take(count).enumerate() {
+            if skip == Some(i) {
+                continue;
+            }
             response.fill(0);
             response[0..4].copy_from_slice(&(i as u32 + 1).to_ne_bytes());
             response[4..8].copy_from_slice(&inf_us.to_ne_bytes());
@@ -813,6 +826,9 @@ impl MockDevice {
     }
 
     pub fn alloc(&mut self, bytes: usize) -> io::Result<BufferId> {
+        if self.card.lock().unwrap().fail_alloc_after == Some(self.buffers.len()) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
         self.buffers.push(DmaBuffer::new(bytes)?);
         Ok(BufferId(self.buffers.len() - 1))
     }

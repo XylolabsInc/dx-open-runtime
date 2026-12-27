@@ -1691,3 +1691,178 @@ fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
     assert_eq!(PAGE + tight_live.graph_bytes + tight_live.io_bytes, tight_live.device_bytes);
     assert!(tight_live.device_bytes < PAGE + tight_planned.graph_bytes);
 }
+
+const LANE_BYTES: usize = 4096;
+
+fn prepare_pair(fixture: &Fixture) -> (SessionPlan, [PackedMember; 2]) {
+    let path = fixture.0.join("projection.dxnn");
+    let mut commands = [[0u32; 240]; 2];
+    // Load input, store a scratch row, then use that scratch in the output.
+    commands[0][134] = 0x4001_0040;
+    commands[0][139] = 0x4001_0008;
+    commands[0][141] = 64;
+    commands[1][134] = 0xC001_0008;
+    commands[1][136] = 64;
+    commands[1][139] = 0x4001_0040;
+    for command in &mut commands {
+        command[237] = command[..237].iter().fold(0, |acc, word| acc ^ word);
+    }
+    let code: Vec<_> = commands.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    write_graph_with_commands(&path, &[17, 0], 16, [64, 64], &code, 512);
+    let plan = SessionPlan::open(&[path]).unwrap();
+    let lists = crate::packed_pair_commands(&code, &plan.models()[0]).unwrap();
+    let mut arena = Arena { bytes: 8 * PAGE, ..Arena::default() };
+    let mut offsets = [5 * PAGE, 6 * PAGE].into_iter();
+    let members = lists.map(|list| {
+        let cmds = offsets.next().unwrap();
+        arena.tables.push((cmds, list));
+        PackedMember { graph: 0, row: None, cmds }
+    });
+    let pair_bytes = 2 * LANE_BYTES as u32;
+    (plan.with_arena(arena).with_arena_io(&[(pair_bytes, pair_bytes)]), members)
+}
+
+#[test]
+fn packed_pair_retries_smaller_window_and_refuses_partial_results() {
+    for missing_write in [false, true] {
+        let fixture = Fixture::new();
+        let (plan, members) = prepare_pair(&fixture);
+        let (card, _guard) = MockCard::install(1 << 20, 32 * 1024);
+        {
+            let mut card = card.lock().unwrap();
+            card.max_v1_mapping = 32 * 1024;
+            card.max_alloc_window = Some(16 * 1024);
+            card.async_features = dx_uapi::FEATURE_ASYNC;
+            card.exec_inf_us = Some(10);
+            card.device_memory = true;
+            card.follow_lists = true;
+        }
+        let mut session = plan.load_checked_fast(0).unwrap();
+        assert!(session.residency().mapped_bytes <= 16 * 1024);
+        assert_eq!(session.residency().pinned_buffers, 2);
+        let input = |buf: &mut [u8], value: f32| {
+            buf.fill(0);
+            buf[..4].copy_from_slice(&value.to_le_bytes());
+        };
+        let values = [1.5, -2.25];
+        let expected: Vec<_> = values
+            .iter()
+            .flat_map(|&value| {
+                session
+                    .run_raw_with(
+                        0,
+                        |_, buf| {
+                            input(buf, value);
+                            Ok(())
+                        },
+                        |_, out| Ok(out.to_vec()),
+                    )
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        let fill = |buf: &mut [u8]| {
+            for (chunk, value) in buf.as_chunks_mut::<LANE_BYTES>().0.iter_mut().zip(values) {
+                input(chunk, value);
+            }
+            Ok(())
+        };
+        let (us, output) =
+            session.arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |out| Ok(out.to_vec())).unwrap();
+        assert_eq!(us, 20);
+        assert_eq!(output, expected);
+        {
+            let mut card = card.lock().unwrap();
+            if missing_write {
+                card.skip_result = Some(1);
+            } else {
+                card.bad_member = Some(1);
+            }
+        }
+        let err = session
+            .arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |_| -> Result<()> {
+                panic!("a failed pair must publish no outputs")
+            })
+            .unwrap_err();
+        assert!(err.message.contains("invalid v3 completion"), "{err}");
+        assert!(session.is_in_flight());
+        let calls = card.lock().unwrap().calls.len();
+        assert!(session.arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |_| Ok(())).is_err());
+        assert_eq!(card.lock().unwrap().calls.len(), calls);
+    }
+}
+
+#[test]
+fn packed_pair_allocation_failure_closes_before_freeing_and_can_retry() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+    {
+        let mut card = card.lock().unwrap();
+        card.max_v1_mapping = 16 * 1024;
+        card.async_features = dx_uapi::FEATURE_ASYNC;
+        card.fail_alloc_after = Some(1);
+    }
+    let err = plan.load_checked_fast(0).unwrap_err();
+    assert!(err.message.contains("DMA allocation"), "{err}");
+    {
+        let mut card = card.lock().unwrap();
+        assert!(!card.calls.contains(&Call::Map));
+        assert!(!card.calls.contains(&Call::Exec));
+        assert_eq!(card.drop_events, [DropEvent::Close { buffers_owned: true }, DropEvent::FreeBuffers { count: 1 }]);
+        card.fail_alloc_after = None;
+        card.drop_events.clear();
+    }
+    let (plan, _) = prepare_pair(&fixture);
+    let session = plan.load_checked_fast(0).unwrap();
+    assert_eq!(session.residency().pinned_buffers, 2);
+    drop(session);
+    assert_eq!(
+        card.lock().unwrap().drop_events,
+        [
+            DropEvent::UnmapWindow { buffers_owned: true, file_open: true },
+            DropEvent::Close { buffers_owned: true },
+            DropEvent::FreeBuffers { count: 2 },
+        ]
+    );
+}
+
+#[test]
+fn optional_packed_pair_leaves_single_dispatch_available_on_partial_allocation() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+    {
+        let mut card = card.lock().unwrap();
+        card.max_v1_mapping = 16 * 1024;
+        card.async_features = dx_uapi::FEATURE_ASYNC;
+        card.fail_alloc_after = Some(1);
+        card.exec_inf_us = Some(10);
+    }
+    let pair = 2 * LANE_BYTES as u32;
+    let mut session = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0).unwrap();
+    assert_eq!(session.packed_arena_dma(pair, pair), None);
+    assert_eq!(session.residency().pinned_buffers, 1);
+    for _ in 0..2 {
+        let (response, ()) = session
+            .run_raw_with(
+                0,
+                |_, buf| {
+                    buf.fill(0);
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(response.inf_time, 10);
+    }
+    drop(session);
+    assert_eq!(
+        card.lock().unwrap().drop_events,
+        [
+            DropEvent::UnmapWindow { buffers_owned: true, file_open: true },
+            DropEvent::Close { buffers_owned: true },
+            DropEvent::FreeBuffers { count: 1 },
+        ]
+    );
+}

@@ -23,7 +23,7 @@ use crate::session_plan::{
 use crate::{Capabilities, Error, PackedGroupStatus, Result, SessionMemory, SessionPlan};
 use dx_uapi::{Command, Direction, DmaBuffer, FastGraph, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
 use dxnn::{DType, Model};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hasher as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ mod tests;
 mod verify;
 use arena::ArenaState;
 pub use arena::{Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, MAX_BATCH, PackedMember};
-pub use packed::{Place, check_packed, packed_commands, packed_places};
+pub use packed::{Place, check_packed, packed_commands, packed_pair_commands, packed_places};
 pub use resident::{ResidentCall, ResidentSession};
 pub use verify::SharedWeightReport;
 use verify::{ArenaTables, SharedWeights};
@@ -225,7 +225,8 @@ pub enum ExecTiming {
 }
 
 impl ExecTiming {
-    fn as_single(&self) -> Option<SingleExec> {
+    /// Get the timing of an individually submitted graph.
+    pub fn as_single(&self) -> Option<SingleExec> {
         match *self {
             Self::Single(span) => Some(SingleExec::Sync(span)),
             Self::AsyncIoctls { submit, wait } => Some(SingleExec::AsyncIoctls { submit, wait }),
@@ -307,6 +308,16 @@ struct Group {
     compact: bool,
 }
 
+struct LoadOptions {
+    verify_shared_weights: bool,
+    require_abi4: bool,
+    arena: Option<Arena>,
+    arena_io: Vec<(u32, u32)>,
+    allow_arena_io_fallback: bool,
+    compact_rows: (bool, bool),
+    packed_groups: packed::PackedGroups,
+}
+
 fn group_fits_window((input, arena, extent): (u64, u64, u64), compact: bool, device: u64, window: u64) -> bool {
     let host_output = if compact { extent } else { arena };
     input + arena <= device && PAGE + input + host_output <= window
@@ -370,7 +381,12 @@ impl SessionPlan {
     /// ABI 3 drivers before uploading weights or scheduling the session. Synchronous
     /// execution (`async_reap = false`) remains the default unless opted in.
     pub fn load_checked_fast(self, spin_us: u32) -> Result<Session> {
-        Session::open(self, Submission::Fast, spin_us, 0, &[], None, true)
+        self.load_checked_fast_with_groups(spin_us, &[])
+    }
+
+    /// Like [`SessionPlan::load_checked_fast`], with resident shared-input groups.
+    pub fn load_checked_fast_with_groups(self, spin_us: u32, groups: &[(usize, usize)]) -> Result<Session> {
+        Session::open(self, Submission::Fast, spin_us, 0, groups, None, true)
     }
 
     /// Load with shared-input groups (see [`Session::with_groups`]).
@@ -472,6 +488,8 @@ impl Session {
             weights,
             verify_shared_weights,
             arena,
+            arena_io,
+            allow_arena_io_fallback,
             compact_prefill_outputs,
             compact_decode_groups,
             packed_groups,
@@ -529,13 +547,15 @@ impl Session {
             spin_us,
             fast_graphs,
             pinned_io.map(|(range, _)| range),
-            (
+            LoadOptions {
                 verify_shared_weights,
                 require_abi4,
                 arena,
-                (compact_prefill_outputs, compact_decode_groups),
+                arena_io,
+                allow_arena_io_fallback,
+                compact_rows: (compact_prefill_outputs, compact_decode_groups),
                 packed_groups,
-            ),
+            },
         )?;
         Ok(s)
     }
@@ -547,13 +567,15 @@ impl Session {
         spin_us: u32,
         fast_graphs: usize,
         pinned_io: Option<Range<usize>>,
-        (verify_shared_weights, require_abi4, arena, compact_rows, packed_groups): (
-            bool,
-            bool,
-            Option<Arena>,
-            (bool, bool),
-            packed::PackedGroups,
-        ),
+        LoadOptions {
+            verify_shared_weights,
+            require_abi4,
+            arena,
+            arena_io,
+            allow_arena_io_fallback,
+            compact_rows,
+            packed_groups,
+        }: LoadOptions,
     ) -> Result<()> {
         if fast_graphs > self.graphs.len() {
             return Err(Error::invalid("invalid fast graph count"));
@@ -575,30 +597,45 @@ impl Session {
         self.fast_caps = caps;
         let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
         let mut fast = caps.version != 0 && fast_end <= max_plans;
+        let packed_arena = !arena_io.is_empty();
+        if packed_arena
+            && (!require_abi4
+                || arena.is_none()
+                || caps.channels != 3
+                || caps.max_ops < 2
+                || arena_io.iter().any(|&(input, output)| input == 0 || !input.is_multiple_of(64) || output == 0)
+                || max_plans < fast_end + self.group_specs.len() + 3)
+        {
+            return Err(Error::runtime(
+                "paired arena requires checked fast execution, two batch members and spare slots",
+            ));
+        }
         if fast && spin_us > caps.max_spin_us {
             return Err(Error::invalid("spin budget too large"));
         }
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
         let packed_requested = packed_groups.requested();
-        let mut compact = if (compact_rows.0 || compact_rows.1 || packed_requested != 0) && fast && arena.is_none() {
-            let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
-            let (groups, status) = packed::prepare_groups(
-                paths,
-                &models,
-                &self.group_specs,
-                (top, activation_end),
-                compact_rows,
-                (packed_groups, max_packed_ops(&self.device, &caps, top)),
-            )?;
-            self.packed_group_status = status;
-            groups
-        } else {
-            if packed_requested != 0 {
-                self.packed_group_status.reason = Some("device_limits");
-            }
-            BTreeMap::new()
-        };
+        let mut compact =
+            if (compact_rows.0 || compact_rows.1 || packed_requested != 0) && fast && (arena.is_none() || packed_arena)
+            {
+                let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
+                let (groups, status) = packed::prepare_groups(
+                    paths,
+                    &models,
+                    &self.group_specs,
+                    (top, activation_end),
+                    compact_rows,
+                    (packed_groups, max_packed_ops(&self.device, &caps, top)),
+                )?;
+                self.packed_group_status = status;
+                groups
+            } else {
+                if packed_requested != 0 {
+                    self.packed_group_status.reason = Some("device_limits");
+                }
+                BTreeMap::new()
+            };
         let compact_bytes = compact.values().map(|g| g.bytes).sum::<u64>();
         let mut original_top = top;
         let top = top - compact_bytes;
@@ -613,6 +650,14 @@ impl Session {
         };
         self.available = arena_base.unwrap_or(top) - PAGE;
         self.device_available = self.available;
+        if packed_arena {
+            for &(first, count) in &self.group_specs {
+                let (input, output, _) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+                if input + output > self.device_available {
+                    return Err(Error::runtime("graph group activations overlap the paired arena"));
+                }
+            }
+        }
         self.arena_end = activation_end;
         self.used = weights.memory.device_bytes() + compact_bytes + arena.as_ref().map_or(0, |a| a.bytes);
         if self.submission == Submission::Fast && !fast {
@@ -670,6 +715,13 @@ impl Session {
                 self.available,
                 pinned_io.as_ref(),
             );
+            let window_limit = max_map.min(self.available + PAGE);
+            for &(input, output) in &arena_io {
+                let need = align_page(PAGE + u64::from(input) + u64::from(output));
+                if need <= window_limit {
+                    bytes = bytes.max(need);
+                }
+            }
             if packed_requested != 0 {
                 for (&(first, count), group) in &compact {
                     if first + count <= fast_end
@@ -684,6 +736,7 @@ impl Session {
                 }
             }
             let mut mapped = false;
+            let mut tried_arena_io = BTreeSet::new();
             loop {
                 for i in 0..fast_end {
                     coherent[i] = mapping_size(&self.graphs[i].model) <= bytes
@@ -709,13 +762,33 @@ impl Session {
                     let packed = compact.get(&(first, count));
                     let extent = packed.map_or(plain_extent, |g| g.extent);
                     let window = any_coh && coherent[first..first + count].iter().all(|&c| c);
-                    if !(window && group_fits_window((input, arena, extent), packed.is_some(), top - PAGE, bytes)) {
+                    if !(window
+                        && group_fits_window((input, arena, extent), packed.is_some(), self.device_available, bytes))
+                    {
                         let extent =
                             u32::try_from(extent).map_err(|_| Error::invalid("graph group output too large"))?;
                         self.buffer(false, PAGE as u32, input as u32, Direction::HostToCard)?;
                         self.buffer(true, (PAGE + input) as u32, extent, Direction::CardToHost)?;
                         group_ok &= self.pinned == self.inputs.len() + self.outputs.len();
                     }
+                }
+                for &(input, output) in &arena_io {
+                    if PAGE + u64::from(input) + u64::from(output) > bytes {
+                        if allow_arena_io_fallback {
+                            if tried_arena_io.insert((false, input)) {
+                                self.try_arena_buffer(false, PAGE as u32, input, Direction::HostToCard)?;
+                            }
+                            if self.inputs.contains_key(&input) && tried_arena_io.insert((true, output)) {
+                                self.try_arena_buffer(true, PAGE as u32 + input, output, Direction::CardToHost)?;
+                            }
+                        } else {
+                            self.buffer(false, PAGE as u32, input, Direction::HostToCard)?;
+                            self.buffer(true, PAGE as u32 + input, output, Direction::CardToHost)?;
+                        }
+                    }
+                }
+                if packed_arena && !allow_arena_io_fallback && self.pinned != self.inputs.len() + self.outputs.len() {
+                    return Err(Error::runtime("paired arena DMA buffers unavailable"));
                 }
                 if !group_ok || (!pinned && !coherent[..fast_end].iter().all(|&c| c)) {
                     break;
@@ -783,6 +856,9 @@ impl Session {
             // Batched outputs follow the input in the mapping, below the first command blob.
             self.available = self.available.min(window - PAGE);
             self.account_arena(PAGE + self.available);
+        }
+        if packed_arena {
+            self.batch_capacity = caps.max_ops;
         }
         let base = self.device.info.mem_addr;
         for i in 0..fast_end {
@@ -1118,6 +1194,23 @@ impl Session {
         self.pinned += usize::from(self.device.pin(id, bytes, dir)?);
         if output { &mut self.outputs } else { &mut self.inputs }.insert(bytes, id);
         Ok(id)
+    }
+
+    fn try_arena_buffer(&mut self, output: bool, offset: u32, bytes: u32, dir: Direction) -> Result<()> {
+        let pool = if output { &mut self.outputs } else { &mut self.inputs };
+        if pool.contains_key(&bytes) || u64::from(offset) + u64::from(bytes) > self.device.info.mem_size {
+            return Ok(());
+        }
+        let id = match self.device.os.alloc(bytes as usize) {
+            Ok(id) => id,
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => return Ok(()),
+            Err(error) => return Err(Error::system("DMA allocation", &error)),
+        };
+        if self.device.pin(id, bytes, dir)? {
+            pool.insert(bytes, id);
+            self.pinned += 1;
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

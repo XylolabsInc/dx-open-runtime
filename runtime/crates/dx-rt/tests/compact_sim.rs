@@ -62,14 +62,14 @@ fn check_span(addr: usize, count: usize, len: usize, stride: usize, limit: usize
 
 impl Program for CommandSimProgram {
     fn decode(commands: &[u8], layout: Layout) -> io::Result<Self> {
-        if commands.is_empty() || commands.len() % COMMAND_BYTES as usize != 0 {
+        if commands.is_empty() || !commands.len().is_multiple_of(COMMAND_BYTES as usize) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid command stream length"));
         }
         if layout.input_kind != InputKind::F32 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected F32 input"));
         }
         let mut records = Vec::with_capacity(commands.len() / COMMAND_BYTES as usize);
-        for (idx, chunk) in commands.chunks_exact(COMMAND_BYTES as usize).enumerate() {
+        for (idx, chunk) in commands.as_chunks::<{ COMMAND_BYTES as usize }>().0.iter().enumerate() {
             let mut w = [0u32; WORDS];
             for (dst, b) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
                 *dst = u32::from_le_bytes(*b);

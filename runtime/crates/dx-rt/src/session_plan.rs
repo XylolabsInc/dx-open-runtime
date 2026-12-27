@@ -45,6 +45,8 @@ pub struct SessionPlan {
     pub(crate) weights: WeightLayout,
     pub(crate) verify_shared_weights: bool,
     pub(crate) arena: Option<crate::session::Arena>,
+    pub(crate) arena_io: Vec<(u32, u32)>,
+    pub(crate) allow_arena_io_fallback: bool,
     pub(crate) compact_prefill_outputs: bool,
     pub(crate) packed_groups: crate::session::packed::PackedGroups,
     pub(crate) compact_decode_groups: bool,
@@ -75,6 +77,8 @@ impl SessionPlan {
             weights,
             verify_shared_weights: false,
             arena: None,
+            arena_io: Vec::new(),
+            allow_arena_io_fallback: false,
             compact_prefill_outputs,
             compact_decode_groups,
             packed_groups: Default::default(),
@@ -131,6 +135,11 @@ impl SessionPlan {
 
     pub fn models(&self) -> &[Model] {
         &self.models
+    }
+
+    /// Earlier graph whose byte-identical WEIGHT section this graph uses.
+    pub fn weight_owner(&self, graph: usize) -> Option<usize> {
+        self.weights.owners.get(graph).copied()
     }
 
     /// Storage for the graph set with a single-graph activation arena.
