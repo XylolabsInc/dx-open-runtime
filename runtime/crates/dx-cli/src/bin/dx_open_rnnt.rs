@@ -174,6 +174,8 @@ fn run() -> Result<()> {
         Engine::Device(Box::new(pack.open(graphs, o.submission, o.spin_us)?))
     };
 
+    let device = if o.sim.is_some() || dx_rt::SIMULATED { "simulated" } else { "card" };
+    dx_llm::driver::write_path_info(Some(output), env!("CARGO_BIN_NAME"), device, &[])?;
     let mut skipped = 0;
     for path in &o.feats {
         let (stem, feats, in_frames) = match read_clip(path, &dims) {

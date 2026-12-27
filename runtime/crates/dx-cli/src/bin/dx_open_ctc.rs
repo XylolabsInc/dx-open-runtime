@@ -134,6 +134,8 @@ fn run() -> Result<()> {
     let dims = engine.dims().clone();
     let vocab = dims.vocab;
 
+    let device = if o.sim.is_some() || dx_rt::SIMULATED { "simulated" } else { "card" };
+    dx_llm::driver::write_path_info(Some(output), env!("CARGO_BIN_NAME"), device, &[])?;
     let mut too_short = 0;
     for feat_path in &o.feats {
         let stem = feat_path

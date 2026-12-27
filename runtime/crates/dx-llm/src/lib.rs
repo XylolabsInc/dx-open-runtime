@@ -21,6 +21,7 @@ pub mod moe;
 pub mod multimodal;
 pub mod npu_attn;
 mod pack;
+pub mod paths;
 mod prefill;
 mod quant;
 pub mod resident;
@@ -318,6 +319,9 @@ pub trait Engine {
     /// Logits of the last predicting step.
     fn output(&self) -> &[f32];
     fn residency(&self) -> Residency;
+    fn packed_group_path(&self) -> Option<paths::PathReceipt> {
+        None
+    }
     /// Report the read-back performed before the execution window was mapped.
     fn post_load_weight_report(&self) -> Result<SharedWeightReport> {
         Ok(SharedWeightReport::default())

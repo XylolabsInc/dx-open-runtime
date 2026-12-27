@@ -15,9 +15,22 @@ use crate::{Error, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
 
-/// Opt-in switch for the bit-exact cache-blocked host mixer and SIMD DeltaNet path.
-fn fast_host_enabled() -> bool {
-    std::env::var_os("DX_QWEN35_FAST_HOST").is_some_and(|v| v == "1")
+use crate::paths::PathReceipt;
+use dx_rt::PathSwitch;
+
+const FAST_HOST_ENV: &str = "DX_QWEN35_FAST_HOST";
+
+fn host_path(request: PathSwitch, simd: Option<&'static str>, linear: bool, width: usize) -> PathReceipt {
+    let level = simd.ok_or("simd_unavailable").and_then(|level| {
+        if !linear {
+            Err("no_deltanet_layers")
+        } else if width < if level == "avx2" { 8 } else { 4 } {
+            Err("deltanet_width")
+        } else {
+            Ok(level)
+        }
+    });
+    PathReceipt::fast("qwen35_host", request, level)
 }
 
 struct Layer {
@@ -87,11 +100,13 @@ pub struct Qwen35 {
     prefill: PrefillSets,
     delta: delta::Scratch,
     fast_host: bool,
+    pub(super) host_path: PathReceipt,
 }
 
 impl Qwen35 {
     pub fn open(pack: &Path, proj: &Projector, context: usize, workers: usize) -> Result<Self> {
-        Self::open_with_fast_host(pack, proj, context, workers, fast_host_enabled())
+        let request = PathSwitch::read(FAST_HOST_ENV);
+        Self::open_with_fast_host(pack, proj, context, workers, request, crate::host_simd::simd_level(false))
     }
 
     fn open_with_fast_host(
@@ -99,7 +114,8 @@ impl Qwen35 {
         proj: &Projector,
         context: usize,
         workers: usize,
-        fast_host: bool,
+        request: PathSwitch,
+        simd: Option<&'static str>,
     ) -> Result<Self> {
         let mut c = Common::open(pack)?;
         let d = &c.dims;
@@ -127,6 +143,8 @@ impl Qwen35 {
         if linear && (k == 0 || dk == 0 || dv == 0 || hv == 0 || hk == 0 || !hv.is_multiple_of(hk)) {
             return Err(Error::runtime("invalid qwen35 DeltaNet dimensions"));
         }
+        let host_path = host_path(request, simd, linear, dv);
+        let fast_host = host_path.mode == "fast";
         let (key_dim, value_dim) = (hk * dk, hv * dv);
         let conv_dim = 2 * key_dim + value_dim;
         let s = Shape { h, kv, hd, hk, hv, dk, dv, k, conv_dim, key_dim, value_dim, eps, context };
@@ -218,6 +236,7 @@ impl Qwen35 {
             prefill,
             delta,
             fast_host,
+            host_path,
         })
     }
 
@@ -980,6 +999,23 @@ mod tests {
     }
 
     #[test]
+    fn host_receipt_names_fallbacks() {
+        let baseline = host_path(PathSwitch::Unset, Some("avx2"), true, 8);
+        assert_eq!(baseline.to_string(), "path=qwen35_host mode=default level=reference source=default");
+        let fast = host_path(PathSwitch::On, Some("avx2"), true, 8);
+        assert_eq!(fast.to_string(), "path=qwen35_host mode=fast level=avx2 source=env");
+        for (switch, simd, linear, width, reason) in [
+            (PathSwitch::On, None, true, 8, "simd_unavailable"),
+            (PathSwitch::On, Some("avx2"), false, 8, "no_deltanet_layers"),
+            (PathSwitch::On, Some("avx2"), true, 7, "deltanet_width"),
+            (PathSwitch::Invalid, Some("avx2"), true, 8, "invalid_value"),
+        ] {
+            let path = host_path(switch, simd, linear, width);
+            assert_eq!((path.mode, path.level, path.reason), ("default", "reference", Some(reason)));
+        }
+    }
+
+    #[test]
     fn decode_only_pack_populates_conv_taps_only_when_fast_host_enabled() {
         let (pack, vocab, width) = build_qwen35_fixture();
         let opts = ProjectorOptions {
@@ -1000,8 +1036,8 @@ mod tests {
         assert_eq!(p_ref.prefill_seq, 0);
         assert_eq!(p_fast.prefill_seq, 0);
 
-        let mut m_ref = Qwen35::open_with_fast_host(&pack.0, &p_ref, 64, 1, false).unwrap();
-        let mut m_fast = Qwen35::open_with_fast_host(&pack.0, &p_fast, 64, 4, true).unwrap();
+        let mut m_ref = Qwen35::open_with_fast_host(&pack.0, &p_ref, 64, 1, PathSwitch::Off, None).unwrap();
+        let mut m_fast = Qwen35::open_with_fast_host(&pack.0, &p_fast, 64, 4, PathSwitch::On, Some("avx2")).unwrap();
         for y in &m_ref.layers {
             assert!(y.conv_taps.is_empty(), "decode-only pack must not allocate conv_taps when fast_host=false");
         }

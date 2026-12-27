@@ -5,7 +5,9 @@
 #[path = "../version.rs"]
 mod version;
 
-use dx_llm::driver::{Options as RunOptions, number, run_multimodal_prompt, write_run_info};
+use dx_llm::driver::{
+    Options as RunOptions, number, run_multimodal_prompt, write_path_info, write_run_info_with_paths,
+};
 use dx_llm::multimodal::{
     AudioPreset, AudioSpec, EmbedSpec, MediaInputs, Splice, VisionPreset, VisionSpec, parse_deepstack_arg,
     parse_splice_arg,
@@ -458,7 +460,9 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
         reference: o.reference.clone(),
         profiler: profiler.clone(),
     };
-    write_run_info(&options.output, env!("CARGO_BIN_NAME"), o.numerics, o.kv_dtype, o.prefill)?;
+    let packing =
+        engine.packed_group_path().unwrap_or_else(|| dx_llm::paths::inactive_packed_groups("resident_decoder"));
+    write_run_info_with_paths(&options.output, env!("CARGO_BIN_NAME"), o.numerics, o.kv_dtype, o.prefill, &[packing])?;
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;
@@ -714,6 +718,7 @@ fn run_embed(engine: &mut dense::Decoder, o: &Options, start: Instant) -> Result
         engine.post_load_weight_report()?.check("post_load")?;
     }
     let output = o.output.clone().expect("validated");
+    write_path_info(Some(&output), env!("CARGO_BIN_NAME"), if sim { "simulated" } else { "card" }, &[])?;
     if o.pack_texts {
         embed_packed(engine, o, &output)?;
     }
@@ -1022,6 +1027,7 @@ fn run_ling3_host(args: &[String]) -> Result<()> {
     let (cfg, weights, mut npu) = dx_llm::ling3::host::load_layers(&ckpt, o.threads, o.layers)?;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3-host: loaded {} in {:.1} s", ckpt.display(), start.elapsed().as_secs_f64());
+    write_path_info(None, env!("CARGO_BIN_NAME"), "host", &[])?;
     ling3_prompts("ling3-host", &mut runner, &mut npu, &o)
 }
 
@@ -1075,6 +1081,7 @@ fn run_ling3(args: &[String]) -> Result<()> {
     if !npu.has_head() {
         eprintln!("ling3: the pack has no head; logits are zero and the tokens mean nothing");
     }
+    write_path_info(o.trace.as_deref(), env!("CARGO_BIN_NAME"), if sim { "simulated" } else { "card" }, &[])?;
     if !profile {
         return ling3_prompts("ling3", &mut runner, &mut npu, &o);
     }
@@ -1121,6 +1128,7 @@ fn run_ling3_sim(args: &[String]) -> Result<()> {
     if !npu.has_head() {
         eprintln!("ling3-sim: the pack has no head; logits are zero and the tokens mean nothing");
     }
+    write_path_info(o.trace.as_deref(), env!("CARGO_BIN_NAME"), "simulated", &[])?;
     let r = ling3_prompts("ling3-sim", &mut runner, &mut npu, &o);
     let dev = npu.device();
     eprintln!("ling3-sim: {} dxcc-sim calls, {:.0} ms in the simulator", dev.calls, dev.ms);

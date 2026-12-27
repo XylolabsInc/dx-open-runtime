@@ -8,6 +8,7 @@
 //! directory, scored against it into `<stem>.stats`.
 
 use crate::multimodal::{PromptPlan, Splice};
+use crate::paths::PathReceipt;
 use crate::sample::{Mt19937_64, sample};
 use crate::{Engine, Error, KvDtype, Numerics, Result, Timing, ms};
 use dx_profiler::{HostOpKind, Profiler};
@@ -159,20 +160,52 @@ fn math_fingerprint() -> String {
     format!("{:08x}", bits.fold(0x811c_9dc5_u32, |h, b| (h ^ b).wrapping_mul(0x0100_0193)))
 }
 
-/// Write `run.json` into the output folder: the host arithmetic that a second run needs to give
-/// the same logits, and whether a card or the simulator ran the graphs.
+/// Write the run's reproducibility fields and log its host math path.
 pub fn write_run_info(output: &Path, tool: &str, numerics: Numerics, kv_dtype: KvDtype, prefill: bool) -> Result<()> {
-    let info = serde_json::json!({
+    write_run_info_with_paths(output, tool, numerics, kv_dtype, prefill, &[])
+}
+
+/// Write run metadata and log each realized path once before inference.
+pub fn write_run_info_with_paths(
+    output: &Path,
+    tool: &str,
+    numerics: Numerics,
+    kv_dtype: KvDtype,
+    prefill: bool,
+    paths: &[PathReceipt],
+) -> Result<()> {
+    let mut info = run_info(tool, if dx_rt::SIMULATED { "simulated" } else { "card" });
+    info["numerics"] = numerics.name().into();
+    info["kv_dtype"] = kv_dtype.name().into();
+    info["prefill"] = prefill.into();
+    record_paths(Some(output), info, paths)
+}
+
+/// Record startup paths for a program without language-model run options.
+pub fn write_path_info(output: Option<&Path>, tool: &str, device: &str, paths: &[PathReceipt]) -> Result<()> {
+    record_paths(output, run_info(tool, device), paths)
+}
+
+fn run_info(tool: &str, device: &str) -> serde_json::Value {
+    serde_json::json!({
         "tool": tool,
-        "device": if dx_rt::SIMULATED { "simulated" } else { "card" },
+        "device": device,
         "arch": std::env::consts::ARCH,
         "libm": math_fingerprint(),
-        "numerics": numerics.name(),
-        "kv_dtype": kv_dtype.name(),
-        "prefill": prefill,
-    });
-    let path = output.join("run.json");
-    std::fs::write(&path, format!("{info:#}\n")).map_err(write_err(&path))
+    })
+}
+
+fn record_paths(output: Option<&Path>, mut info: serde_json::Value, paths: &[PathReceipt]) -> Result<()> {
+    let paths = std::iter::once(crate::paths::host_math()).chain(paths.iter().copied());
+    if let Some(output) = output {
+        info["paths"] = serde_json::Value::Array(paths.clone().map(PathReceipt::json).collect());
+        let path = output.join("run.json");
+        std::fs::write(&path, format!("{info:#}\n")).map_err(write_err(&path))?;
+    }
+    for receipt in paths {
+        eprintln!("{receipt}");
+    }
+    Ok(())
 }
 
 fn create(path: &Path) -> Result<BufWriter<File>> {

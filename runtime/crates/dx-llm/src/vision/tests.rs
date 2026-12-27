@@ -145,9 +145,28 @@ fn attention_round(attention: &mut Attention, (rows, heads, kv_heads, hd): (usiz
 }
 
 #[test]
+fn vision_receipt_matches_allocated_attention_path() {
+    use dx_rt::PathSwitch;
+    for (request, simd, mode, level, reason) in [
+        (PathSwitch::Unset, Some("avx512"), "default", "reference", None),
+        (PathSwitch::Off, Some("avx512"), "default", "reference", None),
+        (PathSwitch::On, Some("avx512"), "fast", "avx512", None),
+        (PathSwitch::On, Some("avx2"), "fast", "avx2", None),
+        (PathSwitch::On, None, "default", "reference", Some("simd_unavailable")),
+        (PathSwitch::Invalid, Some("avx512"), "default", "reference", Some("invalid_value")),
+    ] {
+        let path = math::attention_path(request, simd);
+        let attn = Attention::with_fast(8, 2, 4, 8, path.mode == "fast").unwrap();
+        assert_eq!((path.mode, path.level, path.reason), (mode, level, reason));
+        assert_eq!(attn.uses_fast_buffers(), mode == "fast");
+        assert_eq!(attn.uses_default_buffers(), mode == "default");
+    }
+}
+
+#[test]
 fn attention_new_follows_env_flag() {
     let attn = Attention::new(8, 2, 4, 8).unwrap();
-    if crate::flag(FAST_ATTN_ENV) {
+    if crate::flag(FAST_ATTN_ENV) && crate::host_simd::simd_level(true).is_some() {
         assert!(attn.uses_fast_buffers(), "{FAST_ATTN_ENV}=1 must omit full scores/context buffers");
     } else {
         assert!(attn.uses_default_buffers(), "default Attention::new must allocate full scores/context buffers");

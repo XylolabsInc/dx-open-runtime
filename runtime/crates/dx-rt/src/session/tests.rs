@@ -1580,12 +1580,44 @@ fn packed_groups_keep_unsupported_and_over_budget_groups_plain() {
     let plain =
         SessionPlan::open(&paths).unwrap().with_compact_prefill_outputs(false).with_compact_decode_groups(false);
     let plain_memory = plain.memory_for(Submission::Fast, &groups, None).unwrap();
+    let switch = crate::PathSwitch::read("DX_PACKED_GROUPS");
+    if crate::PathSwitch::read("DX_CHECK_OUTPUTS") == crate::PathSwitch::On {
+        // Output validation requires original group layouts.
+        let plan = plain.with_packed_groups(&groups, 3 * PAGE).unwrap();
+        assert_eq!(plan.memory_for(Submission::Fast, &groups, None).unwrap(), plain_memory);
+        let _card = MockCard::fresh();
+        let session = plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+        assert_eq!(session.packed_group_status(), crate::PackedGroupStatus::inactive(switch, "output_check"));
+        return;
+    }
     let mut plan = plain;
-    plan.packed_groups = packed::PackedGroups::new(&paths, plan.models(), &groups, 3 * PAGE).unwrap();
+    plan.packed_groups =
+        packed::PackedGroups::new(&paths, plan.models(), &groups, 3 * PAGE, crate::PathSwitch::On).unwrap();
     let planned = plan.memory_for(Submission::Fast, &groups, None).unwrap();
     assert_eq!(planned.graph_bytes - plain_memory.graph_bytes, 3 * PAGE);
     let _card = MockCard::fresh();
+    let mut preview =
+        SessionPlan::open(&paths).unwrap().with_compact_prefill_outputs(false).with_compact_decode_groups(false);
+    preview.packed_groups =
+        packed::PackedGroups::new(&paths, preview.models(), &groups, 3 * PAGE, crate::PathSwitch::On).unwrap();
     let session = plan.load_with_groups(Submission::Fast, 0, &groups).unwrap();
+    let preview = session.preview_packed_groups(preview.packed_group_preview(), &groups).unwrap();
+    assert_eq!(preview.groups, 1);
+    assert_eq!(preview.reason, Some("layout_checks,command_budget"));
+    assert_eq!(session.packed_group_status(), preview);
+    let via_env = SessionPlan::open(&paths)
+        .unwrap()
+        .with_compact_prefill_outputs(false)
+        .with_compact_decode_groups(false)
+        .with_packed_groups(&groups, 3 * PAGE)
+        .unwrap();
+    let via_env = session.preview_packed_groups(via_env.packed_group_preview(), &groups).unwrap();
+    assert_eq!(via_env.switch, switch);
+    if !switch.enabled(true) {
+        assert_eq!((via_env.groups, via_env.reason), (0, None));
+    } else {
+        assert_eq!((via_env.groups, via_env.reason), (preview.groups, preview.reason));
+    }
     assert_eq!(session.residency().graph_bytes, planned.graph_bytes);
     for ((first, _), expected) in groups.into_iter().zip([1216, 192, 1216]) {
         assert_eq!(session.group_output_extent(session.group_of(first).unwrap()), Some(expected));

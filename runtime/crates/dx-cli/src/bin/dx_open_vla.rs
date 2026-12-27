@@ -309,6 +309,8 @@ fn run() -> Result<bool> {
     }
     let mut model = Vla::open(&pack, weights)?;
     model.set_exact_host_math(a.exact_host_math);
+    let device = if dx_rt::SIMULATED { "simulated" } else { "card" };
+    dx_llm::driver::write_path_info(Some(&output), env!("CARGO_BIN_NAME"), device, &[])?;
     for (done, (path, stem)) in a.observations.iter().zip(inputs).enumerate() {
         // A stop file ends the run between observations, never inside one: the device hold
         // creates it shortly before its deadline so no submission is cut off.

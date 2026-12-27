@@ -1302,20 +1302,28 @@ fn sharded_ffn_plan_validates_decode_and_s16_and_rejects_gaps_orphans_and_mismat
         async_reap: false,
     };
     let plan = |sharded: bool| {
-        Projector::plan_with_sharding(&dir, vocab, d, &opts, false, sharded, |path, g| {
-            let mut m = mock_f32_model(g, g.seq > 1);
-            if path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.contains("_s")) {
-                let out = &mut m.outputs[0];
-                out.channels *= 2;
-                out.bytes *= 2;
-                out.stride *= 2;
-                let axis = if out.shape.len() == 4 { 1 } else { out.shape.len() - 1 };
-                out.shape[axis] *= 2;
-                m.output_bytes *= 2;
-                m.output_arena *= 2;
-            }
-            Ok(m)
-        })
+        Projector::plan_with_sharding(
+            &dir,
+            vocab,
+            d,
+            &opts,
+            false,
+            if sharded { dx_rt::PathSwitch::On } else { dx_rt::PathSwitch::Off },
+            |path, g| {
+                let mut m = mock_f32_model(g, g.seq > 1);
+                if path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.contains("_s")) {
+                    let out = &mut m.outputs[0];
+                    out.channels *= 2;
+                    out.bytes *= 2;
+                    out.stride *= 2;
+                    let axis = if out.shape.len() == 4 { 1 } else { out.shape.len() - 1 };
+                    out.shape[axis] *= 2;
+                    m.output_bytes *= 2;
+                    m.output_arena *= 2;
+                }
+                Ok(m)
+            },
+        )
     };
 
     // Unsharded pack loads cleanly with zero groups.
@@ -1372,8 +1380,10 @@ fn sharded_ffn_plan_validates_decode_and_s16_and_rejects_gaps_orphans_and_mismat
 fn apply_live_residency_handles_compaction_fallback_without_underflow() {
     let f = Fixture::new(false, Sets::Legacy);
     let (mut proj, _) =
-        Projector::plan_with_sharding(&f.dir, VOCAB, WIDTH, &f.options(), false, false, |_, g| Ok(mock_model(g)))
-            .unwrap();
+        Projector::plan_with_sharding(&f.dir, VOCAB, WIDTH, &f.options(), false, dx_rt::PathSwitch::Off, |_, g| {
+            Ok(mock_model(g))
+        })
+        .unwrap();
     let base_graphs = 500u64 << 20;
     let compact_overhead = 7_500u64 << 10;
     let planned =

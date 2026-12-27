@@ -7,6 +7,7 @@
 
 mod device;
 mod error;
+mod path_switch;
 mod runtime;
 mod session;
 mod session_plan;
@@ -39,11 +40,13 @@ mod sim_device;
 pub use dx_uapi::{Capabilities, DeviceInfo, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result, catch_panic};
+pub use path_switch::PathSwitch;
 pub use runtime::Runtime;
+pub use session::packed::PackedGroupStatus;
 pub use session::{
     Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan,
-    ExecTiming, MAX_BATCH, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session, SharedWeightReport,
-    SingleExec, Submission, check_packed, packed_commands, packed_places,
+    ExecTiming, MAX_BATCH, PackedGroupPreview, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session,
+    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_places,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 

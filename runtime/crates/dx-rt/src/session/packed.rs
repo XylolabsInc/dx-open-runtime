@@ -7,9 +7,9 @@
 //! A list can also read its input further into the group's input, so that members need not share one.
 
 use super::{
-    Device, DmaBuffer, Error, FastGraph, Model, PAGE, ResidentGraph, Result, align_page, chunks, group_extent,
-    read_chunk, reopen,
+    Device, DmaBuffer, Error, FastGraph, Model, PAGE, Result, align_page, chunks, group_extent, read_chunk, reopen,
 };
+use crate::PathSwitch;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -55,7 +55,7 @@ pub(crate) fn compact_group_bytes_for(models: &[&Model], compact_multirow: bool,
     models.iter().map(|m| align_page(u64::from(m.rmap.size))).sum()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Checks {
     Existing,
     Packed,
@@ -79,40 +79,94 @@ struct CompactMember {
 type GroupSpec = (usize, usize);
 
 #[derive(Debug, Default)]
-pub(crate) struct PackedGroups(BTreeMap<GroupSpec, Option<CompactGroup>>);
+pub(crate) struct PackedGroups {
+    candidates: BTreeMap<GroupSpec, Option<CompactGroup>>,
+    status: PackedGroupStatus,
+    layout_rejected: bool,
+    budget_rejected: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PackedGroupStatus {
+    pub switch: PathSwitch,
+    /// Installed groups using the validated packed layout.
+    pub groups: usize,
+    pub reason: Option<&'static str>,
+}
+
+impl PackedGroupStatus {
+    pub fn inactive(switch: PathSwitch, reason: &'static str) -> Self {
+        Self { switch, groups: 0, reason: switch.enabled(true).then_some(reason) }
+    }
+}
 
 impl PackedGroups {
-    pub(crate) fn new(paths: &[PathBuf], models: &[Model], groups: &[GroupSpec], mut budget: u64) -> Result<Self> {
-        let mut packed = BTreeMap::new();
+    pub(crate) fn inactive(switch: PathSwitch, reason: &'static str) -> Self {
+        Self { status: PackedGroupStatus::inactive(switch, reason), ..Self::default() }
+    }
+
+    pub(super) fn selection(&self) -> PackedGroupStatus {
+        self.status
+    }
+
+    fn resolve(&self, validated: usize, groups: usize) -> PackedGroupStatus {
+        if self.candidates.is_empty() {
+            return self.status;
+        }
+        let reason = match (self.layout_rejected, self.budget_rejected, groups < validated) {
+            (false, false, false) => None,
+            (true, false, false) => Some("layout_checks"),
+            (false, true, false) => Some("command_budget"),
+            (false, false, true) => Some("device_limits"),
+            (true, true, false) => Some("layout_checks,command_budget"),
+            (true, false, true) => Some("layout_checks,device_limits"),
+            (false, true, true) => Some("command_budget,device_limits"),
+            (true, true, true) => Some("layout_checks,command_budget,device_limits"),
+        };
+        PackedGroupStatus { groups, reason, ..self.status }
+    }
+
+    pub(crate) fn new(
+        paths: &[PathBuf],
+        models: &[Model],
+        groups: &[GroupSpec],
+        mut budget: u64,
+        switch: PathSwitch,
+    ) -> Result<Self> {
+        let mut packed = Self { status: PackedGroupStatus { switch, groups: 0, reason: None }, ..Self::default() };
         for &(first, count) in groups {
             let io = group_extent(models, first, count, |m| m)?;
             let members: Vec<_> = models[first..first + count].iter().collect();
             let bytes = compact_group_bytes_for(&members, true, true);
-            let group = if bytes != 0 && bytes <= budget {
-                CompactGroup::prepare(&paths[first..first + count], &members, io, (true, true), Checks::Packed)?
-            } else {
+            let group = if bytes > budget {
+                packed.budget_rejected = true;
                 None
+            } else {
+                let group =
+                    CompactGroup::prepare(&paths[first..first + count], &members, io, (true, true), Checks::Packed)?;
+                packed.layout_rejected |= group.is_none();
+                group
             };
             if let Some(group) = &group {
                 budget -= group.bytes;
             }
-            if packed.insert((first, count), group).is_some() {
+            if packed.candidates.insert((first, count), group).is_some() {
                 return Err(Error::invalid("duplicate packed graph group"));
             }
         }
-        Ok(Self(packed))
+        Ok(packed)
     }
 
     pub(crate) fn command_bytes(&self, first: usize, count: usize) -> Option<u64> {
-        self.0.get(&(first, count)).map(|g| g.as_ref().map_or(0, |g| g.bytes))
+        self.candidates.get(&(first, count)).map(|g| g.as_ref().map_or(0, |g| g.bytes))
     }
 
     pub(super) fn requested(&self) -> usize {
-        self.0.len()
+        self.candidates.len()
     }
 
     pub(crate) fn check_specs(&self, groups: &[GroupSpec]) -> Result<()> {
-        if self.0.keys().any(|g| !groups.contains(g)) {
+        if self.candidates.keys().any(|g| !groups.contains(g)) {
             return Err(Error::invalid("packed group is missing from the session's groups"));
         }
         Ok(())
@@ -121,33 +175,38 @@ impl PackedGroups {
 
 pub(super) fn prepare_groups(
     paths: &[PathBuf],
-    graphs: &[ResidentGraph],
+    models: &[&Model],
     groups: &[GroupSpec],
     (top, single_end): (u64, u64),
     compact_rows: (bool, bool),
     (mut packed, max_packed_ops): (PackedGroups, usize),
-) -> Result<BTreeMap<GroupSpec, CompactGroup>> {
+) -> Result<(BTreeMap<GroupSpec, CompactGroup>, PackedGroupStatus)> {
     let mut minimum = single_end;
     let mut reserved = 0u64;
     let mut compact = BTreeMap::new();
     let mut candidates = Vec::new();
+    // Keep eligibility information even after taking the prepared lists.
+    let validated = packed.candidates.values().filter(|group| group.is_some()).count();
     for &(first, count) in groups {
-        let io = group_extent(graphs, first, count, |g| &g.model)?;
+        let io = group_extent(models, first, count, |m| m)?;
         minimum = minimum.max(PAGE + align_page(io.0 + io.1));
-        if let Some(group) = packed.0.remove(&(first, count)) {
+        if let Some(group) = packed.candidates.get_mut(&(first, count)) {
             if count <= max_packed_ops
-                && let Some(group) = group
+                && let Some(group) = group.take()
             {
                 candidates.push(((first, count), group));
             }
-        } else if compact_rows.0 || compact_rows.1 {
-            let models: Vec<_> = graphs[first..first + count].iter().map(|g| &g.model).collect();
-            if let Some(group) =
-                CompactGroup::prepare(&paths[first..first + count], &models, io, compact_rows, Checks::Existing)?
-            {
-                reserved = reserved.saturating_add(group.bytes);
-                compact.insert((first, count), group);
-            }
+        } else if (compact_rows.0 || compact_rows.1)
+            && let Some(group) = CompactGroup::prepare(
+                &paths[first..first + count],
+                &models[first..first + count],
+                io,
+                compact_rows,
+                Checks::Existing,
+            )?
+        {
+            reserved = reserved.saturating_add(group.bytes);
+            compact.insert((first, count), group);
         }
     }
     let mut remaining = top.saturating_sub(minimum);
@@ -156,13 +215,16 @@ pub(super) fn prepare_groups(
     } else {
         remaining -= reserved;
     }
+    let mut packed_count = 0;
     for (spec, group) in candidates {
         if group.bytes <= remaining {
             remaining -= group.bytes;
             compact.insert(spec, group);
+            packed_count += 1;
         }
     }
-    Ok(compact)
+    let status = packed.resolve(validated, packed_count);
+    Ok((compact, status))
 }
 
 impl CompactGroup {

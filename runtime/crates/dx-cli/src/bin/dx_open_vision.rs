@@ -156,6 +156,14 @@ fn run(o: Options) -> Result<()> {
         _ => return Err(Error::invalid(USAGE)),
     };
 
+    let device = if o.fp32.is_some() {
+        "host"
+    } else if o.sim.is_some() || dx_rt::SIMULATED {
+        "simulated"
+    } else {
+        "card"
+    };
+    dx_llm::driver::write_path_info(Some(&o.output), TOOL, device, &[vision.attention_path()])?;
     for (path, output) in o.pixels.iter().zip(&outputs) {
         let pixels = vision.read_pixels(path)?;
         for rep in 1..=o.repeat {

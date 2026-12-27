@@ -17,19 +17,23 @@ mod os {
 mod device;
 #[path = "../../dx-rt/src/error.rs"]
 mod error;
+#[path = "../../dx-rt/src/path_switch.rs"]
+mod path_switch;
 #[path = "../../dx-rt/src/session.rs"]
 mod session;
 #[path = "../../dx-rt/src/session_plan.rs"]
 mod session_plan;
 
-pub use dx_uapi::Response;
+pub use dx_uapi::{Capabilities, Response};
 pub use dxnn::{DType, Json, Model, RowInputConversion, Tensor, VlaRowInput};
 pub use error::{Error, ErrorKind, Result};
 pub use mock::{Call, DropEvent, MockCard, MockGuard};
+pub use path_switch::PathSwitch;
+pub use session::packed::PackedGroupStatus;
 pub use session::{
     Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming,
-    MAX_BATCH, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session, SharedWeightReport, SingleExec,
-    Submission, check_packed, packed_commands, packed_places,
+    MAX_BATCH, PackedGroupPreview, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session,
+    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_places,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 

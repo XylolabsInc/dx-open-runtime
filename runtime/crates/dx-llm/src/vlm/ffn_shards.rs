@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Opt-in environment variable guarding VLM sharded fused FFN discovery and execution.
-pub(super) fn enabled() -> bool {
-    std::env::var_os("DX_VLM_SHARDED_FFN").as_deref() == Some("1".as_ref())
+pub(super) fn request() -> dx_rt::PathSwitch {
+    dx_rt::PathSwitch::read("DX_VLM_SHARDED_FFN")
 }
 
 /// Compact decode group command streams by default once `DX_VLM_SHARDED_FFN=1` is opted in,

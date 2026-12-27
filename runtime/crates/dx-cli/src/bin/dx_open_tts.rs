@@ -186,6 +186,8 @@ fn run_cli() -> Result<()> {
     )?;
     let res = dec.residency();
     let record_logits = a.trace || teacher.is_some();
+    let device = if dx_rt::SIMULATED { "simulated" } else { "card" };
+    dx_llm::driver::write_path_info(Some(out_dir), env!("CARGO_BIN_NAME"), device, &[])?;
 
     let mut last = None;
     for rep in 0..a.repeat.max(1) {

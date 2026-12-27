@@ -71,6 +71,7 @@ impl VisionTiming {
 pub struct VisionEncoder {
     pack: Pack,
     pool: Option<ThreadPool>,
+    attention_path: crate::paths::PathReceipt,
 }
 
 impl VisionEncoder {
@@ -78,7 +79,14 @@ impl VisionEncoder {
         if threads == 0 {
             return Err(Error::invalid("vision needs at least one thread"));
         }
-        Ok(Self { pack: Pack::load(dir, model_config)?, pool: crate::pool(threads)? })
+        let pack = Pack::load(dir, model_config)?;
+        let attention_path =
+            math::attention_path(dx_rt::PathSwitch::read(math::FAST_ATTN_ENV), crate::host_simd::simd_level(true));
+        Ok(Self { pack, pool: crate::pool(threads)?, attention_path })
+    }
+
+    pub fn attention_path(&self) -> crate::paths::PathReceipt {
+        self.attention_path
     }
 
     /// Read all processor rows, including padding, and validate the full file. The position tables of
@@ -182,7 +190,7 @@ impl VisionEncoder {
         let mut context = zeroed(rows, q_width)?;
         let mut gate = zeroed(rows, d.ffn)?;
         let mut up = zeroed(rows, d.ffn)?;
-        let mut attn = Attention::new(rows, d.heads, d.head_dim, kv_width)?;
+        let mut attn = Attention::with_fast(rows, d.heads, d.head_dim, kv_width, self.attention_path.mode == "fast")?;
 
         for (layer, weights) in pack.norms.iter().enumerate() {
             let [input, query, key, post_attn, pre_ffn, post_ffn] = weights.each_ref().map(|r| &pack.host[r.clone()]);

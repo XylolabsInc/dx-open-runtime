@@ -84,13 +84,15 @@ impl SessionPlan {
     /// Request packed output for these shared-input groups. Each group that fails validation or
     /// exceeds the extra command budget keeps its original command lists and output layout.
     pub fn with_packed_groups(mut self, groups: &[(usize, usize)], extra_command_budget: u64) -> Result<Self> {
-        if !groups.is_empty()
-            && std::env::var_os("DX_PACKED_GROUPS").as_deref() != Some("0".as_ref())
-            && std::env::var_os("DX_CHECK_OUTPUTS").as_deref() != Some("1".as_ref())
-        {
-            self.packed_groups =
-                crate::session::packed::PackedGroups::new(&self.paths, &self.models, groups, extra_command_budget)?;
-        }
+        use crate::session::packed::PackedGroups;
+        let switch = crate::PathSwitch::read("DX_PACKED_GROUPS");
+        self.packed_groups = if groups.is_empty() || !switch.enabled(true) {
+            PackedGroups::inactive(switch, "no_eligible_groups")
+        } else if std::env::var_os("DX_CHECK_OUTPUTS").as_deref() == Some("1".as_ref()) {
+            PackedGroups::inactive(switch, "output_check")
+        } else {
+            PackedGroups::new(&self.paths, &self.models, groups, extra_command_budget, switch)?
+        };
         Ok(self)
     }
 

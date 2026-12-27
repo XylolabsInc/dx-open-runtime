@@ -264,6 +264,7 @@ pub struct Projector {
     sid: Vec<Option<usize>>,
     /// Installed shared-input groups `(first_sid, shard_count)` for sharded fused FFNs.
     ffn_groups: Vec<(usize, usize)>,
+    ffn_shard_switch: dx_rt::PathSwitch,
     /// Logical fused FFN graph index -> `(first_sid, shard_count)` when sharded (`DX_VLM_SHARDED_FFN=1`).
     ffn_shards: HashMap<usize, (usize, usize)>,
     ffn_low: Vec<f32>,
@@ -356,6 +357,25 @@ impl Projector {
         Ok(p)
     }
 
+    /// Shard groups installed in the live projection session.
+    pub fn ffn_shard_path(&self) -> crate::paths::PathReceipt {
+        let groups = self.session.as_ref().map_or(0, |_| self.ffn_groups.len());
+        let reason = if groups == 0 && self.ffn_shard_switch.enabled(false) {
+            Some(if self.session.is_none() { "host_backend" } else { "no_eligible_shards" })
+        } else {
+            None
+        };
+        let mut receipt = crate::paths::PathReceipt::switched(
+            "ffn_shards",
+            self.ffn_shard_switch,
+            if groups == 0 { "default" } else { "sharded" },
+            if groups == 0 { "standard" } else { "npu" },
+            reason,
+        );
+        receipt.groups = Some(groups);
+        receipt
+    }
+
     /// Enable or disable fast SIMD math on the host BF16 verification path.
     pub fn set_fast(&mut self, fast: bool) {
         self.fast = fast;
@@ -381,14 +401,6 @@ impl Projector {
         let memory = plan.memory_for(submission, &self.ffn_groups, self.pinned_graphs().as_ref())?;
         if !strict {
             eprintln!("planned_device_bytes={}", memory.device_bytes());
-        }
-        if !self.ffn_groups.is_empty() {
-            eprintln!(
-                "sharded_ffn_groups={} compact_decode_groups={} compact_prefill_groups={}",
-                self.ffn_groups.len(),
-                usize::from(plan.compact_decode_groups()),
-                usize::from(plan.compact_prefill_outputs()),
-            );
         }
         self.check_device_memory(memory)?;
         Ok(plan)
@@ -431,7 +443,7 @@ impl Projector {
         strict: bool,
         inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
     ) -> Result<(Self, Vec<PathBuf>)> {
-        Self::plan_with_sharding(pack, vocab, width, o, strict, ffn_shards::enabled(), inspect)
+        Self::plan_with_sharding(pack, vocab, width, o, strict, ffn_shards::request(), inspect)
     }
 
     /// Like [`Projector::plan`], with explicit control over sharded fused FFN discovery.
@@ -441,7 +453,7 @@ impl Projector {
         width: usize,
         o: &ProjectorOptions,
         strict: bool,
-        sharded_ffn: bool,
+        ffn_shard_switch: dx_rt::PathSwitch,
         mut inspect: impl FnMut(&Path, &Graph) -> Result<dx_rt::Model>,
     ) -> Result<(Self, Vec<PathBuf>)> {
         let mut p = Self {
@@ -484,6 +496,7 @@ impl Projector {
             order: Vec::new(),
             sid: Vec::new(),
             ffn_groups: Vec::new(),
+            ffn_shard_switch,
             ffn_shards: HashMap::new(),
             ffn_low: Vec::new(),
             ffn_graphs: 0,
@@ -689,7 +702,7 @@ impl Projector {
             Some(file) => graph_dir.join(file),
             None => graph_dir.join(format!("{}.dxnn", g.name)),
         };
-        let mut discovered_shards = if sharded_ffn {
+        let mut discovered_shards = if ffn_shard_switch.enabled(false) {
             let specs: Vec<ffn_shards::FusedGraphSpec> = p
                 .graphs
                 .iter()
@@ -1924,6 +1937,20 @@ impl std::fmt::Debug for Vlm {
 }
 
 impl Vlm {
+    pub fn qwen_host_path(&self, prefill: bool) -> Option<crate::paths::PathReceipt> {
+        let Kind::Qwen35(model) = &self.model else { return None };
+        let mut receipt = model.host_path;
+        if receipt.mode == "fast"
+            && prefill
+            && self.proj.prefill_seq != 0
+            && (self.prefill_reference || self.prefill_chunked)
+        {
+            receipt.mode = "mixed";
+            receipt.reason = Some("prefill_override");
+        }
+        Some(receipt)
+    }
+
     /// Open the decoder `dims.txt` names; `threads` workers split prefill work.
     pub fn open(pack: &Path, mut proj: Projector, context: usize, threads: usize) -> Result<Self> {
         let dims = Dims::open(&pack.join("dims.txt"))?;

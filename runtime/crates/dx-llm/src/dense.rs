@@ -1312,6 +1312,7 @@ pub struct Decoder {
     logits: Vec<f32>,
     /// None only after a failed bank swap.
     session: Option<Session>,
+    swapped_decode_packing: Option<dx_rt::PackedGroupStatus>,
     prefill_bank: Vec<PathBuf>,
     device: DeviceOptions,
     decode_resident: bool,
@@ -1669,6 +1670,7 @@ impl Decoder {
             return Err(Error::invalid("a pack with an on-NPU down rotation cannot also carry host outliers"));
         }
         let mut prefill_bank = Vec::new();
+        let mut swapped_decode_packing = None;
         let mut loaded = <[Vec<dx_rt::Model>; 2]>::default();
         let mut head_offset = decode.head_offset;
         let mut pf_first = 0;
@@ -1739,14 +1741,15 @@ impl Decoder {
                 pf_paths = pf.paths;
                 load(plan, groups)?
             } else {
-                {
-                    // Dropped before the next plan opens: both may hold a copy of the shared weights.
+                let packing = {
+                    // Drop the decode weight snapshot before planning the prefill bank.
                     let plan = SessionPlan::open(&decode.paths)?;
                     plan.memory_for(device.submission, &decode.groups, None)?;
                     if !decode.groups.is_empty() {
                         loaded[1] = plan.models().to_vec();
                     }
-                }
+                    plan.with_packed_groups(&packed_groups, u64::MAX)?.packed_group_preview()
+                };
                 head_offset = pf.paths.len();
                 let paths = if split { pf.paths.clone() } else { std::mem::take(&mut pf.paths) };
                 prefill_bank = decode.prefill_bank(paths);
@@ -1762,7 +1765,9 @@ impl Decoder {
                         return Err(Error::runtime("prefill graph has rows <= 1"));
                     }
                 }
-                load(plan, &pf.groups)?
+                let prefill = load(plan, &pf.groups)?;
+                swapped_decode_packing = Some(prefill.preview_packed_groups(packing, &decode.groups)?);
+                prefill
             }
         };
 
@@ -1825,6 +1830,7 @@ impl Decoder {
             product: vec![0.0; d.ffn],
             logits: vec![0.0; d.vocab],
             session: Some(session),
+            swapped_decode_packing,
             decode_resident: prefill_bank.is_empty(),
             prefill_bank,
             device,
@@ -1972,6 +1978,7 @@ impl Decoder {
             product: vec![0.0; d.ffn],
             logits: Vec::new(),
             session: Some(session),
+            swapped_decode_packing: None,
             decode_resident: false,
             prefill_bank,
             device,
@@ -2535,6 +2542,9 @@ impl Decoder {
             plan.load_with_groups(self.device.submission, self.device.spin_us, groups)
                 .map_err(|err| name_unreadable(paths, err))?
         };
+        if decode && self.swapped_decode_packing.is_some_and(|expected| expected != session.packed_group_status()) {
+            return Err(Error::runtime("decode bank packed layout changed after startup"));
+        }
         if self.device.verify_shared_weights {
             session.post_load_weight_report()?.check("post_load")?;
         }
@@ -4577,6 +4587,14 @@ enum Out {
 }
 
 impl Engine for Decoder {
+    fn packed_group_path(&self) -> Option<crate::paths::PathReceipt> {
+        if self.npu_attn.is_some() {
+            return Some(crate::paths::inactive_packed_groups("resident_attention"));
+        }
+        let status = self.swapped_decode_packing.or_else(|| self.session.as_ref().map(Session::packed_group_status))?;
+        Some(crate::paths::PathReceipt::packed(status))
+    }
+
     fn context(&self) -> usize {
         self.dims.context
     }
@@ -6376,6 +6394,7 @@ mod tests {
             product: Vec::new(),
             logits: vec![0.0; d.vocab],
             session: None,
+            swapped_decode_packing: None,
             prefill_bank: Vec::new(),
             device: DeviceOptions { submission: Submission::Automatic, spin_us: 0, verify_shared_weights: false },
             decode_resident: true,

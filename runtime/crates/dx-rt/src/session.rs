@@ -20,7 +20,7 @@ use crate::session_plan::{
     CHUNK_BYTES, WeightLayout, align_page, batch_window, chunks, compute_window_bytes, group_extent, mapping_size,
     read_chunk, reopen,
 };
-use crate::{Error, Result, SessionPlan};
+use crate::{Capabilities, Error, PackedGroupStatus, Result, SessionMemory, SessionPlan};
 use dx_uapi::{Command, Direction, DmaBuffer, FastGraph, PAGE, Plan, Request, Response, SKIP_IN, SKIP_OUT};
 use dxnn::{DType, Model};
 use std::collections::BTreeMap;
@@ -258,6 +258,7 @@ pub struct Session {
     spin: u32,
     batch_capacity: u32,
     fast_count: usize,
+    fast_caps: Capabilities,
     batch: Option<(usize, usize)>,
     available: u64,
     /// Device bytes between the arena start and the first command blob.
@@ -272,6 +273,7 @@ pub struct Session {
     raw_batches: BTreeMap<(usize, usize), u32>,
     /// Shared-input groups `(first, count)` requested at construction.
     group_specs: Vec<(usize, usize)>,
+    packed_group_status: PackedGroupStatus,
     groups: Vec<Group>,
     /// Pre-installed device-chained `(first, second)` plan slots (SKIP_OUT + SKIP_IN), allocated from the top.
     chained_pairs: BTreeMap<(usize, usize), (u32, u32)>,
@@ -326,7 +328,38 @@ fn dense(t: &dxnn::Tensor) -> bool {
         && t.bytes as usize == t.logical_bytes()
 }
 
+fn max_packed_ops(device: &Device, caps: &crate::Capabilities, top: u64) -> usize {
+    if caps.channels == 3 && device.info.num_dma_ch >= 3 && top <= u64::from(u32::MAX) {
+        caps.max_ops as usize
+    } else {
+        0
+    }
+}
+
+/// The command and memory information needed to check packing for a later bank.
+/// Weight snapshots can be released before the current bank's weights are planned.
+#[derive(Debug)]
+pub struct PackedGroupPreview {
+    paths: Vec<PathBuf>,
+    models: Vec<Model>,
+    memory: SessionMemory,
+    compact_rows: (bool, bool),
+    arena: bool,
+    packed: packed::PackedGroups,
+}
+
 impl SessionPlan {
+    pub fn packed_group_preview(self) -> PackedGroupPreview {
+        PackedGroupPreview {
+            paths: self.paths,
+            models: self.models,
+            memory: self.weights.memory,
+            compact_rows: (self.compact_prefill_outputs, self.compact_decode_groups),
+            arena: self.arena.is_some(),
+            packed: self.packed_groups,
+        }
+    }
+
     /// Load a prepared layout without comparing the weight blobs again.
     pub fn load(self, submission: Submission, spin_us: u32) -> Result<Session> {
         Session::open(self, submission, spin_us, 0, &[], None, false)
@@ -470,6 +503,7 @@ impl Session {
             spin: 0,
             batch_capacity: 0,
             fast_count: 0,
+            fast_caps: Capabilities::default(),
             batch: None,
             available: 0,
             device_available: 0,
@@ -479,6 +513,7 @@ impl Session {
             chain: Vec::new(),
             raw_batches: BTreeMap::new(),
             group_specs: groups.to_vec(),
+            packed_group_status: packed_groups.selection(),
             groups: Vec::new(),
             chained_pairs: BTreeMap::new(),
             top_slot: 0,
@@ -537,6 +572,7 @@ impl Session {
             Submission::Combined | Submission::Split => Default::default(),
             _ => self.device.capabilities()?,
         };
+        self.fast_caps = caps;
         let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
         let mut fast = caps.version != 0 && fast_end <= max_plans;
         if fast && spin_us > caps.max_spin_us {
@@ -546,20 +582,21 @@ impl Session {
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
         let packed_requested = packed_groups.requested();
         let mut compact = if (compact_rows.0 || compact_rows.1 || packed_requested != 0) && fast && arena.is_none() {
-            let packed_ops = if caps.channels == 3 && self.device.info.num_dma_ch >= 3 && top <= u64::from(u32::MAX) {
-                caps.max_ops as usize
-            } else {
-                0
-            };
-            packed::prepare_groups(
+            let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
+            let (groups, status) = packed::prepare_groups(
                 paths,
-                &self.graphs,
+                &models,
                 &self.group_specs,
                 (top, activation_end),
                 compact_rows,
-                (packed_groups, packed_ops),
-            )?
+                (packed_groups, max_packed_ops(&self.device, &caps, top)),
+            )?;
+            self.packed_group_status = status;
+            groups
         } else {
+            if packed_requested != 0 {
+                self.packed_group_status.reason = Some("device_limits");
+            }
             BTreeMap::new()
         };
         let compact_bytes = compact.values().map(|g| g.bytes).sum::<u64>();
@@ -773,15 +810,9 @@ impl Session {
         for (first, count) in self.group_specs.clone() {
             self.install_group(first, count, compact.get(&(first, count)), paths)?;
         }
-        if packed_requested != 0 || ((compact_rows.0 || compact_rows.1) && !self.group_specs.is_empty()) {
+        if packed_requested == 0 && (compact_rows.0 || compact_rows.1) && !self.group_specs.is_empty() {
             let saved = compact.values().map(|g| g.saved).sum::<u64>();
-            let label = if packed_requested != 0 {
-                "packed_groups"
-            } else if compact_rows.1 {
-                "compact_groups"
-            } else {
-                "compact_prefill_groups"
-            };
+            let label = if compact_rows.1 { "compact_groups" } else { "compact_prefill_groups" };
             eprintln!(
                 "{label}={} readback_bytes_saved_per_pass={saved} extra_command_bytes={compact_bytes}",
                 compact.len()
@@ -933,6 +964,44 @@ impl Session {
     /// The group whose first graph is `first`, if one was installed.
     pub fn group_of(&self, first: usize) -> Option<usize> {
         self.groups.iter().position(|g| g.first == first)
+    }
+
+    /// Check a later bank with the same device limits as this session, before timed inference.
+    /// A later load must still successfully install the groups to use the reported layout.
+    pub fn preview_packed_groups(
+        &self,
+        plan: PackedGroupPreview,
+        groups: &[(usize, usize)],
+    ) -> Result<PackedGroupStatus> {
+        let packed = plan.packed;
+        packed.check_specs(groups)?;
+        if packed.requested() == 0 {
+            return Ok(packed.selection());
+        }
+        let memory = plan.memory;
+        if self.device.info.mem_size < memory.device_bytes() {
+            return Err(Error::runtime("resident graphs exceed device memory"));
+        }
+        let top = self.device.info.mem_size - memory.graph_bytes;
+        let caps = &self.fast_caps;
+        let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
+        let max_ops =
+            if plan.models.len() <= max_plans && !plan.arena { max_packed_ops(&self.device, caps, top) } else { 0 };
+        let models: Vec<_> = plan.models.iter().collect();
+        let (_, status) = packed::prepare_groups(
+            &plan.paths,
+            &models,
+            groups,
+            (top, PAGE + memory.io_bytes),
+            plan.compact_rows,
+            (packed, max_ops),
+        )?;
+        Ok(status)
+    }
+
+    /// Realized selection after checking and installing the session's groups.
+    pub fn packed_group_status(&self) -> PackedGroupStatus {
+        self.packed_group_status
     }
 
     /// Bytes read back by an installed group, including any gaps between its outputs.

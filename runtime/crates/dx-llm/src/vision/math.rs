@@ -91,6 +91,10 @@ const QUERY_BLOCK: usize = 48;
 /// Opt-in switch for fused L2-tiled SIMD vision attention (off by default).
 pub(super) const FAST_ATTN_ENV: &str = "DX_VISION_FAST_ATTN";
 
+pub(super) fn attention_path(request: dx_rt::PathSwitch, simd: Option<&'static str>) -> crate::paths::PathReceipt {
+    crate::paths::PathReceipt::fast("vision_attn", request, simd.ok_or("simd_unavailable"))
+}
+
 /// Bidirectional attention with a scale of 1 over all valid patches, one head after another.
 #[derive(Debug)]
 pub(super) struct Attention {
@@ -159,8 +163,10 @@ impl FastAttnCtx<'_> {
 }
 
 impl Attention {
+    #[cfg(test)]
     pub(super) fn new(patches: usize, heads: usize, dim: usize, kv_width: usize) -> Result<Self> {
-        Self::with_fast(patches, heads, dim, kv_width, crate::flag(FAST_ATTN_ENV))
+        let path = attention_path(dx_rt::PathSwitch::read(FAST_ATTN_ENV), crate::host_simd::simd_level(true));
+        Self::with_fast(patches, heads, dim, kv_width, path.mode == "fast")
     }
 
     pub(super) fn with_fast(

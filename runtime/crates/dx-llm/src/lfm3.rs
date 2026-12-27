@@ -2159,6 +2159,13 @@ fn prefill_ffn_fused(
 }
 
 impl Engine for Lfm3 {
+    fn packed_group_path(&self) -> Option<crate::paths::PathReceipt> {
+        Some(match &self.backend {
+            Some(backend) => crate::paths::PathReceipt::packed(backend.session.packed_group_status()),
+            None => crate::paths::inactive_packed_groups("host_backend"),
+        })
+    }
+
     fn context(&self) -> usize {
         self.context
     }

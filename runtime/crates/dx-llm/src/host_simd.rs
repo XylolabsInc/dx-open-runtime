@@ -24,6 +24,16 @@ use crate::kernels::{LANES, exp_cephes, exp_cephes_normal};
 use crate::kernels::{bf16, hsum8};
 use crate::vlm::math::gelu_tanh;
 
+/// Highest SIMD level used by this path's dispatchers. Qwen DeltaNet stops at AVX2.
+pub(crate) fn simd_level(avx512: bool) -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::has_avx2_fma() {
+        return Some(if avx512 && avx2::has_avx512f() { "avx512" } else { "avx2" });
+    }
+    let _ = avx512;
+    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) { Some("neon") } else { None }
+}
+
 const ACT_LANES: usize = 8;
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 const DOT_LANES: usize = 8;
