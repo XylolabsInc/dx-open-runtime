@@ -447,6 +447,7 @@ fn session_compact_prefill_end_to_end_in_simulator() {
             .env(DIR, &f.0)
             .env("DX_SIM_THREADS", "2")
             .env_remove("DX_COMPACT_PREFILL_GROUPS")
+            .env_remove("DX_COMPACT_DECODE_GROUPS")
             .env_remove("DX_CHECK_OUTPUTS");
         if let Some(v) = compact_env {
             cmd.env("DX_COMPACT_PREFILL_GROUPS", v);

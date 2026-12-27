@@ -15,6 +15,37 @@ pub(super) fn requested() -> PathSwitch {
     PathSwitch::read(SWITCH)
 }
 
+/// Prompt information available before the decoder opens a device.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum PrefillInvocation {
+    /// A library caller whose prompt is not available at load time.
+    #[default]
+    Dynamic,
+    /// Text prompts which can use FP32 KV and whole-chunk generation.
+    Text { shortest: usize, longest: usize },
+    /// An invocation which needs the ordinary prompt path.
+    Serial(&'static str),
+}
+
+impl PrefillInvocation {
+    pub(super) fn serial_reason(self, rows: usize) -> Option<&'static str> {
+        match self {
+            Self::Serial(reason) => Some(reason),
+            Self::Text { longest, .. } if longest < 2 * rows => Some("prompt_too_short"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_short_prompt(self, rows: usize) -> bool {
+        matches!(self, Self::Text { shortest, .. } if shortest < 2 * rows)
+    }
+}
+
+pub(super) enum PairPreparation {
+    Ready(PreparedLanes),
+    Serial(&'static str),
+}
+
 #[derive(Debug)]
 struct InputSlice {
     original: usize,
@@ -120,7 +151,7 @@ impl PrefillLanes {
         paths: &[PathBuf],
         models: &[Model],
         device_budget: u64,
-    ) -> Result<Option<PreparedLanes>> {
+    ) -> Result<PairPreparation> {
         if paths.len() != models.len() {
             return Err(Error::invalid("paired prefill graph inventory differs"));
         }
@@ -135,11 +166,13 @@ impl PrefillLanes {
         };
         let mut projections = Vec::with_capacity(models.len());
         let mut pairs = BTreeSet::new();
+        let mut budget_limited = false;
         for (i, (path, m)) in paths.iter().zip(models).enumerate() {
             let Ok((model, scatter)) = widen(m, rows) else {
-                return Ok(None);
+                return Ok(PairPreparation::Serial("projection_layout"));
             };
             if (arena.bytes + 2 * u64::from(m.rmap.size)).next_multiple_of(PAGE) > device_budget {
+                budget_limited = true;
                 projections.push(Projection { model, members: None, scatter });
                 continue;
             }
@@ -163,7 +196,10 @@ impl PrefillLanes {
             projections.push(Projection { model, members: Some(members), scatter });
         }
         arena.bytes = arena.bytes.next_multiple_of(PAGE);
-        Ok((!pairs.is_empty()).then(|| PreparedLanes {
+        if pairs.is_empty() {
+            return Ok(PairPreparation::Serial(if budget_limited { "device_memory" } else { "command_checks" }));
+        }
+        Ok(PairPreparation::Ready(PreparedLanes {
             lanes: Self { first, projections },
             arena,
             pairs: pairs.into_iter().collect(),

@@ -373,6 +373,41 @@ fn read_f32_file(path: &std::path::Path) -> Result<Vec<f32>> {
     Ok(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
+fn prefill_invocation(o: &Options, splices: &[Splice]) -> dense::PrefillInvocation {
+    use dense::PrefillInvocation;
+    use std::io::BufRead;
+
+    if !o.prefill {
+        return PrefillInvocation::Serial("prefill_disabled");
+    }
+    if o.trace && !o.continuation_only {
+        return PrefillInvocation::Serial("per_row_trace");
+    }
+    if !text_only(o) || !splices.is_empty() || o.kv_dtype != KvDtype::Fp32 {
+        return PrefillInvocation::Serial("requires_text_fp32_kv");
+    }
+    if !dx_rt::PathSwitch::read("DX_PIPELINE_PREFILL").enabled(true) {
+        return PrefillInvocation::Serial("switch_off");
+    }
+    let mut shortest = usize::MAX;
+    let mut longest = 0;
+    for ids in &o.ids {
+        if !std::fs::metadata(ids).is_ok_and(|meta| meta.is_file()) {
+            return PrefillInvocation::Serial("prompt_length_unknown");
+        }
+        let mut line = String::new();
+        let read = std::fs::File::open(ids).and_then(|f| std::io::BufReader::new(f).read_line(&mut line));
+        if read.is_err() {
+            // The normal prompt reader still reports the input error in its usual format.
+            return PrefillInvocation::Serial("prompt_unavailable");
+        }
+        let count = line.split_whitespace().count();
+        shortest = shortest.min(count);
+        longest = longest.max(count);
+    }
+    PrefillInvocation::Text { shortest, longest }
+}
+
 fn resolve_profile_label(o: &Options) -> String {
     o.profile_label.clone().unwrap_or_else(|| if o.lfm3 { "lfm3".into() } else { "dense".into() })
 }
@@ -912,7 +947,9 @@ fn run(args: &[String]) -> Result<()> {
             Some(dir) => Some(dir.as_path()),
             None => (o.prefill && dense::has_prefill(&graphs)).then_some(graphs.as_path()),
         };
-        let mut engine = dense::Decoder::with_prefill_options(&pack, &graphs, prefill, context, o.batch, device)?;
+        let invocation = prefill_invocation(&o, &splices);
+        let mut engine =
+            dense::Decoder::with_prefill_invocation(&pack, &graphs, prefill, context, o.batch, device, invocation)?;
         run_all(&mut engine, &o, &splices, start)
     }
 }

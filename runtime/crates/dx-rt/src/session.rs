@@ -286,6 +286,7 @@ pub struct Session {
     last_exec: Option<ExecTiming>,
     /// Persistent device arena for [`Session::arena_call`].
     arena: Option<ArenaState>,
+    optional_arena_fallback: Option<&'static str>,
     /// The debug check of [`Session::check_outputs`].
     output_check: Option<output_check::OutputCheck>,
     /// Plan slot of the check's own calls, kept when it is turned off.
@@ -538,6 +539,7 @@ impl Session {
             exec_timing: false,
             last_exec: None,
             arena: None,
+            optional_arena_fallback: None,
             output_check: None,
             check_slot: None,
         };
@@ -570,8 +572,8 @@ impl Session {
         LoadOptions {
             verify_shared_weights,
             require_abi4,
-            arena,
-            arena_io,
+            mut arena,
+            mut arena_io,
             allow_arena_io_fallback,
             compact_rows,
             packed_groups,
@@ -597,18 +599,28 @@ impl Session {
         self.fast_caps = caps;
         let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
         let mut fast = caps.version != 0 && fast_end <= max_plans;
-        let packed_arena = !arena_io.is_empty();
+        let mut packed_arena = !arena_io.is_empty();
+        let optional_arena = packed_arena && allow_arena_io_fallback;
+        let pair_slots =
+            fast && caps.channels == 3 && caps.max_ops >= 2 && max_plans >= fast_end + self.group_specs.len() + 3;
         if packed_arena
-            && (!require_abi4
-                || arena.is_none()
-                || caps.channels != 3
-                || caps.max_ops < 2
+            && (arena.is_none()
                 || arena_io.iter().any(|&(input, output)| input == 0 || !input.is_multiple_of(64) || output == 0)
-                || max_plans < fast_end + self.group_specs.len() + 3)
+                || (!optional_arena && !(require_abi4 && pair_slots)))
         {
             return Err(Error::runtime(
                 "paired arena requires checked fast execution, two batch members and spare slots",
             ));
+        }
+        let pair_ext = if optional_arena && pair_slots { Some(self.device.extensions()?) } else { None };
+        let supports_pair_io = |ext: &dx_uapi::CapabilitiesV2| {
+            ext.version == dx_uapi::EXTENSION_VERSION && ext.features & dx_uapi::FEATURE_ASYNC != 0
+        };
+        if optional_arena && !pair_ext.as_ref().is_some_and(supports_pair_io) {
+            self.optional_arena_fallback = Some("device_capabilities");
+            arena = None;
+            arena_io.clear();
+            packed_arena = false;
         }
         if fast && spin_us > caps.max_spin_us {
             return Err(Error::invalid("spin budget too large"));
@@ -639,6 +651,19 @@ impl Session {
         let compact_bytes = compact.values().map(|g| g.bytes).sum::<u64>();
         let mut original_top = top;
         let top = top - compact_bytes;
+        if optional_arena && let Some(a) = &arena {
+            // Use the actual device held by this session. The high region contains the deduplicated
+            // graph storage and the compact lists already chosen for ordinary execution. Leave the
+            // full ordinary activation and batching area below any optional paired storage.
+            let ext = pair_ext.expect("eligible paired arena has checked capabilities");
+            let floor = self.ordinary_activation_end(top, activation_end, &caps, &ext)?;
+            if a.bytes > top.saturating_sub(floor) {
+                self.optional_arena_fallback = Some("device_memory");
+                arena = None;
+                arena_io.clear();
+                packed_arena = false;
+            }
+        }
         self.shared_weights = SharedWeights::new(&self.graphs, weights);
         // The arena sits right below the command and weight blobs.
         let arena_base = match &arena {
@@ -664,15 +689,18 @@ impl Session {
             return Err(Error::runtime("v3 driver required"));
         }
         let early_ext = if require_abi4 {
-            let ext = self.device.extensions()?;
-            if ext.version != dx_uapi::EXTENSION_VERSION || (ext.features & dx_uapi::FEATURE_ASYNC) == 0 {
+            let ext = match pair_ext {
+                Some(ext) => ext,
+                None => self.device.extensions()?,
+            };
+            if !supports_pair_io(&ext) {
                 return Err(Error::runtime(
                     "dxm1-open 3.2+ ABI 4 driver (FAST_CAPS_V2 with bounded reply handling and safe retirement) required",
                 ));
             }
             Some(ext)
         } else {
-            None
+            pair_ext
         };
         upload_graphs(&mut self.graphs, paths, weights, &mut self.device)?;
         if !compact.is_empty() {
@@ -811,8 +839,14 @@ impl Session {
             }
             fast = mapped;
         }
-        if !fast && arena.is_some() {
-            return Err(Error::runtime("an arena needs a mapped execution ABI 3 window"));
+        if !fast && let Some(a) = &arena {
+            if !optional_arena {
+                return Err(Error::runtime("an arena needs a mapped execution ABI 3 window"));
+            }
+            self.optional_arena_fallback = Some("dma_window");
+            self.available = top - PAGE;
+            self.device_available = self.available;
+            self.used -= a.bytes;
         }
         if !fast {
             let to_prep = unprepared_graphs(&prepared, None);
@@ -944,6 +978,38 @@ impl Session {
             sent.push((base + at) as u32, len as u32, hash.finish());
         }
         Ok(sent)
+    }
+
+    fn ordinary_activation_end(
+        &self,
+        top: u64,
+        single_end: u64,
+        caps: &Capabilities,
+        ext: &dx_uapi::CapabilitiesV2,
+    ) -> Result<u64> {
+        let count = self.graphs.len();
+        let batches = count > 1 && count < caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize && caps.channels == 3;
+        let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
+        let (_, window) = compute_window_bytes(
+            &models,
+            count,
+            batches,
+            caps.max_ops as usize,
+            u64::from(caps.max_mapping.max(ext.max_mapping)),
+            top - PAGE,
+            None,
+        );
+        let mut end = single_end.max(window.min(top));
+        for &(first, count) in &self.group_specs {
+            let (input, arena, _) = group_extent(&self.graphs, first, count, |g| &g.model)?;
+            end = end.max(PAGE + align_page(input + arena));
+        }
+        Ok(end)
+    }
+
+    /// Reason an optional paired arena could not be installed. Ordinary dispatch remains available.
+    pub fn optional_arena_fallback(&self) -> Option<&'static str> {
+        self.optional_arena_fallback
     }
 
     fn account_arena(&mut self, end: u64) {

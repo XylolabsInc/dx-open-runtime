@@ -115,8 +115,8 @@ impl SessionPlan {
         self
     }
 
-    /// Try to prepare each pair. Callers execute members separately if neither the window nor
-    /// the requested registered buffers are available.
+    /// Try to prepare each pair. The loader uses the ordinary session if the device lacks room or
+    /// the checked ABI. Callers execute members separately if the pair's DMA is unavailable.
     pub fn with_optional_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
         self.arena_io = pairs.to_vec();
         self.allow_arena_io_fallback = true;

@@ -1723,6 +1723,44 @@ fn prepare_pair(fixture: &Fixture) -> (SessionPlan, [PackedMember; 2]) {
 }
 
 #[test]
+fn optional_pair_checks_memory_before_upload_and_keeps_the_ordinary_commands() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let baseline = plan.memory().device_bytes();
+    let pair_bytes = 2 * LANE_BYTES as u32;
+    let needed = baseline + 8 * PAGE;
+    for (memory, features, reason) in [
+        (needed - PAGE, dx_uapi::FEATURE_ASYNC, Some("device_memory")),
+        (needed, 0, Some("device_capabilities")),
+        (needed, dx_uapi::FEATURE_ASYNC, None),
+    ] {
+        let (plain_card, guard) = MockCard::install(memory, 32 * 1024);
+        plain_card.lock().unwrap().async_features = features;
+        let common = fixture.0.join("projection.dxnn");
+        let plain = SessionPlan::open(&[common]).unwrap().load(Submission::Fast, 0).unwrap();
+        let used = plain.residency().device_bytes;
+        let uploads = plain_card.lock().unwrap().uploads.clone();
+        drop(plain);
+        drop(guard);
+
+        let (card, _guard) = MockCard::install(memory, 32 * 1024);
+        card.lock().unwrap().async_features = features;
+        let (paired, _) = prepare_pair(&fixture);
+        let got = paired.with_optional_arena_io(&[(pair_bytes, pair_bytes)]).load(Submission::Fast, 0).unwrap();
+        assert_eq!(got.optional_arena_fallback(), reason);
+        if reason.is_some() {
+            assert_eq!(got.residency().device_bytes, used);
+            assert_eq!(got.arena_bytes(), 0);
+            assert_eq!(card.lock().unwrap().uploads, uploads);
+        } else {
+            assert_eq!(got.arena_bytes(), 8 * PAGE);
+            assert!(got.packed_arena_dma(pair_bytes, pair_bytes).is_some());
+            assert!(got.residency().device_bytes <= memory);
+        }
+    }
+}
+
+#[test]
 fn packed_pair_retries_smaller_window_and_refuses_partial_results() {
     for missing_write in [false, true] {
         let fixture = Fixture::new();

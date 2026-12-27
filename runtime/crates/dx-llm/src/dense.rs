@@ -17,7 +17,8 @@
 
 mod prefill_lanes;
 
-use self::prefill_lanes::{LaneScratch, LaneSession, PrefillLanes, PreparedLanes};
+pub use self::prefill_lanes::PrefillInvocation;
+use self::prefill_lanes::{LaneScratch, LaneSession, PairPreparation, PrefillLanes, PreparedLanes};
 use crate::down_rotation::DownRot;
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
@@ -1103,6 +1104,7 @@ struct Layer {
 struct PrefillBufs {
     rows: usize,
     lanes: Option<Arc<PrefillLanes>>,
+    pipeline_path: Option<crate::paths::PathReceipt>,
     /// Graphs of the prompt and the decode bank as first loaded, kept for banks with split graphs.
     loaded: [Vec<dx_rt::Model>; 2],
     first_graph: usize,
@@ -1460,6 +1462,11 @@ fn rms_mode(fast: bool, input: &[f32], weight: &[f32], out: &mut [f32], epsilon:
     if fast { rms_fast(input, weight, out, epsilon) } else { rms(input, weight, out, epsilon) }
 }
 
+enum BuildMode<'a> {
+    Text(PrefillInvocation),
+    NpuAttention(&'a Path, Attn),
+}
+
 impl Decoder {
     pub fn new(
         pack: &Path,
@@ -1514,7 +1521,20 @@ impl Decoder {
         batch: bool,
         device: DeviceOptions,
     ) -> Result<Self> {
-        Self::build(pack, graphs, prefill_dir, context, batch, device, None)
+        Self::with_prefill_invocation(pack, graphs, prefill_dir, context, batch, device, PrefillInvocation::Dynamic)
+    }
+
+    /// Load with the prompt lengths or the ordinary-path requirement known by a caller.
+    pub fn with_prefill_invocation(
+        pack: &Path,
+        graphs: &Path,
+        prefill_dir: Option<&Path>,
+        context: usize,
+        batch: bool,
+        device: DeviceOptions,
+        invocation: PrefillInvocation,
+    ) -> Result<Self> {
+        Self::build(pack, graphs, prefill_dir, context, batch, device, BuildMode::Text(invocation))
     }
 
     /// Host-light decode with NPU attention: the hybrid decoder's host ops
@@ -1529,7 +1549,7 @@ impl Decoder {
         device: DeviceOptions,
         mode: Attn,
     ) -> Result<Self> {
-        Self::build(pack, graphs, None, context, false, device, Some((aux, mode)))
+        Self::build(pack, graphs, None, context, false, device, BuildMode::NpuAttention(aux, mode))
     }
 
     /// Check the NPU attention companion and its arena without a device.
@@ -1579,15 +1599,17 @@ impl Decoder {
         context: usize,
         batch: bool,
         device: DeviceOptions,
-        npu: Option<(&Path, Attn)>,
+        mode: BuildMode<'_>,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
         let mut decode = DecodePlan::detect(graphs, &d);
         decode.check_shards(graphs)?;
         let packed_groups = decode.packed_groups();
-        let companion = match npu {
-            Some((aux, mode)) => Some(npu_companion(&d, &decode, pack, aux, mode)?),
-            None => None,
+        let (companion, invocation) = match mode {
+            BuildMode::Text(invocation) => (None, invocation),
+            BuildMode::NpuAttention(aux, mode) => {
+                (Some(npu_companion(&d, &decode, pack, aux, mode)?), PrefillInvocation::Serial("npu_attention"))
+            }
         };
         let mut pf = match prefill_dir {
             Some(dir) => {
@@ -1600,12 +1622,16 @@ impl Decoder {
             None => PrefillPlan::default(),
         };
         let split = !pf.groups.is_empty();
-        let paired = !pf.paths.is_empty()
-            && !split
-            && companion.is_none()
-            && matches!(device.submission, Submission::Fast | Submission::Automatic)
-            && !flag("DX_CHECK_OUTPUTS")
-            && prefill_lanes::requested().enabled(false);
+        let request = prefill_lanes::requested();
+        let mut fallback = match (&invocation, split, pf.paths.is_empty(), device.submission) {
+            (PrefillInvocation::Serial(reason), _, _, _) => Some(*reason),
+            (_, true, _, _) => Some("split_prompt_graphs"),
+            (_, _, true, _) => Some("no_prompt_graphs"),
+            (_, _, _, Submission::Combined | Submission::Split) => Some("legacy_submission"),
+            _ if flag("DX_CHECK_OUTPUTS") => Some("output_check"),
+            _ => None,
+        };
+        let mut paired_groups = 0;
         if split {
             pf.check_decode_groups(&decode)?;
         }
@@ -1749,30 +1775,47 @@ impl Decoder {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
                 pf_paths = pf.paths;
-                let prepared = if paired
-                    && matches!(pf_rows, 32 | 64 | 128)
-                    && plan.models().len() + groups.len() + 3 <= dx_uapi::FAST_MAX_PLANS as usize
-                {
-                    let models = &plan.models()[pf_first..pf_first + pf_paths.len()];
-                    PrefillLanes::prepare(pf_first, pf_rows, &pf_paths, models, budget)?
-                } else {
+                let plan = plan.with_packed_groups(&packed_groups, budget)?;
+                let prepared = if !request.enabled(true) || fallback.is_some() {
                     None
+                } else if !matches!(pf_rows, 32 | 64 | 128) {
+                    fallback = Some("prompt_graph_rows");
+                    None
+                } else if let Some(reason) = invocation.serial_reason(pf_rows) {
+                    fallback = Some(reason);
+                    None
+                } else if plan.models().len() + groups.len() + 3 > dx_uapi::FAST_MAX_PLANS as usize {
+                    fallback = Some("plan_slots");
+                    None
+                } else {
+                    let ordinary = plan.memory_for(device.submission, groups, None)?.device_bytes();
+                    let budget = CO_RESIDENT_LIMIT.saturating_sub(ordinary);
+                    let models = &plan.models()[pf_first..pf_first + pf_paths.len()];
+                    match PrefillLanes::prepare(pf_first, pf_rows, &pf_paths, models, budget)? {
+                        PairPreparation::Ready(prepared) => Some(prepared),
+                        PairPreparation::Serial(reason) => {
+                            fallback = Some(reason);
+                            None
+                        }
+                    }
                 };
                 if let Some(PreparedLanes { lanes: prepared, arena, pairs }) = prepared {
-                    let session = plan
-                        .with_packed_groups(&packed_groups, budget - arena.bytes)?
-                        .with_weight_verification(device.verify_shared_weights)
-                        .with_arena(arena)
-                        .with_optional_arena_io(&pairs)
-                        .load_checked_fast_with_groups(device.spin_us, groups)?;
-                    if prepared.ready_pairs(&session) != 0 {
+                    let session = load(plan.with_arena(arena).with_optional_arena_io(&pairs), groups)?;
+                    paired_groups = prepared.ready_pairs(&session);
+                    if paired_groups == 0 {
+                        fallback = session.optional_arena_fallback().or(Some("pair_dma"));
+                    } else {
                         lanes = Some(Arc::new(prepared));
+                        if invocation.has_short_prompt(pf_rows) {
+                            fallback = Some("prompt_too_short");
+                        }
                     }
                     session
                 } else {
-                    load(plan.with_packed_groups(&packed_groups, budget)?, groups)?
+                    load(plan, groups)?
                 }
             } else {
+                fallback = fallback.or(Some("separate_banks"));
                 let packing = {
                     // Drop the decode weight snapshot before planning the prefill bank.
                     let plan = SessionPlan::open(&decode.paths)?;
@@ -1803,7 +1846,7 @@ impl Decoder {
             }
         };
 
-        let prefill = if pf_rows > 0 {
+        let mut prefill = if pf_rows > 0 {
             let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
             let max_out = d.query_width().max(d.width);
             let pf_scales = prefill_scales(pack, &d, compact)?;
@@ -1813,6 +1856,7 @@ impl Decoder {
             PrefillBufs {
                 rows: pf_rows,
                 lanes,
+                pipeline_path: None,
                 loaded,
                 first_graph: pf_first,
                 ffn2: pf.ffn2,
@@ -1840,6 +1884,23 @@ impl Decoder {
         } else {
             PrefillBufs::default()
         };
+        let has_pairs = paired_groups != 0;
+        let mode = if has_pairs && fallback.is_some() {
+            "mixed"
+        } else if has_pairs {
+            "paired"
+        } else {
+            "default"
+        };
+        let mut path = crate::paths::PathReceipt::switched(
+            "prefill_pipeline",
+            request,
+            mode,
+            if has_pairs { "two-cores" } else { "serial" },
+            if request.enabled(true) { fallback } else { None },
+        );
+        path.groups = has_pairs.then_some(paired_groups);
+        prefill.pipeline_path = Some(path);
 
         let npu_attn = companion.map(|c| NpuAttention::new(c, decode.paths.len())).transpose()?;
         let mut decoder = Self {
@@ -1966,6 +2027,7 @@ impl Decoder {
         let prefill = PrefillBufs {
             rows: pf_rows,
             lanes: None,
+            pipeline_path: None,
             loaded: Default::default(),
             first_graph: 0,
             ffn2: pf.ffn2,
@@ -4657,20 +4719,18 @@ impl Engine for Decoder {
     }
 
     fn prefill_pipeline_path(&self) -> Option<crate::paths::PathReceipt> {
-        let request = prefill_lanes::requested();
-        let mut receipt = crate::paths::PathReceipt::switched("prefill_pipeline", request, "default", "serial", None);
-        if request.enabled(false) {
-            if self.kv_dtype != KvDtype::Fp32 || self.vision_token.is_some() || self.mrope.is_some() {
-                receipt.reason = Some("requires_text_fp32_kv");
-            } else if let Some((lanes, session)) = self.prefill.lanes.as_ref().zip(self.session.as_ref()) {
-                receipt.mode = "paired";
-                receipt.level = "two-cores";
-                receipt.groups = Some(lanes.ready_pairs(session));
-            } else {
-                receipt.reason = Some("no_eligible_pairs");
+        let mut path = self.prefill.pipeline_path?;
+        if path.groups.is_some()
+            && (self.kv_dtype != KvDtype::Fp32 || self.vision_token.is_some() || self.mrope.is_some())
+        {
+            path.mode = "default";
+            path.level = "serial";
+            path.groups = None;
+            if path.reason != Some("invalid_value") {
+                path.reason = Some("requires_text_fp32_kv");
             }
         }
-        Some(receipt)
+        Some(path)
     }
 
     fn context(&self) -> usize {
@@ -5347,7 +5407,9 @@ mod tests {
             let expected = DecodePlan::detect(&pack.0, &d);
             let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
             let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
-            let dec = Decoder::build(&pack.0, &pack.0, None, 16, false, device, None).unwrap();
+            let dec =
+                Decoder::build(&pack.0, &pack.0, None, 16, false, device, BuildMode::Text(PrefillInvocation::Dynamic))
+                    .unwrap();
             let files = SessionPlan::open(&expected.paths).unwrap();
             for (i, file) in files.models().iter().enumerate() {
                 let loaded = dec.session().unwrap().model(i).unwrap();
@@ -5371,7 +5433,16 @@ mod tests {
         }
         let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
         let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
-        let mut dec = Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None).unwrap();
+        let mut dec = Decoder::build(
+            &pack.0,
+            &pack.0,
+            Some(&pack.0),
+            16,
+            false,
+            device,
+            BuildMode::Text(PrefillInvocation::Dynamic),
+        )
+        .unwrap();
         assert!(!dec.decode_resident);
         for attempt in 0..2 {
             let err = dec.after_prefill().expect_err(&format!("attempt {attempt} must fail"));
@@ -5391,7 +5462,8 @@ mod tests {
         }
         let device = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
         let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
-        let load = || Decoder::build(&pack.0, &pack.0, None, 16, false, device, None);
+        let load =
+            || Decoder::build(&pack.0, &pack.0, None, 16, false, device, BuildMode::Text(PrefillInvocation::Dynamic));
         drop(load().unwrap());
         // One part missing in the middle, then the last one: without it the numbering has no gap.
         // Without the first or second part, whole graphs would take the group's place.
@@ -5539,7 +5611,16 @@ mod tests {
             for s in 0..2 {
                 write_dxnn(&pack.0.join(format!("p00_{split_kind}_s{s}.dxnn")), 2, 16, split_width, b"s", 960);
             }
-            let err = Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None).unwrap_err();
+            let err = Decoder::build(
+                &pack.0,
+                &pack.0,
+                Some(&pack.0),
+                16,
+                false,
+                device,
+                BuildMode::Text(PrefillInvocation::Dynamic),
+            )
+            .unwrap_err();
             let detail = if inputs.is_empty() || outputs.is_empty() {
                 "graph tensor count"
             } else {
@@ -5562,7 +5643,17 @@ mod tests {
                 write_dxnn(&pack.0.join(format!("p00_qkv_s{s}.dxnn")), 2, d.width, 24, b"s", 960);
             }
             let whole = pack.0.join(format!("p00_{kind}.dxnn"));
-            let load = || Decoder::build(&pack.0, &pack.0, Some(&pack.0), 16, false, device, None);
+            let load = || {
+                Decoder::build(
+                    &pack.0,
+                    &pack.0,
+                    Some(&pack.0),
+                    16,
+                    false,
+                    device,
+                    BuildMode::Text(PrefillInvocation::Dynamic),
+                )
+            };
             let (card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
             card.lock().unwrap().exec_inf_us = Some(1000);
             fs::remove_file(&whole).unwrap();
@@ -5752,7 +5843,16 @@ mod tests {
                     }
                 }));
             }
-            let mut dec = Decoder::build(&pack.0, &pack.0, Some(&folder.0), 16, false, device, None).unwrap();
+            let mut dec = Decoder::build(
+                &pack.0,
+                &pack.0,
+                Some(&folder.0),
+                16,
+                false,
+                device,
+                BuildMode::Text(PrefillInvocation::Dynamic),
+            )
+            .unwrap();
             assert_eq!(dec.prefill.rows, ROWS);
             assert_eq!(dec.prefill.first_graph, first_graph);
             assert_eq!(dec.decode_resident, !swap);
@@ -7040,6 +7140,7 @@ mod tests {
             dec.prefill = PrefillBufs {
                 rows: ROWS,
                 lanes: None,
+                pipeline_path: None,
                 loaded: Default::default(),
                 first_graph: 0,
                 ffn2: false,
