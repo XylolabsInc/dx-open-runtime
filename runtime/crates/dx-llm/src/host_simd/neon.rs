@@ -399,3 +399,71 @@ pub(crate) fn deltanet_chunk_f32(
         }
     }
 }
+
+/// Six rows of `a` against one 16-lane panel in exact `i = 0..n` FMA order (NEON).
+#[inline]
+pub(crate) fn vision_gemm_6x16(a: [&[f32]; 6], panel: &[[f32; 16]]) -> [[f32; 16]; 6] {
+    let n = panel.len();
+    assert!(a.iter().all(|row| row.len() >= n), "vision_gemm_6x16: short input row");
+    let mut out = [[0.0f32; 16]; 6];
+    // SAFETY: this module is compiled only when aarch64 NEON is enabled; `a[0..6].len() >= n == panel.len()`,
+    // each `panel[i]` has 16 contiguous `f32` values, and `out[0..6]` has 16 writable `f32` values each.
+    unsafe {
+        let mut pb = panel.as_ptr().cast::<f32>();
+        let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5) =
+            (a[0].as_ptr(), a[1].as_ptr(), a[2].as_ptr(), a[3].as_ptr(), a[4].as_ptr(), a[5].as_ptr());
+        let z = vdupq_n_f32(0.0);
+        let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5) = ([z; 4], [z; 4], [z; 4], [z; 4], [z; 4], [z; 4]);
+        for _ in 0..n {
+            let b0 = vld1q_f32(pb);
+            let b1 = vld1q_f32(pb.add(4));
+            let b2 = vld1q_f32(pb.add(8));
+            let b3 = vld1q_f32(pb.add(12));
+            let va0 = vdupq_n_f32(*p0);
+            s0[0] = vfmaq_f32(s0[0], va0, b0);
+            s0[1] = vfmaq_f32(s0[1], va0, b1);
+            s0[2] = vfmaq_f32(s0[2], va0, b2);
+            s0[3] = vfmaq_f32(s0[3], va0, b3);
+            let va1 = vdupq_n_f32(*p1);
+            s1[0] = vfmaq_f32(s1[0], va1, b0);
+            s1[1] = vfmaq_f32(s1[1], va1, b1);
+            s1[2] = vfmaq_f32(s1[2], va1, b2);
+            s1[3] = vfmaq_f32(s1[3], va1, b3);
+            let va2 = vdupq_n_f32(*p2);
+            s2[0] = vfmaq_f32(s2[0], va2, b0);
+            s2[1] = vfmaq_f32(s2[1], va2, b1);
+            s2[2] = vfmaq_f32(s2[2], va2, b2);
+            s2[3] = vfmaq_f32(s2[3], va2, b3);
+            let va3 = vdupq_n_f32(*p3);
+            s3[0] = vfmaq_f32(s3[0], va3, b0);
+            s3[1] = vfmaq_f32(s3[1], va3, b1);
+            s3[2] = vfmaq_f32(s3[2], va3, b2);
+            s3[3] = vfmaq_f32(s3[3], va3, b3);
+            let va4 = vdupq_n_f32(*p4);
+            s4[0] = vfmaq_f32(s4[0], va4, b0);
+            s4[1] = vfmaq_f32(s4[1], va4, b1);
+            s4[2] = vfmaq_f32(s4[2], va4, b2);
+            s4[3] = vfmaq_f32(s4[3], va4, b3);
+            let va5 = vdupq_n_f32(*p5);
+            s5[0] = vfmaq_f32(s5[0], va5, b0);
+            s5[1] = vfmaq_f32(s5[1], va5, b1);
+            s5[2] = vfmaq_f32(s5[2], va5, b2);
+            s5[3] = vfmaq_f32(s5[3], va5, b3);
+            pb = pb.add(16);
+            p0 = p0.add(1);
+            p1 = p1.add(1);
+            p2 = p2.add(1);
+            p3 = p3.add(1);
+            p4 = p4.add(1);
+            p5 = p5.add(1);
+        }
+        for (dst, acc) in out.iter_mut().zip([s0, s1, s2, s3, s4, s5]) {
+            let ptr = dst.as_mut_ptr();
+            vst1q_f32(ptr, acc[0]);
+            vst1q_f32(ptr.add(4), acc[1]);
+            vst1q_f32(ptr.add(8), acc[2]);
+            vst1q_f32(ptr.add(12), acc[3]);
+        }
+    }
+    out
+}

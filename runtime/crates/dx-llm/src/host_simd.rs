@@ -442,6 +442,91 @@ fn deltanet_chunk_f32_scalar(
     }
 }
 
+/// Six rows of `a` against one 16-lane panel in exact `i = 0..panel.len()` FMA order.
+/// Runtime-dispatches to AVX-512F, AVX2+FMA, NEON, or portable scalar fallback (0 ULP identical).
+#[inline]
+pub(crate) fn vision_gemm_6x16(a: [&[f32]; 6], panel: &[[f32; 16]]) -> [[f32; 16]; 6] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        neon::vision_gemm_6x16(a, panel)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(v) = avx2::vision_gemm_6x16(a, panel) {
+            return v;
+        }
+        vision_gemm_6x16_scalar(a, panel)
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    {
+        vision_gemm_6x16_scalar(a, panel)
+    }
+}
+
+/// Six rows of `a` against two 16-lane panels in exact `i = 0..panel0.len()` FMA order.
+/// Uses a fused 6x32 AVX-512F microkernel (12 ZMM accumulators) when AVX-512F is available.
+#[inline]
+pub(crate) fn vision_gemm_6x32(
+    a: [&[f32]; 6],
+    panel0: &[[f32; 16]],
+    panel1: &[[f32; 16]],
+) -> ([[f32; 16]; 6], [[f32; 16]; 6]) {
+    assert_eq!(panel0.len(), panel1.len(), "vision_gemm_6x32: mismatched panel lengths");
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        (neon::vision_gemm_6x16(a, panel0), neon::vision_gemm_6x16(a, panel1))
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(v) = avx2::vision_gemm_6x32(a, panel0, panel1) {
+            return v;
+        }
+        (vision_gemm_6x16_scalar(a, panel0), vision_gemm_6x16_scalar(a, panel1))
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    {
+        (vision_gemm_6x16_scalar(a, panel0), vision_gemm_6x16_scalar(a, panel1))
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+#[inline]
+pub(crate) fn vision_gemm_6x16_scalar(a: [&[f32]; 6], panel: &[[f32; 16]]) -> [[f32; 16]; 6] {
+    #[inline(always)]
+    fn add(sum: &mut [f32; 16], x: f32, lanes: &[f32; 16]) {
+        for l in 0..16 {
+            sum[l] = x.mul_add(lanes[l], sum[l]);
+        }
+    }
+    let n = panel.len();
+    let [a0, a1, a2, a3, a4, a5] = a.map(|row| &row[..n]);
+    let zero = [0.0f32; 16];
+    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5) = (zero, zero, zero, zero, zero, zero);
+    for i in 0..n {
+        let lanes = &panel[i];
+        add(&mut s0, a0[i], lanes);
+        add(&mut s1, a1[i], lanes);
+        add(&mut s2, a2[i], lanes);
+        add(&mut s3, a3[i], lanes);
+        add(&mut s4, a4[i], lanes);
+        add(&mut s5, a5[i], lanes);
+    }
+    [s0, s1, s2, s3, s4, s5]
+}
+
+/// Runtime-dispatched AVX-512F / AVX2+FMA softmax matching [`softmax_fast_in_place`] bit-for-bit.
+/// Used only by opt-in fast paths so default behaviour stays unchanged.
+#[inline]
+pub(crate) fn softmax_fast_in_place_simd(probs: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if avx2::softmax_fast_in_place(probs) {
+            return;
+        }
+    }
+    softmax_fast_in_place(probs);
+}
+
 /// `2 * sqrt(2 / pi)` for the branchless identity `0.5 * x * (1 + tanh(y)) = x / (1 + exp(-2y))`.
 #[allow(clippy::excessive_precision)]
 const TWO_GELU_SCALE: f32 = 1.595_769_121_605_730_8;
@@ -1193,5 +1278,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vision_gemm_and_softmax_simd_are_bit_exact_with_scalar_reference() {
+        for inner in [0usize, 1, 3, 7, 8, 15, 16, 17, 64, 128, 257] {
+            let rows: Vec<Vec<f32>> = (0..6).map(|r| seq(311 + r as u32 * 19, inner, 2.5)).collect();
+            let a: [&[f32]; 6] = std::array::from_fn(|r| rows[r].as_slice());
+            let p0_flat = seq(401, inner * 16, 1.75);
+            let p1_flat = seq(409, inner * 16, 1.75);
+            let p0 = p0_flat.as_chunks::<16>().0;
+            let p1 = p1_flat.as_chunks::<16>().0;
+
+            let want0 = vision_gemm_6x16_scalar(a, p0);
+            let want1 = vision_gemm_6x16_scalar(a, p1);
+            let got0 = vision_gemm_6x16(a, p0);
+            let (got32_0, got32_1) = vision_gemm_6x32(a, p0, p1);
+            for r in 0..6 {
+                for l in 0..16 {
+                    assert_eq!(got0[r][l].to_bits(), want0[r][l].to_bits(), "6x16 inner={inner} r={r} l={l}");
+                    assert_eq!(got32_0[r][l].to_bits(), want0[r][l].to_bits(), "6x32[0] inner={inner} r={r} l={l}");
+                    assert_eq!(got32_1[r][l].to_bits(), want1[r][l].to_bits(), "6x32[1] inner={inner} r={r} l={l}");
+                }
+            }
+        }
+
+        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 35, 53, 63, 64, 65, 128, 197, 2304] {
+            let input = seq(601 + n as u32, n, 25.0);
+            let mut got = input.clone();
+            let mut want = input;
+            softmax_fast_in_place_simd(&mut got);
+            softmax_fast_in_place(&mut want);
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "softmax n={n} i={i}: got {g} != want {w}");
+            }
+        }
+
+        // Wide span (> 87.0) and non-finite inputs match the reference path bit-for-bit.
+        let mut wide = seq(701, 135, 50.0);
+        wide[0] = 60.0;
+        wide[134] = -60.0;
+        let mut wide_want = wide.clone();
+        softmax_fast_in_place_simd(&mut wide);
+        softmax_fast_in_place(&mut wide_want);
+        for (i, (&g, &w)) in wide.iter().zip(&wide_want).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "wide softmax i={i}");
+        }
+
+        let mut non_finite_cases: Vec<(&str, Vec<f32>)> = vec![
+            ("all_nan_71", vec![f32::NAN; 71]),
+            ("all_neg_inf_71", vec![f32::NEG_INFINITY; 71]),
+            ("all_pos_inf_71", vec![f32::INFINITY; 71]),
+            ("all_nan_17", vec![f32::NAN; 17]),
+            ("all_neg_inf_17", vec![f32::NEG_INFINITY; 17]),
+            ("all_pos_inf_17", vec![f32::INFINITY; 17]),
+        ];
+        for (tag, n, idx, val) in [
+            ("nan_73_17", 73usize, 17usize, f32::NAN),
+            ("nan_17_16", 17, 16, f32::NAN),
+            ("pos_inf_17_16", 17, 16, f32::INFINITY),
+            ("neg_inf_17_16", 17, 16, f32::NEG_INFINITY),
+        ] {
+            let mut v = seq(709, n, 4.0);
+            v[idx] = val;
+            non_finite_cases.push((tag, v));
+        }
+        for (tag, input) in non_finite_cases {
+            let mut got = input.clone();
+            let mut want = input;
+            softmax_fast_in_place_simd(&mut got);
+            softmax_fast_in_place(&mut want);
+            for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{tag} softmax i={i}");
+                } else {
+                    assert_eq!(g.to_bits(), w.to_bits(), "{tag} softmax i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "vision_gemm_6x32: mismatched panel lengths")]
+    fn vision_gemm_6x32_rejects_mismatched_panel_lengths_on_all_backends() {
+        let row = [1.0f32; 4];
+        let a = [row.as_slice(); 6];
+        let p0 = [[0.0f32; 16]; 2];
+        let p1 = [[0.0f32; 16]; 3];
+        let _ = vision_gemm_6x32(a, &p0, &p1);
     }
 }

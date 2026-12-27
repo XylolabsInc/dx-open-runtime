@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+use super::math::{FAST_ATTN_ENV, split_duration};
 use super::pack::read_graphs;
 use super::*;
 use crate::test_dxnn::{write_dxnn, write_vla_row_dxnn};
@@ -141,6 +142,73 @@ fn attention_round(attention: &mut Attention, (rows, heads, kv_heads, hd): (usiz
     let mut serial = vec![0.0; want.len()];
     attention.run(None, [&q, &k, &v], &mut serial, &mut VisionTiming::default()).unwrap();
     assert_eq!(got, serial);
+}
+
+#[test]
+fn attention_new_follows_env_flag() {
+    let attn = Attention::new(8, 2, 4, 8).unwrap();
+    if crate::flag(FAST_ATTN_ENV) {
+        assert!(attn.uses_fast_buffers(), "{FAST_ATTN_ENV}=1 must omit full scores/context buffers");
+    } else {
+        assert!(attn.uses_default_buffers(), "default Attention::new must allocate full scores/context buffers");
+    }
+}
+
+#[test]
+fn fast_attention_is_bit_exact_with_default_across_shapes_and_threads() {
+    let pool2 = crate::pool(2).unwrap();
+    let pool6 = crate::pool(6).unwrap();
+    for (rows, heads, kv_heads, hd) in
+        [(1, 1, 1, 4), (5, 2, 1, 16), (6, 2, 2, 17), (35, 4, 2, 8), (53, 4, 2, 20), (100, 4, 2, 33), (192, 12, 12, 64)]
+    {
+        let mut default = Attention::with_fast(rows, heads, hd, kv_heads * hd, false).unwrap();
+        let mut fast = Attention::with_fast(rows, heads, hd, kv_heads * hd, true).unwrap();
+        assert!(default.uses_default_buffers(), "default mode must allocate scores/context");
+        assert!(fast.uses_fast_buffers(), "fast mode must omit full scores/context buffers");
+
+        let (qw, kvw) = (heads * hd, kv_heads * hd);
+        for (round_idx, (round, amp)) in [(0.0f32, 1.0f32), (0.37, 1.0), (1.13, 12.0)].into_iter().enumerate() {
+            let q: Vec<_> = (0..rows * qw).map(|i| (i as f32 + 1.0 + round).sin() * amp).collect();
+            let k: Vec<_> = (0..rows * kvw).map(|i| (i as f32 * 0.7 + round).cos() * amp).collect();
+            let v: Vec<_> = (0..rows * kvw).map(|i| (i % 700) as f32 / 100.0 - 1.0 + round).collect();
+
+            let mut want = vec![0.0f32; q.len()];
+            let mut default_timing = VisionTiming::default();
+            default.run(pool2.as_ref(), [&q, &k, &v], &mut want, &mut default_timing).unwrap();
+
+            for (label, pool) in [("serial", None), ("2t", pool2.as_ref()), ("6t", pool6.as_ref())] {
+                let mut got = vec![f32::NAN; q.len()];
+                let mut timing = VisionTiming::default();
+                let start = Instant::now();
+                fast.run(pool, [&q, &k, &v], &mut got, &mut timing).unwrap();
+                let elapsed = start.elapsed();
+                for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "shape=({rows},{heads},{kv_heads},{hd}) round={round_idx} {label} idx={i}: got {g} != want {w}"
+                    );
+                }
+                timing.finish(elapsed.max(timing.attention()), ProjectionTiming::default()).unwrap();
+                assert_total(timing);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_duration_always_sums_to_wall() {
+    let us = Duration::from_micros;
+    for (wall, a, b, c) in [
+        (Duration::ZERO, 0, 0, 0),
+        (us(1000), 0, 0, 0),
+        (us(1000), 1, 1, 1),
+        (Duration::from_nanos(17), 3, 5, 7),
+        (us(522_000), 210_000_000, 170_000_000, 142_000_000),
+    ] {
+        let (da, db, dc) = split_duration(wall, a, b, c);
+        assert_eq!(da + db + dc, wall, "wall={wall:?} ({a},{b},{c})");
+    }
 }
 
 #[test]
