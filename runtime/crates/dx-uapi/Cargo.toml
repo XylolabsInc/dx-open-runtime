@@ -14,6 +14,7 @@ repository.workspace = true
 lazy-mapping = []
 
 [dependencies]
+dx-math.workspace = true
 libc.workspace = true
 
 [lints]

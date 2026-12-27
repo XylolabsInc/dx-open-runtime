@@ -182,7 +182,7 @@ impl HostMemory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GraphMeta {
     path: PathBuf,
     input_kind: InputKind,
@@ -339,6 +339,13 @@ impl OsDevice {
             fast.cmd_offset,
             GraphMeta { path: path.to_path_buf(), input_kind, fast, outputs: model.outputs.clone() },
         );
+    }
+
+    /// The packed list keeps the original graph's INPUT dtype and output tensors.
+    pub fn remember_packed_graph(&mut self, cmd_offset: u32, original: u32) -> io::Result<()> {
+        let meta = self.graphs.get(&original).ok_or_else(|| invalid("missing original packed graph metadata"))?;
+        self.graphs.insert(cmd_offset, meta.clone());
+        Ok(())
     }
 
     pub fn try_lock(&self) -> io::Result<()> {

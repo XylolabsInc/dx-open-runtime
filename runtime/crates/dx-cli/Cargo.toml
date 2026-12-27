@@ -50,6 +50,10 @@ path = "src/bin/dx_open_ctc.rs"
 name = "dx_open_rnnt"
 path = "src/bin/dx_open_rnnt.rs"
 
+[[bin]]
+name = "dx_open_whisper"
+path = "src/bin/dx_open_whisper.rs"
+
 [dependencies]
 dx-rt.workspace = true
 dx-llm.workspace = true

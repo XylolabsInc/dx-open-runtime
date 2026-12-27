@@ -7,8 +7,8 @@
 //! input is uploaded and the output read.
 
 use super::{
-    Error, ExecSpan, ExecTiming, FastGraph, Model, PAGE, Plan, Request, Result, SKIP_IN, SKIP_OUT, Session,
-    SessionPlan, host, host_mut, measure_exec,
+    ArenaPolicy, Error, ExecSpan, ExecTiming, FastGraph, Model, PAGE, Plan, Request, Result, SKIP_IN, SKIP_OUT,
+    Session, SessionPlan, align_page, host, host_mut, measure_exec,
 };
 use crate::device::Host;
 
@@ -93,6 +93,8 @@ pub(crate) struct ArenaState {
     pub(crate) bytes: u64,
     pub(crate) slot: u32,
     pub(crate) failed: bool,
+    #[cfg(all(not(test), feature = "sim"))]
+    pub(crate) packed_graph_metadata: bool,
 }
 
 struct PackedPlan {
@@ -111,7 +113,8 @@ impl SessionPlan {
     /// registers any pairs that do not fit the eventual coherent window, before mapping it.
     pub fn with_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
         self.arena_io = pairs.to_vec();
-        self.allow_arena_io_fallback = false;
+        self.arena_policy = ArenaPolicy::Required;
+        self.packed_window = 0;
         self
     }
 
@@ -119,8 +122,24 @@ impl SessionPlan {
     /// the checked ABI. Callers execute members separately if the pair's DMA is unavailable.
     pub fn with_optional_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
         self.arena_io = pairs.to_vec();
-        self.allow_arena_io_fallback = true;
+        self.arena_policy = ArenaPolicy::OptionalRegistered;
+        self.packed_window = 0;
         self
+    }
+
+    /// Request a larger coherent window for the attached arena's packed calls.
+    pub fn with_packed_window(mut self, bytes: u64) -> Self {
+        self.packed_window = align_page(bytes);
+        self
+    }
+
+    /// Use the arena when device memory, plan slots, the mapped window and batch capacity
+    /// can support its coherent packed calls. Otherwise load an ordinary session.
+    pub fn with_optional_arena(mut self, arena: Arena, min_window: u64, min_batch: u32) -> Self {
+        self.arena = Some(arena);
+        self.arena_io.clear();
+        self.arena_policy = ArenaPolicy::OptionalCoherent { min_batch };
+        self.with_packed_window(min_window)
     }
 }
 
@@ -409,6 +428,16 @@ impl Session {
         read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
         let PackedPlan { plan, spans, .. } = self.packed_plan(input, members, upload.len(), false)?;
+        #[cfg(all(not(test), feature = "sim"))]
+        if self.arena.as_ref().is_some_and(|arena| arena.packed_graph_metadata) {
+            for (i, member) in members.iter().enumerate() {
+                let original = self.graphs[member.graph].request.cmd_offset;
+                self.device
+                    .os
+                    .remember_packed_graph(plan.graph[i].cmd_offset, original)
+                    .map_err(|e| Error::system("packed command metadata", &e))?;
+            }
+        }
         self.run_group(&plan, &spans, upload, read)
     }
 

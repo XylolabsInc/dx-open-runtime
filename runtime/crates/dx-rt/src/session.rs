@@ -309,12 +309,23 @@ struct Group {
     compact: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ArenaPolicy {
+    #[default]
+    Required,
+    OptionalRegistered,
+    OptionalCoherent {
+        min_batch: u32,
+    },
+}
+
 struct LoadOptions {
     verify_shared_weights: bool,
     require_abi4: bool,
     arena: Option<Arena>,
     arena_io: Vec<(u32, u32)>,
-    allow_arena_io_fallback: bool,
+    arena_policy: ArenaPolicy,
+    packed_window: u64,
     compact_rows: (bool, bool),
     packed_groups: packed::PackedGroups,
 }
@@ -490,7 +501,8 @@ impl Session {
             verify_shared_weights,
             arena,
             arena_io,
-            allow_arena_io_fallback,
+            arena_policy,
+            packed_window,
             compact_prefill_outputs,
             compact_decode_groups,
             packed_groups,
@@ -554,7 +566,8 @@ impl Session {
                 require_abi4,
                 arena,
                 arena_io,
-                allow_arena_io_fallback,
+                arena_policy,
+                packed_window,
                 compact_rows: (compact_prefill_outputs, compact_decode_groups),
                 packed_groups,
             },
@@ -574,7 +587,8 @@ impl Session {
             require_abi4,
             mut arena,
             mut arena_io,
-            allow_arena_io_fallback,
+            arena_policy,
+            mut packed_window,
             compact_rows,
             packed_groups,
         }: LoadOptions,
@@ -600,9 +614,19 @@ impl Session {
         let max_plans = caps.max_plans.min(dx_uapi::FAST_MAX_PLANS) as usize;
         let mut fast = caps.version != 0 && fast_end <= max_plans;
         let mut packed_arena = !arena_io.is_empty();
-        let optional_arena = packed_arena && allow_arena_io_fallback;
+        let allow_arena_io_fallback = matches!(arena_policy, ArenaPolicy::OptionalRegistered);
+        let optional_pair = packed_arena && allow_arena_io_fallback;
+        let coherent_batch = match arena_policy {
+            ArenaPolicy::OptionalCoherent { min_batch } => Some(min_batch),
+            _ => None,
+        };
+        let optional_arena = optional_pair || coherent_batch.is_some();
+        let batches = fast_end > 1 && fast_end < max_plans && caps.channels == 3;
         let pair_slots =
             fast && caps.channels == 3 && caps.max_ops >= 2 && max_plans >= fast_end + self.group_specs.len() + 3;
+        let coherent_slots = coherent_batch.is_some_and(|min_batch| {
+            fast && batches && caps.max_ops >= min_batch && max_plans >= fast_end + self.group_specs.len() + 2
+        });
         if packed_arena
             && (arena.is_none()
                 || arena_io.iter().any(|&(input, output)| input == 0 || !input.is_multiple_of(64) || output == 0)
@@ -612,14 +636,26 @@ impl Session {
                 "paired arena requires checked fast execution, two batch members and spare slots",
             ));
         }
-        let pair_ext = if optional_arena && pair_slots { Some(self.device.extensions()?) } else { None };
+        let arena_ext =
+            if (optional_pair && pair_slots) || coherent_slots { Some(self.device.extensions()?) } else { None };
         let supports_pair_io = |ext: &dx_uapi::CapabilitiesV2| {
             ext.version == dx_uapi::EXTENSION_VERSION && ext.features & dx_uapi::FEATURE_ASYNC != 0
         };
-        if optional_arena && !pair_ext.as_ref().is_some_and(supports_pair_io) {
-            self.optional_arena_fallback = Some("device_capabilities");
+        self.optional_arena_fallback = if (optional_pair && !arena_ext.as_ref().is_some_and(supports_pair_io))
+            || (coherent_batch.is_some() && !coherent_slots)
+        {
+            Some("device_capabilities")
+        } else if coherent_slots
+            && arena_ext.is_some_and(|ext| packed_window > u64::from(caps.max_mapping.max(ext.max_mapping)))
+        {
+            Some("dma_window")
+        } else {
+            None
+        };
+        if self.optional_arena_fallback.is_some() {
             arena = None;
             arena_io.clear();
+            packed_window = 0;
             packed_arena = false;
         }
         if fast && spin_us > caps.max_spin_us {
@@ -628,39 +664,42 @@ impl Session {
         let activation_end = PAGE + weights.memory.io_bytes;
         let top = place_graphs(&mut self.graphs, weights, self.device.info.mem_size)?;
         let packed_requested = packed_groups.requested();
-        let mut compact =
-            if (compact_rows.0 || compact_rows.1 || packed_requested != 0) && fast && (arena.is_none() || packed_arena)
-            {
-                let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
-                let (groups, status) = packed::prepare_groups(
-                    paths,
-                    &models,
-                    &self.group_specs,
-                    (top, activation_end),
-                    compact_rows,
-                    (packed_groups, max_packed_ops(&self.device, &caps, top)),
-                )?;
-                self.packed_group_status = status;
-                groups
-            } else {
-                if packed_requested != 0 {
-                    self.packed_group_status.reason = Some("device_limits");
-                }
-                BTreeMap::new()
-            };
+        let mut compact = if (compact_rows.0 || compact_rows.1 || packed_requested != 0)
+            && fast
+            && (arena.is_none() || packed_arena || coherent_batch.is_some())
+        {
+            let models: Vec<_> = self.graphs.iter().map(|g| &g.model).collect();
+            let (groups, status) = packed::prepare_groups(
+                paths,
+                &models,
+                &self.group_specs,
+                (top, activation_end),
+                compact_rows,
+                (packed_groups, max_packed_ops(&self.device, &caps, top)),
+            )?;
+            self.packed_group_status = status;
+            groups
+        } else {
+            if packed_requested != 0 {
+                self.packed_group_status.reason = Some("device_limits");
+            }
+            BTreeMap::new()
+        };
         let compact_bytes = compact.values().map(|g| g.bytes).sum::<u64>();
         let mut original_top = top;
         let top = top - compact_bytes;
         if optional_arena && let Some(a) = &arena {
             // Use the actual device held by this session. The high region contains the deduplicated
             // graph storage and the compact lists already chosen for ordinary execution. Leave the
-            // full ordinary activation and batching area below any optional paired storage.
-            let ext = pair_ext.expect("eligible paired arena has checked capabilities");
-            let floor = self.ordinary_activation_end(top, activation_end, &caps, &ext)?;
+            // full ordinary activation and batching area below any optional arena, including
+            // the wider coherent window when one was requested.
+            let ext = arena_ext.expect("eligible optional arena has checked capabilities");
+            let floor = self.ordinary_activation_end(top, activation_end, &caps, &ext)?.max(packed_window);
             if a.bytes > top.saturating_sub(floor) {
                 self.optional_arena_fallback = Some("device_memory");
                 arena = None;
                 arena_io.clear();
+                packed_window = 0;
                 packed_arena = false;
             }
         }
@@ -689,7 +728,7 @@ impl Session {
             return Err(Error::runtime("v3 driver required"));
         }
         let early_ext = if require_abi4 {
-            let ext = match pair_ext {
+            let ext = match arena_ext {
                 Some(ext) => ext,
                 None => self.device.extensions()?,
             };
@@ -700,7 +739,7 @@ impl Session {
             }
             Some(ext)
         } else {
-            pair_ext
+            arena_ext
         };
         upload_graphs(&mut self.graphs, paths, weights, &mut self.device)?;
         if !compact.is_empty() {
@@ -723,7 +762,6 @@ impl Session {
         // (matching dxm1-open 3.2.0's 4 MiB -> single -> 1 MiB -> PAGE fallback).
         // A successful mmap makes REGISTER_BUFFER unavailable, so register any graphs
         // (and non-window shared-input groups) before calling mmap.
-        let batches = fast_end > 1 && fast_end < max_plans && caps.channels == 3;
         let mut coherent = vec![false; self.graphs.len()];
         let mut prepared = vec![false; self.graphs.len()];
         let ext = match early_ext {
@@ -762,6 +800,10 @@ impl Session {
                         }
                     }
                 }
+            }
+            let ordinary_bytes = bytes;
+            if batches && packed_window <= window_limit {
+                bytes = bytes.max(packed_window);
             }
             let mut mapped = false;
             let mut tried_arena_io = BTreeSet::new();
@@ -825,7 +867,9 @@ impl Session {
                     mapped = true;
                     break;
                 }
-                if bytes > single {
+                if bytes > ordinary_bytes {
+                    bytes = ordinary_bytes;
+                } else if bytes > single {
                     bytes = single;
                 } else if bytes > (2 << 20) {
                     bytes = 2 << 20;
@@ -839,7 +883,13 @@ impl Session {
             }
             fast = mapped;
         }
-        if !fast && let Some(a) = &arena {
+        let window = self.device.os.window_len() as u64;
+        let any_coherent = coherent[..fast_end].iter().any(|&c| c);
+        let can_batch = fast && batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE;
+        if (!fast
+            || coherent_batch.is_some_and(|min_batch| window < packed_window || !can_batch || caps.max_ops < min_batch))
+            && let Some(a) = arena.take()
+        {
             if !optional_arena {
                 return Err(Error::runtime("an arena needs a mapped execution ABI 3 window"));
             }
@@ -871,7 +921,6 @@ impl Session {
             return Ok(());
         }
         self.async_ok = (ext.features & dx_uapi::FEATURE_ASYNC) != 0;
-        let any_coherent = coherent[..fast_end].iter().any(|&c| c);
         self.spin = spin_us;
         self.fast_count = fast_end;
         self.max_plans = max_plans;
@@ -882,10 +931,16 @@ impl Session {
                 return Err(Error::runtime("no execution plan slot left for arena calls"));
             }
             self.top_slot -= 1;
-            self.arena = Some(ArenaState { base, bytes: a.bytes, slot: self.top_slot as u32, failed: false });
+            self.arena = Some(ArenaState {
+                base,
+                bytes: a.bytes,
+                slot: self.top_slot as u32,
+                failed: false,
+                #[cfg(all(not(test), feature = "sim"))]
+                packed_graph_metadata: packed_window != 0,
+            });
         }
-        let window = self.device.os.window_len() as u64;
-        if batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE {
+        if can_batch {
             self.batch_capacity = caps.max_ops;
             // Batched outputs follow the input in the mapping, below the first command blob.
             self.available = self.available.min(window - PAGE);
@@ -1007,7 +1062,7 @@ impl Session {
         Ok(end)
     }
 
-    /// Reason an optional paired arena could not be installed. Ordinary dispatch remains available.
+    /// Reason an optional arena could not be installed. Ordinary dispatch remains available.
     pub fn optional_arena_fallback(&self) -> Option<&'static str> {
         self.optional_arena_fallback
     }

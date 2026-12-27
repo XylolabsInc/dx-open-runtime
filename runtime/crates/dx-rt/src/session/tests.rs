@@ -1761,6 +1761,101 @@ fn optional_pair_checks_memory_before_upload_and_keeps_the_ordinary_commands() {
 }
 
 #[test]
+fn optional_coherent_arena_reserves_the_requested_window_or_keeps_the_ordinary_session() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let arena = Arena { bytes: 4 * PAGE, tables: vec![(64, vec![9; 64])], ..Default::default() };
+    let window = 4 * PAGE;
+    let needed = 6 * PAGE + arena.bytes + window;
+    for (memory, fast, max_window, reason) in [
+        (needed, true, window, None),
+        (needed - PAGE, true, window, Some("device_memory")),
+        (needed, false, window, Some("device_capabilities")),
+        (needed, true, window - PAGE, Some("dma_window")),
+    ] {
+        let load = |want_arena| {
+            let (card, _guard) = MockCard::install(memory, 0);
+            {
+                let mut card = card.lock().unwrap();
+                card.fast_caps_supported = fast;
+                card.max_v1_mapping = max_window as u32;
+            }
+            let mut plan = SessionPlan::open(&files).unwrap();
+            if want_arena {
+                plan = plan.with_optional_arena(arena.clone(), window, 3);
+            }
+            let session = plan.load(Submission::Automatic, 0).unwrap();
+            let uploads = card.lock().unwrap().uploads.clone();
+            (session.residency(), session.arena_bytes(), session.optional_arena_fallback(), uploads)
+        };
+        let (ordinary, _, _, ordinary_uploads) = load(false);
+        let (residency, bytes, got_reason, uploads) = load(true);
+        assert_eq!(got_reason, reason);
+        if reason.is_none() {
+            assert_eq!(bytes, arena.bytes);
+            assert_eq!(residency.mapped_bytes as u64, window);
+            assert_eq!(residency.device_bytes, needed);
+            assert!(residency.batch_capacity >= 3);
+            assert_eq!(uploads[..ordinary_uploads.len()], ordinary_uploads);
+            assert_eq!(
+                uploads[ordinary_uploads.len()..],
+                [(window as u32, vec![0; arena.bytes as usize]), (window as u32 + 64, vec![9; 64])]
+            );
+        } else {
+            assert_eq!(bytes, 0);
+            assert_eq!(residency, ordinary);
+            assert_eq!(uploads, ordinary_uploads);
+        }
+    }
+}
+
+#[test]
+fn optional_coherent_arena_releases_its_space_after_mapping_steps_down() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let (card, _guard) = MockCard::install(16 * PAGE, 0);
+    card.lock().unwrap().max_alloc_window = Some(2 * PAGE as usize);
+    let session = SessionPlan::open(&files)
+        .unwrap()
+        .with_optional_arena(Arena { bytes: 4 * PAGE, ..Default::default() }, 4 * PAGE, 3)
+        .load(Submission::Automatic, 0)
+        .unwrap();
+    assert_eq!(session.optional_arena_fallback(), Some("dma_window"));
+    assert_eq!(session.arena_bytes(), 0);
+    assert_eq!(session.residency().device_bytes, 8 * PAGE);
+    assert_eq!(session.residency().mapped_bytes as u64, 2 * PAGE);
+    assert_eq!(session.device_available, 9 * PAGE);
+}
+
+#[test]
+fn ordinary_session_keeps_graph_upload_order_layout_and_capability_probe() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let (card, _guard) = MockCard::install(16 * PAGE, 0);
+    let session = SessionPlan::open(&files).unwrap().load(Submission::Fast, 0).unwrap();
+    assert_eq!(session.optional_arena_fallback(), None);
+    assert_eq!(session.arena_bytes(), 0);
+    assert_eq!(session.residency().device_bytes, 8 * PAGE);
+    assert_eq!(session.residency().mapped_bytes as u64, 2 * PAGE);
+    assert_eq!(session.top_slot, dx_uapi::FAST_MAX_PLANS as usize);
+    let page = PAGE as u32;
+    let card = card.lock().unwrap();
+    assert_eq!(card.ext_probes_before_upload, 0);
+    assert_eq!(card.ext_probes_after_upload, 1);
+    assert_eq!(
+        card.uploads,
+        [
+            (14 * page, RMAP.to_vec()),
+            (15 * page, b"first".to_vec()),
+            (12 * page, RMAP.to_vec()),
+            (13 * page, b"second".to_vec()),
+            (10 * page, RMAP.to_vec()),
+            (11 * page, b"third".to_vec()),
+        ]
+    );
+}
+
+#[test]
 fn packed_pair_retries_smaller_window_and_refuses_partial_results() {
     for missing_write in [false, true] {
         let fixture = Fixture::new();

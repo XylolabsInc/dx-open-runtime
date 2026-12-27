@@ -154,6 +154,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dx-math"
+version = "3.1.0"
+
+[[package]]
 name = "dx-pack"
 version = "3.1.0"
 dependencies = [
@@ -212,6 +216,7 @@ dependencies = [
 name = "dx-uapi"
 version = "3.1.0"
 dependencies = [
+ "dx-math",
  "libc",
 ]
 

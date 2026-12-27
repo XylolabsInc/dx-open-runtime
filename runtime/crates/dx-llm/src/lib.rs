@@ -35,6 +35,7 @@ pub mod tts;
 pub mod vision;
 pub mod vla;
 pub mod vlm;
+pub mod whisper;
 
 pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, SharedWeightReport, Submission};
