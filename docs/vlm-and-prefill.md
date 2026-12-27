@@ -57,6 +57,19 @@ DeepStack with dense mega graphs needs a boundary after layer 0: export `l00_meg
 | VLM | `prefill.txt` with `NAME_pS IN OUT S` (usually 16 rows) and `scales_prefill.f32` |
 | Qwen VLM, 128 rows | `prefill128.txt` and `scales_prefill128.f32`; needs registered buffers |
 
+For dense text inference, `DX_PIPELINE_PREFILL=1` pairs two complete 32-, 64- or 128-row
+prompt chunks on DX-M1. It uses FP32 inputs and KV, checked execution ABI 4, and
+co-resident prompt and decode banks. The pair shares the original weights and uses separate
+inputs, outputs and scratch. If the pair exceeds the coherent window, the runtime tries
+registered buffers. A projection that cannot use a checked pair runs the two members
+separately. Attention and ShortConv process rows in token order. A remaining single chunk
+uses the regular prefill path. The option defaults to off.
+
+The `prefill_pipeline` startup line and `run.json` record the selected path. With the
+switch unset, the line is `path=prefill_pipeline mode=default level=serial source=default`.
+With pairing available, the line reports `mode=paired level=two-cores` and the count of
+eligible projections. A run needs at least two full chunks to use them.
+
 When a pack has `prefill.txt` and `prefill128.txt`, full chunks of 128 tokens use the 128-row graphs. `--prefill-split-rows T` sends a shorter rest to the 16-row graphs if it has fewer than `T` tokens (default 64; `0` uses only 128 rows, `129` only 16). 128-row graphs are faster for long prompts and slower for short ones ([timings](performance.md#prompt-size-and-graph-size)).
 
 Qwen3.5 updates its recurrent state token by token (`--prefill-reference`, the default). `--prefill-chunked` does it in tiles of 16 rows, which lowers the time to the first token slightly but can change a token when two are nearly tied.

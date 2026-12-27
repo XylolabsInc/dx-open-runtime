@@ -462,7 +462,9 @@ fn run_all(engine: &mut dyn Engine, o: &Options, splices: &[Splice], start: Inst
     };
     let packing =
         engine.packed_group_path().unwrap_or_else(|| dx_llm::paths::inactive_packed_groups("resident_decoder"));
-    write_run_info_with_paths(&options.output, env!("CARGO_BIN_NAME"), o.numerics, o.kv_dtype, o.prefill, &[packing])?;
+    let mut paths = vec![packing];
+    paths.extend(engine.prefill_pipeline_path());
+    write_run_info_with_paths(&options.output, env!("CARGO_BIN_NAME"), o.numerics, o.kv_dtype, o.prefill, &paths)?;
     let mut rng = Mt19937_64::new(o.seed);
     for ids in &o.ids {
         let result = run_multimodal_prompt(engine, &options, ids, splices, &mut rng)?;

@@ -15,6 +15,9 @@
 //! LM head with decode, swapping banks when combined graphs exceed ~3.82 GiB or need more
 //! slots than execution ABI 3 allows in fast mode.
 
+mod prefill_lanes;
+
+use self::prefill_lanes::{LaneScratch, LaneSession, PrefillLanes, PreparedLanes};
 use crate::down_rotation::DownRot;
 use crate::kernels::{
     attend, attend_bf16, attend_bf16_on, attend_on, bf16, f16, f32_to_bf16, normalize, rms, rms_fast, rms_in_place,
@@ -1099,6 +1102,7 @@ struct Layer {
 #[derive(Debug, Default)]
 struct PrefillBufs {
     rows: usize,
+    lanes: Option<Arc<PrefillLanes>>,
     /// Graphs of the prompt and the decode bank as first loaded, kept for banks with split graphs.
     loaded: [Vec<dx_rt::Model>; 2],
     first_graph: usize,
@@ -1596,6 +1600,12 @@ impl Decoder {
             None => PrefillPlan::default(),
         };
         let split = !pf.groups.is_empty();
+        let paired = !pf.paths.is_empty()
+            && !split
+            && companion.is_none()
+            && matches!(device.submission, Submission::Fast | Submission::Automatic)
+            && !flag("DX_CHECK_OUTPUTS")
+            && prefill_lanes::requested().enabled(false);
         if split {
             pf.check_decode_groups(&decode)?;
         }
@@ -1676,6 +1686,7 @@ impl Decoder {
         let mut pf_first = 0;
         let mut pf_rows = 0;
         let mut pf_paths = Vec::new();
+        let mut lanes = None;
         let load = |plan: SessionPlan, groups: &[(usize, usize)]| {
             let plan = plan.with_weight_verification(device.verify_shared_weights);
             if groups.is_empty() {
@@ -1723,11 +1734,10 @@ impl Decoder {
                 }
                 let memory = plan.memory_for(device.submission, groups, None)?;
                 if co_resident(memory) {
-                    let budget = CO_RESIDENT_LIMIT - memory.device_bytes();
-                    co_plan = Some(plan.with_packed_groups(&packed_groups, budget)?);
+                    co_plan = Some((plan, CO_RESIDENT_LIMIT - memory.device_bytes()));
                 }
             }
-            if let Some(plan) = co_plan {
+            if let Some((plan, budget)) = co_plan {
                 if !split {
                     pf_rows = plan.models()[decode.paths.len()].inputs.first().map_or(0, |t| t.rows);
                     if pf_rows <= 1 {
@@ -1739,7 +1749,29 @@ impl Decoder {
                     head_offset = decode.paths.len() + pf.paths.len();
                 }
                 pf_paths = pf.paths;
-                load(plan, groups)?
+                let prepared = if paired
+                    && matches!(pf_rows, 32 | 64 | 128)
+                    && plan.models().len() + groups.len() + 3 <= dx_uapi::FAST_MAX_PLANS as usize
+                {
+                    let models = &plan.models()[pf_first..pf_first + pf_paths.len()];
+                    PrefillLanes::prepare(pf_first, pf_rows, &pf_paths, models, budget)?
+                } else {
+                    None
+                };
+                if let Some(PreparedLanes { lanes: prepared, arena, pairs }) = prepared {
+                    let session = plan
+                        .with_packed_groups(&packed_groups, budget - arena.bytes)?
+                        .with_weight_verification(device.verify_shared_weights)
+                        .with_arena(arena)
+                        .with_optional_arena_io(&pairs)
+                        .load_checked_fast_with_groups(device.spin_us, groups)?;
+                    if prepared.ready_pairs(&session) != 0 {
+                        lanes = Some(Arc::new(prepared));
+                    }
+                    session
+                } else {
+                    load(plan.with_packed_groups(&packed_groups, budget)?, groups)?
+                }
             } else {
                 let packing = {
                     // Drop the decode weight snapshot before planning the prefill bank.
@@ -1775,8 +1807,12 @@ impl Decoder {
             let max_op = d.qkv_width().max(if d.filter > 0 { 3 * d.width } else { 0 });
             let max_out = d.query_width().max(d.width);
             let pf_scales = prefill_scales(pack, &d, compact)?;
+            let capacity = if lanes.is_some() { 2 * pf_rows } else { pf_rows };
+            let mut gain = Vec::with_capacity(capacity);
+            gain.resize(pf_rows, 0.0);
             PrefillBufs {
                 rows: pf_rows,
+                lanes,
                 loaded,
                 first_graph: pf_first,
                 ffn2: pf.ffn2,
@@ -1784,16 +1820,16 @@ impl Decoder {
                 layers: pf.layers,
                 groups: pf.groups,
                 scales: pf_scales,
-                h: vec![0.0; pf_rows * d.width],
-                n: vec![0.0; pf_rows * d.width],
-                op: vec![0.0; pf_rows * max_op],
-                attn: vec![0.0; pf_rows * max_out],
-                proj: vec![0.0; pf_rows * d.width],
-                gu: vec![0.0; pf_rows * 2 * d.ffn],
-                pr: vec![0.0; pf_rows * d.ffn],
-                gain: vec![0.0; pf_rows],
-                masked: if outliers.is_some() { vec![0.0; pf_rows * d.ffn] } else { Vec::new() },
-                extra: if outliers.is_some() { vec![0.0; pf_rows * d.width] } else { Vec::new() },
+                h: vec![0.0; capacity * d.width],
+                n: vec![0.0; capacity * d.width],
+                op: vec![0.0; capacity * max_op],
+                attn: vec![0.0; capacity * max_out],
+                proj: vec![0.0; capacity * d.width],
+                gu: vec![0.0; capacity * 2 * d.ffn],
+                pr: vec![0.0; capacity * d.ffn],
+                gain,
+                masked: if outliers.is_some() { vec![0.0; capacity * d.ffn] } else { Vec::new() },
+                extra: if outliers.is_some() { vec![0.0; capacity * d.width] } else { Vec::new() },
                 planes: 1,
                 res: Vec::new(),
                 res_y: Vec::new(),
@@ -1929,6 +1965,7 @@ impl Decoder {
         let prefill_bank = pf.paths.clone();
         let prefill = PrefillBufs {
             rows: pf_rows,
+            lanes: None,
             loaded: Default::default(),
             first_graph: 0,
             ffn2: pf.ffn2,
@@ -3671,6 +3708,30 @@ impl Decoder {
         res
     }
 
+    fn prefill_layer_pair(
+        &mut self,
+        index: usize,
+        first: usize,
+        lanes: &PrefillLanes,
+        scratch: &mut LaneScratch,
+        trace: bool,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        let mut session =
+            self.session.take().ok_or_else(|| Error::runtime("no device session after a failed prefill"))?;
+        let rows = self.prefill.rows;
+        self.prefill.rows = 2 * rows;
+        self.prefill.gain.resize(2 * rows, 0.0);
+        let mut pair = LaneSession { session: &mut session, lanes, scratch, trace, serial_timing: None };
+        let result = self.prefill_layer_on(&mut pair, index, first, 2 * rows, timing);
+        self.prefill.rows = rows;
+        self.prefill.gain.truncate(rows);
+        if result.is_ok() {
+            self.session = Some(session);
+        }
+        result
+    }
+
     fn prefill_layer_on<S: PrefillSession>(
         &mut self,
         session: &mut S,
@@ -4595,6 +4656,23 @@ impl Engine for Decoder {
         Some(crate::paths::PathReceipt::packed(status))
     }
 
+    fn prefill_pipeline_path(&self) -> Option<crate::paths::PathReceipt> {
+        let request = prefill_lanes::requested();
+        let mut receipt = crate::paths::PathReceipt::switched("prefill_pipeline", request, "default", "serial", None);
+        if request.enabled(false) {
+            if self.kv_dtype != KvDtype::Fp32 || self.vision_token.is_some() || self.mrope.is_some() {
+                receipt.reason = Some("requires_text_fp32_kv");
+            } else if let Some((lanes, session)) = self.prefill.lanes.as_ref().zip(self.session.as_ref()) {
+                receipt.mode = "paired";
+                receipt.level = "two-cores";
+                receipt.groups = Some(lanes.ready_pairs(session));
+            } else {
+                receipt.reason = Some("no_eligible_pairs");
+            }
+        }
+        Some(receipt)
+    }
+
     fn context(&self) -> usize {
         self.dims.context
     }
@@ -4723,8 +4801,21 @@ impl Engine for Decoder {
             self.swap_bank(false)?;
         }
         let plan_ref = (!plan.is_empty()).then_some(plan);
-        for c0 in (0..n).step_by(rows) {
-            let count = rows.min(n - c0);
+        let lanes = self.prefill.lanes.clone().filter(|_| {
+            plan_ref.is_none()
+                && on_row.is_none()
+                && self.vision_token.is_none()
+                && self.mrope.is_none()
+                && self.prefill.positions.is_empty()
+                && self.prefill.planes == 1
+                && self.kv_dtype == KvDtype::Fp32
+        });
+        let trace = lanes.is_some() && flag("DX_TRACE_PIPELINE_PREFILL");
+        let mut scratch = LaneScratch::default();
+        let mut c0 = 0;
+        while c0 < n {
+            let pair = lanes.as_deref().filter(|_| n - c0 >= 2 * rows);
+            let count = if pair.is_some() { 2 * rows } else { rows.min(n - c0) };
             self.cur_pos = Some((start + c0) as u32);
             let mut chunk_vis: Vec<(usize, usize)> = Vec::new();
             {
@@ -4761,7 +4852,11 @@ impl Engine for Decoder {
                 }
             }
             for i in 0..self.dims.layers {
-                self.prefill_layer(i, start + c0, count, timing)?;
+                if let Some(lanes) = pair {
+                    self.prefill_layer_pair(i, start + c0, lanes, &mut scratch, trace, timing)?;
+                } else {
+                    self.prefill_layer(i, start + c0, count, timing)?;
+                }
                 if let Some(pl) = plan_ref.filter(|pl| pl.has_deepstack()) {
                     for r in 0..count {
                         if let Some(ds) = pl.deepstack(start + c0 + r, i) {
@@ -4794,9 +4889,16 @@ impl Engine for Decoder {
                 let last = count - 1;
                 self.hidden.copy_from_slice(&self.prefill.h[last * w..(last + 1) * w]);
                 if predict_last {
+                    if pair.is_some() {
+                        self.cur_pos = Some((start + c0 + rows) as u32);
+                    }
                     self.predict_hidden(timing)?;
                 }
             }
+            if trace && pair.is_some() {
+                eprintln!("prefill_pair_wave start={} rows={rows} members=2", start + c0);
+            }
+            c0 += count;
         }
         Ok(())
     }
@@ -6937,6 +7039,7 @@ mod tests {
                 .collect();
             dec.prefill = PrefillBufs {
                 rows: ROWS,
+                lanes: None,
                 loaded: Default::default(),
                 first_graph: 0,
                 ffn2: false,
