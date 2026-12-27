@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Opt-in hidden-dimension-sharded fused FFN support for VLM decoders (`DX_VLM_SHARDED_FFN=1`).
+//! Three-core hidden-dimension-sharded fused FFNs for VLM decoders.
 //!
-//! When enabled, fused FFN graphs `<stem>.dxnn` (`lLL_ffn.dxnn` or `lLL_ffn_p16.dxnn`) resolve
+//! With shard discovery enabled, fused FFN graphs `<stem>.dxnn` (`lLL_ffn.dxnn` or `lLL_ffn_p16.dxnn`) resolve
 //! to contiguous shard files `<stem>_s0.dxnn .. <stem>_s{k-1}.dxnn` via directory scanning so
 //! gaps, missing `_s0` orphans, singletons, missing tail shards across layers, and decode/prefill
 //! shard count mismatches fail loudly at plan time. The shards register as shared-input `Session`
@@ -15,19 +15,18 @@ use dx_rt::{DType, Model};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Opt-in environment variable guarding VLM sharded fused FFN discovery and execution.
+/// FFN shard discovery is enabled by default and can be disabled with `DX_VLM_SHARDED_FFN=0`.
 pub(super) fn request() -> dx_rt::PathSwitch {
     dx_rt::PathSwitch::read("DX_VLM_SHARDED_FFN")
 }
 
-/// Compact decode group command streams by default once `DX_VLM_SHARDED_FFN=1` is opted in,
+/// Compact decode group command streams by default when sharded FFNs are in use,
 /// unless `DX_COMPACT_DECODE_GROUPS=0` explicitly turns compaction off for A/B checks.
 pub(super) fn compact_decode_enabled() -> bool {
     std::env::var_os("DX_COMPACT_DECODE_GROUPS").as_deref() != Some("0".as_ref())
 }
 
-/// Compact multirow (prefill) group command streams by default once `DX_VLM_SHARDED_FFN=1` is
-/// opted in, unless `DX_COMPACT_PREFILL_GROUPS=0` explicitly turns compaction off for A/B checks.
+/// Compact multirow (prefill) group command streams by default when sharded FFNs are in use, unless `DX_COMPACT_PREFILL_GROUPS=0` explicitly turns compaction off for A/B checks.
 pub(super) fn compact_prefill_enabled() -> bool {
     std::env::var_os("DX_COMPACT_PREFILL_GROUPS").as_deref() != Some("0".as_ref())
 }
@@ -113,6 +112,9 @@ fn discover_one(base: &Path, dir_entries: &HashMap<PathBuf, Vec<String>>) -> Res
     if indexed.len() < 2 {
         return Err(Error::runtime(format!("incomplete sharded FFN {} (found only _s0)", base.display())));
     }
+    if indexed.len() == 2 {
+        return Err(Error::runtime(format!("incomplete sharded FFN {} (missing _s2)", base.display())));
+    }
     if indexed.len() > dx_uapi::MAX_OPS {
         return Err(Error::runtime(format!(
             "too many FFN shards for {} ({} exceeds MAX_OPS={})",
@@ -147,7 +149,7 @@ fn fmt_count(count: Option<usize>) -> String {
 /// - Gaps in shard indices (e.g., `_s0, _s1, _s3`),
 /// - Orphan shards without `_s0` (e.g., `_s1, _s2`),
 /// - Non-canonical zero-padded shard names (e.g., `_s00`),
-/// - Singletons (`_s0` only) or counts above `dx_uapi::MAX_OPS`,
+/// - A nonempty set other than the three supported shards,
 /// - Mixed shard counts or partially sharded layers across decode fused FFNs (catches missing tail shards),
 /// - Mismatched shard counts between a decode fused FFN (`lLL_ffn`) and its prefill twin (`lLL_ffn_pS`),
 /// - Mixed shard counts across prefill fused FFNs of the same sequence length.
@@ -484,12 +486,12 @@ mod tests {
 
         // Missing tail shard on layer 1 decode -> rejected.
         fs::remove_file(dir.0.join("l01_ffn_s2.dxnn")).unwrap();
-        assert!(discover_all(&specs).unwrap_err().message.contains("inconsistent FFN shard count for l01_ffn"));
+        assert!(discover_all(&specs).unwrap_err().message.contains("l01_ffn.dxnn (missing _s2)"));
         fs::write(dir.0.join("l01_ffn_s2.dxnn"), b"").unwrap();
 
         // Missing tail shard on layer 1 prefill -> decode/prefill mismatch rejected.
         fs::remove_file(dir.0.join("l01_ffn_p16_s2.dxnn")).unwrap();
-        assert!(discover_all(&specs).unwrap_err().message.contains("FFN shard count mismatch between l01_ffn"));
+        assert!(discover_all(&specs).unwrap_err().message.contains("l01_ffn_p16.dxnn (missing _s2)"));
 
         // Removing all prefill shards while decode is sharded -> decode/prefill mismatch rejected.
         for name in ["l00_ffn_p16", "l01_ffn_p16"] {

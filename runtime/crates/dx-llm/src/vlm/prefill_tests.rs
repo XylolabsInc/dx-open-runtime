@@ -1342,13 +1342,13 @@ fn sharded_ffn_plan_validates_decode_and_s16_and_rejects_gaps_orphans_and_mismat
     assert_eq!(proj.ffn_shards.len(), 4);
     assert!(proj.ffn_groups.iter().all(|&(_, count)| count == 3));
     assert!(paths.iter().any(|p| p.ends_with("l01_ffn_s2.dxnn")));
-    // Opt-in flag off ignores every _sN file.
+    // Explicitly disabling discovery selects the whole-graph bank.
     let (unsharded, _) = plan(false).unwrap();
     assert!(unsharded.ffn_groups.is_empty() && unsharded.ffn_shards.is_empty());
 
     // Missing tail shard on layer 1 decode must fail (not silently drop a third of hidden channels).
     fs::remove_file(dir.join("l01_ffn_s2.dxnn")).unwrap();
-    assert!(plan(true).unwrap_err().message.contains("inconsistent FFN shard count for l01_ffn"));
+    assert!(plan(true).unwrap_err().message.contains("l01_ffn.dxnn (missing _s2)"));
 
     // Gap (_s0, _s1, _s3) must fail.
     fs::write(dir.join("l01_ffn_s3.dxnn"), b"").unwrap();
@@ -1363,7 +1363,7 @@ fn sharded_ffn_plan_validates_decode_and_s16_and_rejects_gaps_orphans_and_mismat
 
     // Decode 3 shards vs S16 2 shards mismatch must fail.
     fs::remove_file(dir.join("l01_ffn_p4_s2.dxnn")).unwrap();
-    assert!(plan(true).unwrap_err().message.contains("FFN shard count mismatch between l01_ffn"));
+    assert!(plan(true).unwrap_err().message.contains("l01_ffn_p4.dxnn (missing _s2)"));
 
     // Sharded decode paired with unsharded S16 must fail.
     for stem in ["l00_ffn_p4", "l01_ffn_p4"] {

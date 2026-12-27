@@ -265,7 +265,7 @@ pub struct Projector {
     /// Installed shared-input groups `(first_sid, shard_count)` for sharded fused FFNs.
     ffn_groups: Vec<(usize, usize)>,
     ffn_shard_switch: dx_rt::PathSwitch,
-    /// Logical fused FFN graph index -> `(first_sid, shard_count)` when sharded (`DX_VLM_SHARDED_FFN=1`).
+    /// Logical fused FFN graph index -> `(first_sid, shard_count)` when sharded.
     ffn_shards: HashMap<usize, (usize, usize)>,
     ffn_low: Vec<f32>,
     pub ffn_graphs: usize,
@@ -360,7 +360,7 @@ impl Projector {
     /// Shard groups installed in the live projection session.
     pub fn ffn_shard_path(&self) -> crate::paths::PathReceipt {
         let groups = self.session.as_ref().map_or(0, |_| self.ffn_groups.len());
-        let reason = if groups == 0 && self.ffn_shard_switch.enabled(false) {
+        let reason = if groups == 0 && self.ffn_shard_switch.enabled(true) {
             Some(if self.session.is_none() { "host_backend" } else { "no_eligible_shards" })
         } else {
             None
@@ -702,7 +702,7 @@ impl Projector {
             Some(file) => graph_dir.join(file),
             None => graph_dir.join(format!("{}.dxnn", g.name)),
         };
-        let mut discovered_shards = if ffn_shard_switch.enabled(false) {
+        let mut discovered_shards = if ffn_shard_switch.enabled(true) {
             let specs: Vec<ffn_shards::FusedGraphSpec> = p
                 .graphs
                 .iter()
