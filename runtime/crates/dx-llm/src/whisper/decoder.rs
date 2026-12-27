@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 //! Published-format Whisper manifest, decoder, legacy one-core encoder, and unified single-session runner.
 //!
-//! Arithmetic and operation order mirror `whisper_dx.cpp` fast mode:
+//! Arithmetic and operation order:
 //! - LayerNorm accumulates mean and variance in FP64, casts `inv` and `x - mean` to FP32, then applies `w` and `b`.
 //! - Block Walsh-Hadamard rotation reuses [`super::hadamard128_row`] for block size 128.
 //! - Cross-attention K/V caches are stored as IEEE-754 FP16 (`u16`), unpacked via [`crate::kernels::f16`],
@@ -816,7 +816,7 @@ fn layernorm_row(xi: &[f32], yi: &mut [f32], w: &[f32], b: &[f32]) {
     }
 }
 
-/// Row-wise LayerNorm matching `whisper_dx.cpp::layernorm_rows`.
+/// Row-wise LayerNorm.
 pub fn layernorm_rows(
     pool: Option<&ThreadPool>,
     x: &[f32],
@@ -860,7 +860,7 @@ pub fn argmax_masked(logits: &mut [f32], suppress: &[i32], begin_suppress: Optio
     argmax(logits) as i32
 }
 
-/// Self-attention dot product matching `whisper_dx.cpp` (two 8-lane FMA accumulators reduced via `hsum8`).
+/// Self-attention dot product: two 8-lane FMA accumulators reduced via `hsum8`.
 #[inline]
 fn dot_self_attn(q: &[f32], k: &[f32]) -> f32 {
     if q.len().is_multiple_of(16) {
@@ -2751,7 +2751,7 @@ pub fn median(values: &[f64]) -> f64 {
     if n.is_multiple_of(2) { 0.5 * (v[n / 2 - 1] + v[n / 2]) } else { v[n / 2] }
 }
 
-/// Format `timing.json` with all fields of `whisper_dx.cpp` plus path receipts and encoder metadata.
+/// Format `timing.json` with the timings, path receipts and encoder metadata.
 pub fn format_timing_json(s: &WhisperRunSummary) -> String {
     let r = s.residency;
     let mut median_obj = serde_json::json!({

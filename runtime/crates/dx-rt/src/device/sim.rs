@@ -429,6 +429,15 @@ impl OsDevice {
         Ok(())
     }
 
+    pub fn release(&mut self, id: BufferId, _registered: Option<(usize, Direction)>) -> io::Result<()> {
+        self.ensure_idle()?;
+        if self.host.window.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        self.host.buffers[id] = Buffer { data: DmaBuffer::empty(), registered: None };
+        Ok(())
+    }
+
     pub fn buffer(&self, id: BufferId) -> &[u8] {
         assert!(self.in_flight.is_none(), "DMA plan in flight");
         self.host.buffers[id].data.as_slice()

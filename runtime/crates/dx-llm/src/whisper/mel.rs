@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-//! Whisper 16 kHz log-mel spectrogram extraction matching `whisper_dx.cpp`.
+//! Whisper 16 kHz log-mel spectrogram extraction.
 
 use crate::{Error, Result};
 use rayon::ThreadPool;
@@ -224,7 +224,7 @@ impl MelExtractor {
         Ok(&self.frame_mel)
     }
 
-    /// Compute log-mel features as channel-major `[n_mels, 3000]` (matching `whisper_dx.cpp` and `enc.front`).
+    /// Compute log-mel features as channel-major `[n_mels, 3000]` (the input layout of `enc.front`).
     pub fn compute_channel_major(&mut self, audio: &[f32], pool: Option<&ThreadPool>) -> Result<Vec<f32>> {
         let n_mels = self.n_mels;
         let fm = self.compute_frame_major(audio, pool)?;

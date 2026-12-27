@@ -892,7 +892,9 @@ impl WhisperSessionBackend {
             && session.optional_arena_fallback().is_some()
         {
             let res = session.residency();
-            batch3_fallback = Some(if res.mapped_bytes == 0 {
+            batch3_fallback = Some(if session.optional_arena_fallback() == Some("device_memory") {
+                "device_limits"
+            } else if res.mapped_bytes == 0 {
                 "no_window"
             } else if (res.mapped_bytes as u64) < b3.max_window_bytes {
                 "window_too_small"
@@ -2931,6 +2933,18 @@ mod tests {
         drop(ser);
         drop(_guard);
 
+        // A card with room for the graphs but not for the three-core arena runs serially and names the reason.
+        let mut reason = None;
+        for pages in (16..=8192).step_by(16) {
+            let (_card, _guard) = MockCard::install(pages * dx_uapi::PAGE, dx_uapi::FAST_V2_MAX_MAPPING);
+            if let Ok(opened) = WhisperSessionBackend::open_combined(dims, &paths, &[], Submission::Fast, 0, 1, true) {
+                assert!(!opened.backend.batch3_active());
+                reason = opened.batch3_fallback;
+                break;
+            }
+        }
+        assert_eq!(reason, Some("device_limits"));
+
         // 2. On ABI-3 1 MiB card (max_mapping = 0): open(..., use_batch3 = true) fails cleanly at open().
         let (small_card, _small_guard) = MockCard::install(32 << 20, 0);
         {
@@ -3316,5 +3330,53 @@ mod tests {
         assert!(err.message.contains("status=1"), "{err}");
         assert!(session.is_in_flight());
         assert!(session.arena_packed(0, &group.members, &combined, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn mock_card_batch3_refuses_failed_missing_and_doubled_completions() {
+        const IN_B: usize = 256;
+        const OUT_B: usize = 256;
+        let dir = crate::TestPack::new("whisper-batch3-completions");
+        let path = dir.0.join("mlp.dxnn");
+        crate::test_dxnn::write_scratch_dxnn(&path, IN_B, OUT_B, 1024, &[7u8; 4096]);
+        let model = dx_rt::inspect(&path).unwrap();
+        let mut file = Container::open(&path).unwrap();
+        let mut rmap = vec![0u8; model.rmap.size as usize];
+        file.read(model.rmap, &mut rmap).unwrap();
+        type Fault = fn(&mut MockCard, usize);
+        let faults: [(&str, Fault, std::ops::Range<usize>); 3] = [
+            ("status", |card, i| card.bad_member = Some(i), 0..CORES),
+            ("missing", |card, i| card.skip_result = Some(i), 0..CORES),
+            ("doubled", |card, i| card.repeat_id = Some(i), 1..CORES),
+        ];
+        for (name, fault, members) in faults {
+            for member in members {
+                let (arena, group) = Batch3Plan::build_single(&model, &rmap).unwrap();
+                let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+                card.lock().unwrap().exec_inf_us = Some(120);
+                let mut session = SessionPlan::open(&[&path, &path])
+                    .unwrap()
+                    .with_arena(arena)
+                    .with_packed_window(group.window_bytes)
+                    .load(Submission::Fast, 0)
+                    .unwrap();
+                let upload = vec![0u8; 3 * IN_B];
+                // A good batch leaves three valid records in the window.
+                session.arena_packed(0, &group.members, &upload, |_, _| Ok(())).unwrap();
+                fault(&mut card.lock().unwrap(), member);
+                let mut read = 0;
+                let result = session.arena_packed(0, &group.members, &upload, |_, _| {
+                    read += 1;
+                    Ok(())
+                });
+                let err = result.expect_err(&format!("{name} completion of member {member} was accepted"));
+                assert!(err.message.contains("completion"), "{err}");
+                assert_eq!(read, 0, "{name} {member}: outputs were read");
+                assert!(session.is_in_flight());
+                let calls = card.lock().unwrap().calls.len();
+                assert!(session.arena_packed(0, &group.members, &upload, |_, _| Ok(())).is_err());
+                assert_eq!(card.lock().unwrap().calls.len(), calls);
+            }
+        }
     }
 }

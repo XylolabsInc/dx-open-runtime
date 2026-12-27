@@ -574,7 +574,7 @@ impl Session {
         plan: &Plan,
         spans: &[(usize, usize)],
         io: Option<(Host, Host)>,
-        fresh_results: bool,
+        timed: bool,
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
         read: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<(u64, R)> {
@@ -588,18 +588,16 @@ impl Session {
         for &(at, len) in spans {
             output[at..at + len].fill(0xFF);
         }
-        if fresh_results {
-            // The driver owns result writes and never reads page 0. Clear all member slots first
-            // so a missing write cannot validate as a stale completion from an earlier batch.
-            let bytes = spans.len() * size_of::<crate::Response>();
-            host_mut(&mut self.device.os, Host::Window(0), bytes).fill(0);
-        }
+        // The driver owns result writes and never reads page 0. Clear all member slots first
+        // so a missing write cannot validate as a stale completion from an earlier batch.
+        let results = spans.len() * size_of::<crate::Response>();
+        host_mut(&mut self.device.os, Host::Window(0), results).fill(0);
         let slot = plan.slot;
         // Both stay set after any error below: no later call of any kind runs in this session.
         self.arena.as_mut().unwrap().failed = true;
         self.pending = true;
         self.device.install(plan, io)?;
-        let (exec_res, timing) = measure_exec(fresh_results && self.exec_timing, || self.device.execute(slot, true));
+        let (exec_res, timing) = measure_exec(timed && self.exec_timing, || self.device.execute(slot, true));
         exec_res?;
         if let Some(c) = &mut self.output_check {
             c.skip_call();
@@ -608,8 +606,8 @@ impl Session {
         let mut ids = [0u32; dx_uapi::MAX_OPS];
         for i in 0..spans.len() {
             let result = self.device.result(i)?;
-            if fresh_results && ids[..i].contains(&result.req_id) {
-                return Err(Error::runtime("duplicate packed completion"));
+            if ids[..i].contains(&result.req_id) {
+                return Err(Error::runtime("duplicate batch completion"));
             }
             ids[i] = result.req_id;
             us += u64::from(result.inf_time);

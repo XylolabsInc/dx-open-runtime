@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-/// Coefficients shared by the scalar and SIMD forms of the Cephes polynomial.
+/// Coefficients shared by the scalar and SIMD forms of the Cephes polynomial. They and [`WHISPER_LN2`] come from
+/// `expf.c` of the Cephes Math Library 2.2, copyright 1984, 1987, 1989 by Stephen L. Moshier.
 #[allow(clippy::excessive_precision)]
 pub const WHISPER_EXP_COEFFICIENTS: [f32; 6] = [
     1.987_569_150_0e-4,

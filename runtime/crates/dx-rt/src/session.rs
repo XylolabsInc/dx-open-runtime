@@ -782,11 +782,14 @@ impl Session {
                 pinned_io.as_ref(),
             );
             let window_limit = max_map.min(self.available + PAGE);
-            for &(input, output) in &arena_io {
-                let need = align_page(PAGE + u64::from(input) + u64::from(output));
-                if need <= window_limit {
-                    bytes = bytes.max(need);
-                }
+            let pair_bytes = arena_io
+                .iter()
+                .map(|&(input, output)| align_page(PAGE + u64::from(input) + u64::from(output)))
+                .filter(|&need| need <= window_limit)
+                .max()
+                .unwrap_or(0);
+            if !allow_arena_io_fallback {
+                bytes = bytes.max(pair_bytes);
             }
             if packed_requested != 0 {
                 for (&(first, count), group) in &compact {
@@ -805,8 +808,12 @@ impl Session {
             if batches && packed_window <= window_limit {
                 bytes = bytes.max(packed_window);
             }
+            if allow_arena_io_fallback {
+                bytes = bytes.max(pair_bytes);
+            }
             let mut mapped = false;
-            let mut tried_arena_io = BTreeSet::new();
+            // Buffers registered for optional pairs only.
+            let mut pair_buffers = Vec::new();
             loop {
                 for i in 0..fast_end {
                     coherent[i] = mapping_size(&self.graphs[i].model) <= bytes
@@ -842,31 +849,31 @@ impl Session {
                         group_ok &= self.pinned == self.inputs.len() + self.outputs.len();
                     }
                 }
-                for &(input, output) in &arena_io {
-                    if PAGE + u64::from(input) + u64::from(output) > bytes {
-                        if allow_arena_io_fallback {
-                            if tried_arena_io.insert((false, input)) {
-                                self.try_arena_buffer(false, PAGE as u32, input, Direction::HostToCard)?;
-                            }
-                            if self.inputs.contains_key(&input) && tried_arena_io.insert((true, output)) {
-                                self.try_arena_buffer(true, PAGE as u32 + input, output, Direction::CardToHost)?;
-                            }
-                        } else {
+                if !allow_arena_io_fallback {
+                    for &(input, output) in &arena_io {
+                        if !pair_fits_window((input, output), bytes) {
                             self.buffer(false, PAGE as u32, input, Direction::HostToCard)?;
                             self.buffer(true, PAGE as u32 + input, output, Direction::CardToHost)?;
                         }
                     }
-                }
-                if packed_arena && !allow_arena_io_fallback && self.pinned != self.inputs.len() + self.outputs.len() {
-                    return Err(Error::runtime("paired arena DMA buffers unavailable"));
+                    if packed_arena && self.pinned != self.inputs.len() + self.outputs.len() {
+                        return Err(Error::runtime("paired arena DMA buffers unavailable"));
+                    }
                 }
                 if !group_ok || (!pinned && !coherent[..fast_end].iter().all(|&c| c)) {
                     break;
                 }
-                if self.map_window(bytes as usize)? {
+                // Optional pairs take what the ordinary graphs leave of the locked memory limit.
+                if allow_arena_io_fallback {
+                    self.register_pairs(&arena_io, bytes, &mut pair_buffers)?;
+                }
+                // Pairs also run from registered buffers, so a window that only they need is tried once.
+                if self.map_window(bytes as usize, !allow_arena_io_fallback || bytes <= ordinary_bytes)? {
                     mapped = true;
                     break;
                 }
+                // A smaller window leaves more ordinary graphs to register. They come first again.
+                self.release_pair_buffers(&mut pair_buffers, |_, _| false);
                 if bytes > ordinary_bytes {
                     bytes = ordinary_bytes;
                 } else if bytes > single {
@@ -886,14 +893,17 @@ impl Session {
         let window = self.device.os.window_len() as u64;
         let any_coherent = coherent[..fast_end].iter().any(|&c| c);
         let can_batch = fast && batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE;
+        let no_pair = optional_pair && !arena_io.iter().any(|&io| self.pair_ready(io, window));
         if (!fast
+            || no_pair
             || coherent_batch.is_some_and(|min_batch| window < packed_window || !can_batch || caps.max_ops < min_batch))
             && let Some(a) = arena.take()
         {
             if !optional_arena {
                 return Err(Error::runtime("an arena needs a mapped execution ABI 3 window"));
             }
-            self.optional_arena_fallback = Some("dma_window");
+            self.optional_arena_fallback = Some(if fast && no_pair { "pair_dma" } else { "dma_window" });
+            packed_arena = false;
             self.available = top - PAGE;
             self.device_available = self.available;
             self.used -= a.bytes;
@@ -1264,9 +1274,10 @@ impl Session {
     }
 
     /// Map the execution window. Coherent DMA memory can be briefly unavailable when host
-    /// memory is fragmented, so allocation failures are retried a few times.
-    fn map_window(&mut self, bytes: usize) -> Result<bool> {
-        for wait_ms in [200u64, 500, 1000, 2000, 0] {
+    /// memory is fragmented, so with `retry` allocation failures are retried a few times.
+    fn map_window(&mut self, bytes: usize, retry: bool) -> Result<bool> {
+        const WAITS: [u64; 5] = [200, 500, 1000, 2000, 0];
+        for &wait_ms in if retry { &WAITS[..] } else { &WAITS[4..] } {
             match self.device.map(bytes)? {
                 MapOutcome::Mapped => return Ok(true),
                 MapOutcome::Unsupported => return Ok(false),
@@ -1317,27 +1328,91 @@ impl Session {
         Ok(id)
     }
 
-    fn try_arena_buffer(&mut self, output: bool, offset: u32, bytes: u32, dir: Direction) -> Result<()> {
-        let pool = if output { &mut self.outputs } else { &mut self.inputs };
-        if pool.contains_key(&bytes) || u64::from(offset) + u64::from(bytes) > self.device.info.mem_size {
-            return Ok(());
+    /// Whether an optional pair can run: from a window of `window` bytes or from registered buffers.
+    fn pair_ready(&self, (input, output): (u32, u32), window: u64) -> bool {
+        pair_fits_window((input, output), window)
+            || (self.inputs.contains_key(&input) && self.outputs.contains_key(&output))
+    }
+
+    /// Register the I/O of the optional pairs that do not fit a window of `window` bytes. `added` lists the
+    /// buffers no ordinary graph has asked for. A pair needs both directions, so a buffer without its
+    /// partner is given back before the next pair is tried.
+    fn register_pairs(&mut self, pairs: &[(u32, u32)], window: u64, added: &mut Vec<PairBuffer>) -> Result<()> {
+        let mut refused = BTreeSet::new();
+        for &pair in pairs {
+            if self.pair_ready(pair, window) {
+                continue;
+            }
+            for (output, bytes) in [(false, pair.0), (true, pair.1)] {
+                if refused.contains(&(output, bytes)) || !self.try_pair_buffer(output, bytes, pair.0, added)? {
+                    refused.insert((output, bytes));
+                    break;
+                }
+            }
+            if !self.pair_ready(pair, window) {
+                let ready: Vec<_> = pairs
+                    .iter()
+                    .filter(|&&p| !pair_fits_window(p, window) && self.pair_ready(p, window))
+                    .copied()
+                    .collect();
+                self.release_pair_buffers(added, |output, bytes| {
+                    ready.iter().any(|p| if output { p.1 == bytes } else { p.0 == bytes })
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// One registered buffer for an optional pair with `input` bytes of input. `false` when the host or the
+    /// driver refuses it, which leaves nothing behind.
+    fn try_pair_buffer(&mut self, output: bool, bytes: u32, input: u32, added: &mut Vec<PairBuffer>) -> Result<bool> {
+        let (pool, offset, dir) = if output {
+            (&mut self.outputs, PAGE + u64::from(input), Direction::CardToHost)
+        } else {
+            (&mut self.inputs, PAGE, Direction::HostToCard)
+        };
+        if pool.contains_key(&bytes) {
+            return Ok(true);
+        }
+        if offset + u64::from(bytes) > self.device.info.mem_size {
+            return Ok(false);
         }
         let id = match self.device.os.alloc(bytes as usize) {
             Ok(id) => id,
-            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => return Ok(false),
             Err(error) => return Err(Error::system("DMA allocation", &error)),
         };
-        match self.device.pin(id, bytes, dir) {
+        match self.device.register(id, bytes, dir) {
             Ok(true) => {
                 pool.insert(bytes, id);
                 self.pinned += 1;
+                added.push(PairBuffer { output, bytes, id });
+                return Ok(true);
             }
             Ok(false) => {}
             // The driver can refuse a buffer size or reach its per-file registration limit.
             Err(error) if matches!(error.errno(), Some(libc::EINVAL | libc::ENOSPC)) => {}
             Err(error) => return Err(error),
         }
-        Ok(())
+        self.device.release(id, None);
+        Ok(false)
+    }
+
+    /// Unregister and free the buffers of optional pairs that `keep` does not name. The driver allows it
+    /// until the window is mapped. One it does not let go of stays registered for the whole session, and is
+    /// not tried again because an ordinary graph may use it by then.
+    fn release_pair_buffers(&mut self, added: &mut Vec<PairBuffer>, keep: impl Fn(bool, u32) -> bool) {
+        added.retain(|b| {
+            let dir = if b.output { Direction::CardToHost } else { Direction::HostToCard };
+            if keep(b.output, b.bytes) {
+                return true;
+            }
+            if self.device.release(b.id, Some((b.bytes, dir))) {
+                if b.output { &mut self.outputs } else { &mut self.inputs }.remove(&b.bytes);
+                self.pinned -= 1;
+            }
+            false
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -2615,6 +2690,18 @@ fn unpack_rows(t: &dxnn::Tensor, dma: &[u8], raw: &mut [u8]) -> Result<()> {
         dst.copy_from_slice(&row[..width]);
     }
     Ok(())
+}
+
+/// A registered buffer that only optional pairs use.
+#[derive(Debug)]
+struct PairBuffer {
+    output: bool,
+    bytes: u32,
+    id: BufferId,
+}
+
+fn pair_fits_window((input, output): (u32, u32), window: u64) -> bool {
+    PAGE + u64::from(input) + u64::from(output) <= window
 }
 
 /// Indices of graphs that still require host DMA buffers.

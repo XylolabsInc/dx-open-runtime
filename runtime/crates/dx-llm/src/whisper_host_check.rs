@@ -39,7 +39,7 @@ fn compare(directory: &Path, kernel: &str, values: &[f32], start: Instant) {
 }
 
 #[test]
-#[ignore = "requires pinned real Whisper host-kernel fixtures from prepare-probe.py"]
+#[ignore = "needs recorded Whisper host inputs in DX_TEST_WHISPER_HOST"]
 fn real_host_against_float64() {
     let root = std::env::var_os("DX_TEST_WHISPER_HOST").expect("DX_TEST_WHISPER_HOST");
     let root = Path::new(&root);

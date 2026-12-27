@@ -23,10 +23,7 @@ impl PathReceipt {
         level: &'static str,
         reason: Option<&'static str>,
     ) -> Self {
-        let reason = match request {
-            PathSwitch::Invalid => Some("invalid_value"),
-            _ => reason,
-        };
+        let reason = reason.or(matches!(request, PathSwitch::Invalid).then_some("invalid_value"));
         Self { path, mode, level, source: request.source(), groups: None, reason }
     }
 

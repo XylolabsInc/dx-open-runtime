@@ -1013,6 +1013,7 @@ mod tests {
             (PathSwitch::On, Some("avx2"), false, 8, "no_deltanet_layers"),
             (PathSwitch::On, Some("avx2"), true, 7, "deltanet_width"),
             (PathSwitch::Unset, None, true, 8, "simd_unavailable"),
+            (PathSwitch::Invalid, None, true, 8, "simd_unavailable"),
         ] {
             let path = host_path(switch, simd, linear, width);
             assert_eq!((path.mode, path.level, path.reason), ("default", "reference", Some(reason)));
