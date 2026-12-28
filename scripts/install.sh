@@ -13,7 +13,7 @@ fi
 
 REPO_SLUG="XylolabsInc/dx-open-runtime"
 ARCHIVE="dx-open-runtime-linux-x86_64.tar.gz"
-BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vision dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_pack dx_open_prof)
+BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vision dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof)
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
@@ -103,11 +103,14 @@ if [[ $PREBUILT -eq 1 ]]; then
     installed=()
     for b in "${BINS[@]}"; do
         # Older release archives may omit the vision and speech recognition tools.
-        if [[ ( $b == dx_open_vision || $b == dx_open_ctc || $b == dx_open_rnnt ) && ! -e "$TMP_DL/$b" ]]; then
+        if [[ ( $b == dx_open_vision || $b == dx_open_ctc || $b == dx_open_rnnt || $b == dx_open_whisper ) && ! -e "$TMP_DL/$b" ]]; then
             echo "This release has no $b; skipping it."
             continue
         fi
         install -m 0755 "$TMP_DL/$b" "$BIN_DIR/$b"
+        if [[ $b == dx_open_whisper ]]; then
+            ln -sfn dx_open_whisper "$BIN_DIR/whisper_dx"
+        fi
         installed+=("$b")
     done
     echo "Installed ${#installed[@]} prebuilt binaries under $BIN_DIR: ${installed[*]}"
@@ -135,6 +138,7 @@ else
     for b in "${BINS[@]}"; do
         install -m 0755 "$TARGET_DIR/release/$b" "$BIN_DIR/$b"
     done
+    ln -sfn dx_open_whisper "$BIN_DIR/whisper_dx"
     echo "Installed ${#BINS[@]} binaries under $BIN_DIR: ${BINS[*]}"
 
     if [[ $WITH_CAPI -eq 1 ]]; then

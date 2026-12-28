@@ -231,14 +231,26 @@ impl Device {
 
     /// Register an owned buffer; `false` when the driver falls back to per-transfer mapping.
     pub fn pin(&mut self, id: BufferId, bytes: u32, dir: Direction) -> Result<bool> {
+        let pinned = self.register(id, bytes, dir)?;
+        if !pinned {
+            eprintln!("using per-transfer DMA mapping for {bytes} bytes");
+        }
+        Ok(pinned)
+    }
+
+    /// Register an owned buffer; `false` when the driver lacks the memory or the command.
+    pub fn register(&mut self, id: BufferId, bytes: u32, dir: Direction) -> Result<bool> {
         match self.os.register(id, bytes as usize, dir) {
             Ok(()) => Ok(true),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EOPNOTSUPP)) => {
-                eprintln!("using per-transfer DMA mapping for {bytes} bytes");
-                Ok(false)
-            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::EOPNOTSUPP)) => Ok(false),
             Err(e) => Err(Error::system(&command(Command::RegisterBuffer), &e)),
         }
+    }
+
+    /// Give back an owned buffer before the window is mapped. `false` when the driver does not let go of
+    /// a registered one: it then stays owned and pinned until close.
+    pub fn release(&mut self, id: BufferId, registered: Option<(u32, Direction)>) -> bool {
+        self.os.release(id, registered.map(|(bytes, dir)| (bytes as usize, dir))).is_ok()
     }
 
     pub fn write_mem(&mut self, host: Host, offset: u32, bytes: u32) -> Result<()> {

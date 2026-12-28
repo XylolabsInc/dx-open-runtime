@@ -4,6 +4,7 @@
 resolver = "3"
 members = [
     "crates/dx-uapi",
+    "crates/dx-math",
     "crates/dxnn",
     "crates/dx-rt",
     "crates/dx-pack",
@@ -17,6 +18,7 @@ members = [
 exclude = ["crates/dx-rt-test"]
 default-members = [
     "crates/dx-uapi",
+    "crates/dx-math",
     "crates/dxnn",
     "crates/dx-rt",
     "crates/dx-pack",
@@ -35,6 +37,7 @@ authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
 repository = "https://github.com/XylolabsInc/dx-open-runtime"
 
 [workspace.dependencies]
+dx-math = { path = "crates/dx-math" }
 dx-uapi = { path = "crates/dx-uapi", version = "3.1.0" }
 dxnn = { path = "crates/dxnn", version = "3.1.0" }
 dx-rt = { path = "crates/dx-rt", version = "3.1.0" }

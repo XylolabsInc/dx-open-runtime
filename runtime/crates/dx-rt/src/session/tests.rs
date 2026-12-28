@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 use super::*;
-use crate::mock::{Call, DropEvent, MEM_SIZE, MockCard};
+use crate::mock::{Call, DropEvent, MEM_SIZE, MockCard, MockGuard};
 use std::fs;
 use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::process::Command as ProcessCommand;
@@ -1690,4 +1690,477 @@ fn residency_tracks_actual_graph_and_io_bytes_when_compaction_clears() {
     assert_eq!(tight_live.graph_bytes, tight_plain.graph_bytes);
     assert_eq!(PAGE + tight_live.graph_bytes + tight_live.io_bytes, tight_live.device_bytes);
     assert!(tight_live.device_bytes < PAGE + tight_planned.graph_bytes);
+}
+
+const LANE_BYTES: usize = 4096;
+
+fn prepare_pair(fixture: &Fixture) -> (SessionPlan, [PackedMember; 2]) {
+    let path = fixture.0.join("projection.dxnn");
+    let mut commands = [[0u32; 240]; 2];
+    // Load input, store a scratch row, then use that scratch in the output.
+    commands[0][134] = 0x4001_0040;
+    commands[0][139] = 0x4001_0008;
+    commands[0][141] = 64;
+    commands[1][134] = 0xC001_0008;
+    commands[1][136] = 64;
+    commands[1][139] = 0x4001_0040;
+    for command in &mut commands {
+        command[237] = command[..237].iter().fold(0, |acc, word| acc ^ word);
+    }
+    let code: Vec<_> = commands.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    write_graph_with_commands(&path, &[17, 0], 16, [64, 64], &code, 512);
+    let plan = SessionPlan::open(&[path]).unwrap();
+    let lists = crate::packed_pair_commands(&code, &plan.models()[0]).unwrap();
+    let mut arena = Arena { bytes: 8 * PAGE, ..Arena::default() };
+    let mut offsets = [5 * PAGE, 6 * PAGE].into_iter();
+    let members = lists.map(|list| {
+        let cmds = offsets.next().unwrap();
+        arena.tables.push((cmds, list));
+        PackedMember { graph: 0, row: None, cmds }
+    });
+    let pair_bytes = 2 * LANE_BYTES as u32;
+    (plan.with_arena(arena).with_arena_io(&[(pair_bytes, pair_bytes)]), members)
+}
+
+#[test]
+fn optional_pair_checks_memory_before_upload_and_keeps_the_ordinary_commands() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let baseline = plan.memory().device_bytes();
+    let pair_bytes = 2 * LANE_BYTES as u32;
+    let needed = baseline + 8 * PAGE;
+    for (memory, features, reason) in [
+        (needed - PAGE, dx_uapi::FEATURE_ASYNC, Some("device_memory")),
+        (needed, 0, Some("device_capabilities")),
+        (needed, dx_uapi::FEATURE_ASYNC, None),
+    ] {
+        let (plain_card, guard) = MockCard::install(memory, 32 * 1024);
+        plain_card.lock().unwrap().async_features = features;
+        let common = fixture.0.join("projection.dxnn");
+        let plain = SessionPlan::open(&[common]).unwrap().load(Submission::Fast, 0).unwrap();
+        let used = plain.residency().device_bytes;
+        let uploads = plain_card.lock().unwrap().uploads.clone();
+        drop(plain);
+        drop(guard);
+
+        let (card, _guard) = MockCard::install(memory, 32 * 1024);
+        card.lock().unwrap().async_features = features;
+        let (paired, _) = prepare_pair(&fixture);
+        let got = paired.with_optional_arena_io(&[(pair_bytes, pair_bytes)]).load(Submission::Fast, 0).unwrap();
+        assert_eq!(got.optional_arena_fallback(), reason);
+        if reason.is_some() {
+            assert_eq!(got.residency().device_bytes, used);
+            assert_eq!(got.arena_bytes(), 0);
+            assert_eq!(card.lock().unwrap().uploads, uploads);
+        } else {
+            assert_eq!(got.arena_bytes(), 8 * PAGE);
+            assert!(got.packed_arena_dma(pair_bytes, pair_bytes).is_some());
+            assert!(got.residency().device_bytes <= memory);
+        }
+    }
+}
+
+#[test]
+fn optional_coherent_arena_reserves_the_requested_window_or_keeps_the_ordinary_session() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let arena = Arena { bytes: 4 * PAGE, tables: vec![(64, vec![9; 64])], ..Default::default() };
+    let window = 4 * PAGE;
+    let needed = 6 * PAGE + arena.bytes + window;
+    for (memory, fast, max_window, reason) in [
+        (needed, true, window, None),
+        (needed - PAGE, true, window, Some("device_memory")),
+        (needed, false, window, Some("device_capabilities")),
+        (needed, true, window - PAGE, Some("dma_window")),
+    ] {
+        let load = |want_arena| {
+            let (card, _guard) = MockCard::install(memory, 0);
+            {
+                let mut card = card.lock().unwrap();
+                card.fast_caps_supported = fast;
+                card.max_v1_mapping = max_window as u32;
+            }
+            let mut plan = SessionPlan::open(&files).unwrap();
+            if want_arena {
+                plan = plan.with_optional_arena(arena.clone(), window, 3);
+            }
+            let session = plan.load(Submission::Automatic, 0).unwrap();
+            let uploads = card.lock().unwrap().uploads.clone();
+            (session.residency(), session.arena_bytes(), session.optional_arena_fallback(), uploads)
+        };
+        let (ordinary, _, _, ordinary_uploads) = load(false);
+        let (residency, bytes, got_reason, uploads) = load(true);
+        assert_eq!(got_reason, reason);
+        if reason.is_none() {
+            assert_eq!(bytes, arena.bytes);
+            assert_eq!(residency.mapped_bytes as u64, window);
+            assert_eq!(residency.device_bytes, needed);
+            assert!(residency.batch_capacity >= 3);
+            assert_eq!(uploads[..ordinary_uploads.len()], ordinary_uploads);
+            assert_eq!(
+                uploads[ordinary_uploads.len()..],
+                [(window as u32, vec![0; arena.bytes as usize]), (window as u32 + 64, vec![9; 64])]
+            );
+        } else {
+            assert_eq!(bytes, 0);
+            assert_eq!(residency, ordinary);
+            assert_eq!(uploads, ordinary_uploads);
+        }
+    }
+}
+
+#[test]
+fn optional_coherent_arena_releases_its_space_after_mapping_steps_down() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let (card, _guard) = MockCard::install(16 * PAGE, 0);
+    card.lock().unwrap().max_alloc_window = Some(2 * PAGE as usize);
+    let session = SessionPlan::open(&files)
+        .unwrap()
+        .with_optional_arena(Arena { bytes: 4 * PAGE, ..Default::default() }, 4 * PAGE, 3)
+        .load(Submission::Automatic, 0)
+        .unwrap();
+    assert_eq!(session.optional_arena_fallback(), Some("dma_window"));
+    assert_eq!(session.arena_bytes(), 0);
+    assert_eq!(session.residency().device_bytes, 8 * PAGE);
+    assert_eq!(session.residency().mapped_bytes as u64, 2 * PAGE);
+    assert_eq!(session.device_available, 9 * PAGE);
+}
+
+#[test]
+fn ordinary_session_keeps_graph_upload_order_layout_and_capability_probe() {
+    let fixture = Fixture::new();
+    let files = fixture.graphs(&[(b"first", 1), (b"second", 1), (b"third", 1)]);
+    let (card, _guard) = MockCard::install(16 * PAGE, 0);
+    let session = SessionPlan::open(&files).unwrap().load(Submission::Fast, 0).unwrap();
+    assert_eq!(session.optional_arena_fallback(), None);
+    assert_eq!(session.arena_bytes(), 0);
+    assert_eq!(session.residency().device_bytes, 8 * PAGE);
+    assert_eq!(session.residency().mapped_bytes as u64, 2 * PAGE);
+    assert_eq!(session.top_slot, dx_uapi::FAST_MAX_PLANS as usize);
+    let page = PAGE as u32;
+    let card = card.lock().unwrap();
+    assert_eq!(card.ext_probes_before_upload, 0);
+    assert_eq!(card.ext_probes_after_upload, 1);
+    assert_eq!(
+        card.uploads,
+        [
+            (14 * page, RMAP.to_vec()),
+            (15 * page, b"first".to_vec()),
+            (12 * page, RMAP.to_vec()),
+            (13 * page, b"second".to_vec()),
+            (10 * page, RMAP.to_vec()),
+            (11 * page, b"third".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn packed_pair_retries_smaller_window_and_refuses_partial_results() {
+    for missing_write in [false, true] {
+        let fixture = Fixture::new();
+        let (plan, members) = prepare_pair(&fixture);
+        let (card, _guard) = MockCard::install(1 << 20, 32 * 1024);
+        {
+            let mut card = card.lock().unwrap();
+            card.max_v1_mapping = 32 * 1024;
+            card.max_alloc_window = Some(16 * 1024);
+            card.async_features = dx_uapi::FEATURE_ASYNC;
+            card.exec_inf_us = Some(10);
+            card.device_memory = true;
+            card.follow_lists = true;
+        }
+        let mut session = plan.load_checked_fast(0).unwrap();
+        assert!(session.residency().mapped_bytes <= 16 * 1024);
+        assert_eq!(session.residency().pinned_buffers, 2);
+        let input = |buf: &mut [u8], value: f32| {
+            buf.fill(0);
+            buf[..4].copy_from_slice(&value.to_le_bytes());
+        };
+        let values = [1.5, -2.25];
+        let expected: Vec<_> = values
+            .iter()
+            .flat_map(|&value| {
+                session
+                    .run_raw_with(
+                        0,
+                        |_, buf| {
+                            input(buf, value);
+                            Ok(())
+                        },
+                        |_, out| Ok(out.to_vec()),
+                    )
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        let fill = |buf: &mut [u8]| {
+            for (chunk, value) in buf.as_chunks_mut::<LANE_BYTES>().0.iter_mut().zip(values) {
+                input(chunk, value);
+            }
+            Ok(())
+        };
+        let (us, output) =
+            session.arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |out| Ok(out.to_vec())).unwrap();
+        assert_eq!(us, 20);
+        assert_eq!(output, expected);
+        {
+            let mut card = card.lock().unwrap();
+            if missing_write {
+                card.skip_result = Some(1);
+            } else {
+                card.bad_member = Some(1);
+            }
+        }
+        let err = session
+            .arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |_| -> Result<()> {
+                panic!("a failed pair must publish no outputs")
+            })
+            .unwrap_err();
+        assert!(err.message.contains("invalid v3 completion"), "{err}");
+        assert!(session.is_in_flight());
+        let calls = card.lock().unwrap().calls.len();
+        assert!(session.arena_packed_with(0, &members, 2 * LANE_BYTES, fill, |_| Ok(())).is_err());
+        assert_eq!(card.lock().unwrap().calls.len(), calls);
+    }
+}
+
+#[test]
+fn packed_pair_allocation_failure_closes_before_freeing_and_can_retry() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+    {
+        let mut card = card.lock().unwrap();
+        card.max_v1_mapping = 16 * 1024;
+        card.async_features = dx_uapi::FEATURE_ASYNC;
+        card.fail_alloc_after = Some(1);
+    }
+    let err = plan.load_checked_fast(0).unwrap_err();
+    assert!(err.message.contains("DMA allocation"), "{err}");
+    {
+        let mut card = card.lock().unwrap();
+        assert!(!card.calls.contains(&Call::Map));
+        assert!(!card.calls.contains(&Call::Exec));
+        assert_eq!(card.drop_events, [DropEvent::Close { buffers_owned: true }, DropEvent::FreeBuffers { count: 1 }]);
+        card.fail_alloc_after = None;
+        card.drop_events.clear();
+    }
+    let (plan, _) = prepare_pair(&fixture);
+    let session = plan.load_checked_fast(0).unwrap();
+    assert_eq!(session.residency().pinned_buffers, 2);
+    drop(session);
+    assert_eq!(
+        card.lock().unwrap().drop_events,
+        [
+            DropEvent::UnmapWindow { buffers_owned: true, file_open: true },
+            DropEvent::Close { buffers_owned: true },
+            DropEvent::FreeBuffers { count: 2 },
+        ]
+    );
+}
+
+#[test]
+fn optional_packed_pair_leaves_single_dispatch_available_on_partial_allocation() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+    {
+        let mut card = card.lock().unwrap();
+        card.max_v1_mapping = 16 * 1024;
+        card.async_features = dx_uapi::FEATURE_ASYNC;
+        card.fail_alloc_after = Some(1);
+        card.exec_inf_us = Some(10);
+    }
+    let pair = 2 * LANE_BYTES as u32;
+    let mut session = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0).unwrap();
+    assert_eq!(session.packed_arena_dma(pair, pair), None);
+    assert_eq!(session.optional_arena_fallback(), Some("pair_dma"));
+    assert_eq!((session.residency().pinned_buffers, session.arena_bytes()), (0, 0));
+    for _ in 0..2 {
+        let (response, ()) = session
+            .run_raw_with(
+                0,
+                |_, buf| {
+                    buf.fill(0);
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(response.inf_time, 10);
+    }
+    drop(session);
+    assert_eq!(
+        card.lock().unwrap().drop_events,
+        [DropEvent::UnmapWindow { buffers_owned: false, file_open: true }, DropEvent::Close { buffers_owned: false }]
+    );
+}
+
+#[test]
+fn optional_packed_pair_falls_back_when_the_driver_refuses_one_registration() {
+    for errno in [libc::EINVAL, libc::ENOSPC, libc::EIO] {
+        let fixture = Fixture::new();
+        let (plan, _) = prepare_pair(&fixture);
+        let (card, _guard) = MockCard::install(1 << 20, 16 * 1024);
+        {
+            let mut card = card.lock().unwrap();
+            card.max_v1_mapping = 16 * 1024;
+            card.async_features = dx_uapi::FEATURE_ASYNC;
+            card.fail_registration = Some((2, errno));
+            card.exec_inf_us = Some(10);
+        }
+        let pair = 2 * LANE_BYTES as u32;
+        let loaded = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0);
+        if errno == libc::EIO {
+            assert_eq!(loaded.unwrap_err().errno(), Some(libc::EIO));
+            continue;
+        }
+        let mut session = loaded.unwrap();
+        assert_eq!(session.packed_arena_dma(pair, pair), None);
+        assert_eq!(session.optional_arena_fallback(), Some("pair_dma"));
+        assert_eq!((session.residency().pinned_buffers, session.arena_bytes()), (0, 0));
+        for _ in 0..2 {
+            let (response, ()) = session.run_raw_with(0, |_, _| Ok(()), |_, _| Ok(())).unwrap();
+            assert_eq!(response.inf_time, 10);
+        }
+    }
+}
+
+/// A card whose window holds one lane but no pair, so that pairs need registered buffers.
+fn lane_window_card(memlock_pages: Option<usize>, window: Option<usize>) -> (Arc<Mutex<MockCard>>, MockGuard) {
+    let (card, guard) = MockCard::install(1 << 20, 16 * 1024);
+    {
+        let mut card = card.lock().unwrap();
+        card.max_v1_mapping = 16 * 1024;
+        card.max_alloc_window = window;
+        card.memlock = memlock_pages.map(|pages| pages * PAGE as usize);
+        card.async_features = dx_uapi::FEATURE_ASYNC;
+        card.exec_inf_us = Some(10);
+    }
+    (card, guard)
+}
+
+fn run_lane(session: &mut Session) {
+    for _ in 0..2 {
+        assert_eq!(session.run_raw_with(0, |_, _| Ok(()), |_, _| Ok(())).unwrap().0.inf_time, 10);
+    }
+}
+
+#[test]
+fn optional_pairs_leave_the_locked_memory_limit_to_ordinary_graphs() {
+    let pair = 2 * LANE_BYTES as u32;
+    // The driver refuses every window but the first page. The lane then needs two registered pages
+    // and the pair four more.
+    for (pages, dma) in [(2, None), (3, None), (5, None), (6, Some("registered"))] {
+        let fixture = Fixture::new();
+        let (plan, _) = prepare_pair(&fixture);
+        let (_card, guard) = lane_window_card(Some(pages), Some(PAGE as usize));
+        let plain = SessionPlan::open(&[fixture.0.join("projection.dxnn")]).unwrap().load(Submission::Fast, 0).unwrap();
+        let (ordinary, available) = (plain.residency(), plain.device_available);
+        assert_eq!((ordinary.pinned_buffers, ordinary.mapped_bytes as u64), (2, PAGE));
+        drop(plain);
+        drop(guard);
+
+        let (card, _guard) = lane_window_card(Some(pages), Some(PAGE as usize));
+        let mut session = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0).unwrap();
+        assert_eq!(session.packed_arena_dma(pair, pair), dma, "{pages} pages");
+        if dma.is_none() {
+            assert_eq!(session.optional_arena_fallback(), Some("pair_dma"));
+            assert_eq!((session.residency(), session.device_available), (ordinary, available));
+            assert_eq!(session.device.os.live_buffers(), 2);
+            assert_eq!(card.lock().unwrap().registered_bytes as u64, 2 * PAGE);
+        } else {
+            assert_eq!(session.optional_arena_fallback(), None);
+            assert_eq!((session.residency().pinned_buffers, session.arena_bytes()), (4, 8 * PAGE));
+        }
+        run_lane(&mut session);
+    }
+}
+
+#[test]
+fn refused_optional_pairs_give_back_card_memory_and_host_buffers() {
+    let pair = 2 * LANE_BYTES as u32;
+    // No room for the first buffer, and room for the input only.
+    for pages in [0, 3] {
+        let fixture = Fixture::new();
+        let (plan, _) = prepare_pair(&fixture);
+        let (_card, guard) = lane_window_card(Some(pages), None);
+        let plain = SessionPlan::open(&[fixture.0.join("projection.dxnn")]).unwrap().load(Submission::Fast, 0).unwrap();
+        let expected = (plain.residency(), plain.device_available, plain.top_slot);
+        drop(plain);
+        drop(guard);
+
+        let (card, _guard) = lane_window_card(Some(pages), None);
+        let mut session = plan.with_optional_arena_io(&[(pair, pair)]).load_checked_fast(0).unwrap();
+        assert_eq!(session.optional_arena_fallback(), Some("pair_dma"));
+        assert_eq!(session.arena_bytes(), 0);
+        assert_eq!((session.residency(), session.device_available, session.top_slot), expected);
+        assert_eq!(session.device.os.live_buffers(), 0);
+        assert_eq!(card.lock().unwrap().registered_bytes, 0);
+        run_lane(&mut session);
+    }
+}
+
+#[test]
+fn half_registered_pair_makes_room_for_the_next_one() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    let (card, _guard) = lane_window_card(Some(6), None);
+    let (large, pair) = (4 * LANE_BYTES as u32, 2 * LANE_BYTES as u32);
+    let session = plan.with_optional_arena_io(&[(large, large), (pair, pair)]).load_checked_fast(0).unwrap();
+    assert_eq!(session.optional_arena_fallback(), None);
+    assert_eq!(session.packed_arena_dma(large, large), None);
+    assert_eq!(session.packed_arena_dma(pair, pair), Some("registered"));
+    assert_eq!((session.residency().pinned_buffers, session.device.os.live_buffers()), (2, 2));
+    assert_eq!(card.lock().unwrap().registered_bytes as u64, 4 * PAGE);
+}
+
+#[test]
+fn pair_buffer_the_driver_keeps_is_not_freed_under_an_ordinary_graph() {
+    let fixture = Fixture::new();
+    let (plan, _) = prepare_pair(&fixture);
+    // The first page is the only window. The pair fits the limit until then, and the driver refuses to
+    // unregister its input, which has the size of a lane's input. The lane then runs from that buffer, and
+    // the pair's output no longer fits.
+    let (card, _guard) = lane_window_card(Some(5), Some(PAGE as usize));
+    card.lock().unwrap().fail_unregister = Some(libc::EBUSY);
+    let (lane, large) = (LANE_BYTES as u32, 4 * LANE_BYTES as u32);
+    let mut session = plan.with_optional_arena_io(&[(lane, large)]).load_checked_fast(0).unwrap();
+    assert_eq!(card.lock().unwrap().fail_unregister, None);
+    assert_eq!(session.optional_arena_fallback(), Some("pair_dma"));
+    assert_eq!((session.residency().pinned_buffers, session.device.os.live_buffers()), (2, 2));
+    run_lane(&mut session);
+}
+
+#[test]
+fn window_refused_for_a_pair_falls_back_to_the_ordinary_size() {
+    let fixture = Fixture::new();
+    let (first, _) = prepare_pair(&fixture);
+    let path = fixture.0.join("projection.dxnn");
+    let arena = first.arena.clone().unwrap();
+    let paths = [&path, &path, &path];
+    let load = |limit: Option<usize>, paired: bool| {
+        let (card, _guard) = MockCard::install(1 << 20, 128 * 1024);
+        {
+            let mut card = card.lock().unwrap();
+            card.max_v1_mapping = 128 * 1024;
+            card.max_alloc_window = limit;
+            card.async_features = dx_uapi::FEATURE_ASYNC;
+        }
+        let mut plan = SessionPlan::open(&paths).unwrap();
+        if paired {
+            let pair = 12 * LANE_BYTES as u32;
+            plan = plan.with_arena(arena.clone()).with_optional_arena_io(&[(pair, pair)]);
+        }
+        let session = plan.load(Submission::Fast, 0).unwrap();
+        let maps = card.lock().unwrap().calls.iter().filter(|call| **call == Call::Map).count();
+        (session.residency(), maps)
+    };
+    let (ordinary, _) = load(None, false);
+    assert!(ordinary.batch_capacity > 1);
+    let (paired, maps) = load(Some(ordinary.mapped_bytes), true);
+    assert_eq!((paired.mapped_bytes, paired.batch_capacity), (ordinary.mapped_bytes, ordinary.batch_capacity));
+    // One refused attempt at the pair's size, without waiting, then the ordinary window.
+    assert_eq!(maps, 2);
 }

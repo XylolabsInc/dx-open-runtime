@@ -58,6 +58,15 @@ const RESIDENT_LIMIT: u64 = 7 << 29;
 pub const DEFAULT_PREFILL_SPLIT_ROWS: usize = 64;
 pub const MAX_PREFILL_SPLIT_ROWS: usize = project::ROWS + 1;
 
+/// Read a numeric beginning-of-sequence token from the pack metadata.
+pub fn start_token_id(pack: &Path) -> Option<i64> {
+    ["generation_config.json", "config.json", "tokenizer_config.json"].into_iter().find_map(|name| {
+        let data = std::fs::read(pack.join(name)).ok()?;
+        let config: serde_json::Value = serde_json::from_slice(&data).ok()?;
+        config["text_config"]["bos_token_id"].as_i64().or_else(|| config["bos_token_id"].as_i64()).filter(|&id| id >= 0)
+    })
+}
+
 fn align(v: u64, m: u64) -> u64 {
     v.div_ceil(m) * m
 }

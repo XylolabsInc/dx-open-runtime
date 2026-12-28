@@ -7,7 +7,8 @@
 //! input is uploaded and the output read.
 
 use super::{
-    Error, FastGraph, Model, PAGE, Plan, Request, Result, SKIP_IN, SKIP_OUT, Session, SessionPlan, host, host_mut,
+    ArenaPolicy, Error, ExecSpan, ExecTiming, FastGraph, Model, PAGE, Plan, Request, Result, SKIP_IN, SKIP_OUT,
+    Session, SessionPlan, align_page, host, host_mut, measure_exec,
 };
 use crate::device::Host;
 
@@ -92,12 +93,53 @@ pub(crate) struct ArenaState {
     pub(crate) bytes: u64,
     pub(crate) slot: u32,
     pub(crate) failed: bool,
+    #[cfg(all(not(test), feature = "sim"))]
+    pub(crate) packed_graph_metadata: bool,
+}
+
+struct PackedPlan {
+    plan: Plan,
+    spans: Vec<(usize, usize)>,
+    io: Option<(Host, Host)>,
 }
 
 impl SessionPlan {
     pub fn with_arena(mut self, arena: Arena) -> Self {
         self.arena = Some(arena);
         self
+    }
+
+    /// Describe the exact upload and readback lengths used by the packed arena. The loader
+    /// registers any pairs that do not fit the eventual coherent window, before mapping it.
+    pub fn with_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
+        self.arena_io = pairs.to_vec();
+        self.arena_policy = ArenaPolicy::Required;
+        self.packed_window = 0;
+        self
+    }
+
+    /// Try to prepare each pair. The loader uses the ordinary session if the device lacks room or
+    /// the checked ABI. Callers execute members separately if the pair's DMA is unavailable.
+    pub fn with_optional_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
+        self.arena_io = pairs.to_vec();
+        self.arena_policy = ArenaPolicy::OptionalRegistered;
+        self.packed_window = 0;
+        self
+    }
+
+    /// Request a larger coherent window for the attached arena's packed calls.
+    pub fn with_packed_window(mut self, bytes: u64) -> Self {
+        self.packed_window = align_page(bytes);
+        self
+    }
+
+    /// Use the arena when device memory, plan slots, the mapped window and batch capacity
+    /// can support its coherent packed calls. Otherwise load an ordinary session.
+    pub fn with_optional_arena(mut self, arena: Arena, min_window: u64, min_batch: u32) -> Self {
+        self.arena = Some(arena);
+        self.arena_io.clear();
+        self.arena_policy = ArenaPolicy::OptionalCoherent { min_batch };
+        self.with_packed_window(min_window)
     }
 }
 
@@ -217,6 +259,22 @@ impl Session {
     /// Arena bytes, or zero without an arena.
     pub fn arena_bytes(&self) -> u64 {
         self.arena.as_ref().map_or(0, |a| a.bytes)
+    }
+
+    /// DMA path for a packed arena's known combined input and exact readback lengths.
+    pub fn packed_arena_dma(&self, input: u32, output: u32) -> Option<&'static str> {
+        self.arena.as_ref()?;
+        let span = PAGE + u64::from(input) + u64::from(output);
+        if span <= self.device.os.window_len() as u64 {
+            Some("window")
+        } else if self.pinned == self.inputs.len() + self.outputs.len()
+            && self.inputs.contains_key(&input)
+            && self.outputs.contains_key(&output)
+        {
+            Some("registered")
+        } else {
+            None
+        }
     }
 
     /// Run one graph inside the arena and return firmware microseconds.
@@ -340,7 +398,7 @@ impl Session {
             } else {
                 plan.graph[i] = one.graph[0];
             }
-            spans.push((extent as usize, m.output_bytes as usize));
+            spans.push((extent as usize - upload.len(), m.output_bytes as usize));
             extent += u64::from(m.output_arena);
         }
         plan.count = members.len() as u32;
@@ -369,6 +427,43 @@ impl Session {
         upload: &[u8],
         read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
+        let PackedPlan { plan, spans, .. } = self.packed_plan(input, members, upload.len(), false)?;
+        #[cfg(all(not(test), feature = "sim"))]
+        if self.arena.as_ref().is_some_and(|arena| arena.packed_graph_metadata) {
+            for (i, member) in members.iter().enumerate() {
+                let original = self.graphs[member.graph].request.cmd_offset;
+                self.device
+                    .os
+                    .remember_packed_graph(plan.graph[i].cmd_offset, original)
+                    .map_err(|e| Error::system("packed command metadata", &e))?;
+            }
+        }
+        self.run_group(&plan, &spans, upload, read)
+    }
+
+    /// A packed batch with zero-copy access to the combined upload and readback ranges, using the coherent window
+    /// when `PAGE + input_bytes + read_bytes` fits and pre-registered exact-length DMA buffers otherwise.
+    /// Both closures run with no outstanding request. `read` runs only after every member has completed
+    /// successfully with distinct nonzero request IDs. An error once dispatch begins poisons the session.
+    pub fn arena_packed_with<R>(
+        &mut self,
+        input: u64,
+        members: &[PackedMember],
+        input_bytes: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        let PackedPlan { plan, spans, io } = self.packed_plan(input, members, input_bytes, true)?;
+        self.run_arena_group(&plan, &spans, io, true, fill, read)
+    }
+
+    fn packed_plan(
+        &self,
+        input: u64,
+        members: &[PackedMember],
+        input_bytes: usize,
+        registered: bool,
+    ) -> Result<PackedPlan> {
         if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
         }
@@ -383,10 +478,10 @@ impl Session {
                 members.len()
             )));
         }
-        let sent = u32::try_from(upload.len()).map_err(|_| Error::invalid("packed group input too large"))?;
+        let sent = u32::try_from(input_bytes).map_err(|_| Error::invalid("packed group input too large"))?;
         let mut plan = Plan::default();
         let mut spans = Vec::with_capacity(members.len());
-        let (mut at, mut scratch) = (u64::from(sent), 0);
+        let (mut out_at, mut scratch) = (0u64, 0u64);
         for (i, p) in members.iter().enumerate() {
             let g = self.graphs.get(p.graph).ok_or_else(|| Error::range("graph index out of range"))?;
             let m = &g.model;
@@ -401,15 +496,17 @@ impl Session {
             } else {
                 plan.graph[i] = one.graph[0];
             }
-            spans.push((at as usize, m.output_bytes as usize));
-            at += len;
-            scratch += u64::from(m.output_arena) - len;
+            spans.push((out_at as usize, m.output_bytes as usize));
+            out_at += len;
+            scratch += u64::from(m.output_arena)
+                .checked_sub(len)
+                .ok_or_else(|| Error::invalid("packed output exceeds its arena"))?;
         }
         plan.count = members.len() as u32;
         // The driver keeps commands and weights clear of the last member's region, so that one covers all scratch.
         let last = &mut plan.graph[members.len() - 1].output_arena;
         *last = u32::try_from(u64::from(*last) + scratch).map_err(|_| Error::invalid("packed group too large"))?;
-        let extent = at + scratch;
+        let extent = u64::from(sent) + out_at + scratch;
         span(input, extent, state.bytes)?;
         for p in members {
             let m = &self.graphs[p.graph].model;
@@ -418,13 +515,34 @@ impl Session {
                 return Err(Error::invalid("arena row or command list overlaps the packed group's I/O"));
             }
         }
-        if PAGE + at > self.device.os.window_len() as u64 {
-            return Err(Error::runtime("packed group I/O exceeds the execution window"));
-        }
-        self.run_group(&plan, &spans, upload, read)
+        let &(last_off, last_len) = spans.last().expect("validated nonempty batch");
+        let read_bytes = last_off as u64 + last_len as u64;
+        let io = if PAGE + u64::from(sent) + read_bytes <= self.device.os.window_len() as u64 {
+            None
+        } else {
+            if !registered {
+                return Err(Error::runtime("packed group I/O exceeds the execution window"));
+            }
+            let read_u32 = u32::try_from(read_bytes).map_err(|_| Error::invalid("packed group output too large"))?;
+            let Some(&in_id) = self.inputs.get(&sent) else {
+                return Err(Error::runtime(format!(
+                    "packed group I/O ({sent} + {read_u32} B) exceeds window without registered input buffer"
+                )));
+            };
+            let Some(&out_id) = self.outputs.get(&read_u32) else {
+                return Err(Error::runtime(format!(
+                    "packed group I/O ({sent} + {read_u32} B) exceeds window without registered output buffer"
+                )));
+            };
+            if self.pinned != self.inputs.len() + self.outputs.len() {
+                return Err(Error::runtime("packed group registered DMA buffers are not pinned"));
+            }
+            Some((Host::Buffer(in_id, 0), Host::Buffer(out_id, 0)))
+        };
+        Ok(PackedPlan { plan, spans, io })
     }
 
-    /// Run a checked group plan. `spans`: every member's output, counted from the input.
+    /// Run a checked group plan. `spans`: every member's output offset and length from the start of the output range.
     fn run_group(
         &mut self,
         plan: &Plan,
@@ -432,29 +550,76 @@ impl Session {
         upload: &[u8],
         mut read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
-        host_mut(&mut self.device.os, Host::Window(PAGE as usize), upload.len()).copy_from_slice(upload);
+        self.run_arena_group(
+            plan,
+            spans,
+            None,
+            false,
+            |buf| {
+                buf.copy_from_slice(upload);
+                Ok(())
+            },
+            |buf| {
+                for (i, &(at, len)) in spans.iter().enumerate() {
+                    read(i, &buf[at..at + len])?;
+                }
+                Ok(())
+            },
+        )
+        .map(|(us, ())| us)
+    }
+
+    fn run_arena_group<R>(
+        &mut self,
+        plan: &Plan,
+        spans: &[(usize, usize)],
+        io: Option<(Host, Host)>,
+        timed: bool,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        read: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<(u64, R)> {
+        let input_bytes = plan.input_bytes as usize;
+        let &(last_off, last_len) = spans.last().expect("validated nonempty batch");
+        let read_bytes = last_off + last_len;
+        let (in_host, out_host) =
+            io.unwrap_or((Host::Window(PAGE as usize), Host::Window(PAGE as usize + input_bytes)));
+        fill(host_mut(&mut self.device.os, in_host, input_bytes))?;
+        let output = host_mut(&mut self.device.os, out_host, read_bytes);
         for &(at, len) in spans {
-            host_mut(&mut self.device.os, Host::Window(PAGE as usize + at), len).fill(0xFF);
+            output[at..at + len].fill(0xFF);
         }
+        // The driver owns result writes and never reads page 0. Clear all member slots first
+        // so a missing write cannot validate as a stale completion from an earlier batch.
+        let results = spans.len() * size_of::<crate::Response>();
+        host_mut(&mut self.device.os, Host::Window(0), results).fill(0);
         let slot = plan.slot;
         // Both stay set after any error below: no later call of any kind runs in this session.
         self.arena.as_mut().unwrap().failed = true;
         self.pending = true;
-        self.device.install(plan, None)?;
-        self.device.execute(slot, true)?;
+        self.device.install(plan, io)?;
+        let (exec_res, timing) = measure_exec(timed && self.exec_timing, || self.device.execute(slot, true));
+        exec_res?;
         if let Some(c) = &mut self.output_check {
             c.skip_call();
         }
-        let mut us = 0;
+        let mut us = 0u64;
+        let mut ids = [0u32; dx_uapi::MAX_OPS];
         for i in 0..spans.len() {
-            us += u64::from(self.device.result(i)?.inf_time);
+            let result = self.device.result(i)?;
+            if ids[..i].contains(&result.req_id) {
+                return Err(Error::runtime("duplicate batch completion"));
+            }
+            ids[i] = result.req_id;
+            us += u64::from(result.inf_time);
         }
-        for (i, &(at, len)) in spans.iter().enumerate() {
-            read(i, &host(&self.device.os, Host::Window(PAGE as usize + at), len)[..len])?;
+        if let Some((start, dur_us)) = timing {
+            let span = ExecSpan { start, dur_us, fw_us: us };
+            self.last_exec = Some(ExecTiming::ConcurrentBatch { span, count: plan.count });
         }
+        let out = read(host(&self.device.os, out_host, read_bytes))?;
         self.pending = false;
         self.arena.as_mut().unwrap().failed = false;
-        Ok(us)
+        Ok((us, out))
     }
 
     /// Arena bytes a batch of `members` spans from its input: the input and every output region.

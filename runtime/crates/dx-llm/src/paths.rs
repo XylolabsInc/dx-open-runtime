@@ -23,15 +23,12 @@ impl PathReceipt {
         level: &'static str,
         reason: Option<&'static str>,
     ) -> Self {
-        let reason = match request {
-            PathSwitch::Invalid => Some("invalid_value"),
-            _ => reason,
-        };
+        let reason = reason.or(matches!(request, PathSwitch::Invalid).then_some("invalid_value"));
         Self { path, mode, level, source: request.source(), groups: None, reason }
     }
 
     pub(crate) fn fast(path: &'static str, request: PathSwitch, available: Result<&'static str, &'static str>) -> Self {
-        match (request.enabled(false), available) {
+        match (request.enabled(true), available) {
             (true, Ok(level)) => Self::switched(path, request, "fast", level, None),
             (true, Err(reason)) => Self::switched(path, request, "default", "reference", Some(reason)),
             (false, _) => Self::switched(path, request, "default", "reference", None),

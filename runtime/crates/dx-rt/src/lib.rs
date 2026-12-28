@@ -46,7 +46,7 @@ pub use session::packed::PackedGroupStatus;
 pub use session::{
     Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, ChainResult, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan,
     ExecTiming, MAX_BATCH, PackedGroupPreview, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session,
-    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_places,
+    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_pair_commands, packed_places,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 
@@ -57,6 +57,11 @@ use std::time::Instant;
 
 /// Whether the runtime was built to use host simulation.
 pub const SIMULATED: bool = cfg!(feature = "sim");
+
+/// Report the checked execution extensions; an older driver returns a zeroed record.
+pub fn driver_extensions() -> Result<dx_uapi::CapabilitiesV2> {
+    device::Device::open()?.extensions()
+}
 
 /// Open the device and report its identity.
 pub fn device_info() -> Result<DeviceInfo> {

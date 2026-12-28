@@ -89,6 +89,11 @@ impl DmaBuffer {
         }
     }
 
+    /// A buffer without memory, which stands in for one that was given back.
+    pub fn empty() -> Self {
+        Self { ptr: NonNull::dangling(), len: 0, mmap_len: 0 }
+    }
+
     pub fn new(bytes: usize) -> io::Result<Self> {
         let size = bytes.max(1);
         if size >= (1 << 20)
@@ -164,7 +169,7 @@ impl DmaBuffer {
     }
 
     pub fn is_empty(&self) -> bool {
-        false
+        self.len == 0
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -178,7 +183,7 @@ impl DmaBuffer {
     }
 
     fn address(&self, offset: usize, bytes: usize) -> Option<u64> {
-        (offset.checked_add(bytes)? <= self.len())
+        (self.mmap_len != 0 && offset.checked_add(bytes)? <= self.len())
             .then(|| self.ptr.as_ptr().wrapping_add(offset).expose_provenance() as u64)
     }
 }
@@ -191,6 +196,9 @@ thread_local! {
 
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
+        if self.mmap_len == 0 {
+            return;
+        }
         // SAFETY: the buffer owns the remaining mapping, including during setup.
         let _rc = unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.mmap_len) };
         #[cfg(test)]
@@ -409,7 +417,7 @@ impl Device {
 
     /// Number of buffers this device owns.
     pub fn buffer_count(&self) -> usize {
-        self.buffers.len()
+        self.buffers.iter().filter(|b| b.mmap_len != 0).count()
     }
 
     pub fn buffer(&self, id: BufferId) -> &[u8] {
@@ -445,6 +453,24 @@ impl Device {
         let mut reg = Registration { addr, size: bytes as u64, dir, reserved: 0 };
         // SAFETY: the driver reads the record and pins the owned buffer until close.
         unsafe { self.message(Command::RegisterBuffer, 0, (&mut reg as *mut Registration).cast(), 24) }
+    }
+
+    /// Free an owned buffer before the window is mapped. Pass the length and direction of a registered
+    /// one: UNREGISTER_BUFFER comes first, and if the driver refuses it the buffer stays owned until close.
+    /// The driver takes no buffer command once the window is mapped.
+    pub fn release(&mut self, id: BufferId, registered: Option<(usize, Direction)>) -> io::Result<()> {
+        self.ensure_idle()?;
+        if self.window.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        if let Some((bytes, dir)) = registered {
+            let addr = self.address(Host::Buffer(id, 0), bytes)?;
+            let mut reg = Registration { addr, size: bytes as u64, dir, reserved: 0 };
+            // SAFETY: the driver reads the record and unpins the owned buffer.
+            unsafe { self.message(Command::UnregisterBuffer, 0, (&mut reg as *mut Registration).cast(), 24) }?;
+        }
+        self.buffers[id.0] = DmaBuffer::empty();
+        Ok(())
     }
 
     fn transfer(&mut self, cmd: Command, data: u64, base: u64, offset: u32, size: u32) -> io::Result<()> {

@@ -317,6 +317,22 @@ pub fn packed_commands(list: &[u8], m: &Model, place: Place) -> Result<Vec<u8>> 
     relocate_commands(list, m, place, Checks::Existing)
 }
 
+/// Make two independent copies of a projection's commands for a lane-major upload.
+/// The copies share immutable WEIGHT and have disjoint outputs and scratch.
+pub fn packed_pair_commands(list: &[u8], model: &Model) -> Result<[Vec<u8>; 2]> {
+    let input = u64::from(model.input_bytes);
+    let places = packed_places(&[(model, 0), (model, input)]);
+    let first = relocate_commands(list, model, places[0], Checks::Packed)?;
+    let second = relocate_commands(list, model, places[1], Checks::Packed)?;
+    validate_packed(
+        &[(&first, places[0].output), (&second, places[1].output)],
+        2 * input,
+        2 * u64::from(model.output_arena),
+        Checks::Packed,
+    )?;
+    Ok([first, second])
+}
+
 fn relocate_commands(list: &[u8], m: &Model, place: Place, checks: Checks) -> Result<Vec<u8>> {
     let bad = |i: usize, what: &str| Error::invalid(format!("command {i}: {what}"));
     if list.len() != m.commands as usize * 4 * WORDS || list.is_empty() {

@@ -61,12 +61,24 @@ pub struct MockCard {
     pub fast_caps_supported: bool,
     pub max_v1_mapping: u32,
     pub max_v2_mapping: u32,
+    pub max_alloc_window: Option<usize>,
+    pub fail_alloc_after: Option<usize>,
+    pub fail_registration: Option<(usize, i32)>,
+    /// `RLIMIT_MEMLOCK` in bytes: the driver refuses registrations beyond it with ENOMEM.
+    pub memlock: Option<usize>,
+    /// Bytes registered now, rounded up to pages.
+    pub registered_bytes: usize,
+    /// The driver refuses the next unregister with this errno.
+    pub fail_unregister: Option<i32>,
     pub async_features: u32,
     pub exec_inf_us: Option<u32>,
     pub fail_next_wait: bool,
     pub fail_waits_remaining: usize,
     /// Batch member whose completion record reports a failure.
     pub bad_member: Option<usize>,
+    pub skip_result: Option<usize>,
+    /// Batch member whose completion record repeats the request ID of the member before it.
+    pub repeat_id: Option<usize>,
     /// Window plans go through device memory: the input is copied in, every graph fills its output with FP32
     /// values made from its input and WEIGHT offset, and the outputs are copied back.
     pub device_memory: bool,
@@ -129,11 +141,19 @@ impl MockCard {
             fast_caps_supported: true,
             max_v1_mapping: dx_uapi::FAST_MAX_MAPPING,
             max_v2_mapping,
+            max_alloc_window: None,
+            fail_alloc_after: None,
+            fail_registration: None,
+            memlock: None,
+            registered_bytes: 0,
+            fail_unregister: None,
             async_features: 0,
             exec_inf_us: None,
             fail_next_wait: false,
             fail_waits_remaining: 0,
             bad_member: None,
+            skip_result: None,
+            repeat_id: None,
             device_memory: false,
             follow_lists: false,
             short_write: None,
@@ -453,8 +473,41 @@ impl MockDevice {
         self.message(Command::Schedule, sub_cmd)
     }
 
-    pub fn register(&self, _id: BufferId, _bytes: usize, _dir: Direction) -> io::Result<()> {
-        self.message(Command::RegisterBuffer, 0)
+    pub fn register(&self, _id: BufferId, bytes: usize, _dir: Direction) -> io::Result<()> {
+        self.message(Command::RegisterBuffer, 0)?;
+        let mut card = self.card.lock().unwrap();
+        if let Some((number, errno)) = card.fail_registration
+            && card.calls.iter().filter(|call| **call == Call::Message(Command::RegisterBuffer, 0)).count() == number
+        {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        let total = card.registered_bytes + bytes.next_multiple_of(PAGE as usize);
+        if card.memlock.is_some_and(|limit| total > limit) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+        card.registered_bytes = total;
+        Ok(())
+    }
+
+    pub fn release(&mut self, id: BufferId, registered: Option<(usize, Direction)>) -> io::Result<()> {
+        if self.window_len() != 0 {
+            return Err(busy());
+        }
+        if let Some((bytes, _)) = registered {
+            self.message(Command::UnregisterBuffer, 0)?;
+            let mut card = self.card.lock().unwrap();
+            if let Some(errno) = card.fail_unregister.take() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            card.registered_bytes -= bytes.next_multiple_of(PAGE as usize);
+        }
+        self.buffers[id.0] = DmaBuffer::empty();
+        Ok(())
+    }
+
+    /// Host DMA buffers that still hold memory.
+    pub fn live_buffers(&self) -> usize {
+        self.buffers.iter().filter(|b| !b.is_empty()).count()
     }
 
     pub fn write_mem_from(&mut self, src: &[u8], _base: u64, offset: u32) -> io::Result<()> {
@@ -543,6 +596,9 @@ impl MockDevice {
         card.calls.push(Call::Map);
         if card.open_files != 1 || card.mapped {
             return Err(busy());
+        }
+        if card.max_alloc_window.is_some_and(|limit| bytes > limit) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
         self.window.resize(bytes, 0);
         card.mapped = true;
@@ -704,10 +760,17 @@ impl MockDevice {
 
     fn write_mock_response(&mut self, slot: u32, inf_us: u32) {
         let count = self.installed.get(&slot).map_or(1, |spec| spec.graphs.len());
+        let (skip, repeat) = {
+            let card = self.card.lock().unwrap();
+            (card.skip_result, card.repeat_id)
+        };
         let size = std::mem::size_of::<Response>();
         for (i, response) in self.window.chunks_exact_mut(size).take(count).enumerate() {
+            if skip == Some(i) {
+                continue;
+            }
             response.fill(0);
-            response[0..4].copy_from_slice(&(i as u32 + 1).to_ne_bytes());
+            response[0..4].copy_from_slice(&(i as u32 + u32::from(repeat != Some(i))).to_ne_bytes());
             response[4..8].copy_from_slice(&inf_us.to_ne_bytes());
             response[20..24].copy_from_slice(&std::process::id().to_ne_bytes());
         }
@@ -813,6 +876,9 @@ impl MockDevice {
     }
 
     pub fn alloc(&mut self, bytes: usize) -> io::Result<BufferId> {
+        if self.card.lock().unwrap().fail_alloc_after == Some(self.buffers.len()) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
         self.buffers.push(DmaBuffer::new(bytes)?);
         Ok(BufferId(self.buffers.len() - 1))
     }
@@ -834,7 +900,7 @@ impl Drop for MockDevice {
         //    registered host DMA buffers are all still owned.
         if let Some(slot) = self.in_flight {
             let window_owned = !self.window.is_empty();
-            let buffers_owned = !self.buffers.is_empty();
+            let buffers_owned = self.live_buffers() != 0;
             let succeeded = self.exec_wait(slot).is_ok();
             self.card.lock().unwrap().drop_events.push(DropEvent::RetryWait {
                 slot,
@@ -847,7 +913,7 @@ impl Drop for MockDevice {
         // 2. Mirror field drop order in dx_uapi::Device (`os.rs:197-200`):
         //    window (munmap) -> file (close) -> buffers (free registered DMA buffers).
         if !self.window.is_empty() {
-            let buffers_owned = !self.buffers.is_empty();
+            let buffers_owned = self.live_buffers() != 0;
             {
                 let mut card = self.card.lock().unwrap();
                 card.drop_events.push(DropEvent::UnmapWindow { buffers_owned, file_open: true });
@@ -856,14 +922,15 @@ impl Drop for MockDevice {
             self.window.clear();
         }
         {
-            let buffers_owned = !self.buffers.is_empty();
+            let buffers_owned = self.live_buffers() != 0;
             let mut card = self.card.lock().unwrap();
             card.calls.push(Call::Close);
             card.drop_events.push(DropEvent::Close { buffers_owned });
             card.open_files -= 1;
+            card.registered_bytes = 0;
         }
-        if !self.buffers.is_empty() {
-            let count = self.buffers.len();
+        if self.live_buffers() != 0 {
+            let count = self.live_buffers();
             self.card.lock().unwrap().drop_events.push(DropEvent::FreeBuffers { count });
             self.buffers.clear();
         }

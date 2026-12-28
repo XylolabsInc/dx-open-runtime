@@ -57,11 +57,31 @@ DeepStack with dense mega graphs needs a boundary after layer 0: export `l00_meg
 | VLM | `prefill.txt` with `NAME_pS IN OUT S` (usually 16 rows) and `scales_prefill.f32` |
 | Qwen VLM, 128 rows | `prefill128.txt` and `scales_prefill128.f32`; needs registered buffers |
 
+For dense `dx_open_llm` text inference with `--prefill`, the runtime can pair two complete
+32-, 64- or 128-row chunks. Pairing uses FP32 KV, checked execution ABI 4, and co-resident
+prompt and decode banks. It is selected when the graph layouts and device memory allow it.
+Set `DX_PIPELINE_PREFILL=0` to use serial prefill. The pair shares the original weights and
+uses separate inputs, outputs and scratch. Projections that exceed the coherent window can
+use registered DMA. Attention and ShortConv still process rows in token order. A remaining
+single chunk uses the ordinary prefill path.
+
+The `prefill_pipeline` startup line and `run.json` report the selected path, the number of
+installed pairs, and the reason for a serial fallback. The runtime checks room for weights,
+commands, ordinary activations and the pair arena on the opened device before upload. The
+ordinary graphs register their DMA buffers first. If the locked memory limit then leaves no
+room for a pair, the runtime releases the pair arena and gives the reason `pair_dma`. Raise
+`ulimit -l` to use pairs. Short prompts, per-row traces, split prompt banks and multimodal
+inputs use the ordinary path.
+
 When a pack has `prefill.txt` and `prefill128.txt`, full chunks of 128 tokens use the 128-row graphs. `--prefill-split-rows T` sends a shorter rest to the 16-row graphs if it has fewer than `T` tokens (default 64; `0` uses only 128 rows, `129` only 16). 128-row graphs are faster for long prompts and slower for short ones ([timings](performance.md#prompt-size-and-graph-size)).
 
-Qwen3.5 updates its recurrent state token by token (`--prefill-reference`, the default). `--prefill-chunked` does it in tiles of 16 rows, which lowers the time to the first token slightly but can change a token when two are nearly tied.
+Qwen3.5 updates its recurrent state token by token. CPUs with AVX2 or NEON use faster host code for this by default. On x86-64 it gives the same values as the reference code, bit for bit. `--prefill-reference` selects the reference code for the prompt, `DX_QWEN35_FAST_HOST=0` for the whole run. `--prefill-chunked` updates the state in tiles of 16 rows, which lowers the time to the first token slightly but can change a token when two are nearly tied.
 
 ### Gemma 4 prompt graphs
+
+The VLM CLI takes token IDs. It warns if a configured `bos_token_id` is absent at the start
+of the prompt. The runtime keeps the IDs as supplied. For chat, apply the pack's chat
+template and tokenize its result before writing the IDs file.
 
 With the [Gemma 4 E4B pack](https://huggingface.co/Xylolabs/gemma-4-E4B-it-DEEPX), pass `--prefill` and point `--graphs` at the directory containing both sets of graphs:
 

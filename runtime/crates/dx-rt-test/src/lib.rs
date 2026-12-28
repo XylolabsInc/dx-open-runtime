@@ -33,7 +33,7 @@ pub use session::packed::PackedGroupStatus;
 pub use session::{
     Arena, ArenaBinding, ArenaCall, COMMAND_BYTES, DEFAULT_ASYNC_REAP, DEFAULT_SPIN_US, ExecSpan, ExecTiming,
     MAX_BATCH, PackedGroupPreview, PackedMember, Place, Residency, ResidentCall, ResidentSession, Session,
-    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_places,
+    SharedWeightReport, SingleExec, Submission, check_packed, packed_commands, packed_pair_commands, packed_places,
 };
 pub use session_plan::{SessionMemory, SessionPlan};
 

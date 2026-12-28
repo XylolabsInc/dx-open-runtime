@@ -9,6 +9,8 @@
 
 pub mod abi;
 pub mod os;
+#[cfg(target_arch = "x86_64")]
+pub mod whisper_simd;
 
 pub use abi::*;
 pub use os::{

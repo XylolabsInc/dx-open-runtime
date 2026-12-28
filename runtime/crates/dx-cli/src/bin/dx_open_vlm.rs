@@ -343,7 +343,7 @@ fn choose(m: &Vlm, temperature: f32, rng: &mut Mt19937_64) -> i64 {
     }
 }
 
-fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usize) -> Result<()> {
+fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usize, bos: Option<i64>) -> Result<()> {
     let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&format!("read {}", ids.display()), &e))?;
     let mut lines = text.lines();
     let mut prompt = token_line(lines.next().unwrap_or(""));
@@ -351,6 +351,15 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usi
     let first = prompt.len();
     if first == 0 {
         return Err(Error::invalid("prompt is empty"));
+    }
+    if rep == 0
+        && let Some(expected) = bos
+        && prompt[0] != expected
+    {
+        eprintln!(
+            "warning=missing_start_token expected_id={expected} first_id={} prompt={ids:?} input_unchanged=true",
+            prompt[0],
+        );
     }
     let plan = PromptPlan::new(&prompt, splices.to_vec(), m.width)?;
     if o.trace {
@@ -610,9 +619,10 @@ fn run() -> Result<()> {
     let mut paths = vec![m.proj.ffn_shard_path()];
     paths.extend(m.qwen_host_path(o.prefill));
     write_run_info_with_paths(&o.output, env!("CARGO_BIN_NAME"), numerics, o.kv_dtype, o.prefill, &paths)?;
+    let bos = dx_llm::vlm::start_token_id(&o.pack);
     for rep in 0..o.repeat {
         for ids in &o.ids {
-            run_prompt(&mut m, &o, ids, &splices, rep)?;
+            run_prompt(&mut m, &o, ids, &splices, rep, bos)?;
             if o.verify_shared_weights && r.mapped_bytes == 0 {
                 m.proj.verify_shared_weights()?.check("post_run")?;
             }

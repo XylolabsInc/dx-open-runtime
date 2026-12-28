@@ -182,7 +182,7 @@ impl HostMemory {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct GraphMeta {
     path: PathBuf,
     input_kind: InputKind,
@@ -341,6 +341,13 @@ impl OsDevice {
         );
     }
 
+    /// The packed list keeps the original graph's INPUT dtype and output tensors.
+    pub fn remember_packed_graph(&mut self, cmd_offset: u32, original: u32) -> io::Result<()> {
+        let meta = self.graphs.get(&original).ok_or_else(|| invalid("missing original packed graph metadata"))?;
+        self.graphs.insert(cmd_offset, meta.clone());
+        Ok(())
+    }
+
     pub fn try_lock(&self) -> io::Result<()> {
         Ok(())
     }
@@ -419,6 +426,15 @@ impl OsDevice {
             return Err(invalid("buffer registration"));
         }
         buffer.registered = Some((bytes, dir));
+        Ok(())
+    }
+
+    pub fn release(&mut self, id: BufferId, _registered: Option<(usize, Direction)>) -> io::Result<()> {
+        self.ensure_idle()?;
+        if self.host.window.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        self.host.buffers[id] = Buffer { data: DmaBuffer::empty(), registered: None };
         Ok(())
     }
 

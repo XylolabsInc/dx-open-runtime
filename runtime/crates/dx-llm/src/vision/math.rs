@@ -88,7 +88,7 @@ const PANEL: usize = 16;
 const STEP: usize = 6;
 /// Queries of one head per task: a multiple of `STEP`.
 const QUERY_BLOCK: usize = 48;
-/// Opt-in switch for fused L2-tiled SIMD vision attention (off by default).
+/// Set this switch to 0 to use the reference attention on a SIMD-capable host.
 pub(super) const FAST_ATTN_ENV: &str = "DX_VISION_FAST_ATTN";
 
 pub(super) fn attention_path(request: dx_rt::PathSwitch, simd: Option<&'static str>) -> crate::paths::PathReceipt {
@@ -267,7 +267,7 @@ impl Attention {
         Ok(())
     }
 
-    /// Fused L2-tiled attention (`DX_VISION_FAST_ATTN=1`): packs K and V concurrently, then runs
+    /// Fused L2-tiled attention: packs K and V concurrently, then runs
     /// QK^T -> softmax -> PV directly into `out` in a single parallel pass per layer using
     /// per-worker `[QUERY_BLOCK][patches]` score tiles and runtime-dispatched AVX-512F/AVX2/NEON
     /// kernels. Preserves the exact evaluation order of [`Attention::run`] bit-for-bit.

@@ -845,7 +845,7 @@ mod tests {
             let proj = Projector::open(&pack.0, vocab, width, &opts).unwrap();
             let mut m = Qwen35::open(&pack.0, &proj, 128, workers).unwrap();
             if std::env::var_os("DX_QWEN35_FAST_HOST").is_none() {
-                assert!(!m.fast_host, "fast_host must be off by default");
+                assert_eq!(m.fast_host, crate::host_simd::simd_level(false).is_some());
             }
             m.fast_host = fast_host;
             (proj, m)
@@ -1001,14 +1001,19 @@ mod tests {
     #[test]
     fn host_receipt_names_fallbacks() {
         let baseline = host_path(PathSwitch::Unset, Some("avx2"), true, 8);
-        assert_eq!(baseline.to_string(), "path=qwen35_host mode=default level=reference source=default");
+        assert_eq!(baseline.to_string(), "path=qwen35_host mode=fast level=avx2 source=default");
+        let off = host_path(PathSwitch::Off, Some("avx2"), true, 8);
+        assert_eq!(off.to_string(), "path=qwen35_host mode=default level=reference source=env");
+        let invalid = host_path(PathSwitch::Invalid, Some("avx2"), true, 8);
+        assert_eq!((invalid.mode, invalid.level, invalid.reason), ("fast", "avx2", Some("invalid_value")));
         let fast = host_path(PathSwitch::On, Some("avx2"), true, 8);
         assert_eq!(fast.to_string(), "path=qwen35_host mode=fast level=avx2 source=env");
         for (switch, simd, linear, width, reason) in [
             (PathSwitch::On, None, true, 8, "simd_unavailable"),
             (PathSwitch::On, Some("avx2"), false, 8, "no_deltanet_layers"),
             (PathSwitch::On, Some("avx2"), true, 7, "deltanet_width"),
-            (PathSwitch::Invalid, Some("avx2"), true, 8, "invalid_value"),
+            (PathSwitch::Unset, None, true, 8, "simd_unavailable"),
+            (PathSwitch::Invalid, None, true, 8, "simd_unavailable"),
         ] {
             let path = host_path(switch, simd, linear, width);
             assert_eq!((path.mode, path.level, path.reason), ("default", "reference", Some(reason)));

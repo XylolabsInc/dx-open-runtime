@@ -35,6 +35,7 @@ pub mod tts;
 pub mod vision;
 pub mod vla;
 pub mod vlm;
+pub mod whisper;
 
 pub use dx_profiler::Profiler;
 pub use dx_rt::{Error, ErrorKind, Residency, Result, SharedWeightReport, Submission};
@@ -322,6 +323,9 @@ pub trait Engine {
     fn packed_group_path(&self) -> Option<paths::PathReceipt> {
         None
     }
+    fn prefill_pipeline_path(&self) -> Option<paths::PathReceipt> {
+        None
+    }
     /// Report the read-back performed before the execution window was mapped.
     fn post_load_weight_report(&self) -> Result<SharedWeightReport> {
         Ok(SharedWeightReport::default())
@@ -511,6 +515,10 @@ pub(crate) fn record_single_exec(
         }
         Some(dx_rt::ExecTiming::Single(span)) | Some(dx_rt::ExecTiming::ConcurrentBatch { span, .. }) => {
             let start_us = profiler.us_since_origin(span.start);
+            let count = match timing {
+                Some(dx_rt::ExecTiming::ConcurrentBatch { count, .. }) => *count,
+                _ => 1,
+            };
             if let Some((wb, rb, ib)) = bytes {
                 profiler.record_npu_call_with_bytes(
                     name,
@@ -520,12 +528,12 @@ pub(crate) fn record_single_exec(
                     wb,
                     rb,
                     ib,
-                    false,
-                    1,
+                    count > 1,
+                    count,
                     token_pos,
                 );
             } else {
-                profiler.record_npu_call(name, start_us, span.dur_us, span.fw_us as f64, false, 1, token_pos);
+                profiler.record_npu_call(name, start_us, span.dur_us, span.fw_us as f64, count > 1, count, token_pos);
             }
         }
         _ => {

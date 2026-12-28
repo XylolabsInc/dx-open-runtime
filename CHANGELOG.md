@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.7.4
+
+`dx_open_llm --prefill` now runs two prompt chunks at a time if the pack has 32-, 64- or 128-row prompt graphs and the card has room for the second chunk. The published packs work as they are, and the output tokens stay the same. `DX_PIPELINE_PREFILL=0` goes back to one chunk at a time.
+
+| DX-M1 pack | Prompt tokens | One chunk at a time, first token | Two chunks, first token |
+| --- | ---: | ---: | ---: |
+| Llama-3.2-3B | 128 | 964 ms | 699 ms |
+| LFM2.5-2.6B | 128 | 832 ms | 584 ms |
+| MiniCPM5-1B | 128 | 262 ms | 232 ms |
+| MiniCPM5-2B | 128 | 642 ms | 552 ms |
+| Qwen3-1.7B | 128 | 452 ms | 393 ms |
+| Qwen3-0.6B | 256 | 365 ms | 354 ms |
+
+Measured on 27 December 2026 with firmware 2.8.1 and dxm1-open 3.2.3. Both ways gave the same output IDs in every run.
+
+- New tool `dx_open_whisper` (and `dx_open_whisper_sim` for the simulated card) runs Whisper large-v3-turbo and large-v3. It takes the published packs and the three-core encoder packs. `DX_WHISPER_BATCH3=0` runs the encoder on one core at a time, `DX_WHISPER_FAST_HOST=0` uses the reference host math, and `DX_WHISPER_SIMD=avx2` turns AVX-512 off.
+- The faster host code for Qwen3.5 and for the attention of the Gemma vision encoder is now on by default. `DX_QWEN35_FAST_HOST=0` and `DX_VISION_FAST_ATTN=0` turn it off. On x86-64 both give the same values as the reference code, bit for bit, and so does the fast host code of `dx_open_whisper`.
+- The `prefill_pipeline` line at startup and in `run.json` says whether chunks run in pairs, and if not, why.
+- Large pairs need locked memory. They only take what the other graphs leave free under `ulimit -l`; if no pair fits, the runtime frees the card memory it had set aside and runs one chunk at a time.
+- `dx_open_vlm` warns when a prompt lacks the start token that the pack declares. It still runs the IDs as given.
+
+Install the prebuilt Linux x86-64 tools from the release checkout.
+
+```sh
+./scripts/install.sh --prebuilt --version v0.7.4
+```
+
+The prebuilt tools require AVX2, FMA and glibc 2.39 or newer. For a source install, check out v0.7.4 and run `./scripts/install.sh`.
+
 ## v0.7.3
 
 Gemma-4-E4B can run each fused feed-forward projection across three DX-M1 cores in decode and S16 prefill. Download the three-core text graph bank and use `dx_open_vlm --prefill`. The runtime discovers complete shard sets automatically. The existing whole-graph bank still runs in v0.7.3.

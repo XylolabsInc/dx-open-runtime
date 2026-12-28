@@ -45,6 +45,9 @@ pub struct SessionPlan {
     pub(crate) weights: WeightLayout,
     pub(crate) verify_shared_weights: bool,
     pub(crate) arena: Option<crate::session::Arena>,
+    pub(crate) arena_io: Vec<(u32, u32)>,
+    pub(crate) arena_policy: crate::session::ArenaPolicy,
+    pub(crate) packed_window: u64,
     pub(crate) compact_prefill_outputs: bool,
     pub(crate) packed_groups: crate::session::packed::PackedGroups,
     pub(crate) compact_decode_groups: bool,
@@ -75,6 +78,9 @@ impl SessionPlan {
             weights,
             verify_shared_weights: false,
             arena: None,
+            arena_io: Vec::new(),
+            arena_policy: Default::default(),
+            packed_window: 0,
             compact_prefill_outputs,
             compact_decode_groups,
             packed_groups: Default::default(),
@@ -133,6 +139,11 @@ impl SessionPlan {
         &self.models
     }
 
+    /// Earlier graph whose byte-identical WEIGHT section this graph uses.
+    pub fn weight_owner(&self, graph: usize) -> Option<usize> {
+        self.weights.owners.get(graph).copied()
+    }
+
     /// Storage for the graph set with a single-graph activation arena.
     pub fn memory(&self) -> SessionMemory {
         self.weights.memory
@@ -166,7 +177,10 @@ impl SessionPlan {
             let max_map = u64::from(FAST_MAX_MAPPING.max(FAST_V2_MAX_MAPPING));
             let batches = count > 1 && count < max_plans;
             let model_refs: Vec<&Model> = self.models.iter().collect();
-            let (_, bytes) = compute_window_bytes(&model_refs, count, batches, MAX_OPS, max_map, u64::MAX, pinned);
+            let (_, mut bytes) = compute_window_bytes(&model_refs, count, batches, MAX_OPS, max_map, u64::MAX, pinned);
+            if batches && self.packed_window <= max_map {
+                bytes = bytes.max(self.packed_window);
+            }
             let any_coherent = self
                 .models
                 .iter()
