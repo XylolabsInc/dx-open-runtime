@@ -16,22 +16,24 @@ Published Hugging Face packs with a DEEPX v0.4.3 alpha figure, ordered by decode
 | Pack | Build | NPU memory | Decode (tok/s) | TPOT (ms) | TTFT (ms) | DEEPX v0.4.3 (tok/s) | DEEPX TTFT (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen3-0.6B | published pack | 0.57 GiB | 41.62 | 24.03 | 175.67 | 44.20 | 260.0 |
-| MiniCPM5-1B | published pack | 1.11 GiB | 40.62 | 24.62 | 263.23 | 37.80 | 259.0 |
+| MiniCPM5-1B | published pack | 1.12 GiB | 41.41 | 24.15 | 220.5 | 37.80 | 259.0 |
 | Llama-3.2-1B-Instruct (`w6/`) | published pack | 0.89 GiB | 34.05 | 29.37 | 482.3 | 30.80 | 249.0 |
-| Llama-3.2-1B-Instruct (main build) | published pack | 1.18 GiB | 28.20 | 35.47 | 519.9 | 30.80 | 249.0 |
-| LFM2.5-1.2B-Instruct | published pack | 1.10 GiB | 27.68 | 36.12 | 318.1 | 33.20 | 188.0 |
-| LFM2.5-1.2B-Thinking | published pack | 1.10 GiB | 27.72 | 36.07 | 319.4 | 33.20 | 187.0 |
+| Llama-3.2-1B-Instruct (main build) | published pack | 1.29 GiB | 27.97 | 35.75 | 269.1 | 30.80 | 249.0 |
+| LFM2.5-1.2B-Instruct | published pack | 1.11 GiB | 27.77 | 36.00 | 290.7 | 33.20 | 188.0 |
+| LFM2.5-1.2B-Thinking | published pack | 1.11 GiB | 27.65 | 36.16 | 288.1 | 33.20 | 187.0 |
 | LFM3-1.7B | published pack | 2.41 GiB | 24.92 | 40.13 | 267.7 | 22.20 | 286.0 |
-| Qwen3-1.7B (main build) | published pack | 2.53 GiB | 23.71 | 42.17 | 454.14 | 21.30 | 373.0 |
-| MiniCPM5-2B | published pack | 3.08 GiB | 17.61 | 56.77 | 646.06 | 16.30 | 527.0 |
-| LFM2.5-2.6B | published pack | 2.61 GiB | 13.24 | 75.54 | 832.5 | 15.00 | 380.0 |
-| Llama-3.2-3B-Instruct | published pack | 3.09 GiB | 11.39 | 87.79 | 967.1 | 12.60 | 590.0 |
+| Qwen3-1.7B (main build) | published pack | 2.55 GiB | 23.77 | 42.07 | 415.2 | 21.30 | 373.0 |
+| MiniCPM5-2B | published pack | 3.10 GiB | 17.88 | 55.94 | 537.0 | 16.30 | 527.0 |
+| LFM2.5-2.6B | published pack | 2.77 GiB | 13.23 | 75.57 | 584.7 | 15.00 | 380.0 |
+| Llama-3.2-3B-Instruct | published pack | 3.24 GiB | 11.40 | 87.74 | 699.5 | 12.60 | 590.0 |
 | Qwen3-4B (`t6/`) | published pack | 2.91 GiB | 11.12 | 89.90 | 1,583.8 | 11.30 | 803.0 |
 | Qwen3-4B (main build, INT8) | published pack | 3.76 GiB | 7.94 | 125.90 | 1,434.4 | 11.30 | 803.0 |
 
+The rows of LFM2.5, MiniCPM5, Llama-3.2-3B and the main builds of Llama-3.2-1B and Qwen3-1.7B are from 28 December 2026 with `dx-open-runtime` v0.7.4, which runs two prompt graphs at a time.
+
 All rows above except the `Qwen3-4B` main INT8 build stay resident in one 3.92 GiB bank together with their prompt graphs (the 2B to 4B packs share weights between prompt and decode graphs). `Qwen3-4B` main does not fit with its prompt graphs and swaps in its decode bank after the first token (3.23 s).
 
-Across 19 published packs, 12 have lower TPOT, 5 have lower TTFT, and 3 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
+Across 19 published packs, 12 have lower TPOT, 6 have lower TTFT, and 4 have both against DEEPX v0.4.3 alpha. [Comparison data](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/stock-vs-ours.md#deepx-dx-m1).
 
 Other published text packs without a DEEPX v0.4.3 figure (`kanana-2-o-1.3b` 19.12 tok/s, `Qwen2.5-3B-Instruct` 11.49 tok/s, `kanana-2-3b-instruct` 11.23 tok/s, `Qwen2.5-Coder-3B-Instruct` 11.10 tok/s, `Nemotron-3-Nano-4B` 10.53 tok/s `t6/` and 9.16 tok/s main, `Phi-4-mini-instruct` 10.12 tok/s, `Qwen3-4B-Thinking-2507` 9.77 tok/s, `Phi-4-mini-reasoning` 9.76 tok/s, `Qwen3-4B-Instruct-2507` 9.34 tok/s and `Nanbeige4.3-3B` 4.28 tok/s) are in the [README](../README.md#llm-and-vlm-benchmarks) and [npu-benchmarks](https://github.com/XylolabsInc/npu-benchmarks/blob/main/docs/deepx-dx-m1.md#text-models).
 
