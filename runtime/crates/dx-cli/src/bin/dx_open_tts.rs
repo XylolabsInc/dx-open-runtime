@@ -99,6 +99,9 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<Args> {
                 a.repetition_penalty = need("--repetition-penalty")?
                     .parse()
                     .map_err(|_| Error::invalid("invalid --repetition-penalty"))?;
+                if !a.repetition_penalty.is_finite() || a.repetition_penalty <= 0.0 {
+                    return Err(Error::invalid("--repetition-penalty must be finite and positive"));
+                }
             }
             "--repeat" => {
                 a.repeat = need("--repeat")?.parse().map_err(|_| Error::invalid("invalid --repeat"))?;
@@ -304,5 +307,16 @@ mod tests {
         let err = parse_args_from(args).unwrap_err();
         assert_eq!(err.kind, dx_rt::ErrorKind::InvalidArgument);
         assert!(err.message.contains("--pack and --graphs are required"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_repetition_penalty() {
+        for bad in ["0", "-1.0", "NaN", "inf"] {
+            let err = parse_args_from(
+                ["--pack", "p", "--graphs", "g", "--plan", "--repetition-penalty", bad].map(String::from),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, dx_rt::ErrorKind::InvalidArgument, "bad={bad}");
+        }
     }
 }

@@ -55,13 +55,17 @@ impl TtsConfig {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| Error::invalid(format!("invalid tts.json: {e}")))?;
+        let map = value.as_object().ok_or_else(|| Error::invalid("tts.json root must be a JSON object"))?;
         let get_usize = |key: &str| -> Result<usize> {
-            let v = find_json_number(text, key).ok_or_else(|| Error::invalid(format!("missing {key} in tts.json")))?;
-            v.parse::<usize>().map_err(|_| Error::invalid(format!("invalid usize for {key}: {v}")))
+            let v = map.get(key).ok_or_else(|| Error::invalid(format!("missing {key} in tts.json")))?;
+            let n = v.as_u64().ok_or_else(|| Error::invalid(format!("invalid usize for {key}: {v}")))?;
+            usize::try_from(n).map_err(|_| Error::invalid(format!("invalid usize for {key}: {v}")))
         };
         let get_f64 = |key: &str| -> Result<f64> {
-            let v = find_json_number(text, key).ok_or_else(|| Error::invalid(format!("missing {key} in tts.json")))?;
-            v.parse::<f64>().map_err(|_| Error::invalid(format!("invalid float for {key}: {v}")))
+            let v = map.get(key).ok_or_else(|| Error::invalid(format!("missing {key} in tts.json")))?;
+            v.as_f64().ok_or_else(|| Error::invalid(format!("invalid float for {key}: {v}")))
         };
         let cfg = Self {
             talker_layers: get_usize("talker_layers")?,
@@ -134,6 +138,10 @@ impl TtsConfig {
         self.expected_mega_graphs()?;
         self.embed_bytes()?;
         self.expected_host_floats()?;
+        const MAX_CODE_VOCAB: usize = u16::MAX as usize + 1;
+        if self.talker_vocab > MAX_CODE_VOCAB || self.cp_vocab > MAX_CODE_VOCAB {
+            return Err(Error::invalid("talker_vocab and cp_vocab must fit in u16 token IDs (<= 65536)"));
+        }
         Ok(())
     }
 
@@ -227,26 +235,6 @@ impl TtsConfig {
             .and_then(|t| t.checked_add(self.residual_groups()))
             .ok_or_else(|| Error::invalid("expected mega graph count overflow"))
     }
-}
-
-fn find_json_number<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let mut rest = text;
-    while let Some(pos) = rest.find(&needle) {
-        let after = &rest[pos + needle.len()..];
-        let trimmed = after.trim_start();
-        if let Some(val_part) = trimmed.strip_prefix(':') {
-            let val_part = val_part.trim_start();
-            let end = val_part
-                .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-                .unwrap_or(val_part.len());
-            if end > 0 {
-                return Some(&val_part[..end]);
-            }
-        }
-        rest = after;
-    }
-    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -915,7 +903,7 @@ impl<S: TtsSession> TtsDecoder<S> {
             }
             let (head, tail) = rest.split_at(need);
             *rest = tail;
-            try_copy_f32_le_bytes(head, what, false)
+            try_copy_f32_le_bytes(head, what, true)
         };
 
         let mut talker_norms = try_reserve_vec::<LayerNorms>(cfg.talker_layers, "talker norms")?;
@@ -1345,6 +1333,9 @@ impl<S: TtsSession> TtsDecoder<S> {
         record_logits: bool,
     ) -> Result<TtsRun> {
         let d = self.cfg.talker_dim;
+        if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+            return Err(Error::invalid("repetition_penalty must be finite and positive"));
+        }
         if prompt_embeds.is_empty() || !prompt_embeds.len().is_multiple_of(d) {
             return Err(Error::invalid("prompt_embeds length must be a positive multiple of talker_dim"));
         }
@@ -1455,7 +1446,7 @@ impl<S: TtsSession> TtsDecoder<S> {
                 break;
             }
             seen_code0.push(code0);
-            codes.push(code0 as u16);
+            codes.push(u16::try_from(code0).map_err(|_| Error::invalid("talker code exceeds u16"))?);
 
             let t_cp = Instant::now();
             past_hidden_copy.copy_from_slice(&self.t_past_hidden);
@@ -1476,7 +1467,7 @@ impl<S: TtsSession> TtsDecoder<S> {
                 } else {
                     kernels::argmax(&self.cp_logits)
                 };
-                codes.push(code_s as u16);
+                codes.push(u16::try_from(code_s).map_err(|_| Error::invalid("residual code exceeds u16"))?);
                 add_embed_row(
                     &self.embed,
                     self.cfg.talker_vocab + s * self.cfg.cp_vocab + code_s,
@@ -1715,7 +1706,7 @@ pub fn select_talker_token(
     eos_id: usize,
     suppress_eos: bool,
 ) -> usize {
-    if (repetition_penalty - 1.0).abs() > 1e-6 {
+    if repetition_penalty.is_finite() && repetition_penalty > 0.0 && (repetition_penalty - 1.0).abs() > 1e-6 {
         let mut applied = vec![false; logits.len()];
         for &tok in seen {
             if tok < logits.len() && !applied[tok] {
@@ -2683,5 +2674,106 @@ mod tests {
         let err_cnt = validate_manifest(&cfg, &mega).unwrap_err();
         assert_eq!(err_cnt.kind, ErrorKind::InvalidArgument);
         assert!(err_cnt.message.contains("expected 51"), "{err_cnt}");
+    }
+
+    #[test]
+    fn run_rejects_non_positive_or_non_finite_repetition_penalty() {
+        let dir = temp_dir("bad_rep_penalty");
+        let (_cfg, entries) = build_synthetic_pack(&dir, 32, 16, true, 1, 960);
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            c.async_features = dx_uapi::FEATURE_ASYNC;
+            c.exec_inf_us = Some(100);
+            c.eval = Some(make_mock_eval(&entries, 1));
+        }
+        let opts = TtsOptions {
+            max_ctx: 64,
+            submission: Submission::Fast,
+            spin_us: dx_rt::DEFAULT_SPIN_US,
+            fast_math: false,
+            async_reap: false,
+        };
+        let mut dec = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap();
+        let prompt = vec![0.25f32; 2 * 32];
+        let trailing = vec![0.1f32; 32];
+        let pad = vec![0.05f32; 32];
+        for penalty in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = dec.run(&prompt, &trailing, &pad, 2, 2, penalty, None, false).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument, "penalty={penalty}: {err}");
+        }
+        let mut logits = [1.0f32, 2.0, 0.5, 0.0];
+        let pick = select_talker_token(&mut logits, &[1], 0.0, 4, 3, true);
+        assert_eq!(pick, 1);
+        assert!(logits[..3].iter().all(|v| v.is_finite()));
+        assert_eq!(logits[3], f32::NEG_INFINITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_rejects_vocab_exceeding_u16_range() {
+        let base = r#"{
+            "talker_layers": 2, "talker_dim": 32, "talker_ffn": 64,
+            "talker_heads": 2, "talker_kv": 2, "talker_hd": 8, "talker_vocab": 65536,
+            "cp_layers": 2, "cp_dim": 16, "cp_ffn": 32,
+            "cp_heads": 2, "cp_kv": 2, "cp_hd": 8, "cp_vocab": 65536,
+            "num_code_groups": 4, "rope_theta": 1000000.0, "rms_norm_eps": 1e-06,
+            "codec_eos_id": 24, "suppress_start": 16
+        }"#;
+        assert!(TtsConfig::parse(base).is_ok());
+        for (from, to) in
+            [(r#""talker_vocab": 65536"#, r#""talker_vocab": 65537"#), (r#""cp_vocab": 65536"#, r#""cp_vocab": 65537"#)]
+        {
+            let err = TtsConfig::parse(&base.replace(from, to)).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidArgument, "{to}: {err}");
+        }
+    }
+
+    #[test]
+    fn open_rejects_non_finite_host_weights_before_device_open() {
+        for (tag, bad_val) in [("nan", f32::NAN), ("inf", f32::INFINITY)] {
+            let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            card.lock().unwrap().async_features = dx_uapi::FEATURE_ASYNC;
+            let dir = temp_dir(&format!("host_nonfinite_{tag}"));
+            build_synthetic_pack(&dir, 32, 16, true, 1, 960);
+            let host_path = dir.join("pack/host.f32");
+            let mut bytes = std::fs::read(&host_path).unwrap();
+            bytes[..4].copy_from_slice(&bad_val.to_le_bytes());
+            std::fs::write(&host_path, bytes).unwrap();
+            let opts = TtsOptions {
+                max_ctx: 64,
+                submission: Submission::Fast,
+                spin_us: dx_rt::DEFAULT_SPIN_US,
+                fast_math: false,
+                async_reap: false,
+            };
+            assert!(open_mock(&dir.join("pack"), &dir.join("graphs"), opts).is_err());
+            assert!(card.lock().unwrap().calls.is_empty(), "{tag}: must not open device on non-finite host.f32");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn config_parse_ignores_nested_objects_and_rejects_malformed_json() {
+        let nested = r#"{
+            "meta": {"talker_layers": 1, "talker_vocab": 2},
+            "talker_layers": 28, "talker_dim": 2048, "talker_ffn": 6144,
+            "talker_heads": 16, "talker_kv": 8, "talker_hd": 128, "talker_vocab": 3072,
+            "cp_layers": 5, "cp_dim": 1024, "cp_ffn": 3072,
+            "cp_heads": 16, "cp_kv": 8, "cp_hd": 128, "cp_vocab": 2048,
+            "num_code_groups": 16, "rope_theta": 1000000.0, "rms_norm_eps": 1e-06,
+            "codec_eos_id": 2150, "suppress_start": 2048
+        }"#;
+        let cfg = TtsConfig::parse(nested).unwrap();
+        assert_eq!(cfg.talker_layers, 28);
+        assert_eq!(cfg.talker_vocab, 3072);
+
+        let malformed_num = nested.replace(r#""talker_layers": 28"#, r#""talker_layers": 28abc"#);
+        let err1 = TtsConfig::parse(&malformed_num).unwrap_err();
+        assert_eq!(err1.kind, ErrorKind::InvalidArgument);
+
+        let truncated = &nested[..nested.len() - 1];
+        let err2 = TtsConfig::parse(truncated).unwrap_err();
+        assert_eq!(err2.kind, ErrorKind::InvalidArgument);
     }
 }
