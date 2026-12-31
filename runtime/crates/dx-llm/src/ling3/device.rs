@@ -1148,6 +1148,18 @@ impl<D: Device> DeviceNpu<D> {
         let (spec, s, d) = (sl.spec.clone(), sl.spec.slots, x.len());
         let calls = ids.len().div_ceil(s);
         let list = spec.list_bytes();
+        if let Some(&e) = ids.iter().find(|&&e| e >= t.rows.len()) {
+            return Err(Error::range(format!("expert {e} out of range")));
+        }
+        // the carrier and the output regions were sized for a fixed number of calls
+        let carrier = self.dev.io_bytes(t.graph)?.0 + calls * list;
+        if calls == 0 || calls > r.io.len() || carrier as u64 > r.carrier_bytes {
+            return Err(Error::range(format!(
+                "{} experts do not fit the {} provisioned slot calls",
+                ids.len(),
+                r.io.len()
+            )));
+        }
         // The carrier upload: the shared expert's two-plane input, then each call's list.
         let (input_bytes, _) = self.dev.io_bytes(t.graph)?;
         self.xin.resize(2 * d, 0.0);
@@ -3009,5 +3021,46 @@ mod tests {
         assert!(spec.patched(&[3, 0], &mut out).is_err(), "section outside the table");
         assert!(SlotSpec::new(2, 4, 960, 64, 3, vec![vec![1], vec![2, 3]], list.clone(), patches.clone()).is_err());
         assert!(SlotSpec::new(2, 4, 512, 64, 3, vec![vec![1], vec![2]], list, patches).is_err(), "record size");
+    }
+
+    #[test]
+    fn slot_calls_check_expert_ids_and_count() {
+        let dir = scratch("ling3-2");
+        let (m, fake, _, bases) = pack(&dir, true);
+        let cfg = tiny_config();
+        let mut plain = DeviceNpu::new(&m, &cfg, fake.clone(), &bases).unwrap();
+        let mut slotted = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let calls = slotted.slot_call_count(cfg.num_experts_per_tok).unwrap();
+        let h = cfg.hidden_size;
+        let (carrier, io_bytes) = (8u64 << 20, 4096u64);
+        let carrier_bytes = (8 * h + 4 * (h + 8) + calls * RECORDS * RB) as u64;
+        let regions = SlotRegions {
+            carrier,
+            carrier_bytes,
+            io: (0..calls as u64).map(|j| carrier + carrier_bytes.next_multiple_of(4096) + j * io_bytes).collect(),
+            io_bytes,
+        };
+        slotted.enable_slot_calls(Some(regions), cfg.num_experts_per_tok).unwrap();
+
+        let x = vec![0.25f32; h];
+        let mut out = vec![0.0f32; cfg.num_experts_per_tok * h];
+        // Expert ID equal to num_experts must not silently execute the shared expert.
+        let err = slotted.experts(1, &[cfg.num_experts, 0, 1, 2], &x, &mut out).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::OutOfRange);
+        // Expert ID beyond num_experts must return OutOfRange rather than panicking.
+        let err = slotted.experts(1, &[cfg.num_experts + 1, 0, 1, 2], &x, &mut out).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::OutOfRange);
+
+        // Passing more expert IDs than provisioned slot calls (7 IDs -> 3 calls > 2) must not panic
+        // or overflow the carrier region: either return a clear Err or fall back to serial calls.
+        let big_ids = [0, 1, 2, 3, 4, 5, 6];
+        let mut out_big = vec![0.0f32; big_ids.len() * h];
+        let mut expected_big = vec![0.0f32; big_ids.len() * h];
+        plain.experts(1, &big_ids, &x, &mut expected_big).unwrap();
+        match slotted.experts(1, &big_ids, &x, &mut out_big) {
+            Ok(()) => assert_eq!(out_big, expected_big),
+            Err(err) => assert!(!err.message.is_empty()),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
