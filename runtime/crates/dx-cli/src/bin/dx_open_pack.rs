@@ -394,13 +394,14 @@ fn run_live_bundle(
     let tmp_dir = std::env::temp_dir().join(format!("dx_open_pack_live_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| Error::io(e.to_string()))?;
     let mut paths: Vec<(String, PathBuf)> = Vec::with_capacity(selected.len());
-    for g in &selected {
+    for (i, g) in selected.iter().enumerate() {
         let meta_bytes = archive.section_bytes(g.meta_section_id)?;
         let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).map_err(|e| Error::format(e.to_string()))?;
         let rmap = archive.graph_rmap_bytes(&g.name)?;
         let weight = archive.graph_weight_bytes(&g.name)?;
         let raw_dxnn = build_standalone_dxnn(&meta, &rmap, &weight)?;
-        let p = tmp_dir.join(format!("{}.dxnn", g.name));
+        // the graph name comes from the bundle and may hold path separators
+        let p = tmp_dir.join(format!("{i}.dxnn"));
         std::fs::write(&p, raw_dxnn).map_err(|e| Error::io(e.to_string()))?;
         paths.push((g.name.clone(), p));
     }
@@ -767,5 +768,120 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(m.commands, 1);
         assert_eq!(m.weight.size, 64);
+    }
+
+    #[test]
+    fn graph_names_cannot_leave_the_temporary_directory() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let make_dxpack = |graph_name: &str| -> Vec<u8> {
+            let meta_bytes = serde_json::to_vec(&serde_json::json!({
+                "graph_info": {},
+                "rmap_info": {}
+            }))
+            .unwrap();
+            let rmap_bytes = vec![0u8; 64];
+            let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+                "format_version": 1,
+                "bundle_name": "names",
+                "created_by": "test",
+                "arch": {
+                    "family": "Vision",
+                    "model_name": "test"
+                },
+                "graphs": [{
+                    "name": graph_name,
+                    "target": "M1A_4K",
+                    "npu_graph_name": "npu_0",
+                    "rmap_section_id": 1,
+                    "meta_section_id": 0,
+                    "commands": 1,
+                    "rmap_bytes": 64,
+                    "weight_bytes": 0,
+                    "input_bytes": 0,
+                    "output_bytes": 0,
+                    "output_arena": 0,
+                    "inputs": [],
+                    "outputs": [],
+                    "weight_refs": []
+                }]
+            }))
+            .unwrap();
+
+            let toc_offset = dx_pack::HEADER_SIZE as u64;
+            let manifest_offset = dx_pack::PAGE_ALIGN;
+            let payload_offset =
+                dx_pack::format::align_up(manifest_offset + manifest_bytes.len() as u64, dx_pack::PAGE_ALIGN);
+            let sec0_offset = payload_offset;
+            let sec1_offset = dx_pack::format::align_up(sec0_offset + meta_bytes.len() as u64, dx_pack::PAGE_ALIGN);
+            let total_size = sec1_offset + rmap_bytes.len() as u64;
+
+            let mut toc = Vec::with_capacity(2 * dx_pack::TOC_ENTRY_SIZE);
+            for (id, kind, offset, data) in [
+                (0u32, dx_pack::SectionKind::GraphMeta, sec0_offset, meta_bytes.as_slice()),
+                (1u32, dx_pack::SectionKind::GraphRmap, sec1_offset, rmap_bytes.as_slice()),
+            ] {
+                let crc = dx_pack::crc32(data);
+                let sha = dx_pack::sha256_bytes(data);
+                toc.extend_from_slice(&id.to_le_bytes());
+                toc.extend_from_slice(&(kind as u16).to_le_bytes());
+                toc.push(dx_pack::Compression::None as u8);
+                toc.push(dx_pack::TOC_FLAG_PAGE_ALIGNED);
+                toc.extend_from_slice(&offset.to_le_bytes());
+                toc.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                toc.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                toc.extend_from_slice(&crc.to_le_bytes());
+                toc.extend_from_slice(&crc.to_le_bytes());
+                toc.extend_from_slice(&sha);
+                toc.extend_from_slice(&[0u8; 24]);
+            }
+            assert_eq!(toc.len(), 2 * dx_pack::TOC_ENTRY_SIZE);
+
+            let mut header = Vec::with_capacity(dx_pack::HEADER_SIZE);
+            header.extend_from_slice(dx_pack::DXPK_MAGIC);
+            header.extend_from_slice(&dx_pack::DXPK_VERSION.to_le_bytes());
+            header.extend_from_slice(&0u16.to_le_bytes());
+            header.extend_from_slice(&manifest_offset.to_le_bytes());
+            header.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+            header.extend_from_slice(&dx_pack::crc32(&manifest_bytes).to_le_bytes());
+            header.extend_from_slice(&2u32.to_le_bytes());
+            header.extend_from_slice(&toc_offset.to_le_bytes());
+            header.extend_from_slice(&payload_offset.to_le_bytes());
+            header.extend_from_slice(&total_size.to_le_bytes());
+            let header_crc = dx_pack::crc32(&header);
+            header.extend_from_slice(&header_crc.to_le_bytes());
+            header.extend_from_slice(&dx_pack::crc32(&toc).to_le_bytes());
+            assert_eq!(header.len(), dx_pack::HEADER_SIZE);
+
+            let mut buf = vec![0u8; total_size as usize];
+            buf[..dx_pack::HEADER_SIZE].copy_from_slice(&header);
+            buf[toc_offset as usize..toc_offset as usize + toc.len()].copy_from_slice(&toc);
+            buf[manifest_offset as usize..manifest_offset as usize + manifest_bytes.len()]
+                .copy_from_slice(&manifest_bytes);
+            buf[sec0_offset as usize..sec0_offset as usize + meta_bytes.len()].copy_from_slice(&meta_bytes);
+            buf[sec1_offset as usize..sec1_offset as usize + rmap_bytes.len()].copy_from_slice(&rmap_bytes);
+            buf
+        };
+
+        assert!(DxPackArchive::from_bytes(make_dxpack("safe")).is_ok());
+
+        let dir_name = format!("dx_open_pack_graph_names_{}", std::process::id());
+        let dir = std::env::temp_dir().join(&dir_name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = Guard(dir.clone());
+
+        let traversal = format!("../{dir_name}/escape");
+        let escaped = dir.join("escape.dxnn");
+        let bundle = dir.join("traversal.dxpack");
+        std::fs::write(&bundle, make_dxpack(&traversal)).unwrap();
+
+        let res = run_live_bundle(&bundle, None, None, None, 0);
+        assert!(res.is_err(), "expected traversal graph name to fail");
+        assert!(!escaped.exists(), "run_live_bundle wrote outside its temp directory to {}", escaped.display());
     }
 }
