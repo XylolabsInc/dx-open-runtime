@@ -394,7 +394,12 @@ impl SlotSpec {
             .as_array()
             .ok_or_else(|| bad("slot spec without records"))?
             .iter()
-            .map(|r| r.as_array().map(|r| r.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()))
+            .map(|r| {
+                r.as_array()?
+                    .iter()
+                    .map(|x| x.as_u64().and_then(|v| usize::try_from(v).ok()))
+                    .collect::<Option<Vec<_>>>()
+            })
             .collect::<Option<Vec<Vec<usize>>>>()
             .ok_or_else(|| bad("slot spec records must be lists of record numbers"))?;
         Self::new(
@@ -984,7 +989,7 @@ impl<D: Device> DeviceNpu<D> {
         for (li, l) in m.layers.iter().enumerate() {
             let mut map = HashMap::new();
             for (p, gs) in &l.proj {
-                map.insert(*p, shards(&dev, next, gs, p.widths(cfg), &format!("layer {li} {p:?}"))?);
+                map.insert(*p, shards(&dev, next, gs, p.widths_for(cfg, cfg.mixer(li)), &format!("layer {li} {p:?}"))?);
                 next += gs.len();
             }
             proj.push(map);
@@ -1592,7 +1597,9 @@ fn packed_groups(
                 continue;
             }
             let two = [&models[first], &models[first + 1]];
-            let row = |g: &dx_rt::Model| Shape::of(g, (p.widths(cfg).0, g.output_bytes as usize / 4)).plain;
+            let row = |g: &dx_rt::Model| {
+                Shape::of(g, (p.widths_for(cfg, cfg.mixer(li)).0, g.output_bytes as usize / 4)).plain
+            };
             if !gs.iter().all(|g| matches!(g.input, Input::Plus { .. })) || !two.iter().all(|g| row(g)) {
                 continue;
             }
@@ -1701,7 +1708,7 @@ pub fn open_with(
         }
     }
     crate::check_graphs(m.graphs())?;
-    let plan = dx_rt::SessionPlan::open(&m.graphs())?;
+    let mut plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let widest = plan.models().iter().map(|g| u64::from(g.input_bytes) + u64::from(g.output_arena)).max().unwrap_or(0);
     let widest = widest.next_multiple_of(ALIGN);
     let layout = arena_tables(&m)?;
@@ -1736,10 +1743,6 @@ pub fn open_with(
         room = GroupRoom::new(&layers, cfg.num_experts_per_tok, &head, same_input)?;
         head_io = layout_io + widest.max(room.experts);
         end = head_io + room.head;
-        let window = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.io_bytes;
-        if room.largest() > window {
-            return Err(small_window(room.largest(), window));
-        }
     }
     let packed = packed_groups(&m, models, &cfg, room.routed, groups)?;
     let packed_io = end;
@@ -1749,14 +1752,18 @@ pub fn open_with(
     let lists = packed.lists.into_iter().map(|(k, (group, at))| (k, (group, end + at))).collect();
     let stored = if packed.bytes.is_empty() { Vec::new() } else { vec![(end, packed.bytes)] };
     end += stored.iter().map(|(_, b)| (b.len() as u64).next_multiple_of(ALIGN)).sum::<u64>();
-    let regions = if slot_calls {
+    let (regions, carrier_window) = if slot_calls {
         let mut list = 0u64;
         let mut slots = None;
+        let mut carrier_io = 0u64;
         for e in m.layers.iter().filter_map(|l| l.experts.as_ref()) {
             let sl = e.slots.as_ref().ok_or_else(|| bad("slot calls need a slot graph in every MoE layer"))?;
             let spec = SlotSpec::load(&sl.spec)?;
             list = list.max(spec.list_bytes() as u64);
             slots = Some(spec.slots);
+            if let Some(i) = files.iter().position(|f| f == &e.graph) {
+                carrier_io = carrier_io.max(u64::from(models[i].input_bytes) + u64::from(models[i].output_bytes));
+            }
         }
         let calls = cfg.num_experts_per_tok.div_ceil(slots.ok_or_else(|| bad("no MoE layer has slot graphs"))?);
         let carrier_bytes = (widest + calls as u64 * list).next_multiple_of(ALIGN);
@@ -1767,10 +1774,20 @@ pub fn open_with(
             io_bytes: widest,
         };
         end += carrier_bytes + calls as u64 * widest;
-        Some(r)
+        (Some(r), carrier_io + calls as u64 * list)
     } else {
-        None
+        (None, 0)
     };
+    let need_window = room.largest().max(packed.window).max(carrier_window);
+    if need_window > 0 {
+        plan = plan.with_packed_window(ALIGN + need_window);
+    }
+    if batch {
+        let window = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.io_bytes;
+        if room.largest() > window {
+            return Err(small_window(room.largest(), window));
+        }
+    }
     let arena = dx_rt::Arena { bytes: end, files: layout.tables, tables: stored };
     let session = plan.with_arena(arena).with_weight_verification(verify).load(dx_rt::Submission::Fast, spin_us)?;
     // The driver may have mapped less than the graphs can use.
@@ -1780,6 +1797,9 @@ pub fn open_with(
     }
     if !joined.is_empty() && ((r.mapped_bytes as u64) < ALIGN + packed.window || r.batch_capacity < 2) {
         return Err(small_window(packed.window, (r.mapped_bytes as u64).saturating_sub(ALIGN)));
+    }
+    if slot_calls && (r.mapped_bytes as u64) < ALIGN + carrier_window {
+        return Err(small_window(carrier_window, (r.mapped_bytes as u64).saturating_sub(ALIGN)));
     }
     if (r.batch_capacity as usize) < room.members() {
         return Err(bad(format!(
@@ -1818,6 +1838,7 @@ pub fn open_with(
 /// without slot calls: `(graphs with their weights and I/O, arena)`. Reads the checkpoint's config,
 /// the graph files and the tables' sizes; no device is opened.
 pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
+    let m = m.clone().without_slots();
     m.check(&Config::load(&m.checkpoint)?.truncated(m.layers.len())?)?;
     crate::check_graphs(m.graphs())?;
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
@@ -2094,7 +2115,10 @@ mod tests {
 
     /// With `own`, every MoE layer's shared expert is a graph of its own, unlike the table's entry.
     fn pack_with(dir: &Path, slots: bool, own: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
-        let cfg = tiny_config();
+        pack_with_cfg(dir, &tiny_config(), slots, own)
+    }
+
+    fn pack_with_cfg(dir: &Path, cfg: &Config, slots: bool, own: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
         std::fs::create_dir_all(dir).unwrap();
         let (h, (inv_x, k)) = (cfg.hidden_size, (9.5f32, 256.0f32));
         let mut fake = Fake::default();
@@ -2115,7 +2139,7 @@ mod tests {
                 Mixer::Mla => &[Proj::MlaA, Proj::MlaQ, Proj::Out],
             };
             for (j, &p) in projs.iter().enumerate() {
-                let (kk, n) = p.widths(&cfg);
+                let (kk, n) = p.widths_for(cfg, cfg.mixer(i));
                 let op = Op::lin(seed + j as u32, n, kk);
                 let key = ORDER.iter().find(|(q, _)| *q == p).unwrap().1;
                 let s = seed + 50 + j as u32;
@@ -2313,7 +2337,7 @@ mod tests {
                     npu.proj(li, Proj::Shared, &x, &mut out[..cfg.hidden_size]).unwrap();
                 }
                 for (p, _) in l.proj.iter().filter(|(p, _)| *p != Proj::Shared) {
-                    let (k, n) = p.widths(&cfg);
+                    let (k, n) = p.widths_for(&cfg, cfg.mixer(li));
                     npu.proj(li, *p, &vec![1.0 + li as f32; k], &mut vec![0.0; n]).unwrap();
                 }
             }
@@ -3074,6 +3098,105 @@ mod tests {
             Ok(()) => assert_eq!(out_big, expected_big),
             Err(err) => assert!(!err.message.is_empty()),
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mla_out_uses_v_head_dim_when_different_from_kda_head_dim() {
+        let dir = scratch("mla-v-head-dim");
+        let cfg = Config::parse(&TINY.replace(r#""v_head_dim": 8"#, r#""v_head_dim": 16"#)).unwrap();
+        let (m, fake, mut direct, bases) = pack_with_cfg(&dir, &cfg, false, false);
+        let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+        let (mut a, mut b) = (
+            Runner::new(cfg.clone(), tiny_weights(&cfg), 16, 1).unwrap(),
+            Runner::new(cfg.clone(), tiny_weights(&cfg), 16, 1).unwrap(),
+        );
+        let x = a.step(&mut dev, 3).unwrap().to_vec();
+        let y = b.step(&mut direct, 3).unwrap().to_vec();
+        assert!(crate::ling3::rel_error(&x, &y) < 1e-5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slot_spec_load_rejects_invalid_record_entries() {
+        let dir = scratch("slot-spec-records");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("list.cmd"), vec![0u8; 4 * RB]).unwrap();
+        std::fs::write(dir.join("patches.bin"), vec![0u8; 2 * 2 * RB]).unwrap();
+        for bad_records in [serde_json::json!([[1, "bad"], [2]]), serde_json::json!([[1, -1], [2]])] {
+            let spec = serde_json::json!({
+                "slots": 2,
+                "commands": 4,
+                "record_bytes": RB,
+                "stride": 64,
+                "entries": 2,
+                "list": "list.cmd",
+                "patches": "patches.bin",
+                "records": bad_records
+            });
+            let path = dir.join("spec.json");
+            std::fs::write(&path, spec.to_string()).unwrap();
+            assert!(SlotSpec::load(&path).is_err(), "accepted {bad_records}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_excludes_slot_graphs() {
+        let dir = scratch("memory-slots");
+        let path = small_pack(&dir);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for li in [1usize, 2] {
+            v["layers"][li]["experts"]["slots"] = serde_json::json!({"graph": format!("l{li}_missing_slots.dxnn"), "spec": format!("l{li}_missing.json")});
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+        let m = Manifest::load(&path).unwrap();
+        assert_eq!(memory(&m).unwrap(), memory(&m.clone().without_slots()).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_with_requests_coherent_window_for_slot_calls() {
+        let dir = scratch("slot-window");
+        let path = small_pack(&dir);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["version"] = 1.into();
+        let cfg = Config::load(&dir.join("hf")).unwrap();
+        let (h, entries) = (cfg.hidden_size, cfg.num_experts + 1);
+        for li in [1usize, 2] {
+            v["layers"][li].as_object_mut().unwrap().remove("shared");
+            let table = std::fs::read(dir.join(format!("l{li}_table.bin"))).unwrap();
+            let slot_graph = format!("l{li}_slots.dxnn");
+            crate::test_dxnn::write_dxnn(&dir.join(&slot_graph), 1, 2 * h, SLOTS * h, &table, (RECORDS * RB) as u32);
+            std::fs::write(dir.join(format!("l{li}_slots.cmd")), vec![0u8; RECORDS * RB]).unwrap();
+            std::fs::write(dir.join(format!("l{li}_patches.bin")), vec![0u8; SLOTS * entries * RB]).unwrap();
+            let spec = serde_json::json!({
+                "slots": SLOTS,
+                "commands": RECORDS,
+                "record_bytes": RB,
+                "stride": 128,
+                "entries": entries,
+                "list": format!("l{li}_slots.cmd"),
+                "patches": format!("l{li}_patches.bin"),
+                "records": PATCHED.map(|r| [r])
+            });
+            std::fs::write(dir.join(format!("l{li}_slots.json")), spec.to_string()).unwrap();
+            v["layers"][li]["experts"]["slots"] =
+                serde_json::json!({"graph": slot_graph, "spec": format!("l{li}_slots.json")});
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        let (card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            (c.exec_inf_us, c.device_memory) = (Some(5), true);
+        }
+        let (_, _, mut npu) = open_with(&path, 0, true, false, Groups::default()).unwrap();
+        let x = vec![0.25f32; h];
+        let mut y = vec![0.0f32; IDS.len() * h];
+        npu.experts(1, &IDS, &x, &mut y).unwrap();
+        assert!(y.iter().all(|val| val.is_finite()));
+        drop(npu);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

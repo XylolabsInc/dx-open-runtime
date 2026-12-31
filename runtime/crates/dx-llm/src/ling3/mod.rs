@@ -145,6 +145,12 @@ impl Config {
                 Some(_) => Some(u32::try_from(uint(&v, "eos_token_id")?).map_err(|_| Error::invalid("eos_token_id"))?),
             },
         };
+        require(c.hidden_size > 0, "hidden_size 0")?;
+        require(c.vocab_size > 0, "vocab_size 0")?;
+        require(c.num_hidden_layers > 0, "num_hidden_layers 0")?;
+        require(c.vocab_size.checked_mul(c.hidden_size).is_some(), "embedding size overflow")?;
+        require(c.num_experts.checked_mul(c.hidden_size).is_some(), "router gate size overflow")?;
+        require(c.num_experts_per_tok.checked_mul(c.hidden_size).is_some(), "expert buffer size overflow")?;
         require(c.layer_group_size > 0, "layer_group_size 0")?;
         require(c.short_conv_kernel_size > 0, "short_conv_kernel_size 0")?;
         require(c.head_dim > 0 && c.num_attention_heads > 0, "empty heads")?;
@@ -219,6 +225,9 @@ pub fn rel_error(a: &[f32], b: &[f32]) -> f64 {
     assert_eq!(a.len(), b.len());
     let (mut diff, mut scale) = (0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b) {
+        if x.is_nan() || y.is_nan() {
+            return f64::NAN;
+        }
         diff = diff.max((f64::from(x) - f64::from(y)).abs());
         scale = scale.max(f64::from(y).abs());
     }
@@ -283,5 +292,28 @@ mod tests {
             assert_ne!(text, TINY, "{from}");
             assert!(Config::parse(&text).is_err(), "accepted {to}");
         }
+    }
+
+    #[test]
+    fn rel_error_propagates_nan() {
+        assert!(rel_error(&[f32::NAN, 1.0], &[1.0, 1.0]).is_nan());
+        assert!(rel_error(&[1.0], &[f32::NAN]).is_nan());
+    }
+
+    #[test]
+    fn config_rejects_zero_and_overflowing_dimensions() {
+        let huge_heads = 1usize << (usize::BITS - 2);
+        for (from, to) in [
+            (r#""hidden_size": 1536"#, r#""hidden_size": 0"#),
+            (r#""vocab_size": 157184"#, r#""vocab_size": 0"#),
+            (r#""num_hidden_layers": 24"#, r#""num_hidden_layers": 0"#),
+        ] {
+            let text = TINY.replace(from, to);
+            assert!(Config::parse(&text).is_err(), "accepted {to}");
+        }
+        let ovf = TINY
+            .replace(r#""num_attention_heads": 16"#, &format!(r#""num_attention_heads": {huge_heads}"#))
+            .replace(r#""head_dim": 128"#, r#""head_dim": 4"#);
+        assert!(Config::parse(&ovf).is_err(), "accepted overflowing head dimensions");
     }
 }

@@ -60,6 +60,21 @@ impl Shape {
         if !self.rope.is_multiple_of(2) {
             return Err(Error::invalid("MLA: the RoPE width must be even"));
         }
+        let overflow = || Error::invalid("MLA: dimension overflow");
+        self.q_rank
+            .checked_add(self.kv_rank)
+            .and_then(|n| n.checked_add(self.rope))
+            .and_then(|n| n.checked_add(self.heads))
+            .ok_or_else(overflow)?;
+        self.nope.checked_add(self.rope).and_then(|n| self.heads.checked_mul(n)).ok_or_else(overflow)?;
+        self.kv_rank.checked_add(self.rope).and_then(|n| self.heads.checked_mul(n)).ok_or_else(overflow)?;
+        self.heads.checked_mul(self.v_dim).ok_or_else(overflow)?;
+        self.heads.checked_mul(self.kv_rank).ok_or_else(overflow)?;
+        self.nope
+            .checked_add(self.v_dim)
+            .and_then(|n| self.heads.checked_mul(n))
+            .and_then(|n| n.checked_mul(self.kv_rank))
+            .ok_or_else(overflow)?;
         Ok(())
     }
 }

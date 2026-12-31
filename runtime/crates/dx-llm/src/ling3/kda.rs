@@ -51,6 +51,16 @@ impl Shape {
         if self.heads == 0 || self.head_dim == 0 || self.taps == 0 {
             return Err(Error::invalid("KDA: heads, head_dim and taps must be positive"));
         }
+        let width = self.heads.checked_mul(self.head_dim).ok_or_else(|| Error::invalid("KDA: width overflow"))?;
+        width
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(self.heads))
+            .ok_or_else(|| Error::invalid("KDA: row width overflow"))?;
+        width
+            .checked_mul(3)
+            .and_then(|n| n.checked_mul(self.taps))
+            .ok_or_else(|| Error::invalid("KDA: conv size overflow"))?;
+        width.checked_mul(self.head_dim).ok_or_else(|| Error::invalid("KDA: state size overflow"))?;
         Ok(())
     }
 }

@@ -39,13 +39,21 @@ pub enum Proj {
 impl Proj {
     /// `(input, output)` widths for `cfg`.
     pub fn widths(self, cfg: &Config) -> (usize, usize) {
+        self.widths_for(cfg, Mixer::Kda)
+    }
+
+    /// `(input, output)` widths for `cfg` on a layer with `mixer`.
+    pub fn widths_for(self, cfg: &Config, mixer: Mixer) -> (usize, usize) {
         let (h, k, m) = (cfg.hidden_size, cfg.kda_shape(), cfg.mla_shape());
         let fold = mla::Fold { uk: true, uv: false };
         match self {
             Self::KdaIn => (h, k.row()),
             Self::MlaA => (h, m.a_width()),
             Self::MlaQ => (m.q_rank, fold.q_width(&m)),
-            Self::Out => (k.width(), h),
+            Self::Out => match mixer {
+                Mixer::Kda => (k.width(), h),
+                Mixer::Mla => (fold.out_width(&m), h),
+            },
             Self::Dense | Self::Shared => (h, h),
         }
     }
