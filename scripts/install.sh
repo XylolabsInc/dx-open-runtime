@@ -12,7 +12,7 @@ else
 fi
 
 REPO_SLUG="XylolabsInc/dx-open-runtime"
-ARCHIVE="dx-open-runtime-linux-x86_64.tar.gz"
+ARCHIVE="dx-open-runtime-linux-$(uname -m).tar.gz"
 BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vision dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof)
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
@@ -29,7 +29,7 @@ usage() {
 Usage: install.sh [--prebuilt] [--version TAG] [--prefix DIR] [--target-dir DIR] [--with-capi] [--with-python]
 
 Options:
-  --prebuilt        Download prebuilt Linux x86_64 release tarball (no Rust toolchain needed)
+  --prebuilt        Download prebuilt Linux x86_64 or aarch64 release tarball (no Rust toolchain needed)
   --version TAG     Release tag to download with --prebuilt (default: latest)
   --prefix DIR      Install prefix (default: \$HOME/.local)
   --target-dir DIR  Cargo target directory for source build (default: \$DX_TARGET_DIR or \$CARGO_TARGET_DIR,
@@ -80,8 +80,8 @@ if [[ $PREBUILT -eq 1 ]]; then
         echo "--with-capi and --with-python require a source build from a git checkout (omit --prebuilt)." >&2
         exit 2
     fi
-    if [[ "$(uname -s)-$(uname -m)" != "Linux-x86_64" ]]; then
-        echo "Prebuilt tarballs ship for Linux x86_64 only. Build from source on $(uname -s)-$(uname -m)." >&2
+    if [[ "$(uname -s)" != "Linux" || ! "$(uname -m)" =~ ^(x86_64|aarch64)$ ]]; then
+        echo "Prebuilt tarballs ship for Linux x86_64 and aarch64 only. Build from source on $(uname -s)-$(uname -m)." >&2
         exit 1
     fi
     for cmd in curl tar; do
@@ -116,10 +116,10 @@ if [[ $PREBUILT -eq 1 ]]; then
     echo "Installed ${#installed[@]} prebuilt binaries under $BIN_DIR: ${installed[*]}"
 else
     if [[ -z "$HERE" || ! -f "$HERE/runtime/Cargo.toml" ]]; then
-        echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
+        echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux install (x86_64 or aarch64), or clone https://github.com/$REPO_SLUG first." >&2
         exit 1
     fi
-    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64)." >&2; exit 1; }
 
     # Without an explicit target directory, build in a private one so parallel runs on a
     # shared host never share (or clobber) /tmp/dx-build.
