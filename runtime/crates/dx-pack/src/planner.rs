@@ -109,7 +109,7 @@ impl SharedWeightPlanner {
         let mut pool_lpddr5_bytes = 0u64;
         for p in &manifest.weight_pools {
             let alloc = align_up(p.total_bytes, PAGE_ALIGN);
-            let offset = if top >= activation_end + alloc {
+            let offset = if top >= activation_end.saturating_add(alloc) {
                 top -= alloc;
                 top
             } else {
@@ -117,7 +117,7 @@ impl SharedWeightPlanner {
                 top = top.saturating_sub(alloc);
                 top
             };
-            pool_lpddr5_bytes += alloc;
+            pool_lpddr5_bytes = pool_lpddr5_bytes.saturating_add(alloc);
             pool_bases.insert(p.pool_id, offset);
             pool_bindings.push(PoolBinding {
                 pool_id: p.pool_id,
@@ -140,7 +140,7 @@ impl SharedWeightPlanner {
 
         for g in &manifest.graphs {
             let cmd_alloc = align_up(u64::from(g.rmap_bytes), PAGE_ALIGN);
-            let cmd_offset = if top >= activation_end + cmd_alloc {
+            let cmd_offset = if top >= activation_end.saturating_add(cmd_alloc) {
                 top -= cmd_alloc;
                 top
             } else {
@@ -148,10 +148,10 @@ impl SharedWeightPlanner {
                 top = top.saturating_sub(cmd_alloc);
                 top
             };
-            rmap_lpddr5_bytes += cmd_alloc;
+            rmap_lpddr5_bytes = rmap_lpddr5_bytes.saturating_add(cmd_alloc);
 
             let graph_weight_alloc = align_up(u64::from(g.weight_bytes), PAGE_ALIGN);
-            unshared_weight_bytes += graph_weight_alloc;
+            unshared_weight_bytes = unshared_weight_bytes.saturating_add(graph_weight_alloc);
 
             let can_direct_alias = g.weight_refs.len() == 1
                 && g.weight_refs[0].direct_alias
@@ -171,7 +171,7 @@ impl SharedWeightPlanner {
                 let base = pool_bases[&r.pool_id];
                 (base + r.pool_offset, true, Some(r.pool_id))
             } else {
-                let off = if top >= activation_end + graph_weight_alloc {
+                let off = if top >= activation_end.saturating_add(graph_weight_alloc) {
                     top -= graph_weight_alloc;
                     top
                 } else {
@@ -179,7 +179,7 @@ impl SharedWeightPlanner {
                     top = top.saturating_sub(graph_weight_alloc);
                     top
                 };
-                dedicated_weight_bytes += graph_weight_alloc;
+                dedicated_weight_bytes = dedicated_weight_bytes.saturating_add(graph_weight_alloc);
                 (off, false, None)
             };
 
@@ -198,8 +198,11 @@ impl SharedWeightPlanner {
             });
         }
 
-        let total_lpddr5_bytes = activation_end + pool_lpddr5_bytes + rmap_lpddr5_bytes + dedicated_weight_bytes;
-        let unshared_lpddr5_bytes = activation_end + rmap_lpddr5_bytes + unshared_weight_bytes;
+        let total_lpddr5_bytes = [pool_lpddr5_bytes, rmap_lpddr5_bytes, dedicated_weight_bytes]
+            .into_iter()
+            .fold(activation_end, u64::saturating_add);
+        let unshared_lpddr5_bytes =
+            activation_end.saturating_add(rmap_lpddr5_bytes).saturating_add(unshared_weight_bytes);
         let lpddr5_saved_bytes = unshared_lpddr5_bytes.saturating_sub(total_lpddr5_bytes);
         let fits_device = !overflow && total_lpddr5_bytes <= self.device_capacity_bytes;
 

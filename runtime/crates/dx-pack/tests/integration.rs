@@ -797,6 +797,46 @@ fn decompression_stops_at_the_declared_size() {
 }
 
 #[test]
+fn huge_pools_do_not_fit() {
+    let make_pool = |pool_id: u32, total_bytes: u64| WeightPoolDesc {
+        pool_id,
+        name: format!("pool_{pool_id}"),
+        section_id: pool_id,
+        total_bytes,
+        logical_bytes: total_bytes,
+        dedup_saved_bytes: 0,
+        direct_alias_saved_bytes: 0,
+        unique_chunks: 1,
+        reused_chunks: 0,
+        bitwidths: vec![8],
+    };
+    let make_manifest = |weight_pools: Vec<WeightPoolDesc>| DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "sharing".into(),
+        created_by: "test".into(),
+        arch: sample_arch(ArchFamily::Qwen3),
+        weight_pools,
+        graphs: vec![],
+        host_tensors: vec![],
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: BTreeMap::new(),
+    };
+
+    let planner = SharedWeightPlanner::default();
+    for pools in [
+        vec![make_pool(0, u64::MAX)],
+        vec![make_pool(0, u64::MAX - (PAGE_ALIGN - 1))],
+        vec![make_pool(0, 1u64 << 63), make_pool(1, 1u64 << 63)],
+    ] {
+        let plan = planner.plan(&make_manifest(pools));
+        assert!(!plan.fits_device, "overflowing weight pool sizes must not fit device");
+    }
+}
+
+#[test]
 fn out_of_pool_slices_are_not_aliased() {
     let pool_bytes = PAGE_ALIGN;
     let planner = SharedWeightPlanner::default();

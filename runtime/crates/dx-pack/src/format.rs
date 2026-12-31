@@ -17,7 +17,7 @@ pub const FLAG_HAS_SHARED_WEIGHT_POOL: u16 = 1 << 2;
 pub const TOC_FLAG_PAGE_ALIGNED: u8 = 1 << 0;
 
 pub const fn align_up(n: u64, align: u64) -> u64 {
-    (n + align - 1) & !(align - 1)
+    n.saturating_add(align - 1) & !(align - 1)
 }
 
 #[repr(u16)]
