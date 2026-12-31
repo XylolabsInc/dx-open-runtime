@@ -896,3 +896,358 @@ fn letterbox_takes_a_very_tall_image() {
     assert_eq!(&out[(h as usize - 1) * 3..], &[10, 20, 30]);
     assert_eq!((tf.src_width, tf.src_height, tf.dst_width, tf.dst_height), (1, h, 1, h));
 }
+
+#[test]
+fn tensor_value_and_concat_reject_shape_overflow() {
+    let half_plus_one = (usize::MAX / 2) + 1;
+    assert!(TensorValue::new(vec![half_plus_one, 2], vec![]).is_err());
+
+    let dag = HybridDag {
+        inputs: vec![
+            DagTensorSpec { name: "a".into(), dtype: HostDType::F32, shape: vec![0, usize::MAX] },
+            DagTensorSpec { name: "b".into(), dtype: HostDType::F32, shape: vec![0, 1] },
+        ],
+        outputs: vec![DagTensorSpec { name: "c".into(), dtype: HostDType::F32, shape: vec![0, 0] }],
+        nodes: vec![DagNode {
+            id: "cat".into(),
+            op: DagOp::Concat { axis: 1 },
+            inputs: vec!["a".into(), "b".into()],
+            outputs: vec!["c".into()],
+        }],
+    };
+    let exec = HybridGraphExecutor::new(dag).unwrap();
+    let mut mock = MockGraphBackend::default();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("a".into(), TensorValue::new(vec![0, usize::MAX], vec![]).unwrap());
+    inputs.insert("b".into(), TensorValue::new(vec![0, 1], vec![]).unwrap());
+    assert!(exec.run(&mut mock, inputs).is_err());
+}
+
+#[test]
+fn hybrid_dag_rgb_normalize_nhwc_padded_stride() {
+    let hint = RgbNormalizeHint {
+        mean: [0.0, 0.0, 0.0],
+        std: [1.0, 1.0, 1.0],
+        scale: 1.0 / 255.0,
+        bgr: false,
+        output_layout: TensorLayout::Nhwc,
+        nhwc_stride_bytes: Some(64),
+        letterbox: None,
+    };
+    let dag = HybridDag {
+        inputs: vec![DagTensorSpec { name: "img".into(), dtype: HostDType::F32, shape: vec![1, 3, 3] }],
+        outputs: vec![DagTensorSpec { name: "out".into(), dtype: HostDType::F32, shape: vec![1, 1, 16] }],
+        nodes: vec![DagNode {
+            id: "norm".into(),
+            op: DagOp::RgbNormalize { hint },
+            inputs: vec!["img".into()],
+            outputs: vec!["out".into()],
+        }],
+    };
+    let exec = HybridGraphExecutor::new(dag).unwrap();
+    let mut mock = MockGraphBackend::default();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("img".into(), TensorValue::new(vec![1, 3, 3], vec![255.0; 9]).unwrap());
+    let outputs = exec.run(&mut mock, inputs).unwrap();
+    let out = &outputs["out"];
+    assert_eq!(out.shape, vec![1, 1, 16]);
+    assert_eq!(out.data.len(), 16);
+    assert!((out.data[0] - 1.0).abs() < 1e-5);
+    assert_eq!(out.data[15], 0.0);
+}
+
+#[test]
+fn rope_handles_large_position_offset_without_overflow() {
+    let dag_overflow = HybridDag {
+        inputs: vec![DagTensorSpec { name: "x".into(), dtype: HostDType::F32, shape: vec![2, 4] }],
+        outputs: vec![DagTensorSpec { name: "y".into(), dtype: HostDType::F32, shape: vec![2, 4] }],
+        nodes: vec![DagNode {
+            id: "rope".into(),
+            op: DagOp::RoPE {
+                head_dim: 4,
+                rope_theta: 10_000.0,
+                interleaved: false,
+                position_offset: usize::MAX,
+                cos_sin_tensor: None,
+            },
+            inputs: vec!["x".into()],
+            outputs: vec!["y".into()],
+        }],
+    };
+    let exec = HybridGraphExecutor::new(dag_overflow).unwrap();
+    let mut mock = MockGraphBackend::default();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("x".into(), TensorValue::new(vec![2, 4], vec![1.0; 8]).unwrap());
+    assert!(exec.run(&mut mock, inputs).is_err());
+
+    let wrap_offset = 1usize << (usize::BITS - 2);
+    let dag_tbl = HybridDag {
+        inputs: vec![DagTensorSpec { name: "x".into(), dtype: HostDType::F32, shape: vec![1, 4] }],
+        outputs: vec![DagTensorSpec { name: "y".into(), dtype: HostDType::F32, shape: vec![1, 4] }],
+        nodes: vec![DagNode {
+            id: "rope".into(),
+            op: DagOp::RoPE {
+                head_dim: 4,
+                rope_theta: 10_000.0,
+                interleaved: false,
+                position_offset: wrap_offset,
+                cos_sin_tensor: Some("cs".into()),
+            },
+            inputs: vec!["x".into()],
+            outputs: vec!["y".into()],
+        }],
+    };
+    let exec_tbl = HybridGraphExecutor::new(dag_tbl).unwrap().with_host_tensor("cs", vec![99.0; 4]);
+    let mut inputs = BTreeMap::new();
+    inputs.insert("x".into(), TensorValue::new(vec![1, 4], vec![1.0, 0.0, 0.0, 0.0]).unwrap());
+    let out = exec_tbl.run(&mut mock, inputs).unwrap();
+    assert!(out["y"].data.iter().all(|v| v.abs() <= 1.001), "must not wrap into cs[0..2]");
+}
+
+#[test]
+fn short_conv_rejects_oversized_kernel_without_panic() {
+    let dag = HybridDag {
+        inputs: vec![DagTensorSpec { name: "x".into(), dtype: HostDType::F32, shape: vec![1, 1] }],
+        outputs: vec![DagTensorSpec { name: "y".into(), dtype: HostDType::F32, shape: vec![1, 1] }],
+        nodes: vec![DagNode {
+            id: "sc".into(),
+            op: DagOp::ShortConv {
+                kernel_size: (isize::MAX as usize) + 2,
+                channels: 1,
+                causal: true,
+                weight_tensor: None,
+                bias_tensor: None,
+            },
+            inputs: vec!["x".into()],
+            outputs: vec!["y".into()],
+        }],
+    };
+    let exec = HybridGraphExecutor::new(dag).unwrap();
+    let mut mock = MockGraphBackend::default();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("x".into(), TensorValue::new(vec![1, 1], vec![1.0]).unwrap());
+    assert!(exec.run(&mut mock, inputs).is_err());
+}
+
+#[test]
+fn scheduler_rejects_out_of_bounds_buffer_alias() {
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "alias-oob".into(),
+        created_by: "test".into(),
+        arch: sample_arch(ArchFamily::Qwen3),
+        weight_pools: vec![],
+        graphs: vec![
+            make_graph("g0", GraphRole::Decode, 1, 4096, 0, false),
+            make_graph("g1", GraphRole::Decode, 2, 4096, 0, false),
+        ],
+        host_tensors: vec![],
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: BTreeMap::new(),
+    };
+    let plan = SharedWeightPlanner::default().plan(&manifest);
+    let steps = vec![
+        ChainStep {
+            step_id: 0,
+            graph_name: "g0".into(),
+            schedule: CoreSchedule::SingleCore,
+            skip_in: false,
+            skip_out: false,
+            spin_us: None,
+        },
+        ChainStep {
+            step_id: 1,
+            graph_name: "g1".into(),
+            schedule: CoreSchedule::SingleCore,
+            skip_in: false,
+            skip_out: false,
+            spin_us: None,
+        },
+    ];
+    for alias in [
+        BufferAlias {
+            src_step: 0,
+            src_output_offset: 1_000_000,
+            dst_step: 1,
+            dst_input_offset: 0,
+            byte_len: 1_000_000_000,
+            zero_copy: true,
+        },
+        BufferAlias {
+            src_step: 0,
+            src_output_offset: 0,
+            dst_step: 1,
+            dst_input_offset: 4096,
+            byte_len: 4096,
+            zero_copy: true,
+        },
+    ] {
+        let spec = ExecChainSpec {
+            abi_version: 4,
+            max_chain: 8,
+            steps: steps.clone(),
+            aliases: vec![alias],
+            async_pipeline: None,
+        };
+        assert!(ExecChainScheduler::default().schedule(&spec, &plan).is_err());
+    }
+}
+
+#[test]
+fn scheduler_sets_skip_out_from_lowered_aliases() {
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "skip-out".into(),
+        created_by: "test".into(),
+        arch: sample_arch(ArchFamily::Qwen3),
+        weight_pools: vec![],
+        graphs: vec![
+            make_graph("g0", GraphRole::Decode, 1, 4096, 0, false),
+            make_graph("g1", GraphRole::Decode, 2, 4096, 0, false),
+            make_graph("g2", GraphRole::Decode, 3, 4096, 0, false),
+        ],
+        host_tensors: vec![],
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: BTreeMap::new(),
+    };
+    let plan = SharedWeightPlanner::default().plan(&manifest);
+
+    // 1. ThreeCoreBatch [step 0, step 1] aliased from step 0 by step 2.
+    let spec_batch = ExecChainSpec {
+        abi_version: 4,
+        max_chain: 8,
+        steps: vec![
+            ChainStep {
+                step_id: 0,
+                graph_name: "g0".into(),
+                schedule: CoreSchedule::ThreeCoreBatch { batch_group: "b".into() },
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+            ChainStep {
+                step_id: 1,
+                graph_name: "g1".into(),
+                schedule: CoreSchedule::ThreeCoreBatch { batch_group: "b".into() },
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+            ChainStep {
+                step_id: 2,
+                graph_name: "g2".into(),
+                schedule: CoreSchedule::SingleCore,
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+        ],
+        aliases: vec![BufferAlias {
+            src_step: 0,
+            src_output_offset: 0,
+            dst_step: 2,
+            dst_input_offset: 0,
+            byte_len: 4096,
+            zero_copy: true,
+        }],
+        async_pipeline: None,
+    };
+    let sched_batch = ExecChainScheduler::default().schedule(&spec_batch, &plan).unwrap();
+    assert_eq!(sched_batch.slots[0].flags & PLAN_FLAG_SKIP_OUT, PLAN_FLAG_SKIP_OUT);
+
+    // 2. Fan-out with one zero_copy: true and one zero_copy: false alias.
+    let spec_fanout = ExecChainSpec {
+        abi_version: 4,
+        max_chain: 8,
+        steps: vec![
+            ChainStep {
+                step_id: 0,
+                graph_name: "g0".into(),
+                schedule: CoreSchedule::SingleCore,
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+            ChainStep {
+                step_id: 1,
+                graph_name: "g1".into(),
+                schedule: CoreSchedule::SingleCore,
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+            ChainStep {
+                step_id: 2,
+                graph_name: "g2".into(),
+                schedule: CoreSchedule::SingleCore,
+                skip_in: false,
+                skip_out: false,
+                spin_us: None,
+            },
+        ],
+        aliases: vec![
+            BufferAlias {
+                src_step: 0,
+                src_output_offset: 0,
+                dst_step: 1,
+                dst_input_offset: 0,
+                byte_len: 4096,
+                zero_copy: true,
+            },
+            BufferAlias {
+                src_step: 0,
+                src_output_offset: 0,
+                dst_step: 2,
+                dst_input_offset: 0,
+                byte_len: 4096,
+                zero_copy: false,
+            },
+        ],
+        async_pipeline: None,
+    };
+    let sched_fanout = ExecChainScheduler::default().schedule(&spec_fanout, &plan).unwrap();
+    assert_eq!(sched_fanout.slots[0].flags & PLAN_FLAG_SKIP_OUT, PLAN_FLAG_SKIP_OUT);
+
+    // 3. Dangling alias to nonexistent step 999 does not set PLAN_FLAG_SKIP_OUT.
+    let spec_dangling = ExecChainSpec {
+        abi_version: 4,
+        max_chain: 8,
+        steps: vec![ChainStep {
+            step_id: 0,
+            graph_name: "g0".into(),
+            schedule: CoreSchedule::SingleCore,
+            skip_in: false,
+            skip_out: false,
+            spin_us: None,
+        }],
+        aliases: vec![BufferAlias {
+            src_step: 0,
+            src_output_offset: 0,
+            dst_step: 999,
+            dst_input_offset: 0,
+            byte_len: 4096,
+            zero_copy: true,
+        }],
+        async_pipeline: None,
+    };
+    let sched_dangling = ExecChainScheduler::default().schedule(&spec_dangling, &plan).unwrap();
+    assert_eq!(sched_dangling.slots[0].flags & PLAN_FLAG_SKIP_OUT, 0);
+}
+
+#[test]
+fn declarative_model_config_saturates_kv_cache_overflow() {
+    let mut arch = sample_arch(ArchFamily::Llama);
+    arch.layer_kinds.clear();
+    arch.num_layers = 2_000_000;
+    arch.num_kv_heads = 2_000_000;
+    arch.head_dim = 2_000_000;
+    let cfg = DeclarativeModelConfig::from_arch(&arch);
+    assert_eq!(cfg.kv_cache_bytes_per_token_fp32, u64::MAX);
+    assert_eq!(cfg.kv_cache_bytes(usize::MAX), u64::MAX);
+}

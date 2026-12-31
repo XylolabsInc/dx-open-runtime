@@ -4,7 +4,7 @@
 //! zero-copy LPDDR5 plan slots, `EXEC_CHAIN` groups, and 3-core `EXEC_SUBMIT` async stages.
 
 use crate::format::PAGE_ALIGN;
-use crate::planner::MemoryPlan;
+use crate::planner::{GraphMemoryBinding, MemoryPlan};
 use crate::schema::{BufferAlias, ChainStep, CoreSchedule, ExecChainSpec};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -99,10 +99,8 @@ impl ExecChainScheduler {
 
         // Index aliases by destination step for fast zero-copy input binding.
         let mut alias_by_dst: BTreeMap<u32, &BufferAlias> = BTreeMap::new();
-        let mut alias_by_src: BTreeMap<u32, &BufferAlias> = BTreeMap::new();
         for a in &spec.aliases {
             alias_by_dst.insert(a.dst_step, a);
-            alias_by_src.insert(a.src_step, a);
         }
 
         // First assign each step its LPDDR5 input and output activation offsets.
@@ -138,8 +136,15 @@ impl ExecChainScheduler {
                 .iter()
                 .try_fold(0u32, |n, b| n.checked_add(b.output_arena))
                 .ok_or_else(|| Error::invalid("ThreeCoreBatch output_arena overflow"))?;
-            let place =
-                place_step(steps, (input_bytes, output_arena), &alias_by_dst, &step_outputs, &slots, arena_cursor)?;
+            let place = place_step(
+                steps,
+                &bindings,
+                (input_bytes, output_arena),
+                &alias_by_dst,
+                &step_outputs,
+                &slots,
+                arena_cursor,
+            )?;
             arena_cursor = arena_cursor.max(
                 place
                     .end
@@ -150,14 +155,17 @@ impl ExecChainScheduler {
             let slot = slots.len();
             let mut out = place.output;
             for (s, binding) in steps.iter().zip(&bindings) {
-                step_outputs.insert(s.step_id, (out, slot));
+                step_outputs.insert(s.step_id, (out, binding.output_bytes, slot));
                 out += u64::from(binding.output_arena);
+            }
+            for &src_slot in &place.sources {
+                slots[src_slot].flags |= PLAN_FLAG_SKIP_OUT;
             }
             // A batch has one input transfer and one output transfer. Its first and last
             // members still carry the explicit skip flags, respectively.
             let skip_in = step.skip_in || !place.aliases.is_empty();
             let last = &spec.steps[end - 1];
-            let skip_out = last.skip_out || alias_by_src.get(&last.step_id).is_some_and(|a| a.zero_copy);
+            let skip_out = last.skip_out;
             let flags = (if skip_in { PLAN_FLAG_SKIP_IN } else { 0 }) | (if skip_out { PLAN_FLAG_SKIP_OUT } else { 0 });
             host_copies_eliminated_bytes = host_copies_eliminated_bytes.saturating_add(place.aliased_bytes);
             lowered_aliases.extend(place.aliases);
@@ -233,26 +241,34 @@ struct Placement {
     input: u64,
     output: u64,
     end: u64,
+    sources: Vec<usize>,
     aliases: Vec<LoweredAlias>,
     aliased_bytes: u64,
 }
 
 fn place_step(
     steps: &[ChainStep],
+    bindings: &[&GraphMemoryBinding],
     (input_bytes, output_arena): (u32, u32),
     alias_by_dst: &BTreeMap<u32, &BufferAlias>,
-    step_outputs: &BTreeMap<u32, (u64, usize)>,
+    step_outputs: &BTreeMap<u32, (u64, u32, usize)>,
     slots: &[ScheduledPlanSlot],
     cursor: u64,
 ) -> Result<Placement> {
     let mut base = None;
     let mut sources = Vec::new();
     let mut aliases = Vec::new();
-    for s in steps {
+    for (s, binding) in steps.iter().zip(bindings) {
         if let Some(a) = alias_by_dst.get(&s.step_id)
             && a.zero_copy
-            && let Some(&(src, slot)) = step_outputs.get(&a.src_step)
+            && let Some(&(src, src_output_bytes, slot)) = step_outputs.get(&a.src_step)
         {
+            if a.src_output_offset.checked_add(a.byte_len).is_none_or(|end| end > u64::from(src_output_bytes)) {
+                return Err(Error::invalid("alias exceeds producer output buffer"));
+            }
+            if a.dst_input_offset.checked_add(a.byte_len).is_none_or(|end| end > u64::from(binding.input_bytes)) {
+                return Err(Error::invalid("alias exceeds consumer input buffer"));
+            }
             let address =
                 src.checked_add(a.src_output_offset).ok_or_else(|| Error::invalid("alias address overflow"))?;
             let input = address
@@ -302,5 +318,5 @@ fn place_step(
         aliased_bytes += end.saturating_sub(start.max(covered));
         covered = covered.max(end);
     }
-    Ok(Placement { input, output, end, aliases, aliased_bytes })
+    Ok(Placement { input, output, end, sources, aliases, aliased_bytes })
 }

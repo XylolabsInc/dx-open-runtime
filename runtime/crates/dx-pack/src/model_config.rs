@@ -139,8 +139,11 @@ impl DeclarativeModelConfig {
             || matches!(arch.family, ArchFamily::Lfm2_5 | ArchFamily::Lfm3 | ArchFamily::Qwen3_5 | ArchFamily::Qwen4);
 
         // 2 tensors (K + V) * attention_layers * kv_heads * head_dim * 4 bytes (FP32 KV cache).
-        let kv_cache_bytes_per_token_fp32 =
-            2u64 * (attention_layers as u64) * (kv_heads as u64) * (head_dim as u64) * 4;
+        let kv_cache_bytes_per_token_fp32 = 2u64
+            .saturating_mul(attention_layers as u64)
+            .saturating_mul(kv_heads as u64)
+            .saturating_mul(head_dim as u64)
+            .saturating_mul(4);
 
         let recommended_spin_us = match workload {
             WorkloadClass::AutoregressiveLlm | WorkloadClass::MultimodalVlm => 2000,
@@ -189,6 +192,6 @@ impl DeclarativeModelConfig {
             Some(win) if self.family == ArchFamily::Mistral => context_len.min(win),
             _ => context_len,
         };
-        self.kv_cache_bytes_per_token_fp32 * effective as u64
+        self.kv_cache_bytes_per_token_fp32.saturating_mul(effective as u64)
     }
 }

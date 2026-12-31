@@ -18,7 +18,10 @@ pub struct TensorValue {
 
 impl TensorValue {
     pub fn new(shape: Vec<usize>, data: Vec<f32>) -> Result<Self> {
-        let expected: usize = shape.iter().product();
+        let expected = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::invalid("tensor shape overflow"))?;
         if expected != data.len() {
             return Err(Error::invalid(format!(
                 "tensor shape {:?} expects {expected} elements, got {}",
@@ -335,7 +338,12 @@ impl HybridGraphExecutor {
                 let shape = match hint.output_layout {
                     crate::schema::TensorLayout::Nchw => vec![1, 3, h as usize, w as usize],
                     crate::schema::TensorLayout::Nhwc => {
-                        vec![1, h as usize, w as usize, out.len() / ((h * w) as usize)]
+                        let (h_usize, w_usize) = (h as usize, w as usize);
+                        if out.len() == h_usize * w_usize * 3 {
+                            vec![1, h_usize, w_usize, 3]
+                        } else {
+                            vec![1, h_usize, out.len() / h_usize]
+                        }
                     }
                 };
                 Ok(vec![TensorValue::new(shape, out)?])
@@ -506,19 +514,18 @@ fn op_rope(
     let n_heads = dim / head_dim;
     let mut out = x.data.clone();
     for (pos_idx, row) in out.chunks_exact_mut(dim).enumerate() {
-        let pos = (position_offset + pos_idx) as f32;
+        let pos_u = position_offset.checked_add(pos_idx).ok_or_else(|| Error::invalid("RoPE position overflow"))?;
+        let pos = pos_u as f32;
         for h in 0..n_heads {
             let slice = &mut row[h * head_dim..(h + 1) * head_dim];
             for i in 0..half {
-                let (c, s) = if let Some(tbl) = cos_sin {
-                    let base = (position_offset + pos_idx) * head_dim + 2 * i;
-                    if base + 1 < tbl.len() {
-                        (tbl[base], tbl[base + 1])
-                    } else {
-                        let inv_freq = rope_theta.powf(-(2.0 * i as f32) / head_dim as f32);
-                        let angle = pos * inv_freq;
-                        (angle.cos(), angle.sin())
-                    }
+                let (c, s) = if let Some(tbl) = cos_sin
+                    && let Some(base) = pos_u
+                        .checked_mul(head_dim)
+                        .and_then(|b| b.checked_add(2 * i))
+                        .filter(|&b| b.checked_add(1).is_some_and(|end| end < tbl.len()))
+                {
+                    (tbl[base], tbl[base + 1])
                 } else {
                     let inv_freq = rope_theta.powf(-(2.0 * i as f32) / head_dim as f32);
                     let angle = pos * inv_freq;
@@ -612,7 +619,8 @@ fn op_short_conv(
     weight: Option<&[f32]>,
     bias: Option<&[f32]>,
 ) -> Result<TensorValue> {
-    if kernel_size == 0 || channels == 0 || !x.data.len().is_multiple_of(channels) {
+    if kernel_size == 0 || kernel_size > isize::MAX as usize || channels == 0 || !x.data.len().is_multiple_of(channels)
+    {
         return Err(Error::invalid("ShortConv invalid kernel_size or channels"));
     }
     let expected_weight =
@@ -628,19 +636,27 @@ fn op_short_conv(
         return Err(Error::invalid(format!("ShortConv needs {channels} biases, got {}", b.len())));
     }
     let seq = x.data.len() / channels;
+    let half = kernel_size / 2;
     let mut out = vec![0.0f32; x.data.len()];
     for t in 0..seq {
+        let (k_start, k_end) = if causal {
+            ((kernel_size - 1).saturating_sub(t), kernel_size)
+        } else {
+            (half.saturating_sub(t), seq.saturating_add(half).saturating_sub(t).min(kernel_size))
+        };
         for c in 0..channels {
             let mut acc = bias.map_or(0.0f32, |b| b[c]);
-            for k in 0..kernel_size {
+            for k in k_start..k_end {
                 let src_t = if causal {
-                    t as isize - (kernel_size - 1 - k) as isize
+                    t.checked_sub(kernel_size - 1 - k)
                 } else {
-                    t as isize + k as isize - (kernel_size / 2) as isize
+                    t.checked_add(k).and_then(|v| v.checked_sub(half))
                 };
-                if src_t >= 0 && (src_t as usize) < seq {
+                if let Some(src_t) = src_t
+                    && src_t < seq
+                {
                     let tap = weight.map_or(1.0 / kernel_size as f32, |w| w[k * channels + c]);
-                    acc += x.data[src_t as usize * channels + c] * tap;
+                    acc += x.data[src_t * channels + c] * tap;
                 }
             }
             out[t * channels + c] = acc;
@@ -669,11 +685,22 @@ fn op_concat(inputs: &[&TensorValue], axis: i32) -> Result<TensorValue> {
                 return Err(Error::invalid("Concat non-concat dimensions must match"));
             }
         }
-        out_shape[ax] += t.shape[ax];
+        out_shape[ax] =
+            out_shape[ax].checked_add(t.shape[ax]).ok_or_else(|| Error::invalid("Concat output shape overflow"))?;
     }
-    let outer: usize = out_shape[..ax].iter().product();
-    let inner: usize = out_shape[ax + 1..].iter().product();
-    let mut out = Vec::with_capacity(out_shape.iter().product());
+    let outer = out_shape[..ax]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::invalid("Concat outer shape overflow"))?;
+    let inner = out_shape[ax + 1..]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::invalid("Concat inner shape overflow"))?;
+    let total = out_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| Error::invalid("Concat output size overflow"))?;
+    let mut out = Vec::with_capacity(total);
     for o in 0..outer {
         for t in inputs {
             let span = t.shape[ax] * inner;
