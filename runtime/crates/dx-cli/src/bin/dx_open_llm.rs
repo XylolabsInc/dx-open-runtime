@@ -1014,6 +1014,13 @@ fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
     Ok(o)
 }
 
+fn check_ling3_context(path: &Path, prompt_len: usize, max_new: usize, context: usize) -> Result<()> {
+    if prompt_len.checked_add(max_new).is_none_or(|n| n > context) {
+        return Err(Error::invalid(format!("{}: prompt and new tokens exceed --ctx {}", path.display(), context)));
+    }
+    Ok(())
+}
+
 /// Greedy tokens and timing for each prompt file.
 fn ling3_prompts(
     tag: &str,
@@ -1028,13 +1035,7 @@ fn ling3_prompts(
             .into_iter()
             .map(|t| u32::try_from(t).map_err(|_| Error::invalid(format!("token {t}"))))
             .collect::<Result<_>>()?;
-        if prompt.len() + o.max_new > o.context {
-            return Err(Error::invalid(format!(
-                "{}: prompt and new tokens exceed --ctx {}",
-                path.display(),
-                o.context
-            )));
-        }
+        check_ling3_context(path, prompt.len(), o.max_new, o.context)?;
         runner.reset();
         // The first token ends the prompt; the ones after it are decode steps.
         let (mut first, mut npu_ms) = (None, 0.0);
@@ -1549,5 +1550,12 @@ mod tests {
             err.message.contains("incomplete prefill graphs for embed mode"),
             "expected --embed to dispatch to embed loader instead of run_resident, got: {err}"
         );
+    }
+
+    #[test]
+    fn ling3_context_check_rejects_overflow() {
+        assert!(check_ling3_context(Path::new("prompt.ids"), 2, usize::MAX, 16).is_err());
+        assert!(check_ling3_context(Path::new("prompt.ids"), 2, 14, 16).is_ok());
+        assert!(check_ling3_context(Path::new("prompt.ids"), 2, 15, 16).is_err());
     }
 }

@@ -347,6 +347,14 @@ fn choose(m: &Vlm, temperature: f32, rng: &mut Mt19937_64) -> i64 {
     }
 }
 
+fn check_context_fit(prompt_len: usize, max_new: usize, trace: bool, context: usize) -> Result<()> {
+    let extra = if trace { 0 } else { max_new };
+    if prompt_len.checked_add(extra).is_none_or(|total| total > context) {
+        return Err(Error::invalid("prompt exceeds --ctx"));
+    }
+    Ok(())
+}
+
 fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usize, bos: Option<i64>) -> Result<()> {
     let text = std::fs::read_to_string(ids).map_err(|e| Error::system(&format!("read {}", ids.display()), &e))?;
     let mut lines = text.lines();
@@ -369,9 +377,7 @@ fn run_prompt(m: &mut Vlm, o: &Options, ids: &Path, splices: &[Splice], rep: usi
     if o.trace {
         prompt.extend_from_slice(&truth[..truth.len().saturating_sub(1)]);
     }
-    if prompt.len() + if o.trace { 0 } else { o.max_new } > m.context {
-        return Err(Error::invalid("prompt exceeds --ctx"));
-    }
+    check_context_fit(prompt.len(), o.max_new, o.trace, m.context)?;
     let name = ids.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut stem = o.output.join(&name).to_string_lossy().into_owned();
     if o.repeat > 1 {
@@ -712,5 +718,13 @@ mod tests {
         let mut r = RefScore::open(&lp16, 4, 0.0).unwrap();
         let err = r.score(&[0.1, 0.2, 0.3, 0.4], 4).unwrap_err();
         assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn context_fit_rejects_prompt_plus_max_new_overflow() {
+        assert!(check_context_fit(4, usize::MAX, false, 320).is_err());
+        assert!(check_context_fit(4, usize::MAX, true, 320).is_ok());
+        assert!(check_context_fit(4, 316, false, 320).is_ok());
+        assert!(check_context_fit(4, 317, false, 320).is_err());
     }
 }

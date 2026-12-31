@@ -328,6 +328,10 @@ fn plan_bundle(path: &Path, mem_bytes: u64, abi: u32) -> Result<()> {
     Ok(())
 }
 
+fn dag_input_elements(shape: &[usize]) -> Result<usize> {
+    shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| Error::format("DAG input shape overflow"))
+}
+
 fn dry_run_bundle(path: &Path, loops: u32) -> Result<()> {
     let archive = DxPackArchive::open(path)?;
     let m = archive.manifest();
@@ -342,7 +346,7 @@ fn dry_run_bundle(path: &Path, loops: u32) -> Result<()> {
 
     let mut base_inputs = BTreeMap::new();
     for spec in &dag.inputs {
-        let n: usize = spec.shape.iter().product::<usize>().max(1);
+        let n = dag_input_elements(&spec.shape)?;
         let data: Vec<f32> = (0..n).map(|i| ((i % 17) as f32 - 8.0) * 0.125).collect();
         base_inputs.insert(spec.name.clone(), TensorValue::new(spec.shape.clone(), data)?);
     }
@@ -415,7 +419,7 @@ fn run_live_bundle(
         exec.load_host_tensors_from_archive(&archive)?;
         let mut inputs = BTreeMap::new();
         for spec in &dag.inputs {
-            let n: usize = spec.shape.iter().product::<usize>().max(1);
+            let n = dag_input_elements(&spec.shape)?;
             let data = if let Some(dir) = inputs_dir {
                 let raw =
                     std::fs::read(dir.join(format!("{}_0.bin", spec.name))).map_err(|e| Error::io(e.to_string()))?;
@@ -516,6 +520,10 @@ fn parse_u64(s: &str, name: &str) -> Result<u64> {
     s.parse::<u64>().map_err(|_| Error::invalid(format!("invalid integer for {name}: {s}")))
 }
 
+fn parse_u32(s: &str, name: &str) -> Result<u32> {
+    s.parse::<u32>().map_err(|_| Error::invalid(format!("invalid integer for {name}: {s}")))
+}
+
 fn dispatch(args: &[String]) -> Result<bool> {
     let cmd = args.get(1).map_or("", String::as_str);
     match cmd {
@@ -549,7 +557,10 @@ fn dispatch(args: &[String]) -> Result<bool> {
                     "--abi" => {
                         i += 1;
                         let v = args.get(i).ok_or_else(|| Error::invalid("missing --abi value"))?;
-                        abi = parse_u64(v, "--abi")? as u32;
+                        abi = parse_u32(v, "--abi")?;
+                        if !matches!(abi, 3 | 4) {
+                            return Err(Error::invalid(format!("unsupported --abi value: {abi} (expected 3 or 4)")));
+                        }
                     }
                     other => return Err(Error::invalid(format!("unknown option '{other}'"))),
                 }
@@ -567,7 +578,10 @@ fn dispatch(args: &[String]) -> Result<bool> {
                     "--loops" => {
                         i += 1;
                         let v = args.get(i).ok_or_else(|| Error::invalid("missing --loops value"))?;
-                        loops = parse_u64(v, "--loops")? as u32;
+                        loops = parse_u32(v, "--loops")?;
+                        if loops == 0 {
+                            return Err(Error::invalid("--loops must be >= 1"));
+                        }
                     }
                     other => return Err(Error::invalid(format!("unknown option '{other}'"))),
                 }
@@ -602,7 +616,7 @@ fn dispatch(args: &[String]) -> Result<bool> {
                     "--spin-us" => {
                         i += 1;
                         let v = args.get(i).ok_or_else(|| Error::invalid("missing --spin-us value"))?;
-                        spin_us = parse_u64(v, "--spin-us")? as u32;
+                        spin_us = parse_u32(v, "--spin-us")?;
                     }
                     other => return Err(Error::invalid(format!("unknown option '{other}'"))),
                 }
@@ -883,5 +897,77 @@ mod tests {
         let res = run_live_bundle(&bundle, None, None, None, 0);
         assert!(res.is_err(), "expected traversal graph name to fail");
         assert!(!escaped.exists(), "run_live_bundle wrote outside its temp directory to {}", escaped.display());
+    }
+
+    #[test]
+    fn dry_run_rejects_overflowing_dag_input_shape() {
+        let dag = dx_pack::HybridDag {
+            inputs: vec![dx_pack::DagTensorSpec {
+                name: "x".into(),
+                dtype: dx_pack::HostDType::F32,
+                shape: vec![usize::MAX, usize::MAX],
+            }],
+            outputs: vec![dx_pack::DagTensorSpec {
+                name: "x".into(),
+                dtype: dx_pack::HostDType::F32,
+                shape: vec![usize::MAX, usize::MAX],
+            }],
+            nodes: vec![],
+        };
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "bundle_name": "ovf-dag",
+            "created_by": "test",
+            "arch": {
+                "family": "Vision",
+                "model_name": "test"
+            },
+            "graphs": [],
+            "hybrid_dag": dag
+        }))
+        .unwrap();
+        let toc_offset = dx_pack::HEADER_SIZE as u64;
+        let manifest_offset = dx_pack::PAGE_ALIGN;
+        let payload_offset =
+            dx_pack::format::align_up(manifest_offset + manifest_bytes.len() as u64, dx_pack::PAGE_ALIGN);
+        let total_size = payload_offset;
+
+        let mut header = Vec::with_capacity(dx_pack::HEADER_SIZE);
+        header.extend_from_slice(dx_pack::DXPK_MAGIC);
+        header.extend_from_slice(&dx_pack::DXPK_VERSION.to_le_bytes());
+        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&manifest_offset.to_le_bytes());
+        header.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&dx_pack::crc32(&manifest_bytes).to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(&toc_offset.to_le_bytes());
+        header.extend_from_slice(&payload_offset.to_le_bytes());
+        header.extend_from_slice(&total_size.to_le_bytes());
+        let header_crc = dx_pack::crc32(&header);
+        header.extend_from_slice(&header_crc.to_le_bytes());
+        header.extend_from_slice(&dx_pack::crc32(&[]).to_le_bytes());
+
+        let mut buf = vec![0u8; total_size as usize];
+        buf[..dx_pack::HEADER_SIZE].copy_from_slice(&header);
+        buf[manifest_offset as usize..manifest_offset as usize + manifest_bytes.len()].copy_from_slice(&manifest_bytes);
+
+        let path = std::env::temp_dir().join(format!("dx_open_pack_ovf_dag_{}.dxpack", std::process::id()));
+        std::fs::write(&path, &buf).unwrap();
+        let res = dry_run_bundle(&path, 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn dispatch_rejects_truncated_u32_flags() {
+        for argv in [
+            vec!["dx_open_pack", "plan", "foo.dxpack", "--abi", "4294967300"],
+            vec!["dx_open_pack", "dry-run", "foo.dxpack", "--loops", "4294967296"],
+            vec!["dx_open_pack", "run", "foo.dxpack", "--spin-us", "4294967296"],
+        ] {
+            let owned: Vec<String> = argv.into_iter().map(String::from).collect();
+            let err = dispatch(&owned).unwrap_err();
+            assert_eq!(err.kind, dx_pack::ErrorKind::Invalid);
+        }
     }
 }
