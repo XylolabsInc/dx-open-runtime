@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.7.5
+
+Wrong output that is fixed. v0.7.4 gave no error in these cases:
+
+- With mega packs and more than one thread, on a host where the card's DMA window could not be mapped, a layer computed from the previous token's buffer instead of the output of the layer before it.
+- In VLM packs with outlier channels on the vocabulary head, batched head calls and `head_argmax` left the outliers out.
+- Prompt graphs that take their input in several parts (more than 4096 input channels) ran without the RMSNorm or the residual they were asked for.
+
+None of the published `-DEEPX` packs has outlier channels on its head or a prompt graph of the third kind.
+
+Malformed packs, checkpoints and arguments now end in an error instead of a panic, an overflow or a large allocation: compressed sections with a false size, memory plans, `chains.txt`, CTC dimensions, Ling 3.0 slot and expert tables and tensor shapes, Gemma 4 KV sharing and windows, letterbox sizes, `--target` of `dx_open_vlm` and `--embed` of `dx_open_llm`. `dx_llm_generate` of the C API accepts one buffer as prompt and output.
+
 ## v0.7.4
 
 `dx_open_llm --prefill` now runs two prompt chunks at a time if the pack has 32-, 64- or 128-row prompt graphs and the card has room for the second chunk. The published packs work as they are, and the output tokens stay the same. `DX_PIPELINE_PREFILL=0` goes back to one chunk at a time.
