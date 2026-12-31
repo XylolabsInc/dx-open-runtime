@@ -193,6 +193,20 @@ impl GraphPlan {
             padded: output.div_ceil(64) * 64,
         };
         let ffn_t = if fused_ffn { decode_tiles("ffn") } else { 0 };
+        let attention_chains = plan.chains.iter().filter(|c| c.attn_layer.is_some()).count();
+        let layer_ok = |i: usize, convolution: bool| i < LAYERS && (kind(i) == Kind::Convolution) == convolution;
+        if attention_chains > 11
+            || !plan.chains.iter().all(|c| {
+                c.next_rows <= 3 * WIDTH
+                    && c.attn_layer.is_none_or(|i| layer_ok(i, false))
+                    && c.conv_layers.len() <= LAYERS
+                    && c.conv_layers.iter().all(|&i| layer_ok(i, true))
+            })
+        {
+            return Err(Error::runtime(
+                "chains.txt names a layer of the wrong kind or out of range, or has too many rows or chains",
+            ));
+        }
         for i in 0..LAYERS {
             let op_in = plan.head_scale;
             let op_out = op_in + WIDTH + operator_rows(i);
@@ -3063,5 +3077,25 @@ mod tests {
         }
         assert!(check_residency(3_758_088_192).is_ok());
         assert!(check_residency(3_758_354_432).unwrap_err().to_string().contains("3.5 GiB limit"));
+    }
+
+    #[test]
+    fn invalid_chains_are_refused() {
+        let p = TestPack::new("lfm3-chains");
+        p.write("layout.txt", "lfm3 1 3 1");
+        let twelve_attn: String = (0..12).map(|i| format!("c{i}.dxnn 2 - 0\n")).collect();
+        let cases = [
+            ("overflowing next_rows", format!("c0.dxnn - - {}\n", usize::MAX)),
+            ("next_rows exceeding 3 * WIDTH", format!("c0.dxnn - - {}\n", 3 * WIDTH + 64)),
+            ("out-of-range attn_layer", format!("c0.dxnn {LAYERS} - 0\n")),
+            ("conv layer used as attn_layer", "c0.dxnn 0 - 0\n".to_owned()),
+            ("out-of-range conv_layer", format!("c0.dxnn - {LAYERS} 0\n")),
+            ("attn layer used as conv_layer", "c0.dxnn - 2 0\n".to_owned()),
+            ("more than 11 attention chains", twelve_attn),
+        ];
+        for (label, manifest) in cases {
+            p.write("chains.txt", manifest);
+            assert!(GraphPlan::load(&p.0, &p.0).is_err(), "expected GraphPlan::load to reject {label}");
+        }
     }
 }
