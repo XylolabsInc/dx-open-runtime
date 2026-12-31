@@ -11,7 +11,7 @@ else
     HERE=""
 fi
 
-REPO_SLUG="XylolabsInc/dx-open-runtime"
+REPO_SLUG="XylolabsInc/xylo-npu-runtime"
 ARCHIVE="dx-open-runtime-linux-$(uname -m).tar.gz"
 BINS=(dx_open_rt dx_open_llm dx_open_vlm dx_open_vision dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof)
 PREFIX="${PREFIX:-$HOME/.local}"
