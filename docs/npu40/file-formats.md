@@ -7,7 +7,7 @@ This page covers container and input formats only as needed to run and inspect m
 
 ## `.n40` Files and Bundle Directories
 
-`npu40-rt` reads `.n40` container versions 7 and 8 (`N40File` in `crates/npu40-n40`).
+`npu40-rt` reads `.n40` container versions 7 and 8 (`N40File` in `runtime/crates/npu40-n40`).
 
 - Inspect a standalone `.n40` file and verify its checksums:
 
@@ -29,7 +29,7 @@ This page covers container and input formats only as needed to run and inspect m
 
 ## `.n40pack` (`N40P`) Bundles
 
-`.n40pack` is a memory-mapped archive format (`N40P` version 3 and extended version 4) with CRC-32 checks on the header and manifest and per-entry CRC-32 / SHA-256 metadata (`crates/npu40-ext/src/archive.rs`).
+`.n40pack` is a memory-mapped archive format (`N40P` version 3 and extended version 4) with CRC-32 checks on the header and manifest and per-entry CRC-32 / SHA-256 metadata (`runtime/crates/npu40-ext/src/archive.rs`).
 
 ```sh
 npu40-rt bundle-inspect pack.n40pack --verify
@@ -48,7 +48,7 @@ Manifest fields read at load time:
   - `onnx_plan_v3`
 - Entry compression codes: uncompressed (`none`), `lz4`, and `zstd`.
 
-For the full archive specification, see [npu40-open-compiler](https://github.com/XylolabsInc/npu40-open-compiler).
+For the full archive specification, see [the compiler format notes](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/docs/npu40/formats.md).
 
 ## ONNX Pack Plan (`onnx_pack_plan.json`)
 
@@ -91,4 +91,4 @@ Supported question types are `choice`, `noul`, and `score` (2 to 10 ordered leve
 | `llm --prompt-ids` | Text file with whitespace- or comma-separated integers, or JSON object `{"ids": [...]}` |
 | `pack-llm --prompt-ids` | Comma-separated integers directly on the command line |
 
-The `pack-llm` and `llm` CLI help text for `--image` mentions `.ppm` and uncompressed 24/32-bit `.bmp`; `RgbImage::from_file` in `crates/npu40-rt/src/vlm.rs` also decodes PNG and JPEG by magic bytes.
+The `pack-llm` and `llm` CLI help text for `--image` mentions `.ppm` and uncompressed 24/32-bit `.bmp`; `RgbImage::from_file` in `runtime/crates/npu40-rt/src/vlm.rs` also decodes PNG and JPEG by magic bytes.

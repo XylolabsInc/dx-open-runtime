@@ -5,7 +5,7 @@
 
 ## C Library (`libnpu40_open_rt`)
 
-`crates/npu40-ffi` builds `libnpu40_open_rt` (`cdylib`, `staticlib`, and `rlib`). Its header is `crates/npu40-ffi/include/npu40_open_rt.h`. Build and install it with `./scripts/install.sh --with-ffi`.
+`runtime/crates/npu40-ffi` builds `libnpu40_open_rt` (`cdylib`, `staticlib`, and `rlib`). Its header is `runtime/crates/npu40-ffi/include/npu40_open_rt.h`. Build and install it with `./scripts/npu40/install.sh --with-ffi`.
 
 ### Status Codes and Core Modes
 
@@ -50,7 +50,7 @@
 | `npu40_open_rt_profile_summary_json(rt, top_n)` | Allocate a JSON summary string |
 | `npu40_open_rt_free_string(ptr)` | Free a string returned by `npu40_open_rt_profile_summary_json` |
 
-Struct definitions (`Npu40OpenTelemetry` and `Npu40OpenN40Info`) are in `crates/npu40-ffi/include/npu40_open_rt.h`.
+Struct definitions (`Npu40OpenTelemetry` and `Npu40OpenN40Info`) are in `runtime/crates/npu40-ffi/include/npu40_open_rt.h`.
 
 ## `pack-linears --serve` Protocol
 

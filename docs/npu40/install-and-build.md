@@ -10,21 +10,21 @@
 - PCIe NPU card: Linux with [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) loaded (`/dev/npu40_0` by default).
 - USB NPU stick: Linux with [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver) loaded (`/dev/npu40_usb0` by default).
 
-## Install with `scripts/install.sh`
+## Install with `scripts/npu40/install.sh`
 
 Prebuilt binary (downloads `npu40-open-runtime-linux-x86_64.tar.gz` and verifies it against `SHA256SUMS.txt`):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/npu40-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/scripts/npu40/install.sh | bash -s -- --prebuilt
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Source build from a local checkout:
 
 ```sh
-git clone https://github.com/XylolabsInc/npu40-open-runtime.git
-cd npu40-open-runtime
-./scripts/install.sh
+git clone https://github.com/XylolabsInc/xylo-npu-runtime.git
+cd xylo-npu-runtime
+./scripts/npu40/install.sh
 ```
 
 | Flag | Effect |
@@ -43,16 +43,16 @@ cd npu40-open-runtime
 Build only the CLI binary:
 
 ```sh
-cargo build --locked --release -p npu40-cli
+cargo build --locked --release --manifest-path runtime/Cargo.toml -p npu40-cli
 ```
 
 Build the CLI and the C ABI library (`cdylib`, `staticlib`, and `rlib`):
 
 ```sh
-cargo build --locked --release -p npu40-cli -p npu40-ffi
+cargo build --locked --release --manifest-path runtime/Cargo.toml -p npu40-cli -p npu40-ffi
 ```
 
-The CLI binary is written to `target/release/npu40-rt` (or `$CARGO_TARGET_DIR/release/npu40-rt`).
+The CLI binary is written to `runtime/target/release/npu40-rt` (or `$CARGO_TARGET_DIR/release/npu40-rt`).
 
 ## Verify the Installation
 
@@ -80,20 +80,20 @@ npu40-rt npu40u-copy-check
 
 If opening `/dev/npu40_0` fails with permission denied, grant your user access to the device node group configured by the driver.
 
-## Download and Run a Model (`scripts/run-hf.sh`)
+## Download and Run a Model (`scripts/npu40/run-hf.sh`)
 
-`scripts/run-hf.sh` downloads a `.n40pack` file from Hugging Face and executes it with `npu40-rt pack-llm`. It uses `hf`, `huggingface-cli`, or `curl`.
+`scripts/npu40/run-hf.sh` downloads a `.n40pack` file from Hugging Face and executes it with `npu40-rt pack-llm`. It uses `hf`, `huggingface-cli`, or `curl`.
 
 ```sh
 # Default pack: Xylolabs/Qwen3-1.7B-NPU40 (qwen3_1p7b_w8a16o16_global8.n40pack)
-./scripts/run-hf.sh --prompt "Explain SIMD in two sentences." --max-tokens 64
+./scripts/npu40/run-hf.sh --prompt "Explain SIMD in two sentences." --max-tokens 64
 
 # Choose another repository and pack file
-./scripts/run-hf.sh --repo Xylolabs/gemma-4-E2B-it-NPU40 \
+./scripts/npu40/run-hf.sh --repo Xylolabs/gemma-4-E2B-it-NPU40 \
   --file gemma4_e2b_w8a16o16_global8.n40pack --prompt "Hello"
 
 # Run on the host CPU simulator (no card needed)
-./scripts/run-hf.sh --cpu-sim --prompt "Hello"
+./scripts/npu40/run-hf.sh --cpu-sim --prompt "Hello"
 ```
 
 | Option | Effect |
@@ -117,10 +117,10 @@ The `npu40-rt` crate includes two standalone example programs:
 
 ```sh
 # Compare scalar and SIMD host kernels on the local CPU
-cargo run --release -p npu40-rt --example simd_bench
+cargo run --release --manifest-path runtime/Cargo.toml -p npu40-rt --example simd_bench
 
 # Test pinned host-to-device and device-to-host DMA transfers
-cargo run --release -p npu40-rt --example dma_bw -- --mock 200
+cargo run --release --manifest-path runtime/Cargo.toml -p npu40-rt --example dma_bw -- --mock 200
 ```
 
 Replace `--mock` with `/dev/npu40_0` to run `dma_bw` against a PCIe NPU card. No NPU program is submitted.
