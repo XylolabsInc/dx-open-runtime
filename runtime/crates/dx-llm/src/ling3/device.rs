@@ -430,8 +430,8 @@ impl SlotSpec {
             && record_bytes as u64 == dx_rt::COMMAND_BYTES
             && stride > 0
             && stride.is_multiple_of(64)
-            && list.len() == commands * record_bytes
-            && patches.len() == slots * entries * p * record_bytes;
+            && commands.checked_mul(record_bytes) == Some(list.len())
+            && [entries, p, record_bytes].into_iter().try_fold(slots, usize::checked_mul) == Some(patches.len());
         if !ok {
             return Err(bad(format!(
                 "slot spec: {slots} slots of {commands} records, {} patch bytes for {entries} sections",
@@ -3021,6 +3021,19 @@ mod tests {
         assert!(spec.patched(&[3, 0], &mut out).is_err(), "section outside the table");
         assert!(SlotSpec::new(2, 4, 960, 64, 3, vec![vec![1], vec![2, 3]], list.clone(), patches.clone()).is_err());
         assert!(SlotSpec::new(2, 4, 512, 64, 3, vec![vec![1], vec![2]], list, patches).is_err(), "record size");
+    }
+
+    #[test]
+    fn overflowing_slot_specs_are_errors() {
+        let rb = dx_rt::COMMAND_BYTES as usize;
+        let overflow = (1usize << 58) + 1;
+        let err = SlotSpec::new(1, 1, rb, 64, overflow, vec![vec![0]], vec![0; rb], vec![0; rb]).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::InvalidArgument);
+        assert!(!err.message.is_empty());
+
+        let err = SlotSpec::new(1, overflow, rb, 64, 1, vec![vec![0]], vec![0; rb], vec![0; rb]).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::InvalidArgument);
+        assert!(!err.message.is_empty());
     }
 
     #[test]
