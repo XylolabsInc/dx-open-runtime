@@ -832,11 +832,12 @@ pub unsafe extern "C" fn dx_llm_generate(
         status((|| {
             // SAFETY: per the function contract.
             let m = unsafe { llm.as_mut() }.ok_or_else(null_arg)?;
+            // the prompt is copied before `out` is borrowed: a caller may pass one buffer for both
             // SAFETY: per the function contract.
-            let (prompt, out, out_len) =
-                unsafe { (slice(prompt, prompt_len)?, slice_mut(out, max_new)?, out_len.as_mut()) };
+            let prompt: Vec<i64> = unsafe { slice(prompt, prompt_len)? }.iter().map(|&t| i64::from(t)).collect();
+            // SAFETY: per the function contract.
+            let (out, out_len) = unsafe { (slice_mut(out, max_new)?, out_len.as_mut()) };
             let out_len = out_len.ok_or_else(null_arg)?;
-            let prompt: Vec<i64> = prompt.iter().map(|&t| i64::from(t)).collect();
             let mut rng = Mt19937_64::new(seed);
             let tokens = generate(m.0.as_mut(), &prompt, max_new, temperature, stop_at_eos != 0, &mut rng)?;
             for (o, &t) in out.iter_mut().zip(&tokens) {
@@ -860,5 +861,75 @@ mod tests {
         assert_eq!(message, "internal error: boom");
         let pointer: *mut DxSession = guard(|| panic!("again"));
         assert!(pointer.is_null());
+    }
+
+    struct MockEngine {
+        logits: Vec<f32>,
+    }
+
+    impl Engine for MockEngine {
+        fn context(&self) -> usize {
+            16
+        }
+
+        fn vocab(&self) -> usize {
+            self.logits.len()
+        }
+
+        fn stop(&self, token: u32) -> bool {
+            token == 5
+        }
+
+        fn output(&self) -> &[f32] {
+            &self.logits
+        }
+
+        fn residency(&self) -> dx_rt::Residency {
+            dx_rt::Residency::default()
+        }
+
+        fn kv_bytes(&self) -> u64 {
+            0
+        }
+
+        fn head_shards(&self) -> usize {
+            1
+        }
+
+        fn head_batched(&self) -> bool {
+            false
+        }
+
+        fn forward(&mut self, token: i64, _position: i64, predict: bool, _timing: &mut Timing) -> dx_rt::Result<()> {
+            if predict {
+                self.logits.fill(0.0);
+                let next = ((token as usize) + 1) % self.logits.len();
+                self.logits[next] = 1.0;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn generate_takes_one_buffer_for_prompt_and_output() {
+        let mut llm = DxLlm(Box::new(MockEngine { logits: vec![0.0; 8] }));
+        let mut buf = [1i32, 3, 0, 0];
+        let mut out_len = 0usize;
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `llm`, `buf`, and `out_len` are valid for the requested lengths; aliasing `prompt` and `out`
+        // tests the C ABI when a caller reuses one buffer for input and output.
+        let status = unsafe { dx_llm_generate(&mut llm, ptr.cast_const(), 2, 4, 0.0, 0, 1, ptr, &mut out_len) };
+        match status {
+            DxStatus::Ok => {
+                assert_eq!(out_len, 2);
+                assert_eq!(&buf[..2], &[4, 5]);
+            }
+            DxStatus::InvalidArgument => {
+                // SAFETY: `dx_last_error` returns a valid NUL-terminated string on this thread.
+                let msg = unsafe { CStr::from_ptr(dx_last_error()) }.to_str().unwrap();
+                assert!(!msg.is_empty());
+            }
+            other => panic!("unexpected status: {other:?}"),
+        }
     }
 }
