@@ -354,7 +354,8 @@ impl Projector {
             let on = std::env::var("ZOO_SHIFT_ON").unwrap_or_else(|_| "_down".to_owned());
             p.shift_offsets(number(&c, "ZOO_SHIFT")?, &on)?;
         }
-        if o.batch && p.head_count > 1 && p.batch_limit(p.head_first, p.head_count)? > 1 {
+        // a shared batched input cannot carry the outliers of one shard
+        if o.batch && p.head_count > 1 && !p.head_has_outliers() && p.batch_limit(p.head_first, p.head_count)? > 1 {
             let first = &p.scales[p.scale_off[p.head_first]..][..width];
             let shared = (p.head_first + 1..p.head_first + p.head_count).all(|g| {
                 p.scales[p.scale_off[g]..][..width].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits())
@@ -1513,6 +1514,10 @@ impl Projector {
         Ok(())
     }
 
+    fn head_has_outliers(&self) -> bool {
+        (self.head_first..self.head_first + self.head_count).any(|g| self.outlier_k.get(g).is_some_and(|&k| k > 0))
+    }
+
     /// Greedy vocabulary head: computes the exact argmax token ID. Only host FP32
     /// materializes the full logit buffer.
     pub fn head_argmax(&mut self, x: &[f32], t: &mut Timing) -> Result<usize> {
@@ -1547,7 +1552,8 @@ impl Projector {
             t.head_wall = ms(start);
             return Ok(best_idx);
         }
-        if self.fp32.is_some() {
+        // the device argmax below takes no outlier split; the full logits do
+        if self.fp32.is_some() || self.head_has_outliers() {
             let vocab: usize = self.graphs[first..first + count].iter().map(|g| g.output).sum();
             if vocab == 0 {
                 return Err(Error::runtime("missing head graphs"));

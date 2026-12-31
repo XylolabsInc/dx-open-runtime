@@ -1418,3 +1418,107 @@ fn apply_live_residency_handles_compaction_fallback_without_underflow() {
     let bad = dx_rt::Residency { device_bytes: live_device + super::PAGE, ..live };
     assert!(proj.apply_live_residency(bad).unwrap_err().message.contains("live residency mismatch"));
 }
+
+#[test]
+fn head_outliers_reach_every_head_path() {
+    use dx_rt_test::MockCard;
+
+    const W: usize = 16;
+    const SHARD: usize = 16;
+    const VOCAB: usize = 2 * SHARD;
+
+    let p = crate::TestPack::new("vlm-head-outliers");
+    p.write("dims.txt", format!("kind qwen3\nwidth {W}\nvocab {VOCAB}\n"));
+    p.write("graphs.txt", format!("head00 {W} {SHARD}\nhead01 {W} {SHARD}\n"));
+    p.write("scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; 2 * (W + SHARD)]));
+    p.write("outliers.txt", "head00 2\n");
+    let mut outlier_wt = vec![0u16; W * SHARD];
+    // Strong BF16 outlier weight on input channel 3 -> vocab token 5 of head00.
+    outlier_wt[3 * SHARD + 5] = (10.0f32.to_bits() >> 16) as u16;
+    p.write("outliers_wt.bf16", bytemuck::cast_slice::<u16, u8>(&outlier_wt));
+
+    crate::test_dxnn::write_dxnn(&p.0.join("head00.dxnn"), 1, W, SHARD, b"h0", 960);
+    crate::test_dxnn::write_dxnn(&p.0.join("head01.dxnn"), 1, W, SHARD, b"h1", 960);
+
+    let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+    {
+        let mut c = card.lock().unwrap();
+        c.exec_inf_us = Some(10);
+        c.eval = Some(Box::new(|slot, inp, out| {
+            let read_f32 = |idx: usize| {
+                let at = idx * 4;
+                f32::from_le_bytes(inp[at..at + 4].try_into().unwrap())
+            };
+            let write_f32 = |buf: &mut [u8], idx: usize, val: f32| {
+                let at = idx * 4;
+                buf[at..at + 4].copy_from_slice(&val.to_le_bytes());
+            };
+            match slot {
+                0 => out[..SHARD * 4].copy_from_slice(&inp[..W * 4]),
+                1 => {
+                    for o in 0..SHARD {
+                        write_f32(out, o, read_f32(o) + if o == 2 { 2.0 } else { 0.0 });
+                    }
+                }
+                2 => {
+                    out[..SHARD * 4].copy_from_slice(&inp[..W * 4]);
+                    for o in 0..SHARD {
+                        write_f32(out, SHARD + o, read_f32(o) + if o == 2 { 2.0 } else { 0.0 });
+                    }
+                }
+                other => panic!("unexpected mock slot {other}"),
+            }
+        }));
+    }
+
+    let open = |batch: bool| {
+        let opts = ProjectorOptions {
+            graphs: Some(p.0.clone()),
+            dense: None,
+            host_fp32: None,
+            prefill_size: None,
+            submission: Submission::Fast,
+            spin_us: 0,
+            batch,
+            prefill: false,
+            outliers: true,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        Projector::open(&p.0, VOCAB, W, &opts)
+    };
+
+    let mut x = [0.25f32; W];
+    x[3] = 4.0;
+
+    let (unbatched_logits, unbatched_argmax) = match open(false) {
+        Err(err) => {
+            assert!(!err.to_string().is_empty());
+            let err_batched = open(true).err().expect("batched open must also reject head outliers");
+            assert!(!err_batched.to_string().is_empty());
+            return;
+        }
+        Ok(mut proj) => {
+            let mut logits = vec![0.0f32; VOCAB];
+            proj.head(&x, &mut logits, &mut Timing::default()).unwrap();
+            let argmax = proj.head_argmax(&x, &mut Timing::default()).unwrap();
+            (logits, argmax)
+        }
+    };
+
+    let (batched_logits, batched_argmax) = {
+        let mut proj = open(true).unwrap();
+        let mut logits = vec![0.0f32; VOCAB];
+        proj.head(&x, &mut logits, &mut Timing::default()).unwrap();
+        let argmax = proj.head_argmax(&x, &mut Timing::default()).unwrap();
+        (logits, argmax)
+    };
+
+    let want_argmax = super::math::argmax(&unbatched_logits);
+    assert_eq!(want_argmax, 5, "outlier weight on head00 should make token 5 the argmax");
+    for (i, (&a, &b)) in unbatched_logits.iter().zip(&batched_logits).enumerate() {
+        assert!((a - b).abs() <= 1e-5, "batched head diverged from unbatched head at token {i}: {b} vs {a}");
+    }
+    assert_eq!(unbatched_argmax, want_argmax, "unbatched head_argmax dropped head00 outliers");
+    assert_eq!(batched_argmax, want_argmax, "batched head_argmax dropped head00 outliers");
+}
