@@ -1,12 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "npu40-prof"
-version.workspace = true
+version = "0.14.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
+homepage = "https://github.com/XylolabsInc/xylo-npu-runtime"
 description = "Zero-overhead Perfetto/Chrome Trace profiler, telemetry poller, and roofline analyzer for PCIe NPU card NPUs"
 
 [dependencies]
@@ -16,5 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

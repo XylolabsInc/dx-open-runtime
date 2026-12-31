@@ -198,7 +198,7 @@ pub struct SmolVla {
 const EMBEDDING: &str = "token_embedding";
 
 impl SmolVla {
-    /// Open the host tensors that `scripts/smolvla_host_file.py` writes from the checkpoint.
+    /// Open the host tensors that `scripts/npu40/smolvla_host_file.py` writes from the checkpoint.
     /// Values that are not finite or over [`HOST_LIMIT`] are refused.
     pub fn open(path: &Path) -> Result<Self> {
         Self::new(SafeTensorsReader::open(path)?)

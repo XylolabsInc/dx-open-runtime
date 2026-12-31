@@ -21,7 +21,7 @@ fn git_stdout(args: &[&str]) -> Option<String> {
 /// Whether this crate lies in a git checkout of the runtime itself. A source archive unpacked inside
 /// another repository does not, and must not report that repository's commit.
 fn own_checkout() -> bool {
-    let root = PathBuf::from("../..").canonicalize().ok();
+    let root = PathBuf::from("../../..").canonicalize().ok();
     let top = git_stdout(&["rev-parse", "--show-toplevel"])
         .and_then(|p| PathBuf::from(p).canonicalize().ok());
     root.is_some() && root == top

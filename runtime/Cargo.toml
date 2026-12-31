@@ -13,6 +13,13 @@ members = [
     "crates/dx-cli",
     "crates/dx-capi",
     "crates/dx-python",
+    "crates/npu40-n40",
+    "crates/npu40-ioctl",
+    "crates/npu40-prof",
+    "crates/npu40-rt",
+    "crates/npu40-ext",
+    "crates/npu40-cli",
+    "crates/npu40-ffi",
 ]
 # The Python extension needs a Python interpreter at build time; build it with maturin.
 exclude = ["crates/dx-rt-test"]
@@ -26,6 +33,13 @@ default-members = [
     "crates/dx-llm",
     "crates/dx-cli",
     "crates/dx-capi",
+    "crates/npu40-n40",
+    "crates/npu40-ioctl",
+    "crates/npu40-prof",
+    "crates/npu40-rt",
+    "crates/npu40-ext",
+    "crates/npu40-cli",
+    "crates/npu40-ffi",
 ]
 
 [workspace.package]
@@ -34,7 +48,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
 authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
-repository = "https://github.com/XylolabsInc/dx-open-runtime"
+repository = "https://github.com/XylolabsInc/xylo-npu-runtime"
 
 [workspace.dependencies]
 dx-math = { path = "crates/dx-math" }
@@ -44,15 +58,28 @@ dx-rt = { path = "crates/dx-rt", version = "3.1.0" }
 dx-pack = { path = "crates/dx-pack", version = "3.1.0" }
 dx-profiler = { path = "crates/dx-profiler", version = "3.1.0" }
 dx-llm = { path = "crates/dx-llm", version = "3.1.0" }
+npu40-n40 = { path = "crates/npu40-n40" }
+npu40-ioctl = { path = "crates/npu40-ioctl" }
+npu40-prof = { path = "crates/npu40-prof" }
+npu40-rt = { path = "crates/npu40-rt" }
+npu40-ext = { path = "crates/npu40-ext" }
+clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
+libm = "0.2"
+memmap2 = "0.9"
 bytemuck = "1.25"
+png = "0.18.1"
 rayon = "1.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 crc32fast = "1.5.6"
 sha2 = "0.11.3"
+thiserror = "2.0"
+unicode-normalization-alignments = "0.1.12"
 lz4_flex = "0.14.2"
 ruzstd = "0.9.1"
+zstd = "0.14"
+zune-jpeg = "0.5.17"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

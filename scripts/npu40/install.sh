@@ -6,12 +6,12 @@ set -euo pipefail
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
-    HERE=$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd)
+    HERE=$(cd -- "$(dirname -- "$SCRIPT_SOURCE")/../.." && pwd)
 else
     HERE=""
 fi
 
-REPO_SLUG="XylolabsInc/npu40-open-runtime"
+REPO_SLUG="XylolabsInc/xylo-npu-runtime"
 ARCHIVE="npu40-open-runtime-linux-x86_64.tar.gz"
 PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
@@ -98,17 +98,17 @@ if [[ $PREBUILT -eq 1 ]]; then
     install -m 0755 "$TMP_DL/npu40-rt" "$BIN_DIR/npu40-rt"
     echo "Installed prebuilt: $BIN_DIR/npu40-rt"
 else
-    if [[ -z "$HERE" || ! -f "$HERE/Cargo.toml" ]]; then
+    if [[ -z "$HERE" || ! -f "$HERE/runtime/Cargo.toml" ]]; then
         echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
         exit 1
     fi
     command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.89+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
-    TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
+    TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/runtime/target}"
     if [[ $WITH_FFI -eq 1 ]]; then
-        cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p npu40-cli -p npu40-ffi
+        cargo build --locked --release --manifest-path "$HERE/runtime/Cargo.toml" -p npu40-cli -p npu40-ffi
     else
-        cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p npu40-cli
+        cargo build --locked --release --manifest-path "$HERE/runtime/Cargo.toml" -p npu40-cli
     fi
 
     mkdir -p "$BIN_DIR"
@@ -120,7 +120,7 @@ else
         for lib in "$TARGET_DIR/release"/libnpu40_open_rt.*; do
             [[ -e $lib ]] && install -m 0644 "$lib" "$LIB_DIR/"
         done
-        install -m 0644 "$HERE/crates/npu40-ffi/include/npu40_open_rt.h" "$INC_DIR/npu40_open_rt.h"
+        install -m 0644 "$HERE/runtime/crates/npu40-ffi/include/npu40_open_rt.h" "$INC_DIR/npu40_open_rt.h"
         echo "Installed FFI library and header under $LIB_DIR and $INC_DIR"
     fi
 fi

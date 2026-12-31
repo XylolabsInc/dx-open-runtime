@@ -1,12 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "npu40-ext"
-version.workspace = true
+version = "0.14.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
+homepage = "https://github.com/XylolabsInc/xylo-npu-runtime"
 description = "Runtime support for @MMA xylo_ext metadata, .n40pack streaming/MoE bundles, hybrid host ops, and multi-card PCIe NPU card meshes"
 
 [dependencies]
@@ -21,9 +23,12 @@ lz4_flex.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 zstd.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

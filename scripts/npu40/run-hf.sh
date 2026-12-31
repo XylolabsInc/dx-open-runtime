@@ -4,7 +4,7 @@
 # Download a published Hugging Face .n40pack bundle and run it with npu40-rt pack-llm.
 set -euo pipefail
 
-HERE=$(cd -- "$(dirname -- "$0")/.." && pwd)
+HERE=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 REPO="Xylolabs/Qwen3-1.7B-NPU40"
 # The card's Global8 file (needs npu40-rt >= v0.1.1); --s8 picks the single-core S8 file.
 GLOBAL8_FILE="qwen3_1p7b_w8a16o16_global8.n40pack"
@@ -57,12 +57,12 @@ if [[ -z $NPU40_RT ]]; then
         NPU40_RT=$(command -v npu40-rt)
     elif [[ -x "${PREFIX:-$HOME/.local}/bin/npu40-rt" ]]; then
         NPU40_RT="${PREFIX:-$HOME/.local}/bin/npu40-rt"
-    elif [[ -x "$HERE/target/release/npu40-rt" ]]; then
-        NPU40_RT="$HERE/target/release/npu40-rt"
+    elif [[ -x "$HERE/runtime/target/release/npu40-rt" ]]; then
+        NPU40_RT="$HERE/runtime/target/release/npu40-rt"
     elif [[ -n ${CARGO_TARGET_DIR:-} && -x "$CARGO_TARGET_DIR/release/npu40-rt" ]]; then
         NPU40_RT="${CARGO_TARGET_DIR}/release/npu40-rt"
     else
-        echo "npu40-rt not found. Run ./scripts/install.sh first." >&2
+        echo "npu40-rt not found. Run ./scripts/npu40/install.sh first." >&2
         exit 1
     fi
 fi

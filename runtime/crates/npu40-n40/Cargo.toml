@@ -1,20 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 [package]
 name = "npu40-n40"
-version.workspace = true
+version = "0.14.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
+homepage = "https://github.com/XylolabsInc/xylo-npu-runtime"
 description = "Zero-copy .n40 (v7/v8) and .n40pkg container parser for PCIe NPU card"
 
 [dependencies]
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
