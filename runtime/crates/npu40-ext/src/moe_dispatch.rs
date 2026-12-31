@@ -641,9 +641,21 @@ impl MoeRouter {
     }
 
     /// Strict total order on `(expert_id, selection_score)`: higher score first, then lower id.
+    /// Any NaN ranks below every number (including `-inf`), and NaN scores tie among themselves
+    /// regardless of sign or payload.
     #[inline]
     fn rank_cmp(a: (usize, f32), b: (usize, f32)) -> std::cmp::Ordering {
-        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        match (a.1.is_nan(), b.1.is_nan()) {
+            (false, false) => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+            (true, true) => a.0.cmp(&b.0),
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+        }
+    }
+
+    #[inline]
+    fn canonical_weight(w: f32) -> f32 {
+        if w.is_nan() { f32::NAN } else { w }
     }
 
     fn score_rows(&self, x_h: &[f32], first_e: usize, dst: &mut [(f32, f32)]) {
@@ -839,9 +851,10 @@ impl MoeRouter {
         }
 
         // Maintain the exact top-k sorted by `rank_cmp` without sorting all `num_experts` rows.
-        // Because `total_cmp` with the `e` tie-breaker is a strict total order on `(e, sel)`, the
-        // retained prefix is bit-for-bit identical to sorting all `n` entries and truncating to `k`,
-        // including for equal scores, `-0.0` vs `+0.0`, `±inf`, and any NaN payload.
+        // Because `rank_cmp` is a strict total order on `(e, sel)` (ranking any NaN below `-inf`
+        // and breaking ties by lower `e`), the retained prefix is bit-for-bit identical to sorting
+        // all `n` entries and truncating to `k`, including for equal scores, `-0.0` vs `+0.0`,
+        // `±inf`, and any NaN sign or payload.
         top.clear();
         for (e, &(sel, s)) in scores.iter().enumerate() {
             let cand = (e, sel);
@@ -876,11 +889,14 @@ impl MoeRouter {
         out.clear();
         if let Some(pes) = self.per_expert_scale.as_deref() {
             for &(eid, _, w) in top.as_slice() {
-                out.push((eid, (w / denom) * pes[eid]));
+                out.push((eid, Self::canonical_weight((w / denom) * pes[eid])));
             }
         } else {
             for &(eid, _, w) in top.as_slice() {
-                out.push((eid, (w / denom) * self.routed_scaling_factor));
+                out.push((
+                    eid,
+                    Self::canonical_weight((w / denom) * self.routed_scaling_factor),
+                ));
             }
         }
     }

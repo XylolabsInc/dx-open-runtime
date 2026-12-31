@@ -30,3 +30,17 @@ jobs:
         with:
           workspaces: "runtime"
       - run: cargo check --locked --manifest-path runtime/Cargo.toml -p npu40-n40 -p npu40-ioctl -p npu40-prof -p npu40-rt -p npu40-ext -p npu40-cli -p npu40-ffi
+
+  # Guards an aarch64-only NaN ordering failure in the MoE router in release builds.
+  router-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "runtime"
+      - run: cargo test --locked --release --manifest-path runtime/Cargo.toml -p npu40-ext --lib router

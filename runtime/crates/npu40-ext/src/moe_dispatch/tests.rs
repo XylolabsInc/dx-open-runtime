@@ -3234,7 +3234,12 @@ fn legacy_route(router: &MoeRouter, x: &[f32]) -> Vec<(usize, f32)> {
             RouterScoring::SoftmaxTopK | RouterScoring::Gemma4SoftmaxTopK => (e, logit, 0.0),
         });
     }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+        (false, false) => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+        (true, true) => a.0.cmp(&b.0),
+        (false, true) => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+    });
     scored.truncate(router.top_k);
     if router.scoring == RouterScoring::BiasedTopKSoftmax {
         let best = scored.first().map_or(0.0, |s| s.1);
@@ -3249,7 +3254,10 @@ fn legacy_route(router: &MoeRouter, x: &[f32]) -> Vec<(usize, f32)> {
     };
     scored
         .into_iter()
-        .map(|(eid, _, w)| (eid, (w / denom) * router.routed_scaling_factor))
+        .map(|(eid, _, w)| {
+            let weight = (w / denom) * router.routed_scaling_factor;
+            (eid, if weight.is_nan() { f32::NAN } else { weight })
+        })
         .collect()
 }
 
@@ -3409,6 +3417,156 @@ fn router_fast_path_matches_legacy_bit_exact_and_edge_cases() {
     )
     .unwrap();
     check("underflow_denom", &r_underflow, &[1.0; 16]);
+}
+
+#[test]
+fn router_nan_ranks_below_neg_inf_ties_to_lower_id_and_canonicalizes_weight() {
+    use crate::host_simd::{supported_simd_levels, with_simd_level};
+
+    // SigmoidWithBiasTopK: +inf > finite > -inf > NaN (+qNaN, -qNaN, +sNaN tied by lower id).
+    let dims6 = MoeDims {
+        hidden: 2,
+        num_experts: 6,
+        top_k: 6,
+        inter: 1,
+        shared_inter: 0,
+    };
+    let weight6 = vec![
+        f32::from_bits(0x7fc0_0005),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f32::from_bits(0x7f80_0001),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    let bias6 = vec![
+        0.0,
+        f32::from_bits(0xffc0_0007),
+        f32::NEG_INFINITY,
+        0.0,
+        f32::INFINITY,
+        0.0,
+    ];
+    let r_sig = MoeRouter::new("nan_sig", weight6, Some(bias6), dims6, 2.0, false).unwrap();
+    let want_sig = [
+        (4usize, 1.0f32),
+        (5, 1.0),
+        (2, 1.0),
+        (0, f32::NAN),
+        (1, 1.0),
+        (3, f32::NAN),
+    ];
+    let want_all_nan: Vec<(usize, f32)> = (0..6).map(|e| (e, f32::NAN)).collect();
+
+    // BiasedTopKSoftmax, SoftmaxTopK, and Gemma4SoftmaxTopK.
+    let dims4 = MoeDims {
+        hidden: 2,
+        num_experts: 4,
+        top_k: 4,
+        inter: 1,
+        shared_inter: 0,
+    };
+    let r_biased = MoeRouter::with_scoring(
+        "nan_biased",
+        vec![0.0; 8],
+        Some(vec![
+            f32::from_bits(0x7fc0_0005),
+            f32::NEG_INFINITY,
+            f32::from_bits(0xffc0_0007),
+            1.0,
+        ]),
+        dims4,
+        1.0,
+        true,
+        RouterScoring::BiasedTopKSoftmax,
+    )
+    .unwrap();
+    let weight4 = vec![
+        f32::from_bits(0x7fc0_0005),
+        0.0,
+        f32::NEG_INFINITY,
+        0.0,
+        f32::from_bits(0xffc0_0007),
+        0.0,
+        1.0,
+        0.0,
+    ];
+    let r_softmax = MoeRouter::with_scoring(
+        "nan_softmax",
+        weight4.clone(),
+        None,
+        dims4,
+        1.0,
+        false,
+        RouterScoring::SoftmaxTopK,
+    )
+    .unwrap();
+    let r_gemma4 = MoeRouter::new_gemma4(
+        "nan_gemma4",
+        weight4,
+        vec![1.0, 1.0],
+        vec![1.0; 4],
+        1e-6,
+        dims4,
+    )
+    .unwrap();
+
+    for level in supported_simd_levels() {
+        with_simd_level(level, || {
+            let got = route(&r_sig, &[1.0, 0.0]);
+            assert_routed_bit_exact(&got, &want_sig, &format!("sig_order {level:?}"));
+            assert_routed_bit_exact(
+                &legacy_route(&r_sig, &[1.0, 0.0]),
+                &want_sig,
+                &format!("sig_order legacy {level:?}"),
+            );
+
+            let got_nan = route(&r_sig, &[f32::NAN, 0.0]);
+            assert_routed_bit_exact(&got_nan, &want_all_nan, &format!("sig_all_nan {level:?}"));
+            assert_routed_bit_exact(
+                &legacy_route(&r_sig, &[f32::NAN, 0.0]),
+                &want_all_nan,
+                &format!("sig_all_nan legacy {level:?}"),
+            );
+
+            let got_b = route(&r_biased, &[1.0, 0.0]);
+            assert_eq!(
+                got_b.iter().map(|&(e, _)| e).collect::<Vec<_>>(),
+                [3, 1, 0, 2]
+            );
+            assert_eq!(got_b[2].1.to_bits(), f32::NAN.to_bits());
+            assert_eq!(got_b[3].1.to_bits(), f32::NAN.to_bits());
+            assert_routed_bit_exact(
+                &got_b,
+                &legacy_route(&r_biased, &[1.0, 0.0]),
+                &format!("biased {level:?}"),
+            );
+
+            for (name, r) in [("softmax", &r_softmax), ("gemma4", &r_gemma4)] {
+                let got_s = route(r, &[1.0, 0.0]);
+                assert_eq!(
+                    got_s.iter().map(|&(e, _)| e).collect::<Vec<_>>(),
+                    [3, 1, 0, 2],
+                    "{name} {level:?}"
+                );
+                assert_eq!(got_s[2].1.to_bits(), f32::NAN.to_bits());
+                assert_eq!(got_s[3].1.to_bits(), f32::NAN.to_bits());
+
+                let got_sn = route(r, &[f32::NAN, 1.0]);
+                assert_routed_bit_exact(
+                    &got_sn,
+                    &[(0, f32::NAN), (1, f32::NAN), (2, f32::NAN), (3, f32::NAN)],
+                    &format!("{name}_all_nan {level:?}"),
+                );
+            }
+        });
+    }
 }
 
 /// Pre-optimization `MoeLayerDispatch::forward_token` reference: sequential shared then routed
