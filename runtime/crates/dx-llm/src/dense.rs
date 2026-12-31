@@ -95,6 +95,8 @@ const SMOL: [i64; 8] = [30, 576, 1536, 9, 3, 64, 49152, 0];
 const QWEN: [i64; 8] = [28, 1024, 3072, 16, 8, 128, 151936, 1];
 /// Longest context of a zoo pack whose RoPE table is shorter.
 const ZOO_CONTEXT: i64 = 4096;
+/// Upper bound on zoo pack RoPE table rows (prevents `usize` overflow in table/cache sizing).
+const MAX_ZOO_ROTARY_ROWS: i64 = 1_048_576;
 
 impl Dimensions {
     pub fn load(pack: &Path, context: usize) -> Result<Self> {
@@ -116,7 +118,7 @@ impl Dimensions {
         }
         // Positions past a zoo pack's RoPE table continue its frequencies (see `rotary_table`).
         let max_context = if zoo {
-            rotary_rows.max(ZOO_CONTEXT)
+            rotary_rows.min(MAX_ZOO_ROTARY_ROWS).max(ZOO_CONTEXT)
         } else if is_smol {
             8192
         } else {
@@ -906,10 +908,12 @@ fn co_resident(memory: SessionMemory) -> bool {
 /// RoPE cosine/sine rows; positions past the pack's table continue its frequencies (see
 /// [`extension_frequencies`]).
 fn rotary_table(pack: &Path, d: &Dimensions) -> Result<Vec<f32>> {
-    let mut table = floats(&pack.join("rotary.f32"), d.rotary_rows * d.head_dim)?;
+    let table_len = d.rotary_rows.checked_mul(d.head_dim).ok_or_else(|| Error::invalid("RoPE table size overflow"))?;
+    let mut table = floats(&pack.join("rotary.f32"), table_len)?;
     if d.context > d.rotary_rows {
         let inverse = extension_frequencies(&table, d);
-        table.resize(d.context * d.head_dim, 0.0);
+        let full_len = d.context.checked_mul(d.head_dim).ok_or_else(|| Error::invalid("RoPE table size overflow"))?;
+        table.resize(full_len, 0.0);
         let half = d.head_dim / 2;
         for (j, &inverse) in inverse.iter().enumerate() {
             for position in d.rotary_rows..d.context {
@@ -1684,7 +1688,9 @@ impl Decoder {
             Vec::new()
         } else {
             let file = pack.join("qkv_scales.f32");
-            let first_only = decode.mega && pf.paths.is_empty() && file.metadata().is_ok_and(|m| m.len() == 12);
+            let has_next_qkv = decode.layers.iter().any(|l| l.next_qkv.is_some());
+            let first_only =
+                decode.mega && !has_next_qkv && pf.paths.is_empty() && file.metadata().is_ok_and(|m| m.len() == 12);
             positive(&file, if first_only { 3 } else { d.layers * 3 })?
         };
         let rotary = rotary_table(pack, &d)?;
@@ -1753,7 +1759,9 @@ impl Decoder {
             };
             let mut co_plan = None;
             let plan_slots = combined.len() + if groups.is_empty() { 0 } else { groups.len() + 2 };
-            if (device.submission != Submission::Fast && !split) || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize {
+            if (device.submission != Submission::Fast && groups.is_empty())
+                || plan_slots <= dx_uapi::FAST_MAX_PLANS as usize
+            {
                 let plan = open_plan(&combined, split)?;
                 if split {
                     pf_rows = pf.rows(&plan.models()[decode.paths.len()..], &d)?;
@@ -2508,17 +2516,58 @@ impl Decoder {
         if self.decode_resident {
             if !self.decode.chains.is_empty() {
                 let vocab_pad = d.vocab.div_ceil(64) * 64;
+                let max_attn = d.layers - d.conv_layers();
+                let mut attn_chains = 0usize;
                 for (graph, ch) in self.decode.chains.iter().enumerate() {
+                    if let Some(ai) = ch.attn_layer {
+                        if ai >= d.layers || d.convolution[ai] {
+                            return Err(Error::invalid(format!("chains.txt[{graph}]: invalid attention layer {ai}")));
+                        }
+                        attn_chains += 1;
+                    }
+                    for &cl in &ch.conv_layers {
+                        if cl >= d.layers || !d.convolution[cl] {
+                            return Err(Error::invalid(format!("chains.txt[{graph}]: invalid convolution layer {cl}")));
+                        }
+                    }
+                    if ch.next_rows > self.qkv.len() {
+                        return Err(Error::invalid(format!(
+                            "chains.txt[{graph}]: next_rows {} exceeds buffer {}",
+                            ch.next_rows,
+                            self.qkv.len()
+                        )));
+                    }
                     let q_in = if ch.attn_layer.is_some() { d.query_width() } else { 0 };
-                    let next_pad = if ch.next_rows > 0 { ch.next_rows.div_ceil(64) * 64 } else { 0 };
-                    let expected_in = q_in + d.width + ch.conv_layers.len() * d.width;
+                    let next_pad = if ch.next_rows > 0 {
+                        ch.next_rows
+                            .div_ceil(64)
+                            .checked_mul(64)
+                            .ok_or_else(|| Error::invalid(format!("chains.txt[{graph}]: next_rows overflow")))?
+                    } else {
+                        0
+                    };
+                    let conv_elems = ch
+                        .conv_layers
+                        .len()
+                        .checked_mul(d.width)
+                        .ok_or_else(|| Error::invalid(format!("chains.txt[{graph}]: conv count overflow")))?;
+                    let expected_in = q_in
+                        .checked_add(d.width)
+                        .and_then(|v| v.checked_add(conv_elems))
+                        .ok_or_else(|| Error::invalid(format!("chains.txt[{graph}]: input size overflow")))?;
                     let fused_last = self.decode.fused_head && graph + 1 == self.decode.chains.len();
                     let expected_out = if fused_last {
-                        vocab_pad + ch.conv_layers.len() * d.width
+                        vocab_pad.checked_add(conv_elems)
                     } else {
-                        next_pad + d.width + ch.conv_layers.len() * d.width
-                    };
+                        next_pad.checked_add(d.width).and_then(|v| v.checked_add(conv_elems))
+                    }
+                    .ok_or_else(|| Error::invalid(format!("chains.txt[{graph}]: output size overflow")))?;
                     self.check_fused(graph, expected_in, expected_out)?;
+                }
+                if attn_chains > max_attn {
+                    return Err(Error::invalid(format!(
+                        "chains.txt has {attn_chains} attention chains, model has {max_attn} attention layers"
+                    )));
                 }
             } else {
                 if self.decode.mega {
@@ -2532,7 +2581,8 @@ impl Decoder {
                         if d.convolution[i] {
                             let in_elems: usize =
                                 self.session()?.model(graph)?.inputs.iter().map(|t| t.elements()).sum();
-                            let expected = if in_elems == 2 * d.width { 2 * d.width } else { 4 * d.width };
+                            let expected =
+                                if in_elems == 4 * d.width && d.filter == 4 { 4 * d.width } else { 2 * d.width };
                             self.check_fused(graph, expected, next + 2 * d.width)?;
                         } else {
                             self.check_fused(graph, d.query_width() + d.width, next + d.width)?;
@@ -4805,8 +4855,13 @@ impl Engine for Decoder {
     }
 
     fn set_kv_dtype(&mut self, dtype: KvDtype) -> Result<()> {
+        let prev = self.kv_dtype;
         self.kv_dtype = dtype;
-        self.rebuild_spin_kv()
+        if let Err(err) = self.rebuild_spin_kv() {
+            self.kv_dtype = prev;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn kv_dtype(&self) -> KvDtype {
@@ -4856,7 +4911,7 @@ impl Engine for Decoder {
         if rows == 0 {
             return Err(Error::runtime("batched prefill unavailable"));
         }
-        if n == 0 || start + n > self.dims.context {
+        if n == 0 || start.checked_add(n).is_none_or(|end| end > self.dims.context) {
             return Err(Error::range("invalid prefill range"));
         }
         if self.decode_resident && !self.prefill_bank.is_empty() {
@@ -5010,8 +5065,11 @@ impl Engine for Decoder {
         if grid_thw.contains(&0) {
             return Err(Error::invalid("mrope grid dimensions must be positive"));
         }
+        if grid_thw[0].checked_mul(grid_thw[1]).and_then(|v| v.checked_mul(grid_thw[2])).is_none() {
+            return Err(Error::invalid("mrope grid product overflow"));
+        }
         let half = self.dims.head_dim / 2;
-        if section[0] + section[1] + section[2] > half {
+        if section[0].checked_add(section[1]).and_then(|s| s.checked_add(section[2])).is_none_or(|s| s > half) {
             return Err(Error::invalid(format!("mrope section {:?} sum exceeds head_dim/2={half}", section)));
         }
         self.mrope = Some((grid_thw, section));
@@ -5171,7 +5229,10 @@ fn build_interleaved_mrope_table(
     let half = hd / 2;
     let base_rows = base.len() / hd;
     let [gt, gh, gw] = grid;
-    let vis_count = gt * gh * gw;
+    let vis_count = gt
+        .checked_mul(gh)
+        .and_then(|v| v.checked_mul(gw))
+        .ok_or_else(|| Error::invalid("mrope grid product overflow"))?;
     let mut pos3 = Vec::with_capacity(ctx);
     let mut cur = 0usize;
     let mut idx = 0usize;
@@ -7414,5 +7475,150 @@ mod tests {
         for (i, (&a, &b)) in single.iter().zip(&ksplit).enumerate() {
             assert!((a - b).abs() <= 1e-5, "K-split prefill diverged at channel {i}: {b} vs {a}");
         }
+    }
+
+    #[test]
+    fn automatic_submission_swaps_banks_for_sharded_decode_with_whole_prefill() {
+        let (pack, d) = bank_pack("auto-sharded-whole-pf", 1, dx_uapi::FAST_MAX_PLANS as usize - 10);
+        fs::remove_file(pack.0.join("l00_qkv.dxnn")).unwrap();
+        for s in 0..2 {
+            write_dxnn(&pack.0.join(format!("l00_qkv_s{s}.dxnn")), 1, d.width, 24, &[s as u8], 960);
+        }
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let decoder =
+            Decoder::with_prefill(&pack.0, &pack.0, Some(&pack.0), 16, Submission::Automatic, 0, false).unwrap();
+        assert!(!decoder.decode_resident);
+    }
+
+    #[test]
+    fn zoo_dims_rejects_unbounded_rotary_rows() {
+        let p = TestPack::new("zoo-huge-rotary");
+        p.write("dims.txt", "1 128 128 1 1 128 16 16 144115188075855872 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0");
+        assert!(Dimensions::load(&p.0, 1).is_err());
+
+        p.write("dims.txt", "1 128 128 1 1 128 16 16 16 0 1e-06 1 1");
+        let mut d = Dimensions::load(&p.0, 1).unwrap();
+        d.rotary_rows = usize::MAX / 64 + 1;
+        p.write("rotary.f32", []);
+        assert!(rotary_table(&p.0, &d).is_err());
+    }
+
+    #[test]
+    fn check_bank_rejects_invalid_chain_layer_indices_and_next_rows() {
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        for (tag, chains_txt, graphs) in [
+            ("attn-on-conv", "chain00.dxnn 0 - 0\n", &[(32usize, 16usize)][..]),
+            ("attn-oob", "chain00.dxnn 5 - 0\n", &[(32, 16)]),
+            ("conv-on-attn", "chain00.dxnn - 1 0\n", &[(32, 32)]),
+            ("conv-oob", "chain00.dxnn - 5 0\n", &[(32, 32)]),
+            ("next-rows-oob", "chain00.dxnn - 0 64\n", &[(32, 96)]),
+            ("dup-attn", "chain00.dxnn 1 - 0\nchain01.dxnn 1 - 0\n", &[(32, 16), (32, 16)]),
+        ] {
+            let p = TestPack::new(&format!("bad-chains-{tag}"));
+            p.write("dims.txt", "2 16 16 1 1 16 16 16 16 0 1e-06 1 1");
+            p.write("zoo.txt", "3 1 0");
+            let d = Dimensions::load(&p.0, 16).unwrap();
+            p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+            let write_f32 = |name, n| p.write(name, bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; n]));
+            write_f32("norms.f32", d.norm_count());
+            write_f32("balanced.f32", d.scale_count(false));
+            write_f32("rotary.f32", d.rotary_rows * d.head_dim);
+            write_f32("short_conv.f32", d.conv_layers() * d.width * d.filter);
+            write_f32("head_scale.f32", d.width);
+            p.write("chains.txt", chains_txt);
+            for (idx, &(inp, out)) in graphs.iter().enumerate() {
+                write_dxnn(&p.0.join(format!("chain{idx:02}.dxnn")), 1, inp, out, &[idx as u8], 960);
+            }
+            write_dxnn(&p.0.join("head00.dxnn"), 1, d.width, d.shard, b"h", 960);
+            assert!(
+                Decoder::new(&p.0, &p.0, 16, Submission::Fast, 0, false).is_err(),
+                "expected chains.txt case {tag} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn non_zoo_deepstack_mega_rejects_first_only_qkv_scales() {
+        let p = TestPack::new("non-zoo-ds-qkv-scales");
+        p.write("dims.txt", "30 576 1536 9 3 64 49152 49152 16 0 1e-06 1 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        assert!(!d.zoo);
+        fs::File::create(p.0.join("embed_head.f16")).unwrap().set_len((2 * d.vocab * d.width) as u64).unwrap();
+        let write_f32 = |name, n| p.write(name, bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; n]));
+        write_f32("norms.f32", d.norm_count());
+        write_f32("balanced.f32", 2 * (d.width + d.qkv_width()));
+        write_f32("qkv_scales.f32", 3);
+        write_f32("rotary.f32", d.rotary_rows * d.head_dim);
+
+        let mega_in = d.query_width() + d.width;
+        let mega_out = d.qkv_width() + d.width;
+        write_dxnn(&p.0.join("l00_qkv.dxnn"), 1, d.width, d.qkv_width(), b"q", 960);
+        fs::hard_link(p.0.join("l00_qkv.dxnn"), p.0.join("l01_qkv.dxnn")).unwrap();
+        write_dxnn(&p.0.join("l00_mega.dxnn"), 1, mega_in, d.width, b"m0", 960);
+        write_dxnn(&p.0.join("l01_mega.dxnn"), 1, mega_in, mega_out, b"m1", 960);
+        for i in 2..d.layers - 1 {
+            fs::hard_link(p.0.join("l01_mega.dxnn"), p.0.join(format!("l{i:02}_mega.dxnn"))).unwrap();
+        }
+        fs::hard_link(p.0.join("l00_mega.dxnn"), p.0.join(format!("l{:02}_mega.dxnn", d.layers - 1))).unwrap();
+        write_dxnn(&p.0.join("head00.dxnn"), 1, d.width, d.shard, b"h", 960);
+
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        let err = Decoder::new(&p.0, &p.0, 16, Submission::Fast, 0, false).unwrap_err();
+        assert!(err.to_string().contains("qkv_scales.f32"), "{err}");
+    }
+
+    #[test]
+    fn failed_set_kv_dtype_preserves_previous_dtype_and_cache() {
+        let (p, mut d) = tiny_pack("kv-dtype-rollback");
+        (d.layers, d.width, d.heads, d.kv_heads, d.head_dim, d.vocab, d.context) = (1, 6, 1, 1, 6, 4, 4);
+        d.convolution = vec![false];
+        p.write("emb.f16", vec![0u8; 2 * d.vocab * d.width]);
+        let mut dec = host_decoder(&p, &d, false, false);
+        dec.set_kv_dtype(KvDtype::Bf16).unwrap();
+        assert!(dec.set_kv_dtype(KvDtype::Int8).is_err());
+        assert_eq!(dec.kv_dtype(), KvDtype::Bf16);
+        dec.attention_layer(0, 0, false);
+    }
+
+    #[test]
+    fn hybrid_mega_rejects_four_width_conv_graph_when_filter_is_not_4() {
+        let (_card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        for (filter, ok) in [(3usize, false), (4, true), (5, false)] {
+            let p = TestPack::new(&format!("conv-mega-f{filter}"));
+            p.write("dims.txt", "1 16 16 1 1 16 16 16 16 0 1e-06 1 1");
+            p.write("zoo.txt", format!("{filter} 1"));
+            let d = Dimensions::load(&p.0, 16).unwrap();
+            p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+            let write_f32 = |name, n| p.write(name, bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; n]));
+            write_f32("norms.f32", d.norm_count());
+            write_f32("balanced.f32", d.scale_count(false));
+            write_f32("rotary.f32", d.rotary_rows * d.head_dim);
+            write_f32("short_conv.f32", d.conv_layers() * d.width * d.filter);
+            write_f32("head_scale.f32", d.width);
+            write_dxnn(&p.0.join("l00_conv_mega.dxnn"), 1, 4 * d.width, 2 * d.width, b"c", 960);
+            write_dxnn(&p.0.join("head00.dxnn"), 1, d.width, d.shard, b"h", 960);
+            let res = Decoder::new(&p.0, &p.0, 16, Submission::Fast, 0, false);
+            assert_eq!(res.is_ok(), ok, "filter={filter}");
+        }
+    }
+
+    #[test]
+    fn checked_bounds_reject_overflowing_prefill_start_and_mrope_params() {
+        let (p, mut d) = tiny_pack("checked-bounds-overflow");
+        (d.layers, d.width, d.heads, d.kv_heads, d.head_dim, d.vocab, d.context) = (1, 8, 2, 1, 4, 4, 4);
+        d.convolution = vec![false];
+        p.write("emb.f16", vec![0u8; 2 * d.vocab * d.width]);
+        let mut dec = host_decoder(&p, &d, false, false);
+        dec.prefill.rows = 2;
+        assert!(dec.prefill(&[0], usize::MAX, false, &mut Timing::default(), None).is_err());
+        assert!(dec.set_mrope([1, 1, 1], [usize::MAX, 1, 0]).is_err());
+        assert!(dec.set_mrope([2, 1, (usize::MAX / 2) + 2], [1, 1, 0]).is_err());
+        let base = vec![0.0f32; 16];
+        let mut out = vec![0.0f32; 16];
+        assert!(
+            build_interleaved_mrope_table(&base, &mut out, 4, 4, &[1], 1, [2, 1, (usize::MAX / 2) + 2], [1, 1, 0])
+                .is_err()
+        );
     }
 }
