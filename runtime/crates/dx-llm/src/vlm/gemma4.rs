@@ -99,6 +99,12 @@ impl Gemma4 {
         let (eps, vocab, eos) = (d.f32("eps")?, d.usize("vocab")?, d.list("eos")?);
         let (embed_scale, ple_scale) = (d.f32("embed_scale")?, d.f32("ple_embed_scale")?);
         let (types, source) = (d.text("layer_types")?, d.list("kv_source")?);
+        if [h, kv, gkv, hd, ghd].contains(&0) || h % kv != 0 || h % gkv != 0 {
+            return Err(Error::runtime("heads must be a multiple of the KV heads, and head sizes non-zero"));
+        }
+        if w == 0 && types.bytes().take(l).any(|t| t != b'F') {
+            return Err(Error::runtime("a sliding layer needs a window of at least one token"));
+        }
         let ple = Table16::open(&pack.join("ple.bf16"), vocab, l * p)?;
         let ple_norm = c.take(p)?;
         let g_ple = proj.id("ple_proj")?;
@@ -163,6 +169,14 @@ impl Gemma4 {
         for (i, &src) in raw_src.iter().enumerate() {
             if layers[src].shared {
                 return Err(Error::runtime("kv_source names a shared layer"));
+            }
+            // a later layer's KV is not written yet, and the other attention type has another cache shape
+            if src > i || layers[src].full != layers[i].full {
+                return Err(Error::runtime("kv_source must name an earlier layer of the same attention type"));
+            }
+            // prefill runs the layers before the first shared one
+            if i > 0 && layers[i - 1].shared && !layers[i].shared {
+                return Err(Error::runtime("kv_source: every layer with its own KV must come before the shared ones"));
             }
             layers[i].kv_idx = src_to_kv[src];
         }

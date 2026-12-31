@@ -1420,6 +1420,112 @@ fn apply_live_residency_handles_compaction_fallback_without_underflow() {
 }
 
 #[test]
+fn invalid_gemma4_sharing_is_refused() {
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let open_pack = |layer_types: &str, kv_source: [usize; 3], win: usize| -> Result<Vlm> {
+        let dir = std::env::temp_dir().join(format!(
+            "vlm-gemma4-sharing-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let _guard = DirGuard(dir.clone());
+
+        let (l, d, ffn, h, kv, hd, ghd, gkv, ple_d, vocab) = (3usize, 64, 96, 4, 2, 8, 16, 2, 16, 32);
+        let mut host = vec![1.0f32; ple_d]; // ple_norm
+        let mut graphs = String::new();
+        let mut matrix_len = 0usize;
+        let mut add_graph = |name: &str, inp: usize, out: usize| {
+            writeln!(graphs, "{name} {inp} {out}").unwrap();
+            matrix_len += inp * out;
+        };
+        add_graph("ple_proj", d, l * ple_d);
+        for (i, &src) in kv_source.iter().enumerate() {
+            let full = layer_types.as_bytes()[i] == b'F';
+            let shared = src != i;
+            let (lhd, kvh) = if full { (ghd, gkv) } else { (hd, kv) };
+            host.extend(vec![1.0; 5 * d]); // in, post_attn, pre_ffn, post_ffn, post_ple
+            host.extend(vec![1.0; lhd]); // q_norm
+            if !shared {
+                host.extend(vec![1.0; lhd]); // k_norm
+            }
+            host.push(1.0); // layer scalar
+            let qkv_out = if shared { h * lhd } else { (h + 2 * kvh) * lhd };
+            add_graph(&format!("l{i:02}_qkv"), d, qkv_out);
+            add_graph(&format!("l{i:02}_o"), h * lhd, d);
+            add_graph(&format!("l{i:02}_gate_up"), d, 2 * ffn);
+            add_graph(&format!("l{i:02}_down"), ffn, d);
+            add_graph(&format!("l{i:02}_ple_gate"), d, ple_d);
+            add_graph(&format!("l{i:02}_ple_up"), ple_d, d);
+        }
+        host.extend(vec![1.0; d]); // final_norm
+        host.extend((0..hd / 2).map(|i| 1.0 / 10_000.0f32.powf(2.0 * i as f32 / hd as f32)));
+        host.extend((0..ghd / 2).map(|i| 1.0 / 1_000_000.0f32.powf(2.0 * i as f32 / ghd as f32)));
+        writeln!(graphs, "head00 {d} {vocab}").unwrap();
+
+        let dims = format!(
+            "kind gemma4\nwidth {d}\nffn {ffn}\nlayers {l}\nheads {h}\nkv_heads {kv}\nhead_dim {hd}\n\
+             global_head_dim {ghd}\nglobal_kv_heads {gkv}\nple_dim {ple_d}\nwindow {win}\nvocab {vocab}\n\
+             eps 0.000001\neos 1 1\nembed_scale 8.0\nple_embed_scale 4.0\nlayer_types {layer_types}\n\
+             kv_source 3 {} {} {}\nsoftcap 30.0\nhost_floats {}\n",
+            kv_source[0],
+            kv_source[1],
+            kv_source[2],
+            host.len()
+        );
+        fs::write(dir.join("dims.txt"), dims).unwrap();
+        fs::write(dir.join("graphs.txt"), graphs).unwrap();
+        fs::write(dir.join("host.f32"), host.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        fs::write(dir.join("embed.bf16"), vec![0u8; vocab * d * 2]).unwrap();
+        fs::write(dir.join("ple.bf16"), vec![0u8; vocab * l * ple_d * 2]).unwrap();
+        fs::write(dir.join("dense.bf16"), vec![0u8; matrix_len * 2]).unwrap();
+
+        let opts = ProjectorOptions {
+            graphs: None,
+            dense: Some(dir.join("dense.bf16")),
+            host_fp32: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        let proj = Projector::open(&dir, vocab, d, &opts).unwrap();
+        Vlm::open(&dir, proj, 64, 1)
+    };
+
+    // Baseline valid pack opens cleanly.
+    open_pack("SFS", [0, 1, 0], 8).unwrap();
+
+    // (a) Global layer sharing KV from a sliding layer with smaller head_dim/slots.
+    let err = open_pack("SFF", [0, 1, 0], 8).expect_err("global layer sharing sliding KV must be rejected");
+    assert!(!err.message.is_empty());
+
+    // (b) Own-KV layer placed after a shared layer breaks prefill split().
+    let err = open_pack("SSS", [0, 0, 2], 8).expect_err("own-KV layer after shared layer must be rejected");
+    assert!(!err.message.is_empty());
+
+    // (c) Forward KV reference (src > i) reads KV before source layer writes it.
+    let err = open_pack("SSS", [1, 1, 1], 8).expect_err("forward kv_source reference must be rejected");
+    assert!(!err.message.is_empty());
+
+    // (d) Sliding window == 0 causes remainder-by-zero panic in qkv_post.
+    let err = open_pack("SFS", [0, 1, 0], 0).expect_err("window == 0 with sliding layer must be rejected");
+    assert!(!err.message.is_empty());
+}
+
+#[test]
 fn head_outliers_reach_every_head_path() {
     use dx_rt_test::MockCard;
 
