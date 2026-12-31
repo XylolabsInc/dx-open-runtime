@@ -178,7 +178,7 @@ impl SessionPlan {
             let batches = count > 1 && count < max_plans;
             let model_refs: Vec<&Model> = self.models.iter().collect();
             let (_, mut bytes) = compute_window_bytes(&model_refs, count, batches, MAX_OPS, max_map, u64::MAX, pinned);
-            if batches && self.packed_window <= max_map {
+            if (batches || self.arena.is_some()) && self.packed_window <= max_map {
                 bytes = bytes.max(self.packed_window);
             }
             let any_coherent = self
@@ -186,7 +186,9 @@ impl SessionPlan {
                 .iter()
                 .enumerate()
                 .any(|(i, m)| !pinned.is_some_and(|p| p.contains(&i)) && mapping_size(m) <= bytes);
-            if batch_window(count, max_plans, 3, any_coherent) && bytes > PAGE {
+            if (batch_window(count, max_plans, 3, any_coherent) || (self.arena.is_some() && self.packed_window > PAGE))
+                && bytes > PAGE
+            {
                 memory.io_bytes = memory.io_bytes.max(bytes - PAGE);
             }
         }

@@ -2164,3 +2164,35 @@ fn window_refused_for_a_pair_falls_back_to_the_ordinary_size() {
     // One refused attempt at the pair's size, without waiting, then the ordinary window.
     assert_eq!(maps, 2);
 }
+
+#[test]
+fn single_graph_arena_supports_arena_batch_packed_window_and_optional_arena() {
+    let f = Fixture::new();
+    let files = f.graphs(&[(b"weights", 1)]);
+    let arena = Arena { bytes: 4 * PAGE, ..Default::default() };
+
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let mut s = SessionPlan::open(&files)
+        .unwrap()
+        .with_arena(arena.clone())
+        .with_packed_window(4 * PAGE)
+        .load(Submission::Fast, 0)
+        .unwrap();
+    assert!(s.residency().batch_capacity >= 2);
+    assert_eq!(s.residency().mapped_bytes, 4 * PAGE as usize);
+    let us = s.arena_batch(256, &[(0, Some(1024)), (0, Some(1088))], &[9; 64], |_, _| Ok(())).unwrap();
+    assert_eq!(us, 10);
+    drop(s);
+
+    let card = MockCard::fresh();
+    card.lock().unwrap().exec_inf_us = Some(5);
+    let opt = SessionPlan::open(&files)
+        .unwrap()
+        .with_optional_arena(arena, 4 * PAGE, 2)
+        .load(Submission::Automatic, 0)
+        .unwrap();
+    assert_eq!(opt.optional_arena_fallback(), None);
+    assert_eq!(opt.residency().mapped_bytes, 4 * PAGE as usize);
+    assert!(opt.residency().batch_capacity >= 2);
+}

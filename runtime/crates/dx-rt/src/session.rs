@@ -625,7 +625,9 @@ impl Session {
         let pair_slots =
             fast && caps.channels == 3 && caps.max_ops >= 2 && max_plans >= fast_end + self.group_specs.len() + 3;
         let coherent_slots = coherent_batch.is_some_and(|min_batch| {
-            fast && batches && caps.max_ops >= min_batch && max_plans >= fast_end + self.group_specs.len() + 2
+            fast && caps.channels == 3
+                && caps.max_ops >= min_batch
+                && max_plans >= fast_end + self.group_specs.len() + 2
         });
         if packed_arena
             && (arena.is_none()
@@ -805,7 +807,7 @@ impl Session {
                 }
             }
             let ordinary_bytes = bytes;
-            if batches && packed_window <= window_limit {
+            if (batches || arena.is_some()) && caps.channels == 3 && packed_window <= window_limit {
                 bytes = bytes.max(packed_window);
             }
             if allow_arena_io_fallback {
@@ -893,10 +895,12 @@ impl Session {
         let window = self.device.os.window_len() as u64;
         let any_coherent = coherent[..fast_end].iter().any(|&c| c);
         let can_batch = fast && batch_window(fast_end, max_plans, caps.channels, any_coherent) && window > PAGE;
+        let arena_can_batch = fast && caps.channels == 3 && caps.max_ops >= 2 && (window > PAGE || packed_arena);
         let no_pair = optional_pair && !arena_io.iter().any(|&io| self.pair_ready(io, window));
         if (!fast
             || no_pair
-            || coherent_batch.is_some_and(|min_batch| window < packed_window || !can_batch || caps.max_ops < min_batch))
+            || coherent_batch
+                .is_some_and(|min_batch| window < packed_window || !arena_can_batch || caps.max_ops < min_batch))
             && let Some(a) = arena.take()
         {
             if !optional_arena {
@@ -956,8 +960,11 @@ impl Session {
             self.available = self.available.min(window - PAGE);
             self.account_arena(PAGE + self.available);
         }
-        if packed_arena {
+        if self.arena.is_some() && arena_can_batch {
             self.batch_capacity = caps.max_ops;
+            if !can_batch && packed_window > PAGE {
+                self.account_arena(PAGE + self.available.min(window - PAGE));
+            }
         }
         let base = self.device.info.mem_addr;
         for i in 0..fast_end {
