@@ -111,7 +111,11 @@ impl MelExtractor {
         if n_mels == 0 {
             return Err(Error::invalid("n_mels must be positive"));
         }
-        if filters.len() != N_FREQ * n_mels {
+        let expected_filters =
+            N_FREQ.checked_mul(n_mels).ok_or_else(|| Error::invalid("mel_filters.f32 dimensions overflow"))?;
+        let mel_len =
+            MEL_FRAMES.checked_mul(n_mels).ok_or_else(|| Error::invalid("mel spectrogram dimensions overflow"))?;
+        if filters.len() != expected_filters {
             return Err(Error::invalid(format!("mel_filters.f32 length {} != {} * {n_mels}", filters.len(), N_FREQ)));
         }
         let win = std::array::from_fn(|n| 0.5 - 0.5 * (TAU * n as f64 / N_FFT as f64).cos());
@@ -137,7 +141,7 @@ impl MelExtractor {
             win,
             tw,
             padded: vec![0.0; MAX_AUDIO_SAMPLES + N_FFT],
-            frame_mel: vec![0.0; MEL_FRAMES * n_mels],
+            frame_mel: vec![0.0; mel_len],
         })
     }
 
@@ -362,5 +366,12 @@ mod tests {
                 assert_eq!(cm[m * MEL_FRAMES + f].to_bits(), m1[f * n_mels + m].to_bits());
             }
         }
+    }
+
+    #[test]
+    fn mel_extractor_rejects_overflowing_n_mels() {
+        let n_mels = usize::MAX / N_FREQ + 1;
+        let wrapped = N_FREQ.wrapping_mul(n_mels);
+        assert!(MelExtractor::new(n_mels, vec![0.0; wrapped]).is_err());
     }
 }

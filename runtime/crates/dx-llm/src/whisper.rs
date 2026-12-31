@@ -211,7 +211,8 @@ impl WhisperDims {
             || !self.f_model.is_multiple_of(64)
             || self.heads == 0
             || self.head_dim == 0
-            || self.heads * self.head_dim != self.d_model
+            || self.heads.checked_mul(self.head_dim) != Some(self.d_model)
+            || self.enc_layers.checked_mul(Self::graphs_per_layer()).is_none()
             || self.mel_bins == 0
             || self.enc_frames == 0
             || self.chunk_rows < 2
@@ -352,11 +353,24 @@ impl WhisperPack {
     pub fn validate(&self) -> Result<()> {
         self.dims.validate()?;
         let d = self.dims.d_model;
-        if self.conv1_w.len() != d * self.dims.mel_bins * 3
+        let conv1_len = d
+            .checked_mul(self.dims.mel_bins)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::invalid("Whisper pack conv1 dimensions overflow"))?;
+        let conv2_len = d
+            .checked_mul(d)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::invalid("Whisper pack conv2 dimensions overflow"))?;
+        let pos_len = self
+            .dims
+            .enc_frames
+            .checked_mul(d)
+            .ok_or_else(|| Error::invalid("Whisper pack pos_emb dimensions overflow"))?;
+        if self.conv1_w.len() != conv1_len
             || self.conv1_b.len() != d
-            || self.conv2_w.len() != d * d * 3
+            || self.conv2_w.len() != conv2_len
             || self.conv2_b.len() != d
-            || self.pos_emb.len() != self.dims.enc_frames * d
+            || self.pos_emb.len() != pos_len
             || self.layers.len() != self.dims.enc_layers
             || self.ln_post_w.len() != d
             || self.ln_post_b.len() != d
@@ -1330,17 +1344,21 @@ impl WhisperBackend for WhisperSessionBackend {
         out: &mut [f32],
         timing: &mut WhisperTiming,
     ) -> Result<()> {
+        if graph_id >= self.dims.total_graphs() {
+            return Err(Error::range("Whisper graph index out of range"));
+        }
         if is_mlp && matches!(mode, WhisperInputMode::DynamicOnePlane { .. }) {
             return Err(Error::invalid("Whisper MLP cannot use DynamicOnePlane (GELU is non-homogeneous)"));
         }
-        if x.len() < rows * d || out.len() < rows * d {
+        let need = rows.checked_mul(d).ok_or_else(|| Error::invalid("Whisper project_rows size overflow"))?;
+        if x.len() < need || out.len() < need {
             return Err(Error::invalid("Whisper project_rows buffer length mismatch"));
         }
         self.check_graph_mode(graph_id, d, in_scale, mode)?;
         let out_desc = OutputDesc::from_model(self.session.model(graph_id)?)?;
         let seq = self.dims.chunk_rows;
         let total_chunks = rows.div_ceil(seq);
-        let group = self.batch3.as_ref().and_then(|b| b.seq3[graph_id]);
+        let group = self.batch3.as_ref().and_then(|b| b.seq3.get(graph_id).copied().flatten());
         let prepared = self.fast_host && group.is_some() && total_chunks.is_multiple_of(CORES);
         if prepared {
             let start = Instant::now();
@@ -3378,5 +3396,129 @@ mod tests {
                 assert_eq!(card.lock().unwrap().calls.len(), calls);
             }
         }
+    }
+
+    #[test]
+    fn project_rows_rejects_extra_graph_in_combined_session() {
+        let dims = WhisperDims {
+            enc_layers: 1,
+            dec_layers: 1,
+            d_model: 64,
+            f_model: 128,
+            heads: 1,
+            head_dim: 64,
+            mel_bins: 8,
+            enc_frames: 12,
+            chunk_rows: 4,
+        };
+        let d = dims.d_model;
+        let dir = crate::TestPack::new("whisper-extra-graph");
+        let w = vec![5u8; 4096];
+        let mut enc_paths = Vec::new();
+        for i in 0..dims.total_graphs() {
+            let p = dir.0.join(format!("enc_{i}.dxnn"));
+            write_whisper_test_dxnn(&p, dims.chunk_rows, d, 1, 0, &w);
+            enc_paths.push(p);
+        }
+        let extra = dir.0.join("extra.dxnn");
+        write_whisper_test_dxnn(&extra, dims.chunk_rows, d, 1, 0, &w);
+        let extra_paths = vec![extra];
+
+        let mode = WhisperInputMode::StaticOnePlane { inv_x: 16.0, off_x: 0.0 };
+        let x = vec![0.25f32; dims.chunk_rows * d];
+        let mut out = vec![0.0f32; dims.chunk_rows * d];
+        for want_batch3 in [true, false] {
+            let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            {
+                let mut c = card.lock().unwrap();
+                c.exec_inf_us = Some(120);
+                c.device_memory = true;
+            }
+            let mut opened = WhisperSessionBackend::open_combined(
+                dims,
+                &enc_paths,
+                &extra_paths,
+                Submission::Fast,
+                0,
+                1,
+                want_batch3,
+            )
+            .unwrap();
+            let err = opened
+                .backend
+                .project_rows(
+                    dims.total_graphs(),
+                    false,
+                    &x,
+                    dims.chunk_rows,
+                    d,
+                    &[],
+                    mode,
+                    &mut out,
+                    &mut WhisperTiming::default(),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, crate::ErrorKind::OutOfRange, "want_batch3={want_batch3}");
+        }
+    }
+
+    #[test]
+    fn whisper_dims_and_pack_reject_overflows() {
+        let bad_dims = WhisperDims {
+            enc_layers: 1,
+            dec_layers: 1,
+            d_model: 64,
+            f_model: 64,
+            heads: (1usize << (usize::BITS - 6)) + 1,
+            head_dim: 64,
+            mel_bins: 80,
+            enc_frames: 1500,
+            chunk_rows: 125,
+        };
+        assert!(bad_dims.validate().is_err());
+
+        let ok_dims = WhisperDims {
+            enc_layers: 1,
+            dec_layers: 1,
+            d_model: 64,
+            f_model: 64,
+            heads: 1,
+            head_dim: 64,
+            mel_bins: usize::MAX / 64 + 1,
+            enc_frames: 4,
+            chunk_rows: 2,
+        };
+        let lay = WhisperLayerAux {
+            ln1_w: vec![1.0; 64],
+            ln1_b: vec![0.0; 64],
+            ln2_w: vec![1.0; 64],
+            ln2_b: vec![0.0; 64],
+            qkv_in_scale: Vec::new(),
+            o_in_scale: Vec::new(),
+            mlp_in_scale: Vec::new(),
+            b_q: Vec::new(),
+            b_k: Vec::new(),
+            b_v: Vec::new(),
+            b_o: Vec::new(),
+            b_mlp: Vec::new(),
+            hadamard_qkv: false,
+            hadamard_o: false,
+            hadamard_mlp: false,
+            qkv_mode: WhisperInputMode::StaticOnePlane { inv_x: 16.0, off_x: 0.0 },
+            o_mode: WhisperInputMode::StaticOnePlane { inv_x: 16.0, off_x: 0.0 },
+            mlp_mode: WhisperInputMode::StaticOnePlane { inv_x: 16.0, off_x: 0.0 },
+        };
+        let pack = WhisperPack {
+            dims: ok_dims,
+            conv1_w: Vec::new(),
+            conv1_b: vec![0.0; 64],
+            conv2_w: vec![0.0; 64 * 64 * 3],
+            conv2_b: vec![0.0; 64],
+            pos_emb: vec![0.0; 4 * 64],
+            layers: vec![lay],
+            ln_post_w: vec![0.0; 64],
+            ln_post_b: vec![0.0; 64],
+        };
+        assert!(pack.validate().is_err());
     }
 }

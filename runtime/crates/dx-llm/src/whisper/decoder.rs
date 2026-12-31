@@ -12,7 +12,7 @@
 //!   `head_dim` is a multiple of 16) and libm `exp`.
 //! - Unfused decoder MLP uses [`super::gelu_exact_f32`]; fused MLP runs on the NPU.
 
-use super::mel::{MelExtractor, to_channel_major};
+use super::mel::{MEL_FRAMES, MelExtractor, N_FREQ, to_channel_major};
 use super::{
     CORES, ENV_WHISPER_BATCH3, SimdCap, WhisperDims, WhisperInputMode, WhisperLayerAux, WhisperPack,
     WhisperSessionBackend, encode_with_host_dump, fast_host_level_with, gelu_exact_f32, hadamard128_row,
@@ -354,6 +354,16 @@ impl WhisperManifest {
         }
         let d2 = self.d.checked_mul(2).ok_or_else(|| Error::invalid("wrong pack: 2 * d overflow"))?;
         let d3 = self.d.checked_mul(3).ok_or_else(|| Error::invalid("wrong pack: 3 * d overflow"))?;
+        self.max_pos.checked_mul(self.d).ok_or_else(|| Error::invalid("wrong pack: max_pos * d overflow"))?;
+        self.vocab.checked_mul(self.d).ok_or_else(|| Error::invalid("wrong pack: vocab * d overflow"))?;
+        N_FREQ.checked_mul(self.n_mels).ok_or_else(|| Error::invalid("wrong pack: N_FREQ * n_mels overflow"))?;
+        MEL_FRAMES
+            .checked_mul(self.n_mels)
+            .ok_or_else(|| Error::invalid("wrong pack: MEL_FRAMES * n_mels overflow"))?;
+        ENC_FRAMES.checked_mul(self.d).ok_or_else(|| Error::invalid("wrong pack: ENC_FRAMES * d overflow"))?;
+        self.enc_layers
+            .checked_mul(WhisperDims::graphs_per_layer())
+            .ok_or_else(|| Error::invalid("wrong pack: enc_layers overflow"))?;
         if self.prompt.is_empty() {
             return Err(Error::invalid("wrong pack: manifest has an empty prompt"));
         }
@@ -1065,11 +1075,13 @@ impl WhisperDecoder {
         let dh = d / h;
         let l_count = manifest.dec_layers;
         let f_dim = manifest.dec_ffn;
-        if embed.len() != manifest.vocab * d {
-            return Err(Error::invalid(format!("embed.f32 length {} != {}", embed.len(), manifest.vocab * d)));
+        let embed_len = manifest.vocab.checked_mul(d).ok_or_else(|| Error::invalid("embed.f32 dimensions overflow"))?;
+        if embed.len() != embed_len {
+            return Err(Error::invalid(format!("embed.f32 length {} != {embed_len}", embed.len())));
         }
-        if pos.len() != manifest.max_pos * d {
-            return Err(Error::invalid(format!("pos.f32 length {} != {}", pos.len(), manifest.max_pos * d)));
+        let pos_len = manifest.max_pos.checked_mul(d).ok_or_else(|| Error::invalid("pos.f32 dimensions overflow"))?;
+        if pos.len() != pos_len {
+            return Err(Error::invalid(format!("pos.f32 length {} != {pos_len}", pos.len())));
         }
         let g = |name: &str| -> Result<usize> {
             graph_map.get(name).copied().ok_or_else(|| Error::invalid(format!("missing decoder graph {name}")))
@@ -1173,6 +1185,14 @@ impl WhisperDecoder {
             let t1 = t_frames * (c + 1) / nc;
             csc.push(vec![0.0f32; t1 - t0]);
         }
+        let cross_len = h
+            .checked_mul(t_frames)
+            .and_then(|n| n.checked_mul(dh))
+            .ok_or_else(|| Error::invalid("cross-attention KV cache size overflow"))?;
+        let self_len = h
+            .checked_mul(manifest.max_pos)
+            .and_then(|n| n.checked_mul(dh))
+            .ok_or_else(|| Error::invalid("self-attention KV cache size overflow"))?;
         Ok(Self {
             d,
             dec_heads: h,
@@ -1197,10 +1217,10 @@ impl WhisperDecoder {
             finb: manifest.host_range("dec.final.b", d)?,
             headr: manifest.host_range("dec.head.r", manifest.head_shards * manifest.shard_rows)?,
             head0,
-            k_cross: (0..l_count).map(|_| vec![0u16; h * t_frames * dh]).collect(),
-            v_cross: (0..l_count).map(|_| vec![0u16; h * t_frames * dh]).collect(),
-            sk: (0..l_count).map(|_| vec![0.0f32; h * manifest.max_pos * dh]).collect(),
-            sv: (0..l_count).map(|_| vec![0.0f32; h * manifest.max_pos * dh]).collect(),
+            k_cross: (0..l_count).map(|_| vec![0u16; cross_len]).collect(),
+            v_cross: (0..l_count).map(|_| vec![0u16; cross_len]).collect(),
+            sk: (0..l_count).map(|_| vec![0.0f32; self_len]).collect(),
+            sv: (0..l_count).map(|_| vec![0.0f32; self_len]).collect(),
             xs: vec![0.0; d],
             hs: vec![0.0; d],
             q: vec![0.0; 3 * d],
@@ -1854,9 +1874,17 @@ impl WhisperDecoder {
         timer: &mut StageTimer,
     ) -> Result<Vec<f32>> {
         self.reset();
+        let steps = forced.len().saturating_sub(1);
+        if steps > self.max_pos {
+            return Err(Error::range(format!(
+                "forced decode sequence needs {steps} steps, exceeding max_pos {}",
+                self.max_pos
+            )));
+        }
+        let total = steps.checked_mul(self.vocab).ok_or_else(|| Error::range("forced logits size overflow"))?;
         let mut logits = Vec::new();
-        let mut all = Vec::with_capacity(forced.len().saturating_sub(1) * self.vocab);
-        for &tok in forced.iter().take(forced.len().saturating_sub(1)) {
+        let mut all = Vec::with_capacity(total);
+        for &tok in forced.iter().take(steps) {
             self.decode_step(graphs, tok, &mut logits, true, pool, timer)?;
             all.extend_from_slice(&logits);
         }
@@ -2284,8 +2312,14 @@ impl WhisperRunner {
             return Err(Error::invalid("threads must be >= 1"));
         }
         let mel = MelExtractor::from_pack_dir(&manifest.dir, manifest.n_mels)?;
-        let embed = read_f32_file(&manifest.dir.join("embed.f32"), Some(manifest.vocab * manifest.d))?;
-        let pos = read_f32_file(&manifest.dir.join("pos.f32"), Some(manifest.max_pos * manifest.d))?;
+        let embed_len =
+            manifest.vocab.checked_mul(manifest.d).ok_or_else(|| Error::invalid("wrong pack: vocab * d overflow"))?;
+        let pos_len = manifest
+            .max_pos
+            .checked_mul(manifest.d)
+            .ok_or_else(|| Error::invalid("wrong pack: max_pos * d overflow"))?;
+        let embed = read_f32_file(&manifest.dir.join("embed.f32"), Some(embed_len))?;
+        let pos = read_f32_file(&manifest.dir.join("pos.f32"), Some(pos_len))?;
 
         let t_load = Instant::now();
         let (encoder, dec_graph_map, pool_arc, head_batched, inplace_probe, paths) = match manifest.encoder_kind {
@@ -2978,7 +3012,51 @@ mod tests {
 
         // Overflowing head_shards * shard_rows must return Err without panicking.
         let overflow_head = base_text.replace(" 2 4", &format!(" {} 2", usize::MAX));
-        assert!(WhisperManifest::parse(Path::new("/tmp/p"), &overflow_head, base_host, enc).is_err());
+        assert!(WhisperManifest::parse(Path::new("/tmp/p"), &overflow_head, base_host.clone(), enc.clone()).is_err());
+
+        // Overflowing max_pos * d must return Err without panicking.
+        let overflow_pos =
+            base_text.replace(" 1 1 1 1 8 16 32", &format!(" 1 1 1 1 8 {} 32", 1usize << (usize::BITS - 4)));
+        assert!(WhisperManifest::parse(Path::new("/tmp/p"), &overflow_pos, base_host.clone(), enc.clone()).is_err());
+
+        // Overflowing N_FREQ * n_mels must return Err without panicking.
+        let overflow_mels = base_text.replace("dims 8 16 ", &format!("dims {} 16 ", usize::MAX / N_FREQ + 1));
+        assert!(WhisperManifest::parse(Path::new("/tmp/p"), &overflow_mels, base_host, enc).is_err());
+    }
+
+    #[test]
+    fn decode_forced_rejects_overlong_sequence_before_running() {
+        let (d, ffn, vocab, t_frames) = (16usize, 32usize, 8usize, 4usize);
+        let (text, host) = synthetic_manifest_text(d, ffn, vocab, true, false);
+        let manifest =
+            WhisperManifest::parse(Path::new("/tmp/p"), &text, host, Some(PathBuf::from("/tmp/p/encoder"))).unwrap();
+        let graph_map: BTreeMap<String, usize> =
+            manifest.decoder_graph_entries().into_iter().enumerate().map(|(i, (n, _))| (n, i)).collect();
+        let embed = vec![0.1f32; vocab * d];
+        let pos = vec![0.05f32; manifest.max_pos * d];
+        let mut dec = WhisperDecoder::new(&manifest, &graph_map, embed, pos, t_frames, 1, false).unwrap();
+
+        struct PanicGraphs;
+        impl DecoderGraphs for PanicGraphs {
+            fn run_f32(&mut self, _: usize, _: &[f32], _: &mut [f32]) -> Result<u32> {
+                unreachable!("must fail before running graphs")
+            }
+            fn run_f32_with(&mut self, _: usize, _: impl FnOnce(&mut [f32]), _: impl FnOnce(&[f32])) -> Result<u32> {
+                unreachable!("must fail before running graphs")
+            }
+            fn run_shared_f32(&mut self, _: usize, _: usize, _: &[f32], _: &mut [f32]) -> Result<u64> {
+                unreachable!("must fail before running graphs")
+            }
+            fn is_direct_f32(&mut self, _: usize) -> bool {
+                false
+            }
+        }
+
+        let mut timer = StageTimer::default();
+        let forced = vec![1i32; manifest.max_pos + 2];
+        let err = dec.decode_forced(&mut PanicGraphs, &forced, None, &mut timer).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::OutOfRange);
+        assert_eq!(timer.calls, 0);
     }
 
     #[test]

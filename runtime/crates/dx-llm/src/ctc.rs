@@ -46,7 +46,7 @@ pub struct CtcDims {
 impl CtcDims {
     /// Fewest input frames a clip may have: each subsampling layer halves them and needs at least one.
     pub fn min_frames(&self) -> usize {
-        1 << self.subsample_layers.len().min(16)
+        u32::try_from(self.subsample_layers.len()).ok().and_then(|n| 1usize.checked_shl(n)).unwrap_or(usize::MAX)
     }
 
     pub fn load(pack: &Path) -> Result<Self> {
@@ -90,6 +90,7 @@ impl CtcDims {
             || !vocab.is_multiple_of(ctc_shard)
             || seq_len == 0
             || max_pos + 1 < context_size
+            || subsample_layers.len() > 16
         {
             return Err(invalid(&path));
         }
@@ -651,6 +652,9 @@ fn glu_rows(src: &[f32], rows: usize, half: usize, out: &mut [f32]) {
 }
 
 fn depthwise_conv1d_silu(x: &[f32], rows: usize, ch: usize, w: &[f32], b: &[f32], stride: usize) -> (usize, Vec<f32>) {
+    if rows == 0 {
+        return (0, Vec::new());
+    }
     let pad = (DW_KERNEL - 1) / 2;
     let out_rows = (rows + 2 * pad - DW_KERNEL) / stride + 1;
     let mut out = vec![0.0f32; out_rows * ch];
@@ -881,6 +885,9 @@ pub fn encode_with_backend<B: LinearBackend>(
         add_bias_rows(&mut cv_out, &lay.b_pw2, t_dw);
         if is_sub {
             let t_half = t / 2;
+            if t_half == 0 {
+                return Err(Error::invalid("CTC input too short for subsampling layers"));
+            }
             let mut next_h = vec![0.0f32; t_half * d];
             for r in 0..t_half {
                 for c in 0..d {
@@ -1255,5 +1262,29 @@ mod tests {
         p.write("dims.txt", format!("2 2 2 1 2 1 1 {big_vocab} {big_vocab} 1\n"));
         write_f32("io_aux.f32", 1, 0.0);
         assert!(CtcPack::load(&p.0).is_err(), "expected CtcPack::load to reject overflowing d + v + d");
+    }
+
+    #[test]
+    fn ctc_rejects_more_than_16_subsampling_layers_and_enforces_exact_min_frames() {
+        let p = crate::TestPack::new("speech-subsampling");
+        let sub: String = (0..18).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+        p.write("dims.txt", format!("18 8 16 2 4 4 8 8 4 4 {sub}\n"));
+        assert!(CtcDims::load(&p.0).is_err(), "expected CtcDims::load to reject > 16 subsampling layers");
+
+        let direct = CtcDims {
+            layers: 18,
+            d_model: 8,
+            f_model: 16,
+            heads: 2,
+            head_dim: 4,
+            context_size: 4,
+            max_pos: 8,
+            vocab: 8,
+            ctc_shard: 4,
+            seq_len: 4,
+            subsample_layers: (0..18).collect(),
+        };
+        assert_eq!(direct.min_frames(), 1 << 18);
+        assert_eq!(depthwise_conv1d_silu(&[], 0, 16, &vec![0.0; 16 * DW_KERNEL], &vec![0.0; 16], 2), (0, Vec::new()));
     }
 }

@@ -129,7 +129,9 @@ fn tiled_layer_norm_preserves_fp64_order() {
 fn tiled_zero_offset_grid_matches_reference_bytes_and_gains() {
     let rows = 125;
     let mut x: Vec<_> = (0..rows * WIDTH).map(|i| ((i * 3571 % 64_993) as f32 - 32_000.0) / 31_937.0).collect();
-    for (row, value) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0].into_iter().enumerate() {
+    for (row, value) in
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, f32::from_bits(0x3ff3_e500)].into_iter().enumerate()
+    {
         x[row * WIDTH] = value;
     }
     let mut hi = vec![0; x.len()];
@@ -137,7 +139,7 @@ fn tiled_zero_offset_grid_matches_reference_bytes_and_gains() {
     let mut want_gain = vec![0.0; rows];
     let mut got_gain = want_gain.clone();
     for simd in available_levels() {
-        for (inv, dynamic) in [(127.0, true), (127.0, false), (127.589_4, false)] {
+        for (inv, dynamic) in [(127.0, true), (127.0, false), (127.589_4, false), (34.375, false)] {
             let mode = if dynamic {
                 WhisperInputMode::DynamicOnePlane { inv, off: 0.0 }
             } else {

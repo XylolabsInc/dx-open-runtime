@@ -359,9 +359,9 @@ unsafe fn pack_zero_offset_avx512(x: &[f32], width: usize, gains: &mut [f32], ds
         } else {
             gains.fill(1.0);
         }
-        // FP24 supplies 16 significant bits. A grid with at most nine significant bits
-        // gives an exact FP32 product at all magnitudes that can change a quantized byte.
-        let exact_f32 = inv.to_bits() & 0x7fff == 0;
+        // FP24 supplies 16 significant bits. A grid with at most eight significant bits
+        // gives an exact FP32 product (16 + 8 = 24 bits) at all magnitudes.
+        let exact_f32 = inv.to_bits() & 0xffff == 0;
         let wide_inv = _mm512_set1_pd(f64::from(inv));
         let inv = _mm512_set1_ps(inv);
         for (channel, dst) in dst.chunks_exact_mut(rows * DIM).enumerate() {
@@ -461,7 +461,7 @@ unsafe fn pack_zero_offset_avx2(x: &[f32], width: usize, gains: &mut [f32], dst:
         } else {
             gains.fill(1.0);
         }
-        let exact_f32 = inv.to_bits() & 0x7fff == 0;
+        let exact_f32 = inv.to_bits() & 0xffff == 0;
         let wide_inv = _mm256_set1_pd(f64::from(inv));
         let inv = _mm256_set1_ps(inv);
         for (channel, dst) in dst.chunks_exact_mut(rows * DIM).enumerate() {
@@ -979,6 +979,18 @@ mod tests {
                 blk2.scatter(&mut out2, width, offset, |_| {});
                 assert_bits_eq(&out2, &out512, &format!("query_panel q_live={q_live} plan={plan_idx}"));
             }
+        }
+    }
+
+    #[test]
+    fn pack_zero_offset_nine_bit_inv_matches_fp64_fp24() {
+        let x = [60203.0_f32 / 65536.0_f32; DIM];
+        for simd in [WhisperSimd::detect_avx512(), WhisperSimd::detect_avx2()].into_iter().flatten() {
+            let mut gains = [0.0_f32; 1];
+            let mut dst = [0_u8; DIM];
+            simd.pack_zero_offset(&x, DIM, &mut gains, &mut dst, 95.25_f32, false);
+            assert_eq!(dst[0] as i8, 87, "level={} double-rounded 9-bit inv", simd.level());
+            assert!(dst.iter().all(|&b| b as i8 == 87));
         }
     }
 }

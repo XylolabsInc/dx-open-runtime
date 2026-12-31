@@ -100,6 +100,9 @@ impl Options {
             }
             i += 1;
         }
+        if o.warmup.checked_add(o.runs).is_none() {
+            return Err(Error::invalid("--warmup + --runs overflows"));
+        }
         Ok(Some(o))
     }
 }
@@ -199,7 +202,7 @@ fn write_f32_file(path: &Path, data: &[f32]) -> Result<()> {
     fs::write(path, bytemuck::cast_slice(data)).map_err(|e| Error::system(&format!("write {}", path.display()), &e))
 }
 
-fn read_forced_ids(path: &Path, vocab: usize) -> Result<Vec<i32>> {
+fn read_forced_ids(path: &Path, vocab: usize, max_pos: usize) -> Result<Vec<i32>> {
     let text = fs::read_to_string(path).map_err(|e| Error::system(&format!("read {}", path.display()), &e))?;
     let ids: Vec<i32> = text
         .split_whitespace()
@@ -209,6 +212,13 @@ fn read_forced_ids(path: &Path, vocab: usize) -> Result<Vec<i32>> {
         .collect::<Result<_>>()?;
     if ids.len() < 2 {
         return Err(Error::invalid(format!("{} must contain at least 2 token IDs", path.display())));
+    }
+    if ids.len() - 1 > max_pos {
+        return Err(Error::range(format!(
+            "{} has {} forced decode steps, exceeding max_pos {max_pos}",
+            path.display(),
+            ids.len() - 1
+        )));
     }
     if ids.iter().any(|&t| t < 0 || (t as usize) >= vocab) {
         return Err(Error::invalid(format!("token ID out of vocab range in {}", path.display())));
@@ -253,7 +263,8 @@ fn run_and_write_outputs(
         Ok(())
     };
 
-    for run_idx in 0..(o.warmup + o.runs) {
+    let total_runs = o.warmup.checked_add(o.runs).ok_or_else(|| Error::invalid("--warmup + --runs overflows"))?;
+    for run_idx in 0..total_runs {
         let do_dump = o.dump && run_idx == 0;
         let (out, inplace) = run_one(do_dump)?;
         inplace_io = inplace;
@@ -368,7 +379,7 @@ fn run(o: Options) -> Result<()> {
         None => None,
     };
     let forced = match &o.force {
-        Some(path) => Some(read_forced_ids(path, manifest.vocab)?),
+        Some(path) => Some(read_forced_ids(path, manifest.vocab, manifest.max_pos)?),
         None => None,
     };
 
@@ -528,5 +539,47 @@ mod tests {
             assert!(!outdir.join(file).exists(), "output file {file} must not be written after a core error");
         }
         let _ = fs::remove_dir_all(&outdir);
+    }
+
+    #[test]
+    fn warmup_plus_runs_overflow_is_rejected() {
+        let max = usize::MAX.to_string();
+        assert!(parse(&["run", "p", "a.f32", "o", "--warmup", &max, "--runs", "1"]).is_err());
+
+        let o = Options {
+            pack: PathBuf::from("pack"),
+            audio: PathBuf::from("speech.f32"),
+            outdir: std::env::temp_dir().join(format!("dx-open-whisper-ovf-{}", std::process::id())),
+            runs: 1,
+            warmup: usize::MAX,
+            max_new: 16,
+            enc_only: false,
+            enc_file: None,
+            force: None,
+            dump: false,
+            allow_generic_build: false,
+        };
+        let meta = RunMeta {
+            model: "whisper-test".to_owned(),
+            encoder_kind: EncoderKind::ThreeCore,
+            encoder_batch3: true,
+            residency: Residency::default(),
+            fast_only: true,
+            load_s: 0.1,
+            threads: 1,
+            prompt_tokens: 2,
+            paths: Vec::new(),
+        };
+        assert!(run_and_write_outputs(&o, meta, |_dump| unreachable!("must fail before running")).is_err());
+    }
+
+    #[test]
+    fn read_forced_ids_rejects_sequence_exceeding_max_pos() {
+        let path = std::env::temp_dir().join(format!("dx-open-whisper-forced-{}.txt", std::process::id()));
+        fs::write(&path, "1 2 3 4 5\n").unwrap();
+        assert!(read_forced_ids(&path, 16, 4).is_ok());
+        let err = read_forced_ids(&path, 16, 3).unwrap_err();
+        assert_eq!(err.kind, dx_llm::ErrorKind::OutOfRange);
+        let _ = fs::remove_file(&path);
     }
 }
