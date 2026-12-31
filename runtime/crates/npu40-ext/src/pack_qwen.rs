@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Unified `.n40pack` (`N40P` v1/v2) multi-core LLM runner for PCIe NPU card,
 //! supporting `Qwen2_5` (QKV bias), `Qwen3` (per-head Q/K RMSNorm), `Qwen3_5` (hybrid Gated

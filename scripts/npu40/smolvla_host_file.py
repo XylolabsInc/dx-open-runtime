@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+# SPDX-License-Identifier: Apache-2.0
 """Write the host tensors of `npu40-rt smolvla` from the lerobot/smolvla_base checkpoint: token embeddings, image positions and norms,
 as they are stored there. usage: smolvla_host_file.py model.safetensors smolvla_host.safetensors"""
 import json

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `.n40pack` (`N40P` v2) multi-core LLM runner for KRAFTON `Raon-1-nano` on PCIe NPU card
 //! (`PCIe NPU card`), supporting 4-stream `Raon_mHC`, hybrid 18 RDA (short conv + V-first delta rule)

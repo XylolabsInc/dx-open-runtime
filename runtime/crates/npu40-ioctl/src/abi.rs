@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Binary-compatible UAPI structs and ioctl numbers matching the public
 //! `npu40_open` kernel ABI (`npu40_open_uapi.h`) `FAST_ABI v1`.

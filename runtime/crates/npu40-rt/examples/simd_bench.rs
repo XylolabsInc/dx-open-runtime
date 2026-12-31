@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Reproducible release-mode microbenchmark comparing exact scalar baselines vs SIMD fast paths
 //! (NEON on aarch64, AVX2/FMA/AVX-512/F16C on x86-64) across all host inference kernels:

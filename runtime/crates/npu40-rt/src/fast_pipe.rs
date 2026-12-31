@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Zero-copy `SharedIoArena` and double-buffered async submission pipeline (`DoubleBufferedPipeline`)
 //! across `Single`, `Multi`, `Global4`, and `Global8` core modes.

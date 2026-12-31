@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust dynamic-resolution Qwen3-VL (`2B / 4B / 8B`) Vision-Language runner for PCIe NPU card.
 //!

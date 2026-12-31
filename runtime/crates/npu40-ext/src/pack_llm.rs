@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Unified `.n40pack` (`N40P` v1/v2) multi-core LLM runtime for PCIe NPU card, supporting
 //! `Gemma4` (`E2B`, `E4B`, `12B`), `Llama3` (`A.X-3.1-Light`), `Qwen2_5`, `Qwen3`, and `Qwen3_5`

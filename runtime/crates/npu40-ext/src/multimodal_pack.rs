@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Generalized `.n40pack` multimodal sidecar loaders (`--vision-pack` / `--audio-pack`) and
 //! prompt-embedding / 3D M-RoPE splicers supporting models beyond Gemma 4:

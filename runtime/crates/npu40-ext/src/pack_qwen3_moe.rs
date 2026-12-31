@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `.n40pack` runner for Qwen3-30B-A3B and its sisters (`ArchFamily::Qwen3MoE`,
 //! `model_type = "qwen3_moe"`): Qwen3-30B-A3B, Qwen3-30B-A3B-Instruct-2507, and

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `.n40pack` multi-core runner for `Inkling-2-Mini` (`ArchFamily::Inkling2Loop`) on Vendor
 //! PCIe NPU card (PCIe NPU card) across `Device`, `Mock`, and `CpuSim` backends.

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Synthetic golden-tensor & MockDevice end-to-end integration tests for generalized
 //! `.n40pack` multimodal sidecars (`--vision-pack` and `--audio-pack`) beyond Gemma 4:

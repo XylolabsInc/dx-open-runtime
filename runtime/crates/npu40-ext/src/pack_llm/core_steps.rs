@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `pack-cores`: keep a chosen subset of the eight local cores busy with one projection's
 //! programs, for a set time per step. It exists to read the card's power per busy core.

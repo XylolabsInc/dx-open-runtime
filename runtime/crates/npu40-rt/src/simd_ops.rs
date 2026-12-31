@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! High-throughput host-side SIMD neural-network kernels for PCIe NPU card hybrid / LLM / VLM /
 //! ASR execution, with runtime AVX-512F / AVX2+FMA (x86-64), NEON (aarch64), and exact scalar

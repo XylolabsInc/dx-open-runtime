@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `.n40pack` multi-core runner for `Nemotron-Labs-Cascade-3-30B-A3B` (`ArchFamily::NemotronH`)
 //! on PCIe NPU card across `Device`, `Mock`, and `CpuSim` backends.

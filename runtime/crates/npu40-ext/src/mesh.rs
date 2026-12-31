@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Multi-card (`/dev/npu40_0..N`, 1-8 PCIe NPU cards) Tensor-Parallel and Pipeline-Parallel
 //! partition planner and collective reduction executor (`MeshCoordinator`).

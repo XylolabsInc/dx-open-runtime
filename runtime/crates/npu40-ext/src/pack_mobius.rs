@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Pure decision-model parsing, temperature lookup, softmax, and answer formatting for
 //! `mobius-1` (`ArchFamily::MobiusDecision`).

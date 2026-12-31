@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! High-throughput FP32 <-> INT8 and FP32 <-> FP16 quantization/dequantization with runtime
 //! AVX-512 / AVX2 / F16C (x86-64) and NEON (aarch64) SIMD dispatch.

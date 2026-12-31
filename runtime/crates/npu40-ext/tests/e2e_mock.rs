@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end integration tests: `@MMA xylo_ext` extraction on N40v8, zero-copy `mmap`
 //! `.n40pack` reading/verification, chunk streaming, and `HybridGraphExecutor` on `MockDevice`.

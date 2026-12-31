@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust dynamic-resolution `Qwen2.5-VL` Vision-Language runner and window-attention
 //! frontend for PCIe NPU card.

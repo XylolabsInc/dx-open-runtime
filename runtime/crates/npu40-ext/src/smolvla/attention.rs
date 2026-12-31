@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Attention on the host. Every head of SmolVLA is 64 wide. Keys are packed 16 rows to a tile and
 //! values by head, so scores and sums run along vector registers.

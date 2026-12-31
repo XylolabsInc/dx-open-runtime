@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Share DMA setup across independent one-row programs. The program for a slot always
 //! uses the same addresses, including when it hits in a borrowed prompt frame.

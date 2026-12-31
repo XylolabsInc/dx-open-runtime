@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! `.n40pack` multi-core runner for `Qwen/Qwen4-35B-A3B` (`ArchFamily::Qwen4MoE`) and
 //! `Qwen/Qwen3.6-35B-A3B` / `Ornith-1.5-35B-A3B` (`ArchFamily::Qwen35MoE`) on PCIe NPU card

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Dense prompt workers. The caller owns even blocks and a scoped thread owns odd
 //! blocks. Each owns its activations and, on the device, one slot except for M=1 programs.

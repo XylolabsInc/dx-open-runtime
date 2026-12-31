@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0 */
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * PCIe NPU card Open Runtime - C ABI Header (libnpu40_open_rt)
  *

@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Reading the next layer's KV cache into the CPU caches while the NPU runs (on by default,
 //! `NPU40_KV_TOUCH=0` turns it off).

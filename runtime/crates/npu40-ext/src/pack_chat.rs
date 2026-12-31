@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 // pack-llm accepts one user message and always opens an assistant turn. Each renderer
