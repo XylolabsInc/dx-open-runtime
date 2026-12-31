@@ -1,0 +1,16 @@
+[package]
+name = "xyloq-c"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+xyloq = { path = ".." }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

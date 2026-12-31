@@ -1,0 +1,1 @@
+{"split":[{"entry":"forward","inputs":{"tokens":{"data":[0,1,2,7,5,2],"dtype":"int64","shape":[2,3]}}},{"entry":"forward","inputs":{"history":{"call":0,"output":"history"},"tokens":{"data":[1,2,5,5,2,1],"dtype":"int64","shape":[2,3]}}}],"whole":[{"entry":"forward","inputs":{"tokens":{"data":[0,1,2,1,2,5,7,5,2,5,2,1],"dtype":"int64","shape":[2,6]}}}]}

@@ -1,0 +1,24 @@
+{
+  "suite_go_seconds_strictly_below": 600,
+  "suite_operation_timeout_seconds": 540,
+  "adapter_case_timeout_seconds": 20,
+  "float32_and_float64": {"atol": 0.000002, "rtol": 0.00002},
+  "float16": {"atol": 0.001, "rtol": 0.001},
+  "bfloat16": {"atol": 0.008, "rtol": 0.008},
+  "integers_and_booleans": "exact",
+  "shape_dtype_and_output_keys": "exact",
+  "nonfinite": "fail",
+  "card": {
+    "sandbox_stop_seconds": 40,
+    "hot_temp_c": 75,
+    "dxcli_delays_seconds": [0.5, 0.6],
+    "hot_read_count_inclusive": [2, 4],
+    "hot_wall_seconds_strictly_below": 13,
+    "actual_min_stand_in_seconds": 0.49,
+    "late_budget_seconds": 7.3,
+    "deadline_case_good_margin_seconds": 0.0,
+    "deadline_case_bad_margin_seconds": -0.01,
+    "cool_boundary_seconds": 14.0,
+    "cool_above_boundary_seconds": 14.1
+  }
+}

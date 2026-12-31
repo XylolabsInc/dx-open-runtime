@@ -1,0 +1,684 @@
+[
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/external.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/measured.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/unmarked.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/optional.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/newVersion.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongPromise.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tensorSchedule.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/trailing.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/shortMember.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotCount.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyTable.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/memberCount.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/absentPhase.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/noBinding.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/maxKey.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/inputAlias.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/scheduleDigest.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/unusedInit.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasViaPatch.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/onlyViaPatch.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasViaColumn.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/onlyViaColumn.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/alignment63.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/reuse.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word1.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word2.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word4.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word8.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/signedExtremes.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/variantOrder.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective0.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch0.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective1.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch1.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective2.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch2.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective3.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch3.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/invalidVariantInput.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/mixedWordOverlap.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badWord.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badMode.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badInstance.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateTag.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/fieldsOverlap.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastWord.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/sourcePastWord.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyField.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wideField.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/shift64.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/expectedOverflow.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongExpected.xyloq",
+    "stage": "verify"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastImage.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/misalignedWord.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unaligned16.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostSource.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tensorImage.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingSource.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotOverflow.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotSpace.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostDomain.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badDevice.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/zeroExtent.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hugeExtent.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initialLength.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownInit.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initPort.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/liveAlias.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/livePhaseAlias.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badPortCount.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingRange.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingOffset.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingOverflow.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingDtype.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingPatched.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingFresh.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateKey.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unsortedKey.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/noColumns.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateColumn.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/columnOrder.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/noVariant.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateVariant.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyVariant.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badTableRef.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingParent.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/parentAfter.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateMember.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/absentPhasePC.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastPhase.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastEntry.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastReentry.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingImage.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/launchHost.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongLaunchDevice.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/readTwice.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/freshRead.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/overwrite.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/futureStep.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/depTwice.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownEngine.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/copyLength.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownHost.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongHost.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostArity.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/lostOutput.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/notRequired.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/optionalState.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/futureState.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initMismatch.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/backwards.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/collapsed.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/negative.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tooWide.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/maxBytes.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/dimensionArity.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/boolBound.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/parallel.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossTime.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/sharedMutable.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossPatch.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/inPlace.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasDtype.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/fitState.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/shortState.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/closure.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/closurePlusDraft.xyloq",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureCapture.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureVersion.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureCode.xyloq",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/parallel.xyloq",
+    "request": "conformance/vectors/requests/allow/sharedConstant.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossTime.xyloq",
+    "request": "conformance/vectors/requests/refuse/parallelOverlap.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/crossPatch.xyloq",
+    "request": "conformance/vectors/requests/refuse/sharedPatch.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/sharedMutable.xyloq",
+    "request": "conformance/vectors/requests/refuse/sharedOutput.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/inPlace.xyloq",
+    "request": "conformance/vectors/requests/allow/inPlace.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/fitState.xyloq",
+    "request": "conformance/vectors/requests/allow/fitState.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/shortState.xyloq",
+    "request": "conformance/vectors/requests/refuse/shortState.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/resetEntries.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/unknownReset.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/emptyReset.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/allow/first.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/allow/second.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/concurrentOverlap.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/absentVariant.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/outOfRange.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/keyHole.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/unsignedOverflow.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/maxKey.xyloq",
+    "request": "conformance/vectors/requests/allow/keyAtMaximum.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/missingKey.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "request": "conformance/vectors/requests/refuse/missingPermission.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "request": "conformance/vectors/requests/allow/explicitMeasurement.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/noBinding.xyloq",
+    "request": "conformance/vectors/requests/allow/noTable.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/empty.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/initial.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/atMax.json",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/pastMax.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/belowInitial.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/wrongRank.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/wrongType.json",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/literalChanged.json",
+    "stage": "admission"
+  }
+]

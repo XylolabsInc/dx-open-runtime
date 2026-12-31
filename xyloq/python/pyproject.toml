@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xyloq"
+version = "0.1.0"
+description = "Reader, writer and reference evaluator for XyloQ model files"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Jiyong Youn" }, { name = "Xylolabs Inc." }]
+
+[project.optional-dependencies]
+graph = ["numpy>=1.24"]
+signatures = ["cryptography>=41", "PyNaCl>=1.5"]
+
+[tool.setuptools]
+packages = ["xyloq"]
+
+[tool.setuptools.package-data]
+xyloq = ["previous.json"]

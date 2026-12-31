@@ -1,0 +1,2198 @@
+[
+  {
+    "file": "examples/adaptive_loop.cap_two.xyloq",
+    "sha256": "22dd664812010a4c6810724d469ff58bc9b93f560442b99d2afbfe5a8a2f8c0f",
+    "root": "94590350d259b1cf64ccd89a3e4fe27b59d836d9e1b69bd6ba11fa15c2b56bf0",
+    "subject": "9a8b6a93a167b9b550e0b313751b9834f1166dedf831ad224b83cac5423048b9",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/adaptive_loop.split.xyloq",
+    "sha256": "f569d1b91922ddc65e5a896bd0dc9e7d4fc600124f086da6382b6c188b4b5377",
+    "root": "ddf9ae552915f01c8faec0f4149665aa4193d34504e499d19569ee88abbb1ca7",
+    "subject": "276d6b2c9c982c464c0a88fbb33f21000dd010ef3ea3c07fdfe87489ca19226d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/adaptive_loop.whole.xyloq",
+    "sha256": "9e21cd4d94a913d971dcf7dac83a26f64399cb3cb31d037d60f47a1cdf8695b5",
+    "root": "e3268c6171199f82996bd35c619e10c94b75fad904478efb8b8abe570ca808e3",
+    "subject": "af854df78bd33726d1c6c8aa849eac578547689754f331d79f506de025449d5b",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/block_diffusion.already_filled.xyloq",
+    "sha256": "6edcb41e1d7fa60501cd1489c0e5577222f389c5aaa0e5e690bf6e4322989ff5",
+    "root": "4711c4d9c6969f01e0fd5f23336a301b6116b1e5410559feb32da51625b67c44",
+    "subject": "bf059c584e5458cf078d49a31982b3a7e49f497b85c228a3408dc43797b379f2",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/block_diffusion.budget_stop.xyloq",
+    "sha256": "f8a34db9c1313c0a64e9a990a5e5e47265c363c8c0cd264a70eb8a64efcb5118",
+    "root": "69f2bd55d1f8c677dcc25464e4fa727f48b9cd3ebcf5919bb7809b543bdcd078",
+    "subject": "1a9725210d7b8708945296168419d058c265a171df8450c91fd744353d6006e8",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/block_diffusion.two_blocks.xyloq",
+    "sha256": "703f867aa52f2589559c11aca82144e4ad54a68554aa1880b28e58d851f3a17d",
+    "root": "62759f3f0ed3404d8fcffb553d733854df4ea442c9c56cd94c78865c83b98c6d",
+    "subject": "2c543b8bd177a293cdc10384d1388aff795f9f475ddd08621972b2d043ebb37b",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/brain.xyloq",
+    "sha256": "3cb5d1e65f1e9c885b3c4de841a98b7d231e329be5e7bfd506fad4d51f3df077",
+    "root": "906a53cb83f60f40ce34f60806eac9e16a1bceb440180bcc9f2dc26a4b380329",
+    "subject": "cbb707d71b86254fd381e4f2a4e1d527f6d85fd59f8930e1fef79637407b1748",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/convolution.even_image.xyloq",
+    "sha256": "e1ef599bc24350663004b89cd84ded7241dee4683386886244ce8242e8d7a28d",
+    "root": "159452f3bdfb5881f9f29377cf315882eeb42bcb4fcdcaa0f29929c3b9319482",
+    "subject": "7a288724271dd482b56b78cf4c3948402247ade9b5e4ef192bd8b11b652458ba",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/convolution.odd_image.xyloq",
+    "sha256": "792ad5ebc845c963a363481c6cbb95f7d56427c203348aeac8d4143766c47940",
+    "root": "9d4212956ae6bb4361c2d3c6651af2c8cdfb518f66bedffb5cb4af1447e3142a",
+    "subject": "34736d74a22753f571ea035ba0a7e59306baead8849c4847fc73b82d89b7f20f",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/convolutions.xyloq",
+    "sha256": "5378cb7b0cb8eb35456bdac74a96485df83435258657609cdc5276bca5dc6fcf",
+    "root": "f11606a9cf7ed16dad6876aa164fb7b67a06f8f3b1a66326c54230ee9cf97165",
+    "subject": "529dfa02ffd3f6adee769fcbd6e827e6247e1015a8db1653939781188d8a74a1",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/counter.xyloq",
+    "sha256": "7519f27084618fa0b769af2414f6294bd120678827d3ddf385dc3660e2556b4b",
+    "root": "cca0bd959d8aea35c7f095fd5cd188274f311cbc3eb6521264c418fb6f53cbd1",
+    "subject": "b1abf5881183774d11884ed79b7114da7811555367923ab8d28d9dea6a2bd863",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/decision_embedding.decide.xyloq",
+    "sha256": "4b95e6daf6341f7a32e080217ec85a46c422e9116ab7c5a4aadd5bf3f98f2b00",
+    "root": "e8130b08d774c6a1207167f43f57eba394c11ef1b473da47d3f85279a8ec253f",
+    "subject": "da9a1c4c9f01011a656e7fb7e763e9607511d81149a097dd6bfb63d67b3afa98",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/decision_embedding.encode.xyloq",
+    "sha256": "22cff315f26fcee5cea6882eea8869453cdefcc19d7d46e528485a1387fd2eb8",
+    "root": "9892f187b7f1e380907a3ff1b6873a488fe42d07478991ed91995f93f3ba9718",
+    "subject": "d1e473f06d180de2626caf32bd2f1b379c2dc66559ec86df69ae8c8bfe2b671a",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/decision_embedding.one_option.xyloq",
+    "sha256": "b22a62f14678e5bdc049c219f777fed570349712ab5383c6451198d406149dd3",
+    "root": "5f3c69b7bf406b1f81be8ca510f77065518216019ec911208d9d753bf3035d16",
+    "subject": "f962aa96f5281461a28d88058b4e7071af4b6ef315393b6d67d79b502dd29512",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/depth.xyloq",
+    "sha256": "02286010840a82a554abb89966d57c5194e4c8d6c4d83dcaad73b3da02dbb861",
+    "root": "66ce39e73cfda78649f52e482032e591bc18fed17abdd7581756c0e490874077",
+    "subject": "adff131576fd9a4a16a70fef8cb114ecc7ac0ccc4b84a2d4b7d080102e8c95d2",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/detached.xyloq",
+    "sha256": "3bccb88571a647cc0f6b048b739123fc29d2c7908d4fb7b1e05a40b694b0d728",
+    "root": "080f9681e3601db051ded28393bc95400ac2cef0d6eeed09ba32fcff859dcfd7",
+    "subject": "f05cad4aa81243af25745709f53c76f6e87b1228e02a453fd17332d879a3fbcf",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/dropout.xyloq",
+    "sha256": "a60a547dc1fcfb62383fc292297b02837bc9518a246a20596feee1dbc50a806d",
+    "root": "2121a0a4e355bf97d7ed313afb8e89f73022e8874e976d0dede0f673033630cf",
+    "subject": "92c15f314ab540be12777fc6dcce549a2076a2944d8c3dd90ca6f84250674aa1",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/exact.xyloq",
+    "sha256": "3f8a4b8f249f0c76197d23cd10fba6eb81b8b93be04bff62e0a815cf994c9223",
+    "root": "1f0744809ffbae3c3c83f088dc0003cf4f6ce134bfebdde533d0316b6b002ca1",
+    "subject": "f05cad4aa81243af25745709f53c76f6e87b1228e02a453fd17332d879a3fbcf",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/experts.xyloq",
+    "sha256": "530c61f53d4a51470c8479eb73d90e5605bcb2f0c4aff62ef8cbbb2aa7cb46cd",
+    "root": "3960b5d79bd77568a4c15266a154b2a166b93b8664c50744c04285e8727eeb59",
+    "subject": "1a699c404bdf6819a284b44bc078c2755ba6369a1cc9dc22b6c1685475faf8ba",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/features.xyloq",
+    "sha256": "79455804630bfc525b8897acf02d473461ae530d63934d838c5e9a5189ddb794",
+    "root": "f58d3e61610d46c0cad057f73a6a35385e4ad6da8922de4dd624a9aae79a2639",
+    "subject": "0d29bf17485baea9dabaf29afdfcf1d5c893dbc6c302bed8db6fe539d396d571",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/flow_action.three_views.xyloq",
+    "sha256": "77a5d584759bf2f6ccb2cd2d1547fbfdb8638857ff3054d8506e9de1dcd6064f",
+    "root": "a79dafebb8ba5531df9bba5afaaafcdff4894ec06fe6e9cef42a25dec3908421",
+    "subject": "a094c39ffc138cd45035bfbd2160e988d6da3c33695ef8142c83bf4c6a3ac30d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/flow_action.zero_steps.xyloq",
+    "sha256": "d4d8c520b221f3f8495bb6ce4fe3f56efa5c11fd01b1d09449dc566a029e0b84",
+    "root": "d51c15b01f020d41d5a089080107284c93d685300ccd5d687e803f6d8cc02919",
+    "subject": "7c74a3aab0d4bade89a66011d6f9811f2e59a541fc6a4eed410ba02c25d221d4",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/gated.xyloq",
+    "sha256": "b620a2f0a6f88e424cc61be863db10dd1e7b1ef6e9c60462cda673d857befd6b",
+    "root": "5644dd95284b16205a54ace269ced9fa9decc95be39f17ace0c0053a8d87fda6",
+    "subject": "a1591510a29878261a0c9810f98d1274b037afc2b8a2c2d308b6aa6836127759",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/gated_deltanet.nonzero_initial.xyloq",
+    "sha256": "547d756bd6589e74dc595d6a296d4d09b7c1ccf34b7a914399a377e84db5b62a",
+    "root": "5661f98572d0915b8ab0a3a93b3a9a719d9699cb07e5e19a574716928d0b5e0e",
+    "subject": "05279620269d86ab80fcc73c80af7c830d225fb691b6f1a9afbcc6d2f2e20e80",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/gated_deltanet.split.xyloq",
+    "sha256": "a6a33b0d700ee57b0d5c1f67a4fb640c393c8d875692f9d55ee515a581c3ae6b",
+    "root": "d71723893a5a1d99fbff74b944cbd80178cc762e80cf48cd457720b8593561ac",
+    "subject": "d324cf035423088085eda8172d6bb55d50d8ee96e1bc5e95553c0f75446b11d1",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/gated_deltanet.whole.xyloq",
+    "sha256": "c0494f5717d26b884dbbf702b97d3558311fb1d644e10a247c6986119db6f1a2",
+    "root": "1fa863145b30f95f9e8a4ff36af565cffed9523b078bcf1917c039b3d44e51b2",
+    "subject": "05d7f4632f9337c4325fb2e7decdfbecc8f3542af628e5779f1a0fc747ae94d7",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/grouped_moe.dispatch_many.xyloq",
+    "sha256": "3204b610b3ffa6eed20fe01007b025f5f17a69b68192633fc38649450afc3504",
+    "root": "4f5493e4ca5f682feae0c9dcf8d76be96fa7d53abcb9c1de16bb08834292a76f",
+    "subject": "fd4f5603cc4b5032565222a10a3955f2ff45c49cbb514d51c1d5c9b0c7301af6",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/grouped_moe.empty_experts.xyloq",
+    "sha256": "e1035233b48bfff54fd8053a93f8250750bfb2ab6f47a1364561d0e57639ba88",
+    "root": "8f234b836f0ea1da901db644a4a67605756bb877ed92e770abf2a3e493d4f0a2",
+    "subject": "d849c343bf5826cb264046035618f2bee580352a8abfc9e03d6165c29c0a5087",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/halting.xyloq",
+    "sha256": "303857b7ef2ba14662c78596e59da572687657c7a278c4c52f926a8742c9a723",
+    "root": "cff0bb4af13c623f896a6aad985a3b9188f467911b813a07a3751745e2d0b72d",
+    "subject": "18548a07c8fe71493091fad59f0fb04da31304ac2e926d64b14f9d7a1df2adf1",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/halves.xyloq",
+    "sha256": "1252cea7086d491a3d7358c13ec7171ad1514bbb45fe6eada3690d804a48cac8",
+    "root": "733ecada3dcbd40aaa34c90c969b6f244abb615e49125463eef777da4f37bbb6",
+    "subject": "fed078781a0f65fb8c1b522f2db3777720860d05e86a2d2b97ec69f87ca85947",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/hyper_connections.single_position.xyloq",
+    "sha256": "35d975046c6ce7c47715b04a1a385ff45d4d7e053b6b4c8cdc2cd105e08c4b3b",
+    "root": "4796cac358c3c2893efe147f5aef4a7a1f022fb251ea42e6be75e9109399c3d0",
+    "subject": "8ef3a00dd9a9155dc58bbec8ae676e10129655f2834793fddc9ae50c3b203041",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/hyper_connections.two_stages.xyloq",
+    "sha256": "6a06ff3e7b74701d892678b77d16023616e4db9133f7033c0faa6bed8b9eb315",
+    "root": "936bccc2c656227f0bd9b018624b5c3262c1692dbc568c9be15c40eae1505bac",
+    "subject": "5986556ba21dc304920caacbe0b7a366084758699dc29902c661bbf7efa9e46c",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/library.xyloq",
+    "sha256": "417df29bcb80353ff46ef037175d9be71642ef4b958f6a9d307ba808f18554f4",
+    "root": "7988826f3b3916c9b3a1d1753fa13c9b250c7e2133b36f3d724ccfa7469bbb92",
+    "subject": "0e76b1e6b6ea14cf66d36da63445d8b5824396e5eaae687d40ae32d83c47af22",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/lookup_memory.split.xyloq",
+    "sha256": "aca8a5d0baef3ef734805b31a4d0125cfa188d8840a7f74f820f42ddf08047a7",
+    "root": "922ed4e86ddc955b745156c23474e382a89731cde12213d81a3129e0b31b946d",
+    "subject": "c1e5eb8955dd14af2634b7db408c587f48cef749472bad788d63c53e16423ea0",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/lookup_memory.whole.xyloq",
+    "sha256": "17a171a509b58908c5b83fbaa40e2b1ae2b4d3ac8c0cd3806465d9824eaf04a2",
+    "root": "2f7148c2e748bccac4d4de3a6d99bf13b5cbdcda70d3f3771ef4b18a5c47063e",
+    "subject": "21b405b61b271b8bf7e997619aed21112e488b6a606d918dbd3b1e77d6bbc0b8",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/measured.xyloq",
+    "sha256": "b5d6a17692bc07643b745caa385f4f428af724d8188f29bea87f86dafdd830c5",
+    "root": "5a149a93c48cf03695b601810e2ed4694dd47b843496634732de13e83474be5f",
+    "subject": "dc93c5df8ae01fb2651f7a333950c978e5385885419043f519352d10056cd31d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mesh.xyloq",
+    "sha256": "8b52189a2e418ca7e13c27af9f1393cba3d1922cb89f8adca184f4ff6df31103",
+    "root": "3949d6df76511e5625f17edfcbfe37a36dbd11edaead9ea167893c4d6575a2c2",
+    "subject": "dfdb8c07845c3d740d937f637b16bea0d4d9ca0a38bfbcaca99a86179e539c3d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mesh_projection.mesh.xyloq",
+    "sha256": "60217ad88d19d1bd327d63a92ec72bce659a464d58c7bd32ef5d95271291c4d3",
+    "root": "67fc973d44b02af8900b3794ac17d7843410750308594e902864fee5e801978b",
+    "subject": "a190b165be32e7d0d74c864374b64b541340f03d21992873694c10d10420fab8",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mesh_projection.single.xyloq",
+    "sha256": "e672ddadf534188da8e27606131bfa70a21df9956e3943dd627f264e34ac7297",
+    "root": "5f8c75fe9e191c68b8e78818faa16fa0730c97c71ddb11f071ba1595d2dd497b",
+    "subject": "f48ea3ba86103dbd9f47128cafe6d05d7073a50f4526c4352ae742e45604bb65",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mesh_projection.single_row.xyloq",
+    "sha256": "c60b59c85496e954213cd7f126a8468ccb7af11cf742e46a8d4d89fffa0d4253",
+    "root": "3686718d257ee2d4fc8392542b984c2f02eb02b9ef4ce07764ce4ba332cf94a3",
+    "subject": "e591e5658bd43bb47575425d205861714400f988a1b04437278f139761878d1d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mla.single_token.xyloq",
+    "sha256": "27ac4958cdee29d9c07170fbde3b3e230da0075c968c550e6512304b10397bac",
+    "root": "073c28072ad28969d0c669ab89b7b58c3c6344ac1e273878268c429edaeec0a2",
+    "subject": "4a80b29cac15c3970b3964677a733864a09d030b8c1f2a8e2b3882de9dde7918",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mla.split.xyloq",
+    "sha256": "d7c26945c69ed5d15012ca4fb0a72db011b96c81d292eaaaf9bb7c7905ca0b71",
+    "root": "f80e41f63ba527cc1829bc18d408f835fc9ddbc6b446277c47524b078794a801",
+    "subject": "427a006cdf1a2e9ec2a5bf4c8f6a50c2465542cd0046073ed113e850f2fe4173",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/mla.whole.xyloq",
+    "sha256": "7a93ad06568407d1d00c685033cfde10ceb67f9d360f54c638ee9b35b546e67f",
+    "root": "51058b424bc501fa014266f19fb7fff34a82402e662fe069e5290bd3585fa6ce",
+    "subject": "8feb40d89f6e6ed598efedcbc49797a2a26d48b2cd6cdd749361b671d03de70d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/multi_token_verify.mixed_acceptance.xyloq",
+    "sha256": "fe59b1352c280ec7015a1efc37151cd386012f1e84e6c7e8486e05ae084108f0",
+    "root": "778d35f5c4c7629cab49cd9238fd217e36bdb0d154ee678b0c228cd8191af7a2",
+    "subject": "7c1e6381e300a40fe637ced21d56cb694cd4ce47d8701e2acf59b5d223f1104a",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/multi_token_verify.speculation.xyloq",
+    "sha256": "06da4f3fc0ece526645ecc16eda872d184150973052ec919254beb59e84b6aa4",
+    "root": "a5b648fba909b168d6e94393700b9b2292d702797c0634ed02d551be24f0dd47",
+    "subject": "40cb4c664b550241acb59bb8f2e6d58b49904454b61fb2528e11f6c5295c2758",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/multimodal_merge.text_only.xyloq",
+    "sha256": "86fbda4e170af1bd15bd90093f991ac6d4621cf9d0fb911c1dbb291d986bb255",
+    "root": "17d76475ccb1782d70efdf82fb618e30be6a162d8e642196a82868aa01455a81",
+    "subject": "44f870f485853a8000559c724adefb99682472f9526496ef49b1393df3829e95",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/multimodal_merge.two_modalities.xyloq",
+    "sha256": "8ff498cf3114f73bf0cf85e516c97ee0fb5e61ce1a25c6fb4aeb4498b231ff77",
+    "root": "acb02e34051d69eb330d7f47bbc56d49ad5496371bcd38ae65f0fc1aa5394909",
+    "subject": "26e0f9ea6d6257648f8abf91945e025d55abdc247326163f79e83a7b73214697",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/multimodal_merge.vision_only_odd.xyloq",
+    "sha256": "6b28fece465717c13cb08235c043ae04eff2c7c3800fe62f96eda2371bf161cc",
+    "root": "d58f6bd9a5c5c9707fb227d95c095d968bb1399b709ff5b8fd683923f6845dd2",
+    "subject": "d385eaa07a66f0b9255a7c0df5cd5e3c0898fd36a15fea8f8d1a92dd9084d691",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/operations.xyloq",
+    "sha256": "e846df524f7ae999afd95d26d0adbe75e57107c36d40cf93d662aaaae9ac3d55",
+    "root": "3caf2ace54bd5f218393709734ef2f2c18715bac7db0345598bc17acaf7695f2",
+    "subject": "2c3b6c342de514fe5e502c7d37d1727db83fd83fceee7dc19486b4dabb1d690c",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/plane_rotated_linear.all_w6_codes.xyloq",
+    "sha256": "14bd1260e0894089d314f055da393efeafd31a9a3065daa68ebbc1a29bd06cf3",
+    "root": "ba11bdca5973610815eb532001b8beb2d09532d12b96903c302afba11c87f27b",
+    "subject": "2d299e9264480f1ca2559d2ae3a3d88909c117c3c191cbb8580ee48f829a6f40",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/plane_rotated_linear.rotation_and_saturation.xyloq",
+    "sha256": "bb5e616341f682338765460802580cd504a51963495b27b2fc2c51f258cbc605",
+    "root": "3c9207bd0e313622ba7ae2058c9899189f70279da79c3cfd08bf9f602d0308a7",
+    "subject": "bfbdd8d4cb16b500170ddd67192764982f831544ba12486b41734bb825c884b5",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/plane_rotated_linear.rotation_disabled.xyloq",
+    "sha256": "e01c32f4b7940143c8d5f432222ddf1512c1fa1adccee5c6ca53d09db79e027d",
+    "root": "2d8ec746c7a92419206f68a39f2d514834c6d653eaa46359d4cd5f9c1409cc24",
+    "subject": "6e4fb2b2366b30d33f8150b393deef063caac19952092d7e2b826d8d1ae719ed",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/quantized_linear3.bf16_batch.xyloq",
+    "sha256": "036a305ce9ac46495138ece2aba4e12486dbaf723dee67152a94d07af41cd63a",
+    "root": "266e87f68e6f12aa89cd99e18b892bdffb266c8dd80301fb2412a89125886c23",
+    "subject": "ac5028aa4336a39ec9d35c0c907f8ded2e0b5a0c83f98c91fd51ae450312d3c5",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/quantized_linear3.fp16_basis.xyloq",
+    "sha256": "366c0cf66f64ca5daa4f1236a3d98298d97311d03299ff29fbccc37f958e6b41",
+    "root": "9577fc001fa2f0111e9e6576dd92387546dfda9468bf6892db831f41abae9ec1",
+    "subject": "e2b8e06350b92dc1148e2a9c14f536f7b97bb69042695861efc2bf53e1bf0766",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/rwkv_time_mix.split.xyloq",
+    "sha256": "ea296709499bb4221086884a2a9a3663378e019a6ef677e30087d020cb10353e",
+    "root": "41fee0e3da78019d1f1acfee3e57660a09d6ca89e51effcdb80ecb3368a57747",
+    "subject": "d6b3df4db85425b086f5695bdcac4dad6a64c5d14401cf1fbc90251e53dcd170",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/rwkv_time_mix.whole.xyloq",
+    "sha256": "67d31cfa8adb89f3d0e6ce7516885e8e52d67befc04f8b21074d6c2c0b598d93",
+    "root": "a616f502bd79afb4d855cafe52131b721d0d38be99aa26f8c3320925835c1ca5",
+    "subject": "84e833aaecc09c0fd895e7e45ce5a531537184d6d11a7127856ab9e817a71763",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/selective_ssm.split.xyloq",
+    "sha256": "63f57ca948b28d2b2dbe70bc0a75b4216c806ed396413d7e91152c325a5438f3",
+    "root": "ffc52fd5558364c2f4239064309aba5d1119eae645571fedfd8602c48ea4612d",
+    "subject": "a9c78ccbaa049c991dab450a6a5bff28bdf448442deeef07c04439fe4f137660",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/selective_ssm.whole.xyloq",
+    "sha256": "1533359e29e131dc28237f5dffc41a4ae2aeb76772e72a83e0e49e143316f34d",
+    "root": "905c514e2052ce4a123aefc364c4157ca0bbebc21811ab0a8ea1fea04f5d705d",
+    "subject": "142557c0589f3a65e3199055831de9ffd1bcaff48d78ee5f1bce7074491a20bb",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/sparse_indexer.split.xyloq",
+    "sha256": "cc03802db546825725395eb3b148723599bf938f61110370663a7a8cf51b80a1",
+    "root": "d639b7dd9b4dc8d235cc091cebcde0a4aa498805141eb68ed42bef0ebe725c4a",
+    "subject": "2bfe4dca4de0375daaa14a0a8fccb4b776ea51befc846fb9b99b48026372f3e9",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/sparse_indexer.whole.xyloq",
+    "sha256": "226668fc82333eb8db2a7e4563fd81264e20e1955d55ff6ce4afd64fa3ef4c9f",
+    "root": "3374c5aefea211a57c7b2ff9dbbd3c6a9860415fdbb08aa6e8b6e1948bad310a",
+    "subject": "539a57f7dd310a29f6e7ad771c14f8b193b2dedc5e0aeb9f2fca595daf6322a0",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/spectral.xyloq",
+    "sha256": "90551d111d7e664b4505ee42765c984951a91fb55f071791196e24a45249cf15",
+    "root": "2566c8d75de955c667580dd167a089b6c92bd69b17387d63c91b4247660bdbde",
+    "subject": "16e64c23389239e79bf5849687a27506fca1cdd5b368ee03cb7465713c4ee381",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/speech_codec.stream.xyloq",
+    "sha256": "74cd1aa9dfa8a08f4eaf2424eaa8d11ee2a5349afc511dd9f7fb074bb64342be",
+    "root": "111fb9b0cd3f9408679ff5396b96b032c413d9d91dfcc45f75f182d3cbf1bed6",
+    "subject": "e4e9f0b3d0ca01960ce7da37094c40681ac7bf93813756f496d397c9787a658d",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/speech_codec.whole.xyloq",
+    "sha256": "56563c088cb7ea323cf7f12a0b574473bee295a9153c56bf365e4eb3c0d323d1",
+    "root": "f1426aeb7e4e87656180df2f1a371ea3a2f52858951e2c4870cf7ed49ae1104a",
+    "subject": "063d50fede7682ddd7dd6c8be774899645c76452b95c8e086d8d1724704716ba",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/stateful.xyloq",
+    "sha256": "4413ac97c12a618e932ba585f15e2decbf0b949e12619e45a738ad860cefa26f",
+    "root": "7edfcc39276212f18fda92c6f19c05ed07ec1c1271474fad22a061bfe7dab7df",
+    "subject": "3493591fd6e85450f23960bdea2de6981ad782e18671d9d4144579a34ce6f452",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/tiny.xyloq",
+    "sha256": "e69bc4359c76b5cbc5fcf4ccae392ef43ed7b1a8d06fc73508a28f5cebfdcf34",
+    "root": "356a7cc91f321f0e95cf883021cbd1866a4718edb94679425441264e4a22da6c",
+    "subject": "6133ca8c2039c15b6df02b1d82645dd3837908c83e5d7b6a8a9e88053c9e9519",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/window_hybrid.offset.xyloq",
+    "sha256": "292f20cab97fdb015d029c0dede54a69441d1ce3b3784e37f398f1140274b9dc",
+    "root": "ca6e7fcae1c6f67275fce84f96ec18e5f8154cd45b6134d6aecbcab576976bb1",
+    "subject": "b5909d3fb299f0f3119cf2d720db4a6fc86eb89611731b352e21625a67b909a8",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/window_hybrid.split.xyloq",
+    "sha256": "297b86484e7f6789c2b66d9cc1a392efc0835da14db7073fa09ae37304e7917c",
+    "root": "497ce6c86855f1c0f5655f59f5d4f722b9dc71ea284013737ae4adf4ba8fc76a",
+    "subject": "5b35c1e251130a1ff722bed07075c758359f7646130e20117226d590425e4404",
+    "stage": "valid"
+  },
+  {
+    "file": "examples/window_hybrid.whole.xyloq",
+    "sha256": "65eb67c05d2bf9f878f11fad7eda70ad30646d6f8cd21ada55c801b6e1962d81",
+    "root": "ef7f2e2edd4eedc4c31bd1df63c0c61f8b7e612294663ee05dfef301d3837531",
+    "subject": "f9110766d5f1907c411e3d0988ad56931b4b8e6e05559c76ba23aab6b0cc2ec4",
+    "stage": "valid"
+  },
+  {
+    "file": "bad/absentPart.xyloq",
+    "sha256": "3bccb88571a647cc0f6b048b739123fc29d2c7908d4fb7b1e05a40b694b0d728",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/algorithm.xyloq",
+    "sha256": "23cce1e5b176243386c08f28340d6f04a1b417a122366316044d051c6f87f4c4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/arity.xyloq",
+    "sha256": "536e9ece46596277aaf49eb637a0d7d46d3bf6441a41411d2585ee7eba8ed183",
+    "stage": "open"
+  },
+  {
+    "file": "bad/asset.xyloq",
+    "sha256": "f9a3aff209b1975eb8f69143aa315270a608cb763a7143bcd6054d81069f36c1",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badBool.xyloq",
+    "sha256": "11118aef1164bf66f27366ae9093367bc7edd314c7402e8150f547230bb22592",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/badBound.xyloq",
+    "sha256": "73a8eda0e8084ced09b1bf40351c8488a5e664fd8d47e44cdcbdaf333b5a95f7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badBranch.xyloq",
+    "sha256": "7ebcd80131abbe99a0541fc783e08288382f40e0ee4cfd797262c8f1e86b4abc",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badDomain.xyloq",
+    "sha256": "28bb4b9cbfc0f974838446d89ba7de3b120aa25befe303c255ed4fc4d915f457",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badInit.xyloq",
+    "sha256": "e6b2ddc539e1a322fb3b81b490f0b443aeb073b57e5fa97bbcca16ac22a5697f",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badInput.xyloq",
+    "sha256": "ba5f78ff23c4aa117b51f2c95523e699977b9ec5cbf4a4b73ecf15ea83e276df",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badKind.xyloq",
+    "sha256": "e573fe4f01398395eb737358534ac7ad6b25965ea9cc541e015f6a911b3992b4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badName.xyloq",
+    "sha256": "f53d8270ccb1ce6c74cbf2ad44b9fd59f536d6b95b74bb0f7e92a2ac76414865",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badOp.xyloq",
+    "sha256": "62d93f6aa7d06e92737ab95d999497e7cce154865f151ca6bea5c97c54d4e6e4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badOutput.xyloq",
+    "sha256": "a73a0206a5850b8c10f2902f179113b7e018c4b5792b60a62dc042fa75e4e965",
+    "stage": "open"
+  },
+  {
+    "file": "bad/badUTF8.xyloq",
+    "sha256": "ee3947c770411566dd56960e0291970892225b4e430b6903f71aa38e48435fbf",
+    "stage": "open"
+  },
+  {
+    "file": "bad/capturedDefinition.xyloq",
+    "sha256": "79231eaa307d256a23a52a8b967d63ab9a1715a9c6da71fe7a5deb3856dfb30d",
+    "stage": "open"
+  },
+  {
+    "file": "bad/control.xyloq",
+    "sha256": "a45cdf10aec974aad88fe26cfd77ee2c9897ad6c77c259ba5096b074a3c4dde7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/coreVersion.xyloq",
+    "sha256": "35a4bcffcf79a5a8a9fe63fb12f5d14e440c93b5ac654ecd7b0148274e16d54a",
+    "stage": "open"
+  },
+  {
+    "file": "bad/cut.xyloq",
+    "sha256": "b7eadf7c82cb69e95686e58c173d6a94e128434f296a48d1c74fe079b586e6ef",
+    "stage": "open"
+  },
+  {
+    "file": "bad/cycle.xyloq",
+    "sha256": "ee85d5652408b311694d0dba6570ce04fbd66776b9e2b073aab6179ad182c557",
+    "stage": "open"
+  },
+  {
+    "file": "bad/depth.xyloq",
+    "sha256": "727d552da6dc7abc32aeb80c658b95c30eed936e897f879707c264d440650c56",
+    "stage": "open"
+  },
+  {
+    "file": "bad/digestLength.xyloq",
+    "sha256": "601029b2c73343d0121c7bfcd80dd6449615dd02a43871e1f987199e3e285272",
+    "stage": "open"
+  },
+  {
+    "file": "bad/duplicate.xyloq",
+    "sha256": "62fad46f8a70df9c0652462f9d641fe6c7d10d763b421f263d4eabb8a1770ac4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/duplicateLocal.xyloq",
+    "sha256": "2214989ac6bffa2a2fb0244835c4fad2dfd6ddacb5e650bad416ad19338392c7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/duplicateRow.xyloq",
+    "sha256": "8263621f65c0cfb398c358b8eee9831e7e57bdfce7eb225400ce014c25dda4ba",
+    "stage": "open"
+  },
+  {
+    "file": "bad/effect.xyloq",
+    "sha256": "d46229d5b89aa4368e86efccf1a56e00e9d0958037be57b2485040e00848ac8f",
+    "stage": "open"
+  },
+  {
+    "file": "bad/falseUnit.xyloq",
+    "sha256": "44a3388dc22483b114d18bbc479c9c43b7f8b7091275202ec3f76e84d3da2f23",
+    "stage": "open"
+  },
+  {
+    "file": "bad/flags.xyloq",
+    "sha256": "8889fdd56a941cd6e8aa1a0218c3695227e71bc0f5cde396845f69ac61b302b2",
+    "stage": "open"
+  },
+  {
+    "file": "bad/float.xyloq",
+    "sha256": "758f66b9d8688e3fe4264a492eb1dc2ab77a888d05ef181a27cb34dd850e33da",
+    "stage": "open"
+  },
+  {
+    "file": "bad/frame.xyloq",
+    "sha256": "64fe41174917ef6cf44f35ddc2466f02b0794e362212d41c4b80d84fc2074461",
+    "stage": "open"
+  },
+  {
+    "file": "bad/gap.xyloq",
+    "sha256": "984882880adab5b30ffe838d6c455f25c41e23d363cc5634282ad8f2013fbd8c",
+    "stage": "open"
+  },
+  {
+    "file": "bad/hashBytes.xyloq",
+    "sha256": "24c13c8040c78b8c82b24ad66c291ee1ee287c5c2ee28e0d1657f89ce229fab5",
+    "stage": "open"
+  },
+  {
+    "file": "bad/hashCursor.xyloq",
+    "sha256": "33e41e6ed7d101e052105bca64dc3cdac90cd7cfedc7880d5282af3b98c52618",
+    "stage": "open"
+  },
+  {
+    "file": "bad/infinity.xyloq",
+    "sha256": "3c860ba8e17cdc7bf8df8d2b5d4bf1832ef717914e4deb4516e309ea3211edba",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/length.xyloq",
+    "sha256": "42e9d36c32b4b28296bc44ba2c61fa29f9d5c54348db5db1971e1847b4190186",
+    "stage": "open"
+  },
+  {
+    "file": "bad/lengthOverflow.xyloq",
+    "sha256": "b36276f4a0c5245806e68940775265fc147502755836acdf33a2667fc77ff8f7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/loopCap.xyloq",
+    "sha256": "38811840b2a03c71345967ef09044d952101e074f5b0984ad1d842c63e04f91f",
+    "stage": "open"
+  },
+  {
+    "file": "bad/magic.xyloq",
+    "sha256": "ab18a201728c66905d3c27f506a25ba2b8fe444d6df83f1f00783373ac44cfa4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/major.xyloq",
+    "sha256": "8111af0ccf0cf0692c0879039a6d388c920f3e72994c535d6d9824211761e147",
+    "stage": "open"
+  },
+  {
+    "file": "bad/manifestLength.xyloq",
+    "sha256": "95332220e15b05600b335716e81b961058cad0e34ce471c50a5ad5de342dd9b8",
+    "stage": "open"
+  },
+  {
+    "file": "bad/metadata.xyloq",
+    "sha256": "ab5d05b548cc85b0d6354807c6c5fdcb96b975badaeca6f4b99bf10930c5a931",
+    "stage": "open"
+  },
+  {
+    "file": "bad/missingSchedule.xyloq",
+    "sha256": "8000272f5e49bf47d1e5f37ece0ffafcb5b79bb66cc363c3b1483c85849b1842",
+    "stage": "open"
+  },
+  {
+    "file": "bad/missingState.xyloq",
+    "sha256": "7ef7a2ae9fe8551ed285c2de5bd89e1157decf895416d04e3c00032ca8c277e3",
+    "stage": "open"
+  },
+  {
+    "file": "bad/mixedBits.xyloq",
+    "sha256": "f195649ce27851d35e1b00fb958b01613ef98c154bb517205dfb0a7bf1951ad7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/nan.xyloq",
+    "sha256": "820545283870cc589eb250814c37b243975a1431491c73b4a2a241d36a14d5f8",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/negativeZero.xyloq",
+    "sha256": "17df97a8b8f640f4d6ba559577fe5f1602508b94860dea117d78da2ee8579a13",
+    "stage": "open"
+  },
+  {
+    "file": "bad/noEntries.xyloq",
+    "sha256": "d10ccdd7d45590d3050af484ee399a913c2b9dd5919057117dc4aa3da0ae27f7",
+    "stage": "open"
+  },
+  {
+    "file": "bad/nonzeroBound.xyloq",
+    "sha256": "c311f694b74ea9efa49e1b51475ee9d6baa6bf98c047a905a87af7bde698f127",
+    "stage": "open"
+  },
+  {
+    "file": "bad/nonzeroMask.xyloq",
+    "sha256": "327ba9da33161d7d00b9b504ccd989d18b82c9859c9d973d85ea4701b6610c79",
+    "stage": "open"
+  },
+  {
+    "file": "bad/off.xyloq",
+    "sha256": "4ad22180dcdf29f7497246cc3fd23ad6b6912a4aa6baab5fc6be5f13d0163483",
+    "stage": "open"
+  },
+  {
+    "file": "bad/oldProgram.xyloq",
+    "sha256": "5262105d2544347bd2d6aadc1da348bb9660c9118ac8d26fe156029162bcf41d",
+    "stage": "open"
+  },
+  {
+    "file": "bad/outOfOrder.xyloq",
+    "sha256": "6ffe14ba7b4bd95870eaa0e24b98e55ac023819b09fec3f623c61da6c0c61d9d",
+    "stage": "open"
+  },
+  {
+    "file": "bad/part.xyloq",
+    "sha256": "0ce3a1ea77c824919b5b08b1da674ed9c90fe54b4644754d6440aecf959a2c06",
+    "stage": "open"
+  },
+  {
+    "file": "bad/payload.xyloq",
+    "sha256": "94217d673335cff59126a5a09f8c77a9549920116de5e6ee1b22448e6cfb631e",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/placeholder.xyloq",
+    "sha256": "0889ba363f7d9052b89c5ff14452589c8101065b91c30a571e7770b4f33e7294",
+    "stage": "verify"
+  },
+  {
+    "file": "bad/poolEnd.xyloq",
+    "sha256": "d43cb83413e50e7bf08597548c4c695fdd0d58430ad2be7866faea0ef7e9b188",
+    "stage": "open"
+  },
+  {
+    "file": "bad/poolStart.xyloq",
+    "sha256": "056b16394ddb994159946170799043bc9354027a005e6a4e3488f859b33a231e",
+    "stage": "open"
+  },
+  {
+    "file": "bad/prefixMode.xyloq",
+    "sha256": "8ae4d0f143c3f3cc97f3d562367971ea379c6723393ba472174e773dc89ede08",
+    "stage": "open"
+  },
+  {
+    "file": "bad/promise.xyloq",
+    "sha256": "4dfddafefbaac03b192662d4b1a47a487397fdcf92f2aef1538517b3aacfabbe",
+    "stage": "open"
+  },
+  {
+    "file": "bad/rank.xyloq",
+    "sha256": "298201439752f476574b8b85def4c0334f49407a90a0b0247d59c6df0e18e43c",
+    "stage": "open"
+  },
+  {
+    "file": "bad/resource.xyloq",
+    "sha256": "61a705b9dd5b206accfd0cebcaef69e4ae4e6f138bc010d4b1abe714973d864e",
+    "stage": "open"
+  },
+  {
+    "file": "bad/root.xyloq",
+    "sha256": "087bf73ae39de560f2eb7005ff1bd5707751a8ba6fa21c66acd5dd70065a47f8",
+    "stage": "open"
+  },
+  {
+    "file": "bad/scatterIds.xyloq",
+    "sha256": "39160b83dd1e430c022c9be6e9b5fd9174a98e21e164664f289ba1a39ea9cafc",
+    "stage": "open"
+  },
+  {
+    "file": "bad/scatterMode.xyloq",
+    "sha256": "bda512cae9496c3631628633bf8555a8abb05f5b4aa9321a012a338198c48e14",
+    "stage": "open"
+  },
+  {
+    "file": "bad/scope.xyloq",
+    "sha256": "a96d2f2784bed63ee8a7f616c163c384c3e6dfbfce93d07b3821dc83d28876ce",
+    "stage": "open"
+  },
+  {
+    "file": "bad/shape.xyloq",
+    "sha256": "7e5ffcd548a0155d45e9c0cf45fb2675a93ae17ba50f52c57da81a3b958afbe2",
+    "stage": "open"
+  },
+  {
+    "file": "bad/short.xyloq",
+    "sha256": "cc537d5f48684fdd5753b3f1512bdd028990b1e4f62625c9781bd9d6e185154d",
+    "stage": "open"
+  },
+  {
+    "file": "bad/signatureAlgorithm.xyloq",
+    "sha256": "8ef311f65f187176ea6510dacd9b1104ff3f04a6afe955ba7f1096da8bf268aa",
+    "stage": "open"
+  },
+  {
+    "file": "bad/signedShift.xyloq",
+    "sha256": "5d53708f96cb67490bf0067011fedd22b97b261066e6b236297441c78f49046a",
+    "stage": "open"
+  },
+  {
+    "file": "bad/stateRank.xyloq",
+    "sha256": "f6294fae27d55d5424094f51f159548753ba29f0522959502562be84218be35f",
+    "stage": "open"
+  },
+  {
+    "file": "bad/subject.xyloq",
+    "sha256": "048d24104e42b7c399319eab75369ce00dfacf165aeb705c36a2acd6438399ed",
+    "stage": "open"
+  },
+  {
+    "file": "bad/target.xyloq",
+    "sha256": "d611adaa40fa85098ae0a12b0cc7c301d0fd52dbb17341a0e5b2ba19241b9107",
+    "stage": "open"
+  },
+  {
+    "file": "bad/tensorAsSchedule.xyloq",
+    "sha256": "0f0ab92dbcf4ae9c0adca9abff1e31983819f5dfaf1f300effee51072fdc066a",
+    "stage": "open"
+  },
+  {
+    "file": "bad/tooManyDevices.xyloq",
+    "sha256": "9f998f9faf450a34e8db743afa5033432e8ffb83a9cdea1059907acdd69af4b4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/trailing.xyloq",
+    "sha256": "30d155532f4f32f1cffd973add2ac65406495bc253dd0adfec59e7ace8868036",
+    "stage": "open"
+  },
+  {
+    "file": "bad/trailingDim.xyloq",
+    "sha256": "e84a2b6613dfffd57ee030ee7e29be3676210f82ac2cc8cec5d4adf898c53fe3",
+    "stage": "open"
+  },
+  {
+    "file": "bad/type.xyloq",
+    "sha256": "5e1a0d14773dd0abb28e6d16827c085de3dc45eec54842a8201e3fe9aed3417e",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unknownExtension.xyloq",
+    "sha256": "670af6d167d9e06916ccf0d50b865d7ce494ec4130e5f1d367861a56e465b944",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unknownFeature.xyloq",
+    "sha256": "7839bc76ad05aaaf7f5753a330dc3eb6feac49f384e9d41a56e1ef278b1b2338",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unknownField.xyloq",
+    "sha256": "f367593857f21c4c89aa5f7c18e9d7dbd5d59067916d9e9e503543f889d247c9",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unknownSymbol.xyloq",
+    "sha256": "aae7d6ebe5f24607bb9b51e8e19dd6b4e6381c3fda78434ad008fa9424f4a0aa",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unknownValue.xyloq",
+    "sha256": "804f8ed097c1ac8f9be1f3cfe02013781e9ae66dfe0c22dafe814c6d15e07807",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unregistered.xyloq",
+    "sha256": "dc265c8f2fe3d076ce66cc11d3d5c9e6ec8eebb7cb9f5d03d3bee53be863eedd",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unsafeInt.xyloq",
+    "sha256": "218b6a64f17ddf7f6b2c221b3e49f29a862c3d304397200bac3a688aa3a3651f",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unsignedKey.xyloq",
+    "sha256": "d4466b94ad43fe231ebc76e2f0bd9b4122f35b445e0fc3494a14d6fd69e2d220",
+    "stage": "open"
+  },
+  {
+    "file": "bad/unsignedSignature.xyloq",
+    "sha256": "b494eae0bc205d03a8e64a70861a94948ed2ef4ee55773f5b3f64e279efb6c50",
+    "stage": "open"
+  },
+  {
+    "file": "bad/whitespace.xyloq",
+    "sha256": "4f277b42832e39a525aa85d9b70780e159751aeb51c85a385f9756bac83b25e4",
+    "stage": "open"
+  },
+  {
+    "file": "bad/wrongAttr.xyloq",
+    "sha256": "0d93fbd4632456578e39489d816e845d132bac3239dfa09a1d4043881cd56101",
+    "stage": "open"
+  },
+  {
+    "file": "bad/zero.xyloq",
+    "sha256": "0b7b9d138d757826700e4eeb1154a423b36ee3c3b51547ee652f67d0f562d2fc",
+    "stage": "open"
+  },
+  {
+    "file": "bad/zeroPad.xyloq",
+    "sha256": "5530453f15db8d4ba5a977caa3cee89fbbab3f351a5c60035398c6da10089920",
+    "stage": "verify"
+  },
+  {
+    "file": "second/adaptive_loop.cap_two.xyloq",
+    "sha256": "fcce655207d39906f08c8a998ee67d7d8df20def4f05535a20de452dd8da53f0",
+    "root": "e6a443d44ebb6866ce8ab34ff845e839ca246ded0dda3dc82f1ffe396bb7a8fd",
+    "subject": "f5f861eccc1ba0b913c2d6219c75115954891f0c23636b48666228223aabc891",
+    "stage": "valid"
+  },
+  {
+    "file": "second/adaptive_loop.split.xyloq",
+    "sha256": "2c1f7d3cd22f303ec5df82318212a6748976c4e5e23d203eb91e2d10217007a8",
+    "root": "5e4cc0a20032b5e29e97328d632b46dac6f4103f9acfcdc2ac80eaad13ed1076",
+    "subject": "0f33905238a07964a1117395edc1f104740a8950f8836dd92f803ea776d4e70e",
+    "stage": "valid"
+  },
+  {
+    "file": "second/adaptive_loop.whole.xyloq",
+    "sha256": "0192b580a34876f2adb762e6d4049dd062966b2203b4c770d079af5afd7fe662",
+    "root": "e06ce8b4b7f151de180135685514d03ead1c8bd017ffb423a290cc131cb07429",
+    "subject": "feb31661a97e10449cde1be970e1eb5fefee75065502cd85e1259ae6f28a6da0",
+    "stage": "valid"
+  },
+  {
+    "file": "second/block_diffusion.already_filled.xyloq",
+    "sha256": "75a71924f25db5cffe5ca86651f47f0012c0217eacf4e93366012887619e4cba",
+    "root": "1a95b7eb259a3c4d7c5733c1c1820056645fcd146cea2316c189914350e45f6b",
+    "subject": "965f027affd6b0d1e3910f66ac220a7225bf5bbd2dcd8a428b3887ca0d5da465",
+    "stage": "valid"
+  },
+  {
+    "file": "second/block_diffusion.budget_stop.xyloq",
+    "sha256": "adc507f5382c15c68c2332a35e0961c7d0d4aba750f61eed4be210d585e83b54",
+    "root": "ad79babad9c108e44a2a02b363796b3766e7c1d48a63e1f37451168513df28ed",
+    "subject": "472cb0f43e03d7bf96294f095914348119cd68fbefe00692161313004ccf6814",
+    "stage": "valid"
+  },
+  {
+    "file": "second/block_diffusion.two_blocks.xyloq",
+    "sha256": "9978aeefccd566e6a056af08a60ecb8e17d82aa38ed11b7a1a55249bde0f0936",
+    "root": "eed2e2eb9151b8a4612bd5bf640aa3d4267ad02ba0561d7618fc64854f84afdf",
+    "subject": "309beba464d982fa281f3762c578aa6e53194ce34683c678bc1c563a6edb10b0",
+    "stage": "valid"
+  },
+  {
+    "file": "second/convolution.even_image.xyloq",
+    "sha256": "e8fa345e4560584c2fb00550258aee4b3b718f0e742b3fc66b03a50769602f17",
+    "root": "c94f2806f643667fdf965e7eed6d448bbe7decbc6f8abb5ceaf57d8825a1b721",
+    "subject": "f1311b5ed28b2cbe0f1f70ac16679f4310a62caf179158598ac8850f3fc2e3f8",
+    "stage": "valid"
+  },
+  {
+    "file": "second/convolution.odd_image.xyloq",
+    "sha256": "4b126647bc7c7f92023ae536ce9f01191d92dffdfec8d730c21cffe13a08556f",
+    "root": "fee89781cf895af54d6afc45ff69843a81accf66e7d91ce3323f650f7cd98f03",
+    "subject": "162269884c869bbcabdb21735ac728fc1c5f8b5ee9020bc147ea53250a165fd3",
+    "stage": "valid"
+  },
+  {
+    "file": "second/decision_embedding.decide.xyloq",
+    "sha256": "f9eeaa8678b720e93773b02653d8084e0cb298fbf9da1d8a39a98318658d0441",
+    "root": "12278252b6547943274d2266caf68e089d01ba45e558075c4d423339c3fc82ae",
+    "subject": "d2dcdbe7bda221a84ab5adfca872f3c48b3a8ba9eda873df765830525afa00fb",
+    "stage": "valid"
+  },
+  {
+    "file": "second/decision_embedding.encode.xyloq",
+    "sha256": "74901b9c407e0f0d9782cd3eb6198598340f29f7b5e83ba389b3cf810cff56cb",
+    "root": "756dfbdfd637ea23d97a0ef38c2bc985fa6a417b18d478bb15c862e6e1d61081",
+    "subject": "6fb547e4529bf1de85c469f9246e36ff6812fa30fef7130150e5bb2edee9c4f5",
+    "stage": "valid"
+  },
+  {
+    "file": "second/decision_embedding.one_option.xyloq",
+    "sha256": "55fc4f1df501ed576293eda7609a7dec31a0070c9b47442ecec1b50c00ebd5ad",
+    "root": "6feed55f3261b71c4080c5b6d1fd078ac7fd92625e5bdd57757f08c3724b2602",
+    "subject": "e75c1c4b2e1c337dc69f3a496c15e165ccf36daf884ae671f65d37890801437d",
+    "stage": "valid"
+  },
+  {
+    "file": "second/flow_action.three_views.xyloq",
+    "sha256": "a41ecf986df47c611e0ef7e6c537d9662c86c13cfa7e6ae607c60a7f0e7ed1a9",
+    "root": "bc92cf5289c3f380deacde4b66d04f062af7b3bd48f4ca804b0ae0b48fec1342",
+    "subject": "0b8a1f23cc1802735e096c7b2d13aec7f49d05a3921845359bba9cb5a788d68b",
+    "stage": "valid"
+  },
+  {
+    "file": "second/flow_action.zero_steps.xyloq",
+    "sha256": "3cf66553eb62c2156fea19e489404ededb6280d56ba82995710eb7b08e887851",
+    "root": "7f7b4538d538e87d85f61b44c8aec6a8e40ee4bc7e4cc080cff674815a0d895b",
+    "subject": "59a06b5ebf98e880ba8aa50839b25bebbfa624e232c266d5c56cf5e6c95b5fe3",
+    "stage": "valid"
+  },
+  {
+    "file": "second/gated_deltanet.nonzero_initial.xyloq",
+    "sha256": "692cff110176b645bbac9cc8ecd003b16538065c370a3aa64e9b11cea5cb1201",
+    "root": "1f8dd8f8478100eea5aff798683696a9dcc7cb2cab8661b99ec1bf3f03aed44e",
+    "subject": "3e22ccdb2e8fce481a67494e81a6f884ae6cf8f6609a983d7c7be3464060c150",
+    "stage": "valid"
+  },
+  {
+    "file": "second/gated_deltanet.split.xyloq",
+    "sha256": "fe885e72837cf4d2ba7841fd1a6aaeb53116edfc1ba2175e62e1d7551c2004d8",
+    "root": "2bc385ae8fdb42da9737c2c79730e8991651e65bb1f9be391926d3a11bfc3305",
+    "subject": "c61e742689e9c9ec1dc84f54e06ee6a2e016cfaa28430541e9463ac8edda97dc",
+    "stage": "valid"
+  },
+  {
+    "file": "second/gated_deltanet.whole.xyloq",
+    "sha256": "c2d3227bd89d9678478ccaac0ab6d6f6e05d32e65037ac2f10ae8c53f753856f",
+    "root": "c2d64717a6947c5bf7fdec332b6de940378305c32e894f1eb4c4703e6a5e5aac",
+    "subject": "5ab125bd7eb8bda32d7ce6bceb61db8dd81c93dfba59349f94a8cc35ca244429",
+    "stage": "valid"
+  },
+  {
+    "file": "second/grouped_moe.dispatch_many.xyloq",
+    "sha256": "e24bee07b2dfa9be576e0bca519313d040cb05e4fc768f9f493f7fd0081ecf49",
+    "root": "d5e11882cf6bdd3e7efb255d606b20d35b04c9a6d3da279a14e72463a26c8577",
+    "subject": "9610a27596da7422933437be461164fdfa827f7f3cf1e81f5a3e9318e16094a1",
+    "stage": "valid"
+  },
+  {
+    "file": "second/grouped_moe.empty_experts.xyloq",
+    "sha256": "e68389ecd94a1df972bdacb81a68a0fcf0c3df75da593b33ecfcc3fe5eb22090",
+    "root": "3d17ea09b3686c2f8b084c39b888a1baa8bd6cd4a839b9856b831ce44fbc5086",
+    "subject": "17f3841a3042e045c31473961cb4767186edf3765b2f348d7db5560f124db090",
+    "stage": "valid"
+  },
+  {
+    "file": "second/hyper_connections.single_position.xyloq",
+    "sha256": "48da5b6c4d295dfb2c88aa3f90a8621a0aee8fe312ddac05d4002f7e8efca4f5",
+    "root": "fdd1bf9a2ca164657c05521080108d45d8f3c250bb3a4c3f7f6fee92bc349601",
+    "subject": "e3a81463a2e94e58b63255bb597ed088bfd4a7abb19bcf3f8405f9e7009e2f21",
+    "stage": "valid"
+  },
+  {
+    "file": "second/hyper_connections.two_stages.xyloq",
+    "sha256": "7d10bdd59e2d46166d653086e38dea5991ee2f77cea9b3515f88850832aad258",
+    "root": "dea69a1130c2a22ab7003aeb926b7769cf490e91ec1226951b89e6cec4770685",
+    "subject": "30a593d640f212f3d1d9ff475046d7206cdd441914413f9f76e655d74004e519",
+    "stage": "valid"
+  },
+  {
+    "file": "second/lookup_memory.split.xyloq",
+    "sha256": "350a2442f4ebb88060b3c25604f9e131d7664d0390c08fad5730b52c6c660a71",
+    "root": "c653cfb70563f3ca3064021686bef5e98ee811f59b0ef453a4ff2ad6b256df30",
+    "subject": "098406f7ded7bbd05a4d3c9f7a7f3f7efa0d439a420793d1e817da06a8dfa746",
+    "stage": "valid"
+  },
+  {
+    "file": "second/lookup_memory.whole.xyloq",
+    "sha256": "5cc16f362719313072c5b86d8963f371945dac2ede53d2ef223ca4c27317af44",
+    "root": "a28bec908b3d932183d097068b0144a6cc7d1cc8238b49d8ab3bae3b33da89fa",
+    "subject": "2fe830c3d740e030435d488a73c409158d398958d9a54075f8f3c64858881cbd",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mesh_projection.mesh.xyloq",
+    "sha256": "313102ace783962c8397f8e9ef98c298e322ab17907148993c477c9a8033d0b4",
+    "root": "890689b352da3b57152241a4b2353c5fd61854e0be3dbba785a565675cd6bd14",
+    "subject": "ad22048544d1b9cd794019261729e023f526ca1d5b58af2d7a45566bb855a057",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mesh_projection.single.xyloq",
+    "sha256": "595da4e515ea41405682a780679eef3e980070201cc1fc4db6cce776a5ede76b",
+    "root": "1285aac8e8cff47ed62fa17e3d8966fb7cdc1cdb36e9827e276d21e7730804f9",
+    "subject": "903a539fbb91a005a96e6483f79cacb34d6c4acb8c5b5546e4faec3f121a249e",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mesh_projection.single_row.xyloq",
+    "sha256": "343479ce11bc1352a19fcf6263bd71ef66cd13be3c0881b1cca578e68dfd72ef",
+    "root": "011be07d17cc88c5796a54f8e2ec6af7e2b49d5b24b8776251116d95142c856d",
+    "subject": "70409554e4a5625a0e9e981b50a804f123ab1da0028f542cf5b5f2b1617878b4",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mla.single_token.xyloq",
+    "sha256": "1565ac587f98250c68de9a601672a63ed1abf8a5fe306de7ba3752abef110527",
+    "root": "c79e602ba2efa971ea655505f0670a5180ee95bb8200879223ac049dbe592de9",
+    "subject": "dabec3ee5947aea3e1935d9aa89c3c36a1e87cf29f99532cea3ca14ed7884e09",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mla.split.xyloq",
+    "sha256": "b15cbfa217cf7b15d5a67a83ce94d952fcb06f9909d5485f9542bbf7c5a227dd",
+    "root": "6f2bffd1df7114c94392a63206b9d7d316ad905f78ce1f65dd4d137c20ec2ca2",
+    "subject": "2fdafb945bdb57f81a0eff683742d50862c4e7ad85d977bde0e8f4ae86423f7f",
+    "stage": "valid"
+  },
+  {
+    "file": "second/mla.whole.xyloq",
+    "sha256": "3ee9ea7722e4d1dd8779f24a2d2f8c27fc1510cb8bd5eecdf998e2f0ff69f80e",
+    "root": "348c10475a8c724caa4a784756226acd4af7d0973668d5b684391e94932f689f",
+    "subject": "8d2885d4975e03f945c23ec8d37b70e425775bc0f71d2cd7f893ae3f3df1a6ca",
+    "stage": "valid"
+  },
+  {
+    "file": "second/multi_token_verify.mixed_acceptance.xyloq",
+    "sha256": "5ac5367b8b5876074bbaed77c0bda1b7c3d3272debad6f78fa31dbcdaa55744a",
+    "root": "874f7678ed5da1296dc804db1707da0aff0e8b40bab59a5edc0a5af343fa5d91",
+    "subject": "4a27bb0c121dd5b30940261f48fc88d7068bc9b3ab27915bb7d518c456565960",
+    "stage": "valid"
+  },
+  {
+    "file": "second/multi_token_verify.speculation.xyloq",
+    "sha256": "67a83d2cec8e9946dd81b9810f78c508933ced5164d620fd373a00763731e2a2",
+    "root": "437c11b76fee9ae7d1962817fcca6664258b808e55b0215529deea250265f095",
+    "subject": "5f1701bed5ba0d405007c5f7762d5b4143a2c4ed97659734744e220f383868f9",
+    "stage": "valid"
+  },
+  {
+    "file": "second/multimodal_merge.text_only.xyloq",
+    "sha256": "20e654ac7c348022ad4dd98ffb882e013c39b61ae0f14025037c4f8086ee03fe",
+    "root": "4475e0568ec0ba58f3df15455cb8146062968b21795fa339d183c51ff46c89e5",
+    "subject": "d05a2ac2ca1fd4a129890ab6f6a8e6129963e377b4dc5d954f1532f4c38ef77a",
+    "stage": "valid"
+  },
+  {
+    "file": "second/multimodal_merge.two_modalities.xyloq",
+    "sha256": "0696c8f774fc5737ec22774c6ddbf082e3dff481ac806aeed45404cfd5316424",
+    "root": "c8211c950dd62d27dff2d1102f37a33338eef8786486d766503a57093abfee5b",
+    "subject": "340a893846688f5414450eb424ad5ac6bd22c6c5efd699ef62c8602ce2580636",
+    "stage": "valid"
+  },
+  {
+    "file": "second/multimodal_merge.vision_only_odd.xyloq",
+    "sha256": "949ce688039dfa2fc94852772bc31a556845df32d4d91be90da45ff17eb614f8",
+    "root": "bc53b3226188f2bf36ccfab649a8f775c07e5459b3d81946c08c8c55d98a1e8c",
+    "subject": "f63963223601368aaed12fdde6a332d80009601dc11e7d82a599c53b1a9486d2",
+    "stage": "valid"
+  },
+  {
+    "file": "second/plane_rotated_linear.all_w6_codes.xyloq",
+    "sha256": "ceaff529ab910fcdb7ffade1f7a794232a77baf766b19363a961d56e7ad6d553",
+    "root": "84e2329fefd9c3461f3013cf53a2a6acbd797f39a08b9a82794c152646086a6a",
+    "subject": "9c8ed6310c632cb3330480b7c5616f664234eb61f2ccc86834aa696088bf2a94",
+    "stage": "valid"
+  },
+  {
+    "file": "second/plane_rotated_linear.rotation_and_saturation.xyloq",
+    "sha256": "20d8a57924a315c5063844c30b861bb582c3237b5323f333b39432f2ff18efb7",
+    "root": "d38123c90f141b279d64ee82f8e09d39fc6afd739d2df886f756ef69fc8bf0fc",
+    "subject": "5a06657c1c1450272b532069cc598259910f61d1a93b3b712ab651b6a503adcf",
+    "stage": "valid"
+  },
+  {
+    "file": "second/plane_rotated_linear.rotation_disabled.xyloq",
+    "sha256": "aea674c31a97044eeb5e5523fd467add67636cc886a35401627cd5338c625e7f",
+    "root": "32ec0c8c90ba767e691c8236cbb6d2ca5b1ec8dc50df8169c7c0ec39df47ba3e",
+    "subject": "94f13c9b512f58c1b3833bbb1d8c4245e95c2a8fa3cde5eaeeda3953fe4651be",
+    "stage": "valid"
+  },
+  {
+    "file": "second/quantized_linear3.bf16_batch.xyloq",
+    "sha256": "95c67aecc1385153481651555c1e40a1aaebd3be2509399d997d4722b0eee738",
+    "root": "9122b11b12a35723e172e09289effff1db16c1c8d15eba90ccbe3a511a8ea33d",
+    "subject": "82af72ad67a8591e2b480b2a6f46a5692627ab10f3acf78302fb18eca2195392",
+    "stage": "valid"
+  },
+  {
+    "file": "second/quantized_linear3.fp16_basis.xyloq",
+    "sha256": "838387da66d5609c6b660e388ed2153662dc274a8b54e2edf75f1c23263973d1",
+    "root": "be989f3606c5023eab0c60f543ea94aabe75fea40f7354a78991965a672d14db",
+    "subject": "81aed4539f82ac25e6b4bda40c1270a524497730a138c0dac4433c73e87f6530",
+    "stage": "valid"
+  },
+  {
+    "file": "second/rwkv_time_mix.split.xyloq",
+    "sha256": "3a8062d0b5a86b142b533c03bc7725dc362f69e6e3de3dd35ac7c6d294033105",
+    "root": "db7fdadd86500e46adee4f02d94847b35021e1300a0063807d0ca450ae8289e1",
+    "subject": "53ff9511a079e1eb2e6b970bd2d022344b6a3cf49b5e5f4c31b2f8678d332f89",
+    "stage": "valid"
+  },
+  {
+    "file": "second/rwkv_time_mix.whole.xyloq",
+    "sha256": "03cad47e4e8ff61bba5721028302c3189b6272b9f78c9c7facb7650a73dfa5e2",
+    "root": "a1641bb5d730c0d1767e4c1a9b1cff862d5eaefdae854f555df3996efc7de301",
+    "subject": "0ff2b5fad7aaf18005b75f9055155b4356eb094a90665b710605421ac1aa6881",
+    "stage": "valid"
+  },
+  {
+    "file": "second/selective_ssm.split.xyloq",
+    "sha256": "d62e5ba7ee22239765567ad6c86318184ba83f05dead544adc3fb97080f0326b",
+    "root": "7434573dba0bbb5ce55cf68ba54bc2d63c1ce30fd7b9641de15564203e8ceee4",
+    "subject": "daf9cca3dd4e36051949783e90caeb1de0cad7c3c95584a0303ec73840711430",
+    "stage": "valid"
+  },
+  {
+    "file": "second/selective_ssm.whole.xyloq",
+    "sha256": "d89e0a1360fe9fc1adb156d51d00b5df026fb9ed75c8f9ac6a67eb41b64ceb58",
+    "root": "c8a2247a9d7ce8f58929c31786bf634f9ddb525eabb87b06b5af2025b5d402fa",
+    "subject": "3045cb3deea7461f4872680450e3cc3114b023985975641ba5b453569051767c",
+    "stage": "valid"
+  },
+  {
+    "file": "second/sparse_indexer.split.xyloq",
+    "sha256": "999e5a1bc7e7c423b59040bed8599623651729e82bfc38fb18c8dc50d61cfe5d",
+    "root": "bc2c5157dcd65d4fce88d9c340ada609a018ef163dfa37ed16622589226edd52",
+    "subject": "8b1604c679c35e8ea377a7a1c0d81d97852f6dc3e4cd40c80774ec10139f0d4a",
+    "stage": "valid"
+  },
+  {
+    "file": "second/sparse_indexer.whole.xyloq",
+    "sha256": "d81257cb742ec088cecdd4699aabbf1922c9bbefb51de9f86483be791c6f0f89",
+    "root": "35297ea16a992018dfb42d88b6a3af2b34c78fdd13d486aa8a54fc0c2503995a",
+    "subject": "70bea1ff5d04bb28103435432c738edac7a6a090340db9872fe6d391009131a5",
+    "stage": "valid"
+  },
+  {
+    "file": "second/speech_codec.stream.xyloq",
+    "sha256": "2df1b903e618ec842d45076967ba3717423df79c1200e6ccd5803affd80b4c72",
+    "root": "0a324a4cc3fdf3417809e1adeadb39f003dffc1da20eff2405fec8c92e02ed6c",
+    "subject": "965964eaf7523bf5c64a8a797fde015cd6225e1f6d8473397bf891f5f4ca3d00",
+    "stage": "valid"
+  },
+  {
+    "file": "second/speech_codec.whole.xyloq",
+    "sha256": "136a60259bf779d38b005648c03018782fc2be99d516137b4a87307a1fc2ac75",
+    "root": "5029cec29d72abc42e028d6ddaca0a8ed602686d18275d4f858fbebedadf995e",
+    "subject": "6a18587eb93849ea0e5b5a2a6e7d5d62865938ec0329586e3ad479f68b977004",
+    "stage": "valid"
+  },
+  {
+    "file": "second/window_hybrid.offset.xyloq",
+    "sha256": "f88996bb1e2c727a2253838192e52b283a73bef3505864c816df9174eb7cc88a",
+    "root": "626067a12616551b64a59ac09c36995165392688ebf580d8d1ab1038731ce2f4",
+    "subject": "c6f5c7405fa73e725f572912589b695881d308e0374c9492f8b0dfd0d18454e1",
+    "stage": "valid"
+  },
+  {
+    "file": "second/window_hybrid.split.xyloq",
+    "sha256": "1820a8366bd67d6443b62e585b5fe9d94b1ce2677b1b5c5dd02ef45487046523",
+    "root": "621e5d4d55b83a10fb9451b2a3e034b0b21d2a5a8a3fbdf290ada53ee7107366",
+    "subject": "41b189c917deb1ee5556081ef66e0d105f02e484164d32efc457a347391d42fd",
+    "stage": "valid"
+  },
+  {
+    "file": "second/window_hybrid.whole.xyloq",
+    "sha256": "d6a8db1170879f548d0475c73cc7eacf51651d9e7f4d40654a649c29f4d6af36",
+    "root": "b7a30b94b09847c6f05111a324864961c8595a22bebe9b9778970cedf740a624",
+    "subject": "8c20f73ef49bf0b9fcfe418cbfbec2ca1e8a26ba8692ac6431b5490851b83b7f",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "root": "544ebf4967392d5c169cdc083c2f29401f577ae082282b1d1f52ff877aad27dc",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/external.xyloq",
+    "sha256": "af957a153d2f1028f22f53e4e277542f1479e48a95a90b478aca4d0e14b5bd47",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "sha256": "ad1e9d3d3e4e03e66bca3255d05d3b21c80412f840b1acdf47ff2668b3121fcd",
+    "root": "0b718f7e1b3c13ab167b065c9c76fa2445842837586d7e1dd7a06c29075e5f8a",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/measured.xyloq",
+    "sha256": "dfce48cb336a5f7f37a7e5f194c737d0ad72349e31db3f5f04fe03356e1760d3",
+    "root": "c410f8b9b7198e5fac283afbc9387584ba1619e601036507a916dd8ec4c65e68",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/unmarked.xyloq",
+    "sha256": "9a70b639c4b456a492a460c85f09c11dfa991421ebac179ddbbe9d1024d8be3f",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/optional.xyloq",
+    "sha256": "4bffd217b477ae0c6b77f322180fa94191d50961bb45d00bee894fb51479a2c5",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/newVersion.xyloq",
+    "sha256": "28a47d8c18f6cbec5b3a1513c9a414f222b358286e1e090d8e7e1ed830ffe3d5",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongPromise.xyloq",
+    "sha256": "031e6d976e20531a4adb654d26755e82c3ed932db771e90b8797ebf13c3c6e22",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tensorSchedule.xyloq",
+    "sha256": "6f4214f890d8a05253a057980983839907232b86026bdcb744485c01f6608de1",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/trailing.xyloq",
+    "sha256": "a2f0695b788d03d79ea5b1faabb135009f0edc39713eb62c4bb41fdee0df8007",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/shortMember.xyloq",
+    "sha256": "ddf178a74f377ad08b723d4374af563bae36f16b6eb5056d40c7ac12d3b9135b",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotCount.xyloq",
+    "sha256": "51e64cc577c9faa53de30a2979e964ec1f0728e9b0b0350a36e4c3fdd7129f0a",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyTable.xyloq",
+    "sha256": "ad558caa60aeb66a7bf7fc923983697bfa97e18e5fa900d6e058ff50e931c4df",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/memberCount.xyloq",
+    "sha256": "699d714a8502c81a78d4c1c80044c96a65c294b473531a238c4400b042e5aaff",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/absentPhase.xyloq",
+    "sha256": "e5a4da642c106a7fa9251f1c4f241508def0728d28914e7a5c86d3305d6322c5",
+    "root": "ec8bf71ea6aa2099bc3c9bc09653edff50b498854f62ee622ac85ad6095ccb2e",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/noBinding.xyloq",
+    "sha256": "de7384b734361ea0a322437a44a239f9db696b77351c259e994056e6613a95e4",
+    "root": "ee389ab92c5abc1c485d145371d40601dc95ef21faec85aa91306feb1facd2b5",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/maxKey.xyloq",
+    "sha256": "e9c65f7f072a649bc1b162a555475536b173e7254899ecb2ccf88700bbdaf22d",
+    "root": "f00a3dca0fe0dabe5b761cb2ed609fee00b37a4492c518f5ba455921dd379fa9",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/inputAlias.xyloq",
+    "sha256": "c4c009dedd225b2a9edf0f984ca27272ea4c0bc4e7260f4e154fbccd1ecfc271",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/scheduleDigest.xyloq",
+    "sha256": "dfd92c11467bb379156ddd8ae1f1befc914efacd6bda20d9e558ff434f67e5e9",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/unusedInit.xyloq",
+    "sha256": "f073089b906e22e136c29d58658673ae955c5b15d69c4a651184bb7225555168",
+    "root": "f4976d5b71a254a19edd6dbdf7d6e12510e53159ae5816238aacc8c7c67e6477",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasViaPatch.xyloq",
+    "sha256": "eb06064c4e9dd8fc72c5bf0787cb36f638170e7f30e2832eca839bd7c0da1f76",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/onlyViaPatch.xyloq",
+    "sha256": "24f1ebda4e79586e125babcf0adaca478fbb0e95f45c50e45801743589491ce5",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasViaColumn.xyloq",
+    "sha256": "280a1723c1340146d88442437c252cdd6eb3759e8a679984a6be88f4b29e2ff1",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/onlyViaColumn.xyloq",
+    "sha256": "e7013408917124d3a72923faee9170fac91d69c9ddfbbcb9c1725eb401f5a59f",
+    "root": "04fc616fd20027ebc26ad0abda67ed384b4940bb041a980ff160efa10530f172",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/alignment63.xyloq",
+    "sha256": "508724c2d1faae4cfe1eb04c39f26aef7dc3c36cfef8e2612a0d6869caf5b9f4",
+    "root": "f38b851672e07079089e7a94f004552c7b351f574dd8ee6fcc9cf429577a4fd2",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/reuse.xyloq",
+    "sha256": "21e520f6d8c802c16b81cfe412917354bf9a4f0093b23b471e7de1c3ef27814c",
+    "root": "bf83176de1ae8a3e46d8009310df4460ed021cf66dfc9eeb4e92d6ce38b64a56",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word1.xyloq",
+    "sha256": "4ad9a7ad0d7c5f972b4bab268d45d76cfdc32879c96f464be032c0adb2d73c48",
+    "root": "12d1b140e6ca253de575055f95838c27d4ed7d4bc38b62cba4db08b1983a3465",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word2.xyloq",
+    "sha256": "184fa097fa33675dbcce2872a4602335ff1985dead2df4ccc7c14bcec29f87c3",
+    "root": "203a9d402cdbeaea7eab5656805d71365dfdc3eced3752a436118285bf358266",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word4.xyloq",
+    "sha256": "45009159c0c06546b0ca8fa441bb59317da5aa5de469e0222be5a1f5886a590d",
+    "root": "3464693d69a01568cc5d3434976855905a18c8f5b217cabb8ab93ee72277d5c5",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/word8.xyloq",
+    "sha256": "f3629a471215f14f9ad064a8309664194b7d4df4956c9ddcdbffab32054d3480",
+    "root": "db865e5ace6e52175aeb6e3494d1aa7f362b504007a15b5de38f8b460ec4cf7a",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/signedExtremes.xyloq",
+    "sha256": "9ff8d2dd2f043ac7fb298049b078c04c6d58f5e8f5f8bb19f989360eeb5a44ca",
+    "root": "77beb0e19e7041a67cb13e8cadf34cb11d32ae4f139ade4aaa785c09c14c78a9",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/variantOrder.xyloq",
+    "sha256": "4cd12d80f78b5b8039b2b7f7afa3eadcc373f78d0d1797063286eb7702182965",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective0.xyloq",
+    "sha256": "daf2eb02d2da3acbafce7e3f30e07ac3a788ef19a95b4909bb0731081ef3722e",
+    "root": "beb45b7cd6e1cd3d5e328792ee02f583e347f372cf1b7c757cbc9e34763d8f37",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch0.xyloq",
+    "sha256": "bfe359ccec69320d718cc83acbca8c52b9eccdc44eae3af3d8f8cdfdf04e9946",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective1.xyloq",
+    "sha256": "e3412ff0c07f191308c6514b1472934019e012d1460fdc8dce821511be657c31",
+    "root": "ecf16549f1cd860e7bd7d9164c0aef87ea1ac76cf201cbd7758b322797169d2c",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch1.xyloq",
+    "sha256": "c2745410833e709764555bd5507e9ef671f8ccea59e5d376263c9e927df4c201",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective2.xyloq",
+    "sha256": "51bd39b8c3944f3fb51467c0557f7d2b16857be0f3afa7dc7b00be9dadbf1b37",
+    "root": "e63d6954946ca83f22c235a7414a60a3ef55239ecaed99fedc1d32e53dc76961",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch2.xyloq",
+    "sha256": "b35ebe373efd70fe7c3bbf84fae9af580e3b22a981bb9b439fd22fd021f336c2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/collective3.xyloq",
+    "sha256": "2610bd26612456fc212706c5d6e3439b16ae6efd76050af9e7b5fd5312c7f64d",
+    "root": "53b5633402a7d00db92c5a01347320850b3356060961cfeef76e4a128d28b4b8",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/deviceMismatch3.xyloq",
+    "sha256": "477d915e96554481eeb04442c7f8c1a77f207b591f4f730e621779054aecb1ae",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/invalidVariantInput.xyloq",
+    "sha256": "5965a838b8cf5375da5f62d7804896e401cd97cdc51a1039a895045bee273d88",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/mixedWordOverlap.xyloq",
+    "sha256": "e08eb41c022f8708feece7a8d97511637289824345b868a2b73173189093f40b",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badWord.xyloq",
+    "sha256": "8efad0d13d0622311e5b6dd4e45f8cade46ecd00677f91182d6451d19cb43866",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badMode.xyloq",
+    "sha256": "1817567a9dfd2ebaa2348b3d61cb16eed7c5cf7a8b2907fbf336fb77b8ddadb2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badInstance.xyloq",
+    "sha256": "779ea14c516f15971208225ef47a90dd45616c0471d8ad0910a70fe2bbcf5ca2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateTag.xyloq",
+    "sha256": "cdd2546c65fc7e3c36ed090b405be8e66421bba4008f9d9a2451a5a89c0affb4",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/fieldsOverlap.xyloq",
+    "sha256": "d1edc6bfe9eebb8899b9cef2ca7a3cc46e293fe476118b78e42cf73761d334ba",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastWord.xyloq",
+    "sha256": "c123a23d41fe2f0baa3b7a6e7e2fcf8e536e5e92dd83fdd3fdd082323b364db8",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/sourcePastWord.xyloq",
+    "sha256": "b59812af5f6250a4c33ecc5036b0b7464c0ec68a7e739fe1bec1de56090fb6d3",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyField.xyloq",
+    "sha256": "a1cb62934d932a7c7f91d204a1c5ad8a48d2006d0434220142130aaf9f7464db",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wideField.xyloq",
+    "sha256": "ac0c8cd0dd39cd13f62029c4fc440598eac1f0e232b8aa51683c60fcfa71ae7b",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/shift64.xyloq",
+    "sha256": "cd35a2e6f0612eca2e8998f4a329666eb52f2cf0d09b0a757f40e1ce2e679a0a",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/expectedOverflow.xyloq",
+    "sha256": "3011d7f0a950c883cc750ccfca96a1c439ff8a2af09f248c17405119a6a23642",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongExpected.xyloq",
+    "sha256": "986d6d0ede43fbb57a8de1b7fe08df9b63b02c2a406cf431314bd5a935b16103",
+    "stage": "verify"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastImage.xyloq",
+    "sha256": "c9012fb04804f6ae85a52105c63362907f413b0e1970086e14f3fa5e7701bcad",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/misalignedWord.xyloq",
+    "sha256": "c2b7bf605a379ff006c2798d0f48db39c3d171735831d31543d6b29fd7c95977",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unaligned16.xyloq",
+    "sha256": "bbc3bb691e54c3d1e9f6bb62db995105250457b89ef6fb5f26af1a73d5bf4eda",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostSource.xyloq",
+    "sha256": "7d7871b6df9d031b9452738cb76eda0496611cf660aee3ee38e4f6cf887d5c2a",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tensorImage.xyloq",
+    "sha256": "f5a5e9924204c17bbd61b94e5dd1c576ed9dc63c597b090689ceb6891db1b62e",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingSource.xyloq",
+    "sha256": "67942ce478cd4b016a243f076f287d1ffb2d7f9971f80faf7a58ec2e3208c1fd",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotOverflow.xyloq",
+    "sha256": "db8c99db618620257adc0bf075663f813e10f771f596bf9e23e0d2cf87f0e5d4",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/slotSpace.xyloq",
+    "sha256": "cd29d6032821cbc40ada53e80b854a6e98d584a428d2d144282c484a237b5eaf",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostDomain.xyloq",
+    "sha256": "bb17d3d360679421fd89ac52e27953822ff8948ad14e62cc7db39e22cc93fcbc",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badDevice.xyloq",
+    "sha256": "a01dfbce520c38dfe40b9d335a36d4bca6362db7894bd35bd92d3db7f018d825",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/zeroExtent.xyloq",
+    "sha256": "1c6b6148b2cacd42809c15eeb4401ea219555770647f6bfc92a97832c9fd28d2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hugeExtent.xyloq",
+    "sha256": "38241b98088c457cf37ec2f76e2197f2609fb872820a40d54f21dd5e4f70d809",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initialLength.xyloq",
+    "sha256": "ba97feab206ebb4e3381a2ce2fc811a23c0b97111e5063c49b4672f5d2e50768",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownInit.xyloq",
+    "sha256": "ca9fe168abfe4b739f5bc95aa2252d4ce040fb5191f21277da665e56ac8155b4",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initPort.xyloq",
+    "sha256": "0a9d0ce2d3de8c585135bbedaf45e1425e2a51faf2b89d8575c27b500aeb9530",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/liveAlias.xyloq",
+    "sha256": "e88bd4963017d6fa85cc8fa760df81bbbc9bfc1a2d0e08681e2320eaedc247dc",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/livePhaseAlias.xyloq",
+    "sha256": "6ef99acb2ec0dae1c8e9042a45192fd4c190bd029f60970694e6de383723d863",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badPortCount.xyloq",
+    "sha256": "7e8c1c6cdc0b98e9b8968efdf1fd0f880d8743a2db412e980fb236b9a050fac4",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingRange.xyloq",
+    "sha256": "69b414a81ebac891840f9698f95b36b541d4a4803bcfa8e96362cd5dc02139f7",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingOffset.xyloq",
+    "sha256": "32baff76e23a449dcdc41f42a94277591bfcf81a615e94c1ab741069b5496263",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingOverflow.xyloq",
+    "sha256": "5524230246fc55f49e5935246397e79e398f9486a852d7ddb7cd73a1deaf77db",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingDtype.xyloq",
+    "sha256": "fc70352986ee65214f40465dcb555a07b27183986e5a919e7ed70526ef74896f",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingPatched.xyloq",
+    "sha256": "6c7e72e9713bd59335f9b71fceed4181bc474f245eddd3689c1dcddff3e6ab7f",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/bindingFresh.xyloq",
+    "sha256": "6770f9ef81b154077631ca2664669054aff23b841d94a91800fc517206e314b7",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateKey.xyloq",
+    "sha256": "ad50e0e24abdb963e2a2a2e8cac808e52a78289f4b7d6c7a139fa895e9eefeb9",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unsortedKey.xyloq",
+    "sha256": "e77e40513d4a24dbeae39db29e41aefb0a92c7cd3b6817082e0ff7d189d20ee2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/noColumns.xyloq",
+    "sha256": "23d63f23fd7eaed913cc70f39a23b73ebe75a6f539a403951ddbe18957520cc8",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateColumn.xyloq",
+    "sha256": "3377802bed07a00d7ef49d973d30d47d8f07056f58dfdbb0126b9159efd69271",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/columnOrder.xyloq",
+    "sha256": "fb41102cef43f5ec472e750df33dd9a83b8e4c0f35ecdaea3cc76b6f0c00ca30",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/noVariant.xyloq",
+    "sha256": "e593bc0c0ed3355b06a1f5bdd0dc8bb5c38fdc008002886c773d05d3a31b8e16",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateVariant.xyloq",
+    "sha256": "c0bc53a78e24559fb054eb01006d068e768cc1f682014ab5470de984cc5145a2",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/emptyVariant.xyloq",
+    "sha256": "4cc05a0a75d1f79fe74765800bff266a6d849cfc52e9bfda74efa6a172484129",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/badTableRef.xyloq",
+    "sha256": "9171d2f8c12510d4d782f8ec0354e703a723c80c22ef768109b372414ea7d8b9",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingParent.xyloq",
+    "sha256": "25b4ba0c26da4e4fb67930dd5e775bfc1458ca2f5cf58194e96d747bba78d0b1",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/parentAfter.xyloq",
+    "sha256": "c910fe39d4e9402e0de3e6bc04379f7448c4edc4aaeffd19cbd8db5adf0f9e13",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/duplicateMember.xyloq",
+    "sha256": "a195a5c604344901292ff52d2117a981eeff130fe78eeb23560db0c9c582f309",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/absentPhasePC.xyloq",
+    "sha256": "3462c26cca7dc62148b6bba86f2cf22ca4d967e8e4547f13bad90b8478f257e0",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastPhase.xyloq",
+    "sha256": "2ac9c8bd03d60dd54323fd524fb1896d4fe5ecec625b7f50e262f9c1befe9da1",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastEntry.xyloq",
+    "sha256": "866e87650e1e7344aea0539509b42c058d8bcb103cef7b731f3e4b4c6887b8fd",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/pastReentry.xyloq",
+    "sha256": "e1c2b59c8f3c74ce81b9dbd51e1e2dff9ecd9767fb59247f23663cfb3708d880",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/missingImage.xyloq",
+    "sha256": "461fe54211d7432cfa72358910c3eaf3c298490c9824ed6cec66c8118b92ab06",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/launchHost.xyloq",
+    "sha256": "2654c0e3d247920153c11491a5616ab922c8659c1b5cd1d100f33611d4050a7d",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongLaunchDevice.xyloq",
+    "sha256": "3bb709d1586761772f4aa3eec4eda0ccc83afeb43eedd38370be25210c378c5f",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/readTwice.xyloq",
+    "sha256": "13f5c20f25b7c9b60e060ac7c12774192b59eac4f88c79dddbc677f2a6a2e27e",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/freshRead.xyloq",
+    "sha256": "3b5bda1aa1d39d5a246e99e6daa179664391675f7917e92cf4279344ba4a4542",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/overwrite.xyloq",
+    "sha256": "de74cc6c08db811dd8aa4ad474a095cc4716473846db3953f4859b26bb7ad979",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/futureStep.xyloq",
+    "sha256": "7fca4eec6a82f28dff3980ab51518ac25a793a56cae17b68889a0cb106813646",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/depTwice.xyloq",
+    "sha256": "f1d70bbe6a27a278550a3a77cfd9d58c6f1a489108f12efb1792a6d8fd1023e9",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownEngine.xyloq",
+    "sha256": "92aa40f946e4f81e2916afdca99f4152263f7e5f6fc18a5c3718f5f1e5bef74d",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/copyLength.xyloq",
+    "sha256": "ce7c6ce196c33b6eb774ba0cc8c112196009d6993596b46a162d8c0cb28d421d",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/unknownHost.xyloq",
+    "sha256": "e323a0b3f94a5e994ca4ed312949ebc9293fa562977fcd8b46cb4afbcb26210d",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/wrongHost.xyloq",
+    "sha256": "8ff8c3904672846e532c748c7c42d58c19451e67d3c7ba3f6ad07b29b0fe6436",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/hostArity.xyloq",
+    "sha256": "bb7ddef6f27e19a14d39e17d76d844ecbf34cbdbc075eb79b17102f415d3c018",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/lostOutput.xyloq",
+    "sha256": "7fd0708ab37b74faaa814118206ce8227dd7e6619c26e7d8783b8ca2d90f0e5f",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "root": "81f7e42e467a27f635f0691d0eb20349ec42e10dcdcc5c347fa4515d91c88a09",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/notRequired.xyloq",
+    "sha256": "0894b9a25aad3f470009be3e2bee04d0054e7353ccaf125ab2cb629b1e83a40b",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/optionalState.xyloq",
+    "sha256": "70424be540b5e20cfef7d5a0193091e183632f715d25681932a2153a3771441e",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/futureState.xyloq",
+    "sha256": "526f520dc12ad6157942fb46269c8217321fb32fd3ccbb6fd1b4e2ade9dce618",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/initMismatch.xyloq",
+    "sha256": "9793cbf769d7c81a891c9eafbf80a038d84f743e994d824cdf4019270073734a",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/backwards.xyloq",
+    "sha256": "6d89646efcccdddf5d8e2ba1c94217ee764333b2058d539e3df77631763733a0",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/collapsed.xyloq",
+    "sha256": "23e4a513a2e9d4da0797e26fbf31a5ebdd925578097af31c6ec4184229bb21ae",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/negative.xyloq",
+    "sha256": "ac1ea87fc3cbe0e10f897e028c553ef131b650745fdc15842895430d2385b153",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/tooWide.xyloq",
+    "sha256": "000a496b9f2d0b9d133f5c486accd8abe7ac389fc38ca22fc9babcaf5d188717",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/maxBytes.xyloq",
+    "sha256": "f2166ddfcbed885cb436656d1886ef85f68d0502c3d7b44becc12096e3ed7fa0",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/dimensionArity.xyloq",
+    "sha256": "d73dc39311b166ec2d9810662ac9a3019e963e1b90d2487a1b1c80f8874e4808",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/boolBound.xyloq",
+    "sha256": "d1cf077c90abfba9e559b83ff67374d9e1e9e413f3effefc55ae8e52f1822eb8",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/parallel.xyloq",
+    "sha256": "13b34ea2b2a4b3daebe7e6d67aba933e267cff8dfbbd2dd89dbb897cd956193d",
+    "root": "d48a018e1c1355cd72e7bb1fb3a4b0018e96e28ec6a06a181c463d8742e2919a",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossTime.xyloq",
+    "sha256": "e5f1a7ca62707a7d584ee7fc522ba3810086522fdb241a7e1acc10985e84c605",
+    "root": "5c72e7a3b2ae8444ee15fa1a7838a01a736f82f740411b288216be6ba7eadfeb",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/sharedMutable.xyloq",
+    "sha256": "f3cc514864ee7d0846a9df8da7c7bc6c1b6c146b1e0d46fd73607fc0855a8577",
+    "root": "b489640bc067a62876d451a1149e658cf48ab0681d86a25c5e02a7ded76b6e6a",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossPatch.xyloq",
+    "sha256": "ea6177f8f56b07e7cf86cb270d989fa89278a3071bbf43684bb106b85127c5da",
+    "root": "1019bdb90862c246b8fb8872397db9550e6dcf1b9efd2e7c8c26c22897883469",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/inPlace.xyloq",
+    "sha256": "4e7e80b1c4330c07abcd5d8f892b949646bcb7766823db6cc839377484570905",
+    "root": "4cbb18de09445ee4ee4ad28d5941e38b0c40e7ea475f1c386b9775069ab8247e",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/aliasDtype.xyloq",
+    "sha256": "f896ef174981df903531ac9903afc00428f718ca6636167a32ca460de16d85dc",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/fitState.xyloq",
+    "sha256": "44e5279f7f2f824912007cbb76dfc9cbda130724d4a4c06e6a99aef07c2aea02",
+    "root": "c461b0d77095b0d3935e988bc9e4864c4e7fa629176c1bdf939ff2d0df0ef4ed",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/shortState.xyloq",
+    "sha256": "b899fa12fa28eb4f50140fa2b6d6ffa25ee5890788f1a538f571bae531fc75a7",
+    "root": "5dc2ca468ca654cf953f0eda59d171918996e08c473662df71ed840cf72d504e",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/closure.xyloq",
+    "sha256": "155d286c67182a1772a5f3855acf7487724425aca50494ac63d4893d36fcb5f0",
+    "root": "c72046418fd13b6be0104d7e1d884c8aa6f798bf8e8201ca3c52e6949c51d34a",
+    "subject": "49a9e3d469880cd90d46bf18841569848f64ae2724c9349a056c18b8eed1bf9a",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/closurePlusDraft.xyloq",
+    "sha256": "e1d89e7ec186517aa8aa74ab0b202b08a9f46c29724c684c81e8e0e4ff969a22",
+    "root": "15df5cd3c0809090e081bf0273c4a45969406d59a8d83daeb101e3dbca4d4a96",
+    "subject": "0fc7a92413c622b0eb2ea165cd07959dbd054b9e34600b6a294f1c427b8830b0",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureCapture.xyloq",
+    "sha256": "e59308e26cd327b742630c279988e1c94cfa416760a212b7ca9aacb28d7e28d0",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureVersion.xyloq",
+    "sha256": "1f1d7d7fd0ca7b183387dabd04c47606e88d8abac38c72e850ac446632579cf4",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/invalid/closureCode.xyloq",
+    "sha256": "2c03e75979ba64e001e944d899b2bf0b45627d459517e82bc217280b80ab1918",
+    "stage": "open"
+  },
+  {
+    "file": "conformance/vectors/valid/parallel.xyloq",
+    "request": "conformance/vectors/requests/allow/sharedConstant.json",
+    "sha256": "13b34ea2b2a4b3daebe7e6d67aba933e267cff8dfbbd2dd89dbb897cd956193d",
+    "root": "d48a018e1c1355cd72e7bb1fb3a4b0018e96e28ec6a06a181c463d8742e2919a",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/crossTime.xyloq",
+    "request": "conformance/vectors/requests/refuse/parallelOverlap.json",
+    "sha256": "e5f1a7ca62707a7d584ee7fc522ba3810086522fdb241a7e1acc10985e84c605",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/crossPatch.xyloq",
+    "request": "conformance/vectors/requests/refuse/sharedPatch.json",
+    "sha256": "ea6177f8f56b07e7cf86cb270d989fa89278a3071bbf43684bb106b85127c5da",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/sharedMutable.xyloq",
+    "request": "conformance/vectors/requests/refuse/sharedOutput.json",
+    "sha256": "f3cc514864ee7d0846a9df8da7c7bc6c1b6c146b1e0d46fd73607fc0855a8577",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/inPlace.xyloq",
+    "request": "conformance/vectors/requests/allow/inPlace.json",
+    "sha256": "4e7e80b1c4330c07abcd5d8f892b949646bcb7766823db6cc839377484570905",
+    "root": "4cbb18de09445ee4ee4ad28d5941e38b0c40e7ea475f1c386b9775069ab8247e",
+    "subject": "f47d2e1f8f5a38492ebd42833c2c714490054f4f7e3f86ab5d09e2da888aee34",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/fitState.xyloq",
+    "request": "conformance/vectors/requests/allow/fitState.json",
+    "sha256": "44e5279f7f2f824912007cbb76dfc9cbda130724d4a4c06e6a99aef07c2aea02",
+    "root": "c461b0d77095b0d3935e988bc9e4864c4e7fa629176c1bdf939ff2d0df0ef4ed",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/shortState.xyloq",
+    "request": "conformance/vectors/requests/refuse/shortState.json",
+    "sha256": "b899fa12fa28eb4f50140fa2b6d6ffa25ee5890788f1a538f571bae531fc75a7",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/resetEntries.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "root": "81f7e42e467a27f635f0691d0eb20349ec42e10dcdcc5c347fa4515d91c88a09",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/unknownReset.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/emptyReset.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/allow/first.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "root": "544ebf4967392d5c169cdc083c2f29401f577ae082282b1d1f52ff877aad27dc",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/allow/second.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "root": "544ebf4967392d5c169cdc083c2f29401f577ae082282b1d1f52ff877aad27dc",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/concurrentOverlap.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/absentVariant.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/outOfRange.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/keyHole.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/unsignedOverflow.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/maxKey.xyloq",
+    "request": "conformance/vectors/requests/allow/keyAtMaximum.json",
+    "sha256": "e9c65f7f072a649bc1b162a555475536b173e7254899ecb2ccf88700bbdaf22d",
+    "root": "f00a3dca0fe0dabe5b761cb2ed609fee00b37a4492c518f5ba455921dd379fa9",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/group.xyloq",
+    "request": "conformance/vectors/requests/refuse/missingKey.json",
+    "sha256": "8c5ca6b21694abc8f5235522ed97865c6b321d33fadd88d10781e55964053168",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "request": "conformance/vectors/requests/refuse/missingPermission.json",
+    "sha256": "ad1e9d3d3e4e03e66bca3255d05d3b21c80412f840b1acdf47ff2668b3121fcd",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/unpromised.xyloq",
+    "request": "conformance/vectors/requests/allow/explicitMeasurement.json",
+    "sha256": "ad1e9d3d3e4e03e66bca3255d05d3b21c80412f840b1acdf47ff2668b3121fcd",
+    "root": "0b718f7e1b3c13ab167b065c9c76fa2445842837586d7e1dd7a06c29075e5f8a",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/noBinding.xyloq",
+    "request": "conformance/vectors/requests/allow/noTable.json",
+    "sha256": "de7384b734361ea0a322437a44a239f9db696b77351c259e994056e6613a95e4",
+    "root": "ee389ab92c5abc1c485d145371d40601dc95ef21faec85aa91306feb1facd2b5",
+    "subject": "6af5d2e97460b27ebd7e53b0c2db3b01fc04936633da67fe325c959a8fcf8f65",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/empty.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "root": "81f7e42e467a27f635f0691d0eb20349ec42e10dcdcc5c347fa4515d91c88a09",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/initial.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "root": "81f7e42e467a27f635f0691d0eb20349ec42e10dcdcc5c347fa4515d91c88a09",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/allow/atMax.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "root": "81f7e42e467a27f635f0691d0eb20349ec42e10dcdcc5c347fa4515d91c88a09",
+    "subject": "a40d26f9be792bb8074372b52f409f3b328f602543807309cddcaf7287eeaf0d",
+    "stage": "valid"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/pastMax.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/belowInitial.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/wrongRank.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/wrongType.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  },
+  {
+    "file": "conformance/vectors/valid/bounded.xyloq",
+    "request": "conformance/vectors/requests/refuse/literalChanged.json",
+    "sha256": "b786bcac6375bb52d3a3cd929cac5e89266bd604037057efc9c025ae90c2ed16",
+    "stage": "admission"
+  }
+]
