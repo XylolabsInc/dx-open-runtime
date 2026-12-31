@@ -1,0 +1,18 @@
+[package]
+name = "npu40-ioctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Safe Rust ioctl/mmap bindings and MockDevice backend for PCIe NPU card Linux driver"
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

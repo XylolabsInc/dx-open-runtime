@@ -1,0 +1,25 @@
+[package]
+name = "npu40-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust multi-cluster inference engine, memory planner, vision and LLM runners for PCIe NPU card"
+
+[dependencies]
+npu40-ioctl.workspace = true
+npu40-n40.workspace = true
+npu40-prof.workspace = true
+memmap2.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-normalization-alignments.workspace = true
+zune-jpeg.workspace = true
+
+[lints]
+workspace = true
