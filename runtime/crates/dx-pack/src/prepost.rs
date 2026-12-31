@@ -81,13 +81,14 @@ impl PrePostProcessor {
         let nh = new_h as usize;
         for dy in 0..nh {
             let fy = ((dy as f32 + 0.5) * (sh as f32 / nh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
-            let y0 = fy.floor() as usize;
+            // (sh - 1) as f32 can round up to sh for very tall images
+            let y0 = (fy.floor() as usize).min(sh - 1);
             let y1 = (y0 + 1).min(sh - 1);
             let wy = fy - y0 as f32;
             let dst_row = (pad_y as usize + dy) * dst_w;
             for dx in 0..nw {
                 let fx = ((dx as f32 + 0.5) * (sw as f32 / nw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
-                let x0 = fx.floor() as usize;
+                let x0 = (fx.floor() as usize).min(sw - 1);
                 let x1 = (x0 + 1).min(sw - 1);
                 let wx = fx - x0 as f32;
 

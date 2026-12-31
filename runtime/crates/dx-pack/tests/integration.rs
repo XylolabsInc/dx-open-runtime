@@ -793,3 +793,17 @@ fn out_of_pool_slices_are_not_aliased() {
         }
     }
 }
+
+#[test]
+fn letterbox_takes_a_very_tall_image() {
+    let h: u32 = (1 << 24) + 4; // 16_777_220: (h - 1) rounds up to h in f32 (round-to-nearest-even)
+    let mut rgb = vec![0u8; (h as usize) * 3];
+    rgb[(h as usize - 1) * 3..].copy_from_slice(&[10, 20, 30]);
+    let hint = LetterboxHint { target_width: 1, target_height: h, pad_value: 0, stride_align: 1 };
+
+    let (out, tf) = PrePostProcessor::letterbox_rgb(&rgb, 1, h, &hint)
+        .expect("1x(2^24+4) RGB image within MAX_IMAGE_BYTES must letterbox without panicking");
+    assert_eq!(out.len(), rgb.len());
+    assert_eq!(&out[(h as usize - 1) * 3..], &[10, 20, 30]);
+    assert_eq!((tf.src_width, tf.src_height, tf.dst_width, tf.dst_height), (1, h, 1, h));
+}
