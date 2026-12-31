@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">dx-open-runtime: Rust runtime for the DEEPX DX-M1 NPU</h1>
+<h1 align="center">xylo-npu-runtime: Rust runtime for NPUs</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
@@ -17,17 +17,22 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Rust runtime for the DEEPX DX-M1. It loads DXNN v9 graphs and `.dxpack`
-bundles and runs them through the
-[dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) kernel driver.
-It comes as command-line tools, a C library and a Python module.
+Rust runtime for two NPU backends:
+
+- **DEEPX DX-M1.** Loads DXNN v9 graphs and `.dxpack` bundles and runs them
+  through the [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
+  kernel driver. Command-line tools, a C library and a Python module.
+- **npu40**, for a PCIe NPU card and a USB NPU stick. Runs `.n40pack` bundles
+  with `npu40-rt`; see [docs/npu40/README.md](docs/npu40/README.md).
+
+Both read [XyloQ](#xyloq) files as well as their own formats.
 
 ## Quickstart with agents
 
 Give your coding agent this prompt:
 
 ```text
-Set up https://github.com/XylolabsInc/dx-open-runtime by following its docs/agent-quickstart.md
+Set up https://github.com/XylolabsInc/xylo-npu-runtime by following its docs/agent-quickstart.md
 ```
 
 ## Slowstart for humans
@@ -35,7 +40,7 @@ Set up https://github.com/XylolabsInc/dx-open-runtime by following its docs/agen
 On Linux x86-64 you need curl, tar and a CPU with AVX2 and FMA; on Linux aarch64, curl and tar. This installs the tools in `~/.local/bin` and prints a profile of a made-up decode run, so it works without a card:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/scripts/install.sh | bash -s -- --prebuilt
 export PATH="$HOME/.local/bin:$PATH"
 dx_open_prof demo
 ```
@@ -65,6 +70,26 @@ To build from source, install Rust 1.100 or newer and a C compiler, clone this r
 | `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
+## npu40: PCIe NPU card and USB NPU stick
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/scripts/npu40/install.sh | bash -s -- --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+npu40-rt info --mock
+```
+
+The kernel drivers are [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver)
+(PCIe) and [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver)
+(USB). `--mock` and `--cpu-sim` run without a card. Commands, file formats and
+supported models are in [docs/npu40/README.md](docs/npu40/README.md).
+
+## XyloQ
+
+XyloQ 1.0 is one bundle format for both backends. The compilers write it when
+the output name ends in `.xyloq`, and `dx_open_*` and `npu40-rt` detect it by
+its magic number wherever they take a `.dxpack` or `.n40pack`. The native
+formats stay as they are. The format and its reader are in [xyloq/](xyloq/).
+
 ## Run an LLM on the DX-M1
 
 Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
@@ -80,8 +105,8 @@ dx_open_rt --caps
 python3 -m venv ~/.venvs/dx
 . ~/.venvs/dx/bin/activate
 pip install huggingface-hub "tokenizers<1"
-git clone --branch v0.7.6 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
-cd dx-open-runtime
+git clone --branch v0.15.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-runtime.git
+cd xylo-npu-runtime
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
 ```
 
@@ -103,7 +128,7 @@ dx_open_rt --model model.dxnn --inputs inputs --outputs outputs --frames 4
 
 Each input is a raw file named `<tensor>_<frame>.bin`, starting at frame 0,
 and outputs are written the same way. Add `--bench 100` to time 100 runs after
-10 warmups. [dx-open-compiler](https://github.com/XylolabsInc/dx-open-compiler)
+10 warmups. [xylo-npu-compiler](https://github.com/XylolabsInc/xylo-npu-compiler)
 can generate a test model with matching input files.
 
 If a call times out and every later call fails with `EIO`, stop all clients and

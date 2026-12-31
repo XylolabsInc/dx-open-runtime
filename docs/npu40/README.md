@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">npu40-open-runtime</h1>
+<h1 align="center">npu40 backend</h1>
 
 Runtime, CLI (`npu40-rt`), C library (`libnpu40_open_rt`), and trace profiler for the PCIe NPU card and USB NPU stick.
 
@@ -20,20 +20,20 @@ Runtime, CLI (`npu40-rt`), C library (`libnpu40_open_rt`), and trace profiler fo
 Prebuilt Linux `x86_64` binary:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/npu40-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/scripts/npu40/install.sh | bash -s -- --prebuilt
 export PATH="$HOME/.local/bin:$PATH"
 npu40-rt info --mock
 ```
 
-From source (Rust 1.89 or newer, edition 2024):
+From source (Rust 1.100 or newer):
 
 ```sh
-git clone https://github.com/XylolabsInc/npu40-open-runtime.git
-cd npu40-open-runtime
-./scripts/install.sh
+git clone https://github.com/XylolabsInc/xylo-npu-runtime.git
+cd xylo-npu-runtime
+./scripts/npu40/install.sh
 ```
 
-Pass `--with-ffi` to also build and install `libnpu40_open_rt` and `npu40_open_rt.h`. See [docs/install-and-build.md](docs/install-and-build.md) for all options and prerequisites.
+Pass `--with-ffi` to also build and install `libnpu40_open_rt` and `npu40_open_rt.h`. See [docs/install-and-build.md](install-and-build.md) for all options and prerequisites.
 
 ## Common commands
 
@@ -74,14 +74,14 @@ Run `npu40-rt <command> --help` for full flags.
 
 ## Documentation
 
-- [docs/install-and-build.md](docs/install-and-build.md): installation, source builds, `run-hf.sh`, and examples.
-- [docs/cli-reference.md](docs/cli-reference.md): `npu40-rt` subcommands, flags, and environment variables.
-- [docs/api-and-profiling.md](docs/api-and-profiling.md): C library API, `pack-linears --serve` protocol, and profiler APIs.
-- [docs/file-formats.md](docs/file-formats.md): `.n40`, `.n40pack`, ONNX plan, and input file formats used by the tools.
-- [docs/supported-models.md](docs/supported-models.md): model families and runners.
+- [docs/install-and-build.md](install-and-build.md): installation, source builds, `run-hf.sh`, and examples.
+- [docs/cli-reference.md](cli-reference.md): `npu40-rt` subcommands, flags, and environment variables.
+- [docs/api-and-profiling.md](api-and-profiling.md): C library API, `pack-linears --serve` protocol, and profiler APIs.
+- [docs/file-formats.md](file-formats.md): `.n40`, `.n40pack`, ONNX plan, and input file formats used by the tools.
+- [docs/supported-models.md](supported-models.md): model families and runners.
 
-Related repositories: [npu40-open-suite](https://github.com/XylolabsInc/npu40-open-suite), [npu40-open-compiler](https://github.com/XylolabsInc/npu40-open-compiler), [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver), [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver).
+Related repositories: [xylo-npu-compiler](https://github.com/XylolabsInc/xylo-npu-compiler), [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver), [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver).
 
 ## License
 
-Xylolabs Proprietary License, Version 1.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+[Apache-2.0](../../LICENSE), like the rest of this repository; see [NOTICE](../../NOTICE). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
