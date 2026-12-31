@@ -909,7 +909,12 @@ fn run(args: &[String]) -> Result<()> {
     if o.npu_attn.is_some() {
         return run_npu_attn(&o, start);
     }
-    if !o.lfm3 && !o.hybrid && !o.batch_packed && (o.plan || o.resident_dir.is_some() || default_resident(&o)?) {
+    if !o.lfm3
+        && !o.hybrid
+        && !o.batch_packed
+        && !o.embed
+        && (o.plan || o.resident_dir.is_some() || default_resident(&o)?)
+    {
         return run_resident(&o, start);
     }
     if o.plan {
@@ -1514,5 +1519,35 @@ mod tests {
         assert!(!emb.pack_texts);
         assert!(parse(&args(&["--embed", "--pack-texts"])).unwrap().pack_texts);
         assert!(parse(&args(&["--pack-texts"])).is_err());
+    }
+
+    #[test]
+    fn embed_uses_the_embed_loader() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("dx-open-llm-cli-embed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (pack, graphs, output) = (dir.join("pack"), dir.join("graphs"), dir.join("out"));
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(graphs.join("resident")).unwrap();
+        let _guard = Guard(dir);
+        std::fs::write(pack.join("dims.txt"), "36 2560 9728 32 8 128 151936 8192 256 1 1e-6 1 151645").unwrap();
+        std::fs::write(pack.join("zoo.txt"), "0 ".repeat(37)).unwrap();
+        std::fs::write(graphs.join("resident").join("resident.txt"), "QWEN3-R1 256").unwrap();
+
+        let mut a = args(&["--embed"]);
+        a[2] = pack.display().to_string();
+        a[4] = graphs.display().to_string();
+        a[6] = output.display().to_string();
+
+        let err = run(&a).unwrap_err();
+        assert!(
+            err.message.contains("incomplete prefill graphs for embed mode"),
+            "expected --embed to dispatch to embed loader instead of run_resident, got: {err}"
+        );
     }
 }
