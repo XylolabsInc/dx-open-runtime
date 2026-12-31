@@ -21,6 +21,7 @@ pub mod quant;
 pub mod scheduler;
 pub mod schema;
 pub mod xylo_ext;
+pub mod xyloq_layout;
 
 pub use archive::{DxPackArchive, VerifyReport};
 pub use dxnn::crc32;

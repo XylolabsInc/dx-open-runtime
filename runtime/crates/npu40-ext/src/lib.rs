@@ -47,6 +47,7 @@ pub mod portable_math;
 pub mod schema;
 pub mod smolvla;
 pub mod streaming;
+pub mod xyloq_layout;
 
 pub use archive::{
     BundleEntryMeta, BundleVerifyReport, CompressionKind, EntryKind, ExpertEntry, ExpertTable,
@@ -128,6 +129,7 @@ pub use schema::{
     XyloHybridGraph, XyloIoHints, XyloMesh, XyloQuant, YoloDecodeHint,
 };
 pub use streaming::{StreamingChunkUploader, UploadStats};
+pub use xyloq_layout::is_xyloq_path;
 
 #[cfg(test)]
 mod tests {
@@ -946,5 +948,535 @@ mod tests {
             )
             .expect("tp step");
         assert_eq!(tp_out, vec![vec![4.0, 6.0], vec![4.0, 6.0]]);
+    }
+
+    fn build_minimal_valid_n40_v7() -> Vec<u8> {
+        use npu40_ioctl::NPU40_DRAM_BASE_ADDR;
+        use npu40_n40::{N40_MAGIC, N40_SENTINEL, n40_byte_sum};
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&N40_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        // MsgPack: {"info": {}}
+        let mp = [0x81u8, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&n40_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&N40_SENTINEL);
+        out.extend_from_slice(&N40_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&N40_SENTINEL);
+
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(-2i16).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x04u32.to_le_bytes());
+        out.extend_from_slice(&N40_SENTINEL);
+        out.extend_from_slice(&N40_SENTINEL);
+
+        for (tag, name, addr) in [
+            (b"@IPT", b"in".as_slice(), NPU40_DRAM_BASE_ADDR),
+            (b"@OPT", b"out".as_slice(), NPU40_DRAM_BASE_ADDR + 0x1000),
+        ] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(-2i16).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x04u32.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            for d in [-1i32, -1, -1] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let sc = 0.05f32.to_le_bytes();
+            out.extend_from_slice(&sc);
+            out.extend_from_slice(&n40_byte_sum(&sc).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&N40_SENTINEL);
+            out.extend_from_slice(&N40_SENTINEL);
+        }
+
+        for section in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
+            out.extend_from_slice(section);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&N40_SENTINEL);
+        }
+        out.extend_from_slice(&N40_SENTINEL);
+
+        let csum = n40_byte_sum(&out[..0x14]).wrapping_add(n40_byte_sum(&out[0x18..]));
+        out[0x14..0x18].copy_from_slice(&csum.to_le_bytes());
+        out
+    }
+
+    fn write_xyloq_from_native(native: &N40PackArchive, dest: &std::path::Path) {
+        use crate::xyloq_layout::{
+            EXTRA_FLAGS_KEY, EXTRA_FORMAT_KEY, EXTRA_MANIFEST_ROW_KEY, EXTRA_RESERVED_KEY,
+            EXTRA_VERSION_KEY, FORMAT_TAG, GRAPH_ENTRY_ID, MANIFEST_ASSET_FORMAT,
+            MANIFEST_ASSET_ID, MANIFEST_ROW_NAME, TEMPLATE_ASSET_FORMAT, TEMPLATE_ASSET_ID,
+            TOKENIZER_ASSET_FORMAT, TOKENIZER_ASSET_ID, entry_row_name, expert_row_name,
+        };
+        use serde_json::json;
+
+        let mut manifest = native.manifest().clone();
+        for ent in &mut manifest.entries {
+            ent.compression = CompressionKind::None;
+            ent.stored_len = ent.raw_len;
+        }
+        for ch in &mut manifest.stream_chunks.chunks {
+            ch.compression = CompressionKind::None;
+            ch.comp_len = ch.raw_len;
+            ch.file_offset = 0;
+        }
+        if let Some(et) = &mut manifest.expert_table {
+            for ex in &mut et.experts {
+                ex.compression = CompressionKind::None;
+                ex.comp_len = ex.raw_len;
+                ex.file_offset = 0;
+            }
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+
+        let mut rows: Vec<(String, Vec<u8>)> =
+            vec![(MANIFEST_ROW_NAME.to_owned(), manifest_bytes)];
+        let mut tokenizer_row = None;
+        let mut template_row = None;
+        for (idx, ent) in native.manifest().entries.iter().enumerate() {
+            if ent.raw_len == 0 {
+                continue;
+            }
+            let row_name = entry_row_name(idx, ent.kind.to_code(), &ent.name);
+            if ent.kind == EntryKind::Tokenizer && tokenizer_row.is_none() {
+                tokenizer_row = Some(row_name.clone());
+            } else if ent.kind == EntryKind::ChatTemplate && template_row.is_none() {
+                template_row = Some(row_name.clone());
+            }
+            rows.push((row_name, native.read_entry(&ent.name).expect("read entry")));
+        }
+        if let Some(et) = &native.manifest().expert_table {
+            for ex in &et.experts {
+                if ex.raw_len == 0 {
+                    continue;
+                }
+                let row_name = expert_row_name(ex.layer_idx, ex.expert_idx);
+                let data = native
+                    .read_expert(ex.layer_idx, ex.expert_idx)
+                    .expect("read expert");
+                rows.push((row_name, data));
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut writer = xyloq::Writer::new(dest, xyloq::DEFAULT_BUDGET).expect("xyloq writer");
+        for (name, data) in &rows {
+            writer
+                .add_row(
+                    xyloq::RowSpec {
+                        name,
+                        dtype: "blob",
+                        shape: &[],
+                        part: 0,
+                        length: data.len() as u64,
+                    },
+                    std::io::Cursor::new(data.as_slice()),
+                )
+                .expect("add row");
+        }
+
+        let mut assets = serde_json::Map::new();
+        assets.insert(
+            MANIFEST_ASSET_ID.to_owned(),
+            json!([MANIFEST_ASSET_FORMAT, 1, MANIFEST_ROW_NAME]),
+        );
+        if let Some(row) = tokenizer_row {
+            assets.insert(
+                TOKENIZER_ASSET_ID.to_owned(),
+                json!([TOKENIZER_ASSET_FORMAT, 1, row]),
+            );
+        }
+        if let Some(row) = template_row {
+            assets.insert(
+                TEMPLATE_ASSET_ID.to_owned(),
+                json!([TEMPLATE_ASSET_FORMAT, 1, row]),
+            );
+        }
+        let mut extra = serde_json::Map::new();
+        extra.insert(EXTRA_FORMAT_KEY.to_owned(), json!(FORMAT_TAG));
+        extra.insert(EXTRA_MANIFEST_ROW_KEY.to_owned(), json!(MANIFEST_ROW_NAME));
+        extra.insert(EXTRA_VERSION_KEY.to_owned(), json!(native.header().version));
+        extra.insert(
+            EXTRA_FLAGS_KEY.to_owned(),
+            json!(native.header().flags & !FLAG_COMPRESSED_CHUNKS),
+        );
+        extra.insert(
+            EXTRA_RESERVED_KEY.to_owned(),
+            json!(native.header().reserved),
+        );
+        let mut functions = serde_json::Map::new();
+        functions.insert(
+            GRAPH_ENTRY_ID.to_owned(),
+            json!({ "in": [["x", "u8"]], "body": [], "out": ["x"] }),
+        );
+        let mut entries = serde_json::Map::new();
+        entries.insert(
+            GRAPH_ENTRY_ID.to_owned(),
+            json!({
+                "fn": GRAPH_ENTRY_ID,
+                "in": [["x", "u8", [1], "byte"]],
+                "out": [["y", "u8", [1], "byte"]],
+                "bounds": {},
+                "read": [],
+                "write": []
+            }),
+        );
+        let xq_manifest = json!({
+            "requires": { "xyloq/core": [1, "1.0"] },
+            "optional": {},
+            "graph": {
+                "sets": {},
+                "functions": functions,
+                "entries": entries,
+                "states": {},
+                "resources": {}
+            },
+            "assets": assets,
+            "programs": {},
+            "extra": extra
+        });
+        writer.finish(xq_manifest, None).expect("finish xyloq");
+    }
+
+    #[test]
+    fn xyloq_archive_roundtrip_magic_detection_streaming_and_corruption_refusal() {
+        let base = std::env::temp_dir().join(format!("npu40_ext_xyloq_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        // Build a native multi-chunk + MoE + N40Subgraph bundle, then mirror it into XyloQ.
+        let weights: Vec<u8> = (0..(96 * 1024))
+            .map(|i| ((i * 17 + 5) & 0xff) as u8)
+            .collect();
+        let experts = vec![
+            (0, 0, vec![0x11u8; 4096]),
+            (0, 1, vec![0x22u8; 4096]),
+            (1, 0, vec![0x33u8; 4096]),
+        ];
+        let native_pack_bytes = build_test_n40pack(
+            "weights.bin",
+            &weights,
+            32 * 1024,
+            CompressionKind::Lz4,
+            &experts,
+        );
+        let native_path = base.join("bundle.n40pack");
+        std::fs::write(&native_path, &native_pack_bytes).expect("write native");
+        let native = N40PackArchive::open(&native_path).expect("open native");
+        let native_report = native.verify_all().expect("verify native");
+
+        let xyloq_path = base.join("bundle.xyloq");
+        write_xyloq_from_native(&native, &xyloq_path);
+
+        // Also copy with a .n40pack extension to prove format detection uses file magic.
+        let disguised_path = base.join("disguised.n40pack");
+        std::fs::copy(&xyloq_path, &disguised_path).expect("copy disguised");
+
+        // `from_bytes` refuses raw XyloQ bytes without writing temporary files.
+        let raw_xq = std::fs::read(&xyloq_path).expect("read xq");
+        assert!(N40PackArchive::from_bytes(raw_xq).is_err());
+
+        for path in [&xyloq_path, &disguised_path] {
+            let xq = N40PackArchive::open(path).expect("open xyloq");
+            assert_eq!(xq.header().version, native.header().version);
+            assert_eq!(
+                xq.header().flags,
+                native.header().flags & !FLAG_COMPRESSED_CHUNKS
+            );
+            assert_eq!(xq.manifest().bundle_name, native.manifest().bundle_name);
+            assert_eq!(xq.manifest().xylo_ext, native.manifest().xylo_ext);
+            assert_eq!(
+                xq.manifest().required_features,
+                native.manifest().required_features
+            );
+            assert_eq!(xq.toc().len(), native.toc().len());
+
+            // Exact entry and chunk parity.
+            assert_eq!(
+                xq.read_entry("weights.bin").expect("read weights"),
+                native.read_entry("weights.bin").expect("native weights")
+            );
+            for (nat_ch, xq_ch) in native
+                .manifest()
+                .chunks_for_entry("weights.bin")
+                .into_iter()
+                .zip(xq.manifest().chunks_for_entry("weights.bin"))
+            {
+                assert_eq!(
+                    xq.read_chunk(xq_ch).expect("xq chunk"),
+                    native.read_chunk(nat_ch).expect("native chunk")
+                );
+            }
+
+            // StreamingChunkUploader (sequential & pipelined) works seamlessly on XyloQ.
+            let dev = RecordingDevice::new(Some(16 * 1024));
+            let uploader = StreamingChunkUploader::for_device(&dev).expect("uploader");
+            let ddr_addr = dev.alloc_ddr(weights.len() as u64, 12, None).unwrap();
+            let stats = uploader
+                .upload_entry_pipelined(&xq, "weights.bin", &dev, ddr_addr)
+                .expect("pipelined upload from xyloq");
+            assert_eq!(stats.chunks_uploaded, 3);
+            assert_eq!(stats.raw_bytes_uploaded, weights.len() as u64);
+            let mut back = vec![0u8; weights.len()];
+            uploader
+                .dma_read_bounded(&dev, ddr_addr, &mut back)
+                .expect("dma read");
+            assert_eq!(back, weights);
+            dev.free_ddr(ddr_addr).unwrap();
+
+            // MoE expert parity.
+            for (l, e, expected) in &experts {
+                assert_eq!(xq.read_expert(*l, *e).expect("read expert"), *expected);
+            }
+
+            // Full verification parity.
+            let xq_report = xq.verify_all().expect("verify xyloq");
+            assert_eq!(xq_report.entries_verified, native_report.entries_verified);
+            assert_eq!(xq_report.chunks_verified, native_report.chunks_verified);
+            assert_eq!(xq_report.experts_verified, native_report.experts_verified);
+            assert_eq!(
+                xq_report.toc_entries_verified,
+                native_report.toc_entries_verified
+            );
+            assert_eq!(xq_report.total_raw_bytes, native_report.total_raw_bytes);
+        }
+
+        // open_checked also detects XyloQ magic.
+        let mut saw_magic = false;
+        let xq_checked = N40PackArchive::open_checked(&xyloq_path, |bytes| {
+            saw_magic = bytes.starts_with(&xyloq_layout::XYLOQ_MAGIC);
+            Ok(())
+        })
+        .expect("open_checked xyloq");
+        assert!(saw_magic);
+        xq_checked.verify_all().expect("verify checked");
+
+        // Verify N40Subgraph + Tokenizer + ChatTemplate + Config + empty Custom entry in XyloQ.
+        let n40_bytes = build_minimal_valid_n40_v7();
+        let tok_bytes = br#"{"version":"1.0"}"#.as_slice();
+        let tpl_text = "{% for m in messages %}\n{{ m.content }}\n{% endfor %}";
+        let cfg_bytes = br#"{"model_type":"yolo"}"#.as_slice();
+        let entries_raw: [(&str, EntryKind, &[u8]); 5] = [
+            ("model.n40", EntryKind::N40Subgraph, &n40_bytes),
+            ("tokenizer.json", EntryKind::Tokenizer, tok_bytes),
+            (
+                "chat_template.jinja",
+                EntryKind::ChatTemplate,
+                tpl_text.as_bytes(),
+            ),
+            ("config.json", EntryKind::Config, cfg_bytes),
+            ("empty.bin", EntryKind::Custom, &[]),
+        ];
+        let mut metas = Vec::new();
+        let mut chunks = Vec::new();
+        for (i, (name, kind, data)) in entries_raw.iter().enumerate() {
+            let crc = crc32_hash(data);
+            let sha = hex_encode(&sha256_bytes(data));
+            metas.push(BundleEntryMeta {
+                toc_index: i as u32,
+                name: (*name).to_owned(),
+                kind: *kind,
+                dtype: None,
+                shape: Vec::new(),
+                compression: CompressionKind::None,
+                raw_len: data.len() as u64,
+                stored_len: data.len() as u64,
+                crc32: crc,
+                sha256: sha.clone(),
+                chunk_range: Some([i as u32, 1]),
+                npu_ddr_addr: None,
+            });
+            chunks.push(StreamChunkDesc {
+                chunk_index: i as u32,
+                toc_index: i as u32,
+                entry_name: (*name).to_owned(),
+                logical_offset: 0,
+                file_offset: 0,
+                comp_len: data.len() as u64,
+                raw_len: data.len() as u64,
+                compression: CompressionKind::None,
+                crc32: crc,
+                sha256: sha,
+            });
+        }
+        let multi_manifest = N40PackManifest {
+            format_version: N40P_VERSION,
+            bundle_name: "multi-entry-xq".into(),
+            default_chunk_bytes: 64 * 1024 * 1024,
+            xylo_ext: XyloExt::default(),
+            entries: metas,
+            stream_chunks: StreamChunkTable {
+                max_chunk_bytes: 64 * 1024 * 1024,
+                chunks,
+            },
+            expert_table: None,
+            required_features: Vec::new(),
+        };
+        let multi_path = base.join("multi.xyloq");
+        {
+            let mb = serde_json::to_vec(&multi_manifest).expect("manifest");
+            let mut rows: Vec<(String, &[u8])> =
+                vec![(xyloq_layout::MANIFEST_ROW_NAME.to_owned(), mb.as_slice())];
+            for (idx, (name, kind, data)) in entries_raw.iter().enumerate() {
+                if !data.is_empty() {
+                    rows.push((
+                        xyloq_layout::entry_row_name(idx, kind.to_code(), name),
+                        *data,
+                    ));
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut w = xyloq::Writer::new(&multi_path, xyloq::DEFAULT_BUDGET).expect("writer");
+            for (rname, data) in rows {
+                w.add_row(
+                    xyloq::RowSpec {
+                        name: &rname,
+                        dtype: "blob",
+                        shape: &[],
+                        part: 0,
+                        length: data.len() as u64,
+                    },
+                    std::io::Cursor::new(data),
+                )
+                .expect("add row");
+            }
+            let mut functions = serde_json::Map::new();
+            functions.insert(
+                xyloq_layout::GRAPH_ENTRY_ID.to_owned(),
+                serde_json::json!({ "in": [["x", "u8"]], "body": [], "out": ["x"] }),
+            );
+            let mut entries = serde_json::Map::new();
+            entries.insert(
+                xyloq_layout::GRAPH_ENTRY_ID.to_owned(),
+                serde_json::json!({
+                    "fn": xyloq_layout::GRAPH_ENTRY_ID,
+                    "in": [["x", "u8", [1], "byte"]],
+                    "out": [["y", "u8", [1], "byte"]],
+                    "bounds": {},
+                    "read": [],
+                    "write": []
+                }),
+            );
+            let mut assets = serde_json::Map::new();
+            assets.insert(
+                xyloq_layout::MANIFEST_ASSET_ID.to_owned(),
+                serde_json::json!([
+                    xyloq_layout::MANIFEST_ASSET_FORMAT,
+                    1,
+                    xyloq_layout::MANIFEST_ROW_NAME
+                ]),
+            );
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                xyloq_layout::EXTRA_FORMAT_KEY.to_owned(),
+                serde_json::json!(xyloq_layout::FORMAT_TAG),
+            );
+            extra.insert(
+                xyloq_layout::EXTRA_MANIFEST_ROW_KEY.to_owned(),
+                serde_json::json!(xyloq_layout::MANIFEST_ROW_NAME),
+            );
+            extra.insert(
+                xyloq_layout::EXTRA_VERSION_KEY.to_owned(),
+                serde_json::json!(N40P_VERSION),
+            );
+            extra.insert(
+                xyloq_layout::EXTRA_FLAGS_KEY.to_owned(),
+                serde_json::json!(FLAG_HAS_STREAM_CHUNKS),
+            );
+            extra.insert(
+                xyloq_layout::EXTRA_RESERVED_KEY.to_owned(),
+                serde_json::json!(0),
+            );
+            let xqm = serde_json::json!({
+                "requires": { "xyloq/core": [1, "1.0"] },
+                "optional": {},
+                "graph": {
+                    "sets": {},
+                    "functions": functions,
+                    "entries": entries,
+                    "states": {},
+                    "resources": {}
+                },
+                "assets": assets,
+                "programs": {},
+                "extra": extra
+            });
+            w.finish(xqm, None).expect("finish multi");
+        }
+        let multi = N40PackArchive::open(&multi_path).expect("open multi xyloq");
+        multi.verify_all().expect("verify multi xyloq");
+        assert_eq!(
+            multi.read_n40_subgraph("model.n40").expect("n40"),
+            n40_bytes
+        );
+        assert_eq!(multi.read_entry("tokenizer.json").expect("tok"), tok_bytes);
+        assert_eq!(
+            multi.read_entry("chat_template.jinja").expect("tpl"),
+            tpl_text.as_bytes()
+        );
+        assert_eq!(multi.read_entry("config.json").expect("cfg"), cfg_bytes);
+        assert!(multi.read_entry("empty.bin").expect("empty").is_empty());
+
+        // Corrupted payload byte must be refused on verify_all and on reading the affected row.
+        let mut bad_payload = std::fs::read(&xyloq_path).expect("read xyloq");
+        let last = bad_payload.len() - 1;
+        bad_payload[last] ^= 0xff;
+        let bad_payload_path = base.join("bad_payload.xyloq");
+        std::fs::write(&bad_payload_path, &bad_payload).expect("write bad payload");
+        let bad_archive = N40PackArchive::open(&bad_payload_path).expect("open before verify");
+        assert!(bad_archive.read_entry("weights.bin").is_err());
+        assert!(bad_archive.verify_all().is_err());
+
+        // Corrupted header/manifest byte must be refused at open time.
+        let mut bad_header = std::fs::read(&xyloq_path).expect("read xyloq");
+        bad_header[48] ^= 0x01;
+        let bad_header_path = base.join("bad_header.xyloq");
+        std::fs::write(&bad_header_path, &bad_header).expect("write bad header");
+        assert!(N40PackArchive::open(&bad_header_path).is_err());
+
+        // Truncated XyloQ file must be refused at open time.
+        let mut truncated = std::fs::read(&xyloq_path).expect("read xyloq");
+        truncated.truncate(truncated.len() - 17);
+        let truncated_path = base.join("truncated.xyloq");
+        std::fs::write(&truncated_path, &truncated).expect("write truncated");
+        assert!(N40PackArchive::open(&truncated_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

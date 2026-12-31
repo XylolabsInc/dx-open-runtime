@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "dx_open_pack inspect <MODEL.dxpack|MODEL.dxnn>
-             verify  <MODEL.dxpack> [--no-sha256]
-             plan    <MODEL.dxpack> [--mem-bytes N] [--abi 3|4]
-             dry-run <MODEL.dxpack> [--loops N]
-             bench-mock <MODEL.dxpack> [--loops N]
-             run     <MODEL.dxpack> [--graph NAME] [--inputs DIR] [--outputs DIR] [--spin-us N]
+const USAGE: &str = "dx_open_pack inspect <MODEL.dxpack|MODEL.xyloq|MODEL.dxnn>
+             verify  <MODEL.dxpack|MODEL.xyloq> [--no-sha256]
+             plan    <MODEL.dxpack|MODEL.xyloq> [--mem-bytes N] [--abi 3|4]
+             dry-run <MODEL.dxpack|MODEL.xyloq> [--loops N]
+             bench-mock <MODEL.dxpack|MODEL.xyloq> [--loops N]
+             run     <MODEL.dxpack|MODEL.xyloq> [--graph NAME] [--inputs DIR] [--outputs DIR] [--spin-us N]
              quant   [--graphs DIR]... <MODEL.dxnn|DIR|quant.json>...
-             --bundle <MODEL.dxpack>
+             --bundle <MODEL.dxpack|MODEL.xyloq>
 ";
 
 const GIB: f64 = (1u64 << 30) as f64;

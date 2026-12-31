@@ -1,9 +1,12 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero-copy memory-mapped `.n40pack` (`N40P` v1) archive reader and integrity verifier.
+//! Zero-copy memory-mapped `.n40pack` (`N40P` v1) and XyloQ 1.0 archive reader and integrity
+//! verifier.
 
+use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -14,6 +17,11 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::XyloExt;
+use crate::xyloq_layout::{
+    EXTRA_FLAGS_KEY, EXTRA_FORMAT_KEY, EXTRA_MANIFEST_ROW_KEY, EXTRA_RESERVED_KEY,
+    EXTRA_VERSION_KEY, FORMAT_TAG, MANIFEST_ROW_NAME, XYLOQ_MAGIC, entry_row_name,
+    expert_row_name,
+};
 
 pub const N40P_MAGIC: [u8; 4] = *b"N40P";
 pub const N40P_VERSION: u16 = 3;
@@ -313,6 +321,19 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
+    pub fn to_code(self) -> u16 {
+        match self {
+            Self::N40Subgraph => 0,
+            Self::HostTensor => 1,
+            Self::Tokenizer => 2,
+            Self::ChatTemplate => 3,
+            Self::Config => 4,
+            Self::MoEExpert => 5,
+            Self::StreamChunk => 6,
+            Self::Custom => 7,
+        }
+    }
+
     pub fn from_code(code: u16) -> Result<Self> {
         match code {
             0 => Ok(Self::N40Subgraph),
@@ -577,15 +598,183 @@ pub struct BundleVerifyReport {
 enum ArchiveBacking {
     Mmap(Mmap),
     Owned(Vec<u8>),
+    XyloQ {
+        reader: Box<xyloq::Reader>,
+        entry_rows: BTreeMap<String, String>,
+        expert_rows: BTreeMap<(u32, u32), String>,
+    },
 }
 
 impl ArchiveBacking {
-    fn as_slice(&self) -> &[u8] {
+    fn as_slice(&self) -> Option<&[u8]> {
         match self {
-            Self::Mmap(m) => m,
-            Self::Owned(v) => v,
+            Self::Mmap(m) => Some(m),
+            Self::Owned(v) => Some(v),
+            Self::XyloQ { .. } => None,
         }
     }
+}
+
+fn read_magic_prefix(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(read)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(ExtRuntimeError::Validation(format!(
+            "invalid hex byte 0x{b:02x} in SHA-256 digest"
+        ))),
+    }
+}
+
+fn parse_sha256_hex(hex_str: &str) -> Result<[u8; 32]> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != 64 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "invalid SHA-256 hex length {} (expected 64)",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let hi = decode_hex_nibble(pair[0])?;
+        let lo = decode_hex_nibble(pair[1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+struct HashSink {
+    crc: crc32fast::Hasher,
+    sha: Sha256,
+}
+
+impl HashSink {
+    fn new() -> Self {
+        Self {
+            crc: crc32fast::Hasher::new(),
+            sha: Sha256::new(),
+        }
+    }
+}
+
+impl Write for HashSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.crc.update(buf);
+        self.sha.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_header_and_manifest(
+    header: &N40PackHeader,
+    manifest: &N40PackManifest,
+) -> Result<()> {
+    for entry in &manifest.entries {
+        if let Some([start, count]) = entry.chunk_range
+            && u64::from(start) + u64::from(count) > manifest.stream_chunks.chunks.len() as u64
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: chunk range exceeds the chunk table",
+                entry.name,
+            )));
+        }
+    }
+    if manifest.format_version != header.version {
+        return Err(ExtRuntimeError::Validation(format!(
+            "N40P manifest format_version {} does not match header version {}",
+            manifest.format_version, header.version
+        )));
+    }
+    if header.version == N40P_VERSION {
+        if (header.flags
+            & (FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL))
+            != 0
+            || !manifest.required_features.is_empty()
+        {
+            return Err(ExtRuntimeError::Validation(
+                "N40P base bundle must not declare extended required_features or extended feature flags"
+                    .into(),
+            ));
+        }
+    } else {
+        if manifest.required_features.is_empty() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "N40P v{} bundle must declare non-empty required_features",
+                header.version
+            )));
+        }
+        for feat in &manifest.required_features {
+            if feat != FEATURE_HADAMARD_BLOCK_V1
+                && feat != FEATURE_A16_S8S8_V1
+                && feat != FEATURE_BATCHED_GEMM_V1
+                && feat != FEATURE_W6_PLANES_V1
+                && feat != FEATURE_ONNX_PLAN_V2
+                && feat != FEATURE_ONNX_PLAN_V3
+                && feat != FEATURE_VARIANT_IO_V1
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "unsupported N40P required_feature '{feat}'"
+                )));
+            }
+        }
+        let has_had_feat = manifest.has_required_feature(FEATURE_HADAMARD_BLOCK_V1);
+        let has_had_flag = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
+        if has_had_feat && !has_had_flag {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION".into(),
+            ));
+        }
+        if has_had_flag && !has_had_feat {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle sets FLAG_HAS_HADAMARD_ROTATION without hadamard_block_v1 in required_features"
+                    .into(),
+            ));
+        }
+        let has_a16_feat = manifest.has_required_feature(FEATURE_A16_S8S8_V1);
+        let has_a16_flag = (header.flags & FLAG_HAS_A16_ACTIVATIONS) != 0;
+        if has_a16_feat && !has_a16_flag {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle declares a16_s8s8_v1 without FLAG_HAS_A16_ACTIVATIONS".into(),
+            ));
+        }
+        if has_a16_flag && !has_a16_feat {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle sets FLAG_HAS_A16_ACTIVATIONS without a16_s8s8_v1 in required_features"
+                    .into(),
+            ));
+        }
+        let has_batched_feat = manifest.has_required_feature(FEATURE_BATCHED_GEMM_V1);
+        let has_batched_flag = (header.flags & FLAG_HAS_BATCHED_PREFILL) != 0;
+        if has_batched_feat && !has_batched_flag {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle declares batched_gemm_v1 without FLAG_HAS_BATCHED_PREFILL".into(),
+            ));
+        }
+        if has_batched_flag && !has_batched_feat {
+            return Err(ExtRuntimeError::Validation(
+                "N40P bundle sets FLAG_HAS_BATCHED_PREFILL without batched_gemm_v1 in required_features"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The manifest field read before the rest of the manifest, so that a pack made for a newer runtime
@@ -649,9 +838,24 @@ pub struct N40PackArchive {
 pub const HEAD_FINGERPRINT_BYTES: usize = 1 << 20;
 
 impl N40PackArchive {
-    /// Open and memory-map a `.n40pack` file from disk, verifying header and manifest CRC-32.
+    /// Open a `.n40pack` or `.xyloq` bundle from disk, detecting the format from the file magic.
+    ///
+    /// Native `.n40pack` files are memory-mapped read-only; XyloQ 1.0 files are opened through
+    /// `xyloq::Reader` and served via verified ranged reads without copying the whole file into
+    /// memory or writing temporary files.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Self::open_checked(path, |_| Ok(()))
+        let path_buf = path.as_ref().to_path_buf();
+        let mut file = File::open(&path_buf)?;
+        let mut magic = [0u8; 8];
+        let n = read_magic_prefix(&mut file, &mut magic)?;
+        if n == magic.len() && magic == XYLOQ_MAGIC {
+            drop(file);
+            return Self::open_xyloq(path_buf);
+        }
+        // SAFETY: The file is opened read-only and the Mmap lives for the lifetime of Self.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_backing(Some(path_buf), ArchiveBacking::Mmap(mmap))
     }
 
     /// [`Self::open`], with a check of the mapped file before anything in it is parsed.
@@ -665,16 +869,265 @@ impl N40PackArchive {
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
         check(&mmap)?;
+        if mmap.starts_with(&XYLOQ_MAGIC) {
+            drop(mmap);
+            drop(file);
+            return Self::open_xyloq(path_buf);
+        }
         Self::from_backing(Some(path_buf), ArchiveBacking::Mmap(mmap))
     }
 
     /// Construct an archive from an in-memory byte buffer.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.starts_with(&XYLOQ_MAGIC) {
+            return Err(ExtRuntimeError::Validation(
+                "XyloQ archives must be opened from a file path via N40PackArchive::open".into(),
+            ));
+        }
         Self::from_backing(None, ArchiveBacking::Owned(bytes))
     }
 
+    fn open_xyloq(path: PathBuf) -> Result<Self> {
+        let reader = xyloq::Reader::open(&path)?;
+        let extra = reader.manifest()["extra"].as_object().ok_or_else(|| {
+            ExtRuntimeError::Validation("XyloQ manifest extra is not an object".into())
+        })?;
+        if extra.get(EXTRA_FORMAT_KEY).and_then(|v| v.as_str()) != Some(FORMAT_TAG) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "XyloQ file does not declare {EXTRA_FORMAT_KEY}={FORMAT_TAG}"
+            )));
+        }
+        if extra.get(EXTRA_MANIFEST_ROW_KEY).and_then(|v| v.as_str()) != Some(MANIFEST_ROW_NAME) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "XyloQ file does not declare {EXTRA_MANIFEST_ROW_KEY}={MANIFEST_ROW_NAME}"
+            )));
+        }
+        let version_u64 = extra
+            .get(EXTRA_VERSION_KEY)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("XyloQ manifest missing {EXTRA_VERSION_KEY}"))
+            })?;
+        let version = u16::try_from(version_u64)
+            .map_err(|_| ExtRuntimeError::Validation(format!("invalid {EXTRA_VERSION_KEY}")))?;
+        if !(N40P_VERSION..=N40P_VERSION_EXTENDED).contains(&version) {
+            return Err(ExtRuntimeError::UnsupportedVersion(version));
+        }
+        let flags_u64 = extra
+            .get(EXTRA_FLAGS_KEY)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("XyloQ manifest missing {EXTRA_FLAGS_KEY}"))
+            })?;
+        let flags = u16::try_from(flags_u64)
+            .map_err(|_| ExtRuntimeError::Validation(format!("invalid {EXTRA_FLAGS_KEY}")))?;
+        let reserved_u64 = extra
+            .get(EXTRA_RESERVED_KEY)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("XyloQ manifest missing {EXTRA_RESERVED_KEY}"))
+            })?;
+        let reserved = u32::try_from(reserved_u64)
+            .map_err(|_| ExtRuntimeError::Validation(format!("invalid {EXTRA_RESERVED_KEY}")))?;
+
+        let manifest_row = reader
+            .row(MANIFEST_ROW_NAME)
+            .filter(|r| r.dtype == "blob")
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("missing XyloQ blob row {MANIFEST_ROW_NAME}"))
+            })?;
+        let manifest_len = usize::try_from(manifest_row.len)
+            .map_err(|_| ExtRuntimeError::Validation("XyloQ manifest exceeds address space".into()))?;
+        let mut manifest_bytes = Vec::new();
+        manifest_bytes
+            .try_reserve_exact(manifest_len)
+            .map_err(|e| ExtRuntimeError::Validation(format!("XyloQ manifest: {e}")))?;
+        reader.copy_range(MANIFEST_ROW_NAME, 0..manifest_row.len, &mut manifest_bytes)?;
+
+        check_min_runtime_version(&manifest_bytes, env!("CARGO_PKG_VERSION"))?;
+        let manifest: N40PackManifest = serde_json::from_slice(&manifest_bytes)?;
+
+        let mut entry_rows = BTreeMap::new();
+        let mut toc_map = BTreeMap::new();
+        for (idx, entry) in manifest.entries.iter().enumerate() {
+            if entry.raw_len > 0 {
+                let row_name = entry_row_name(idx, entry.kind.to_code(), &entry.name);
+                let row = reader
+                    .row(&row_name)
+                    .filter(|r| r.dtype == "blob")
+                    .ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!(
+                            "missing XyloQ blob row '{row_name}' for entry '{}'",
+                            entry.name
+                        ))
+                    })?;
+                if row.len != entry.raw_len {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "entry '{}' XyloQ row length {} != manifest raw_len {}",
+                        entry.name, row.len, entry.raw_len
+                    )));
+                }
+                if entry_rows.insert(entry.name.clone(), row_name).is_some() {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "duplicate entry '{}' in XyloQ bundle manifest",
+                        entry.name
+                    )));
+                }
+            }
+
+            let chunks = manifest.chunks_for_entry(&entry.name);
+            if chunks.is_empty() {
+                toc_map.insert(
+                    entry.toc_index,
+                    TocEntry {
+                        entry_id: entry.toc_index,
+                        kind: entry.kind,
+                        compression: entry.compression,
+                        file_offset: 0,
+                        stored_len: entry.stored_len,
+                        raw_len: entry.raw_len,
+                        stored_crc32: entry.crc32,
+                        raw_crc32: entry.crc32,
+                        raw_sha256: parse_sha256_hex(&entry.sha256)?,
+                    },
+                );
+            } else {
+                let toc_kind = if chunks.len() > 1 {
+                    EntryKind::StreamChunk
+                } else {
+                    entry.kind
+                };
+                for ch in chunks {
+                    if ch.compression != CompressionKind::None {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "XyloQ chunk[{}] ({}) must be uncompressed",
+                            ch.chunk_index, ch.entry_name
+                        )));
+                    }
+                    let end = ch
+                        .logical_offset
+                        .checked_add(ch.raw_len)
+                        .ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "chunk[{}] ({}) logical range overflow",
+                                ch.chunk_index, ch.entry_name
+                            ))
+                        })?;
+                    if end > entry.raw_len {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "chunk[{}] ({}) logical end {} exceeds entry raw_len {}",
+                            ch.chunk_index, ch.entry_name, end, entry.raw_len
+                        )));
+                    }
+                    toc_map.insert(
+                        ch.toc_index,
+                        TocEntry {
+                            entry_id: ch.toc_index,
+                            kind: toc_kind,
+                            compression: ch.compression,
+                            file_offset: 0,
+                            stored_len: ch.comp_len,
+                            raw_len: ch.raw_len,
+                            stored_crc32: ch.crc32,
+                            raw_crc32: ch.crc32,
+                            raw_sha256: parse_sha256_hex(&ch.sha256)?,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut expert_rows = BTreeMap::new();
+        if let Some(et) = &manifest.expert_table {
+            for ex in &et.experts {
+                if ex.compression != CompressionKind::None {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "XyloQ expert L{}_E{} must be uncompressed",
+                        ex.layer_idx, ex.expert_idx
+                    )));
+                }
+                if ex.raw_len > 0 {
+                    let row_name = expert_row_name(ex.layer_idx, ex.expert_idx);
+                    let row = reader
+                        .row(&row_name)
+                        .filter(|r| r.dtype == "blob")
+                        .ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "missing XyloQ blob row '{row_name}' for expert L{}_E{}",
+                                ex.layer_idx, ex.expert_idx
+                            ))
+                        })?;
+                    if row.len != ex.raw_len {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "expert L{}_E{} XyloQ row length {} != manifest raw_len {}",
+                            ex.layer_idx, ex.expert_idx, row.len, ex.raw_len
+                        )));
+                    }
+                    if expert_rows
+                        .insert((ex.layer_idx, ex.expert_idx), row_name)
+                        .is_some()
+                    {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "duplicate expert L{}_E{} in XyloQ bundle manifest",
+                            ex.layer_idx, ex.expert_idx
+                        )));
+                    }
+                }
+                toc_map.insert(
+                    ex.toc_index,
+                    TocEntry {
+                        entry_id: ex.toc_index,
+                        kind: EntryKind::MoEExpert,
+                        compression: ex.compression,
+                        file_offset: 0,
+                        stored_len: ex.comp_len,
+                        raw_len: ex.raw_len,
+                        stored_crc32: ex.crc32,
+                        raw_crc32: ex.crc32,
+                        raw_sha256: parse_sha256_hex(&ex.sha256)?,
+                    },
+                );
+            }
+        }
+
+        let toc: Vec<TocEntry> = toc_map.into_values().collect();
+        let toc_count = u32::try_from(toc.len()).map_err(|_| {
+            ExtRuntimeError::Validation("XyloQ logical TOC count exceeds u32".into())
+        })?;
+        let header = N40PackHeader {
+            magic: N40P_MAGIC,
+            version,
+            flags,
+            manifest_offset: 0,
+            manifest_size: manifest_bytes.len() as u64,
+            manifest_crc32: crc32fast::hash(&manifest_bytes),
+            toc_count,
+            toc_offset: 0,
+            payload_offset: 0,
+            total_size: reader.file_bytes(),
+            reserved,
+            header_crc32: 0,
+        };
+        validate_header_and_manifest(&header, &manifest)?;
+
+        Ok(Self {
+            path: Some(path),
+            backing: ArchiveBacking::XyloQ {
+                reader: Box::new(reader),
+                entry_rows,
+                expert_rows,
+            },
+            header,
+            toc,
+            manifest,
+            head_fingerprint: OnceLock::new(),
+        })
+    }
+
     fn from_backing(path: Option<PathBuf>, backing: ArchiveBacking) -> Result<Self> {
-        let raw = backing.as_slice();
+        let raw = backing
+            .as_slice()
+            .expect("from_backing only called for slice-backed archives");
         let header = N40PackHeader::parse(raw)?;
         if header.total_size != raw.len() as u64 {
             return Err(ExtRuntimeError::TotalSizeMismatch {
@@ -716,97 +1169,7 @@ impl N40PackArchive {
         }
         check_min_runtime_version(manifest_slice, env!("CARGO_PKG_VERSION"))?;
         let manifest: N40PackManifest = serde_json::from_slice(manifest_slice)?;
-        for entry in &manifest.entries {
-            if let Some([start, count]) = entry.chunk_range
-                && u64::from(start) + u64::from(count) > manifest.stream_chunks.chunks.len() as u64
-            {
-                return Err(ExtRuntimeError::Validation(format!(
-                    "{}: chunk range exceeds the chunk table",
-                    entry.name,
-                )));
-            }
-        }
-        if manifest.format_version != header.version {
-            return Err(ExtRuntimeError::Validation(format!(
-                "N40P manifest format_version {} does not match header version {}",
-                manifest.format_version, header.version
-            )));
-        }
-        if header.version == N40P_VERSION {
-            if (header.flags
-                & (FLAG_HAS_HADAMARD_ROTATION
-                    | FLAG_HAS_A16_ACTIVATIONS
-                    | FLAG_HAS_BATCHED_PREFILL))
-                != 0
-                || !manifest.required_features.is_empty()
-            {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P base bundle must not declare extended required_features or extended feature flags"
-                        .into(),
-                ));
-            }
-        } else {
-            if manifest.required_features.is_empty() {
-                return Err(ExtRuntimeError::Validation(format!(
-                    "N40P v{} bundle must declare non-empty required_features",
-                    header.version
-                )));
-            }
-            for feat in &manifest.required_features {
-                if feat != FEATURE_HADAMARD_BLOCK_V1
-                    && feat != FEATURE_A16_S8S8_V1
-                    && feat != FEATURE_BATCHED_GEMM_V1
-                    && feat != FEATURE_W6_PLANES_V1
-                    && feat != FEATURE_ONNX_PLAN_V2
-                    && feat != FEATURE_ONNX_PLAN_V3
-                    && feat != FEATURE_VARIANT_IO_V1
-                {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "unsupported N40P required_feature '{feat}'"
-                    )));
-                }
-            }
-            let has_had_feat = manifest.has_required_feature(FEATURE_HADAMARD_BLOCK_V1);
-            let has_had_flag = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
-            if has_had_feat && !has_had_flag {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION"
-                        .into(),
-                ));
-            }
-            if has_had_flag && !has_had_feat {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle sets FLAG_HAS_HADAMARD_ROTATION without hadamard_block_v1 in required_features"
-                        .into(),
-                ));
-            }
-            let has_a16_feat = manifest.has_required_feature(FEATURE_A16_S8S8_V1);
-            let has_a16_flag = (header.flags & FLAG_HAS_A16_ACTIVATIONS) != 0;
-            if has_a16_feat && !has_a16_flag {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle declares a16_s8s8_v1 without FLAG_HAS_A16_ACTIVATIONS".into(),
-                ));
-            }
-            if has_a16_flag && !has_a16_feat {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle sets FLAG_HAS_A16_ACTIVATIONS without a16_s8s8_v1 in required_features"
-                        .into(),
-                ));
-            }
-            let has_batched_feat = manifest.has_required_feature(FEATURE_BATCHED_GEMM_V1);
-            let has_batched_flag = (header.flags & FLAG_HAS_BATCHED_PREFILL) != 0;
-            if has_batched_feat && !has_batched_flag {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle declares batched_gemm_v1 without FLAG_HAS_BATCHED_PREFILL".into(),
-                ));
-            }
-            if has_batched_flag && !has_batched_feat {
-                return Err(ExtRuntimeError::Validation(
-                    "N40P bundle sets FLAG_HAS_BATCHED_PREFILL without batched_gemm_v1 in required_features"
-                        .into(),
-                ));
-            }
-        }
+        validate_header_and_manifest(&header, &manifest)?;
 
         let toc_total = (header.toc_count as u64) * (TOC_ENTRY_SIZE as u64);
         let t_start = header.toc_offset as usize;
@@ -842,12 +1205,18 @@ impl N40PackArchive {
         })
     }
 
-    /// SHA-256 of the first MiB of the bundle (all of it when shorter). It covers the header,
-    /// TOC and manifest with their CRCs, so it names a published file without hashing it whole.
+    /// SHA-256 of the first MiB of the bundle (all of it when shorter), or the XyloQ root digest
+    /// for XyloQ-backed archives. It covers the header and manifest with their integrity checks, so
+    /// it names a published file without hashing it whole.
     pub fn head_fingerprint(&self) -> [u8; 32] {
-        *self.head_fingerprint.get_or_init(|| {
-            let raw = self.backing.as_slice();
-            Sha256::digest(&raw[..raw.len().min(HEAD_FINGERPRINT_BYTES)]).into()
+        *self.head_fingerprint.get_or_init(|| match &self.backing {
+            ArchiveBacking::XyloQ { reader, .. } => reader.root(),
+            ArchiveBacking::Mmap(m) => {
+                Sha256::digest(&m[..m.len().min(HEAD_FINGERPRINT_BYTES)]).into()
+            }
+            ArchiveBacking::Owned(v) => {
+                Sha256::digest(&v[..v.len().min(HEAD_FINGERPRINT_BYTES)]).into()
+            }
         })
     }
 
@@ -884,10 +1253,15 @@ impl N40PackArchive {
     }
 
     pub fn toc_stored_slice(&self, toc_index: usize) -> Result<&[u8]> {
+        let raw = self.backing.as_slice().ok_or_else(|| {
+            ExtRuntimeError::Validation(
+                "toc_stored_slice is not supported on XyloQ-backed archives; use read_entry or read_chunk"
+                    .into(),
+            )
+        })?;
         let entry = self.toc.get(toc_index).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("TOC index {toc_index} out of bounds"))
         })?;
-        let raw = self.backing.as_slice();
         let start = entry.file_offset as usize;
         let end =
             entry
@@ -914,6 +1288,9 @@ impl N40PackArchive {
             .manifest
             .find_entry(name)
             .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_owned()))?;
+        if self.backing.as_slice().is_none() {
+            return Ok(None);
+        }
         let single_span = meta
             .chunk_range
             .map(|[_, count]| count == 1)
@@ -929,6 +1306,7 @@ impl N40PackArchive {
     /// follow each other contiguously in the file. `None` for every other entry. No CRC is
     /// checked.
     pub(crate) fn entry_contiguous_range(&self, name: &str) -> Option<(usize, usize)> {
+        let raw = self.backing.as_slice()?;
         let meta = self.manifest.find_entry(name)?;
         let chunks = self.manifest.chunks_for_entry(name);
         let toc_indices: Vec<u32> = if chunks.is_empty() {
@@ -955,7 +1333,7 @@ impl N40PackArchive {
         }
         let start = usize::try_from(start).ok()?;
         let end = usize::try_from(end).ok()?;
-        if end > self.backing.as_slice().len() {
+        if end > raw.len() {
             return None;
         }
         Some((start, end))
@@ -963,7 +1341,11 @@ impl N40PackArchive {
 
     /// Borrow a bounds-checked byte slice directly from the archive backing (`mmap` or owned).
     pub(crate) fn raw_slice(&self, start: usize, len: usize) -> Result<&[u8]> {
-        let raw = self.backing.as_slice();
+        let raw = self.backing.as_slice().ok_or_else(|| {
+            ExtRuntimeError::Validation(
+                "raw_slice is not supported on XyloQ-backed archives".into(),
+            )
+        })?;
         let end = start.checked_add(len).ok_or(ExtRuntimeError::Truncated {
             offset: start as u64,
             needed: len as u64,
@@ -982,7 +1364,7 @@ impl N40PackArchive {
     /// checked.
     pub(crate) fn entry_contiguous_slice(&self, name: &str) -> Option<&[u8]> {
         let (start, end) = self.entry_contiguous_range(name)?;
-        self.backing.as_slice().get(start..end)
+        self.backing.as_slice()?.get(start..end)
     }
 
     fn check_crc32(context: impl FnOnce() -> String, computed: u32, expected: u32) -> Result<()> {
@@ -1070,6 +1452,44 @@ impl N40PackArchive {
 
     /// Read and transparently decompress one streaming chunk, checking its CRC-32.
     pub fn read_chunk(&self, chunk: &StreamChunkDesc) -> Result<Vec<u8>> {
+        if let ArchiveBacking::XyloQ {
+            reader, entry_rows, ..
+        } = &self.backing
+        {
+            if chunk.raw_len == 0 {
+                Self::check_crc32(
+                    || format!("chunk[{}] ({})", chunk.chunk_index, chunk.entry_name),
+                    crc32fast::hash(&[]),
+                    chunk.crc32,
+                )?;
+                return Ok(Vec::new());
+            }
+            let row_name = entry_rows
+                .get(&chunk.entry_name)
+                .ok_or_else(|| ExtRuntimeError::EntryNotFound(chunk.entry_name.clone()))?;
+            let len = usize::try_from(chunk.raw_len).map_err(|e| {
+                ExtRuntimeError::Validation(format!(
+                    "chunk[{}] ({}): {e}",
+                    chunk.chunk_index, chunk.entry_name
+                ))
+            })?;
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(len).map_err(|e| {
+                ExtRuntimeError::Validation(format!(
+                    "chunk[{}] ({}): {e}",
+                    chunk.chunk_index, chunk.entry_name
+                ))
+            })?;
+            raw.resize(len, 0);
+            reader.read_range(row_name, chunk.logical_offset, &mut raw)?;
+            let crc = crc32fast::hash(&raw);
+            Self::check_crc32(
+                || format!("chunk[{}] ({})", chunk.chunk_index, chunk.entry_name),
+                crc,
+                chunk.crc32,
+            )?;
+            return Ok(raw);
+        }
         let stored = self.toc_stored_slice(chunk.toc_index as usize)?;
         let raw = decompress_bytes(stored, chunk.raw_len as usize, chunk.compression)?;
         let crc = crc32fast::hash(&raw);
@@ -1087,6 +1507,32 @@ impl N40PackArchive {
             .manifest
             .find_entry(name)
             .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_owned()))?;
+        if let ArchiveBacking::XyloQ {
+            reader, entry_rows, ..
+        } = &self.backing
+        {
+            if meta.raw_len == 0 {
+                Self::check_crc32(
+                    || format!("entry '{name}'"),
+                    crc32fast::hash(&[]),
+                    meta.crc32,
+                )?;
+                return Ok(Vec::new());
+            }
+            let row_name = entry_rows
+                .get(name)
+                .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_owned()))?;
+            let expected = usize::try_from(meta.raw_len)
+                .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(expected)
+                .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
+            out.resize(expected, 0);
+            reader.read_range(row_name, 0, &mut out)?;
+            let crc = crc32fast::hash(&out);
+            Self::check_crc32(|| format!("entry '{name}'"), crc, meta.crc32)?;
+            return Ok(out);
+        }
         let chunks = self.manifest.chunks_for_entry(name);
         if chunks.is_empty() {
             let toc_entry = self
@@ -1134,7 +1580,20 @@ impl N40PackArchive {
                 continue;
             }
             let mut prefix = Vec::with_capacity(ArtifactTarget::PREFIX_BYTES);
-            let header = if let Some(slice) = self.entry_contiguous_slice(&entry.name) {
+            let header = if let ArchiveBacking::XyloQ {
+                reader, entry_rows, ..
+            } = &self.backing
+            {
+                let want = entry.raw_len.min(ArtifactTarget::PREFIX_BYTES as u64) as usize;
+                if want > 0 {
+                    let row_name = entry_rows
+                        .get(&entry.name)
+                        .ok_or_else(|| ExtRuntimeError::EntryNotFound(entry.name.clone()))?;
+                    prefix.resize(want, 0);
+                    reader.read_range(row_name, 0, &mut prefix)?;
+                }
+                &prefix
+            } else if let Some(slice) = self.entry_contiguous_slice(&entry.name) {
                 slice
             } else {
                 let chunks = self.manifest.chunks_for_entry(&entry.name);
@@ -1201,6 +1660,48 @@ impl N40PackArchive {
                 layer: layer_idx,
                 expert: expert_idx,
             })?;
+        if let ArchiveBacking::XyloQ {
+            reader,
+            expert_rows,
+            ..
+        } = &self.backing
+        {
+            if ex.raw_len == 0 {
+                let crc = crc32fast::hash(&[]);
+                if crc != ex.crc32 {
+                    return Err(ExtRuntimeError::Crc32Mismatch {
+                        context: format!("expert L{layer_idx}_E{expert_idx}"),
+                        expected: ex.crc32,
+                        computed: crc,
+                    });
+                }
+                return Ok(Vec::new());
+            }
+            let row_name = expert_rows
+                .get(&(layer_idx, expert_idx))
+                .ok_or(ExtRuntimeError::ExpertNotFound {
+                    layer: layer_idx,
+                    expert: expert_idx,
+                })?;
+            let len = usize::try_from(ex.raw_len).map_err(|e| {
+                ExtRuntimeError::Validation(format!("expert L{layer_idx}_E{expert_idx}: {e}"))
+            })?;
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(len).map_err(|e| {
+                ExtRuntimeError::Validation(format!("expert L{layer_idx}_E{expert_idx}: {e}"))
+            })?;
+            raw.resize(len, 0);
+            reader.read_range(row_name, 0, &mut raw)?;
+            let crc = crc32fast::hash(&raw);
+            if crc != ex.crc32 {
+                return Err(ExtRuntimeError::Crc32Mismatch {
+                    context: format!("expert L{layer_idx}_E{expert_idx}"),
+                    expected: ex.crc32,
+                    computed: crc,
+                });
+            }
+            return Ok(raw);
+        }
         let stored = self.toc_stored_slice(ex.toc_index as usize)?;
         let raw = decompress_bytes(stored, ex.raw_len as usize, ex.compression)?;
         let crc = crc32fast::hash(&raw);
@@ -1214,6 +1715,152 @@ impl N40PackArchive {
         Ok(raw)
     }
 
+    fn verify_all_xyloq(
+        &self,
+        reader: &xyloq::Reader,
+        entry_rows: &BTreeMap<String, String>,
+        expert_rows: &BTreeMap<(u32, u32), String>,
+    ) -> Result<BundleVerifyReport> {
+        reader.verify()?;
+
+        for ch in &self.manifest.stream_chunks.chunks {
+            if ch.raw_len > MAX_STREAM_CHUNK_BYTES {
+                return Err(ExtRuntimeError::InvalidChunkSize {
+                    bytes: ch.raw_len,
+                    max: MAX_STREAM_CHUNK_BYTES,
+                });
+            }
+            if ch.compression != CompressionKind::None || ch.comp_len != ch.raw_len {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "chunk[{}] XyloQ compression/length mismatch",
+                    ch.chunk_index
+                )));
+            }
+            let mut sink = HashSink::new();
+            if ch.raw_len > 0 {
+                let row_name = entry_rows
+                    .get(&ch.entry_name)
+                    .ok_or_else(|| ExtRuntimeError::EntryNotFound(ch.entry_name.clone()))?;
+                let end = ch.logical_offset.checked_add(ch.raw_len).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "chunk[{}] ({}) logical range overflow",
+                        ch.chunk_index, ch.entry_name
+                    ))
+                })?;
+                reader.copy_range(row_name, ch.logical_offset..end, &mut sink)?;
+            }
+            let crc = sink.crc.finalize();
+            Self::check_crc32(
+                || format!("chunk[{}] ({})", ch.chunk_index, ch.entry_name),
+                crc,
+                ch.crc32,
+            )?;
+            let sha = hex_encode(&sink.sha.finalize());
+            if !sha.eq_ignore_ascii_case(&ch.sha256) {
+                return Err(ExtRuntimeError::Sha256Mismatch {
+                    context: format!("chunk[{}]", ch.chunk_index),
+                    expected: ch.sha256.clone(),
+                    computed: sha,
+                });
+            }
+        }
+
+        let allow_a16 = self.has_required_feature(FEATURE_A16_S8S8_V1);
+        let allow_batched = self.has_required_feature(FEATURE_BATCHED_GEMM_V1);
+        let allow_w6 = self.has_required_feature(FEATURE_W6_PLANES_V1);
+        let allow_variant_io = self.has_required_feature(FEATURE_VARIANT_IO_V1);
+        let mut total_raw_bytes = 0u64;
+        let mut total_stored_bytes = 0u64;
+
+        for ent in &self.manifest.entries {
+            if ent.kind == EntryKind::N40Subgraph {
+                let data = self.read_entry(&ent.name)?;
+                let sha = hex_encode(&sha256_bytes(&data));
+                if !sha.eq_ignore_ascii_case(&ent.sha256) {
+                    return Err(ExtRuntimeError::Sha256Mismatch {
+                        context: format!("entry '{}'", ent.name),
+                        expected: ent.sha256.clone(),
+                        computed: sha,
+                    });
+                }
+                npu40_n40::ArtifactTarget::Npu40Rb
+                    .require_prefix(&data)
+                    .map_err(|err| ExtRuntimeError::Validation(format!("{}: {err}", ent.name)))?;
+                let archive = N40Archive::parse(&data)?;
+                validate_variant_io(&ent.name, &archive, allow_variant_io)?;
+                validate_subgraph_activations(
+                    &ent.name,
+                    &archive,
+                    allow_a16,
+                    allow_batched,
+                    allow_w6,
+                )?;
+            } else {
+                let mut sink = HashSink::new();
+                if ent.raw_len > 0 {
+                    let row_name = entry_rows
+                        .get(&ent.name)
+                        .ok_or_else(|| ExtRuntimeError::EntryNotFound(ent.name.clone()))?;
+                    reader.copy_range(row_name, 0..ent.raw_len, &mut sink)?;
+                }
+                let crc = sink.crc.finalize();
+                Self::check_crc32(|| format!("entry '{}'", ent.name), crc, ent.crc32)?;
+                let sha = hex_encode(&sink.sha.finalize());
+                if !sha.eq_ignore_ascii_case(&ent.sha256) {
+                    return Err(ExtRuntimeError::Sha256Mismatch {
+                        context: format!("entry '{}'", ent.name),
+                        expected: ent.sha256.clone(),
+                        computed: sha,
+                    });
+                }
+            }
+            total_raw_bytes = total_raw_bytes.saturating_add(ent.raw_len);
+            total_stored_bytes = total_stored_bytes.saturating_add(ent.stored_len);
+        }
+
+        let mut experts_verified = 0usize;
+        if let Some(et) = &self.manifest.expert_table {
+            for ex in &et.experts {
+                let mut sink = HashSink::new();
+                if ex.raw_len > 0 {
+                    let row_name = expert_rows.get(&(ex.layer_idx, ex.expert_idx)).ok_or(
+                        ExtRuntimeError::ExpertNotFound {
+                            layer: ex.layer_idx,
+                            expert: ex.expert_idx,
+                        },
+                    )?;
+                    reader.copy_range(row_name, 0..ex.raw_len, &mut sink)?;
+                }
+                let crc = sink.crc.finalize();
+                Self::check_crc32(
+                    || format!("expert L{}_E{}", ex.layer_idx, ex.expert_idx),
+                    crc,
+                    ex.crc32,
+                )?;
+                let sha = hex_encode(&sink.sha.finalize());
+                if !sha.eq_ignore_ascii_case(&ex.sha256) {
+                    return Err(ExtRuntimeError::Sha256Mismatch {
+                        context: format!("expert L{}_E{}", ex.layer_idx, ex.expert_idx),
+                        expected: ex.sha256.clone(),
+                        computed: sha,
+                    });
+                }
+                total_raw_bytes = total_raw_bytes.saturating_add(ex.raw_len);
+                total_stored_bytes = total_stored_bytes.saturating_add(ex.comp_len);
+                experts_verified += 1;
+            }
+        }
+
+        Ok(BundleVerifyReport {
+            toc_entries_verified: self.toc.len(),
+            chunks_verified: self.manifest.stream_chunks.chunks.len(),
+            experts_verified,
+            entries_verified: self.manifest.entries.len(),
+            total_raw_bytes,
+            total_stored_bytes,
+        })
+    }
+
     /// Verify TOC entries, checksums, chunk bounds, experts, and embedded N40 activation layouts.
     pub fn verify_all(&self) -> Result<BundleVerifyReport> {
         if self.manifest.stream_chunks.max_chunk_bytes == 0
@@ -1223,6 +1870,15 @@ impl N40PackArchive {
                 bytes: self.manifest.stream_chunks.max_chunk_bytes,
                 max: MAX_STREAM_CHUNK_BYTES,
             });
+        }
+
+        if let ArchiveBacking::XyloQ {
+            reader,
+            entry_rows,
+            expert_rows,
+        } = &self.backing
+        {
+            return self.verify_all_xyloq(reader, entry_rows, expert_rows);
         }
 
         let mut total_raw_bytes = 0u64;

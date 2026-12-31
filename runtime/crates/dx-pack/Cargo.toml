@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 dxnn.workspace = true
+xyloq.workspace = true
 bytemuck.workspace = true
 serde.workspace = true
 serde_json.workspace = true

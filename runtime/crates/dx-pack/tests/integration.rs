@@ -1251,3 +1251,257 @@ fn declarative_model_config_saturates_kv_cache_overflow() {
     assert_eq!(cfg.kv_cache_bytes_per_token_fp32, u64::MAX);
     assert_eq!(cfg.kv_cache_bytes(usize::MAX), u64::MAX);
 }
+
+#[test]
+fn xyloq_archive_roundtrip_magic_detection_and_corruption() {
+    use dx_pack::xyloq_layout;
+
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("dx_pack_xyloq_test_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = Guard(dir.clone());
+
+    let pool0 = vec![0x5au8; 8192];
+    let pool1 = vec![0xa5u8; 4096];
+    let rmap = vec![0x11u8; 3840];
+    let meta = br#"{"target":"M1A_4K","npu_graph_name":"npu_0"}"#.to_vec();
+    let norms: Vec<f32> = vec![1.0, -2.25, 3.5, 0.25];
+    let norm_bytes: Vec<u8> = norms.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let raw_tensor = vec![0xde, 0xad, 0xbe, 0xef];
+    let tokenizer = br#"{"vocab":128000}"#.to_vec();
+    let chat_template = b"{{ bos_token }}\n{{ message }}".to_vec();
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("source_dims.txt".into(), "4 64 128\nline2".into());
+
+    let mut g_multi = make_graph("multi_pool", GraphRole::Decode, 2, 8192, 0, false);
+    g_multi.meta_section_id = 3;
+    g_multi.weight_refs = vec![
+        WeightSliceRef { pool_id: 0, pool_offset: 4096, graph_weight_offset: 0, byte_len: 4096, direct_alias: false },
+        WeightSliceRef { pool_id: 1, pool_offset: 0, graph_weight_offset: 4096, byte_len: 4096, direct_alias: false },
+    ];
+    let mut g_direct = make_graph("prefill_128", GraphRole::Prefill { seq_len: 128 }, 2, 8192, 0, true);
+    g_direct.meta_section_id = 3;
+
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "xyloq-rt-test".into(),
+        created_by: "test".into(),
+        arch: sample_arch(ArchFamily::Lfm3),
+        weight_pools: vec![
+            WeightPoolDesc {
+                pool_id: 0,
+                name: "pool0".into(),
+                section_id: 0,
+                total_bytes: pool0.len() as u64,
+                logical_bytes: (pool0.len() * 2) as u64,
+                dedup_saved_bytes: pool0.len() as u64,
+                direct_alias_saved_bytes: pool0.len() as u64,
+                unique_chunks: 2,
+                reused_chunks: 2,
+                bitwidths: vec![6],
+            },
+            WeightPoolDesc {
+                pool_id: 1,
+                name: "pool1".into(),
+                section_id: 1,
+                total_bytes: pool1.len() as u64,
+                logical_bytes: pool1.len() as u64,
+                dedup_saved_bytes: 0,
+                direct_alias_saved_bytes: 0,
+                unique_chunks: 1,
+                reused_chunks: 0,
+                bitwidths: vec![4],
+            },
+        ],
+        graphs: vec![g_direct, g_multi],
+        host_tensors: vec![
+            HostTensorEntry {
+                name: "norms.f32".into(),
+                dtype: HostDType::F32,
+                shape: vec![4],
+                role: HostTensorRole::Norm,
+                section_id: 4,
+                offset_in_section: 0,
+                byte_len: norm_bytes.len() as u64,
+            },
+            HostTensorEntry {
+                name: "raw.bin".into(),
+                dtype: HostDType::Raw,
+                shape: vec![4],
+                role: HostTensorRole::Generic,
+                section_id: 5,
+                offset_in_section: 0,
+                byte_len: raw_tensor.len() as u64,
+            },
+            HostTensorEntry {
+                name: "empty.u8".into(),
+                dtype: HostDType::U8,
+                shape: vec![0],
+                role: HostTensorRole::Generic,
+                section_id: 6,
+                offset_in_section: 0,
+                byte_len: 0,
+            },
+        ],
+        tokenizer_section_id: Some(7),
+        chat_template_section_id: Some(8),
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata,
+    };
+
+    let sections: Vec<(SectionKind, Option<&str>, Vec<u8>)> = vec![
+        (SectionKind::WeightPool, Some("pool0"), pool0),
+        (SectionKind::WeightPool, Some("pool1"), pool1),
+        (SectionKind::GraphRmap, Some("prefill_128"), rmap),
+        (SectionKind::GraphMeta, Some("prefill_128"), meta),
+        (SectionKind::HostTensor, Some("norms.f32"), norm_bytes),
+        (SectionKind::HostTensor, Some("raw.bin"), raw_tensor),
+        (SectionKind::HostTensor, Some("empty.u8"), Vec::new()),
+        (SectionKind::Tokenizer, Some("tokenizer"), tokenizer),
+        (SectionKind::ChatTemplate, Some("chat_template"), chat_template),
+    ];
+
+    // Write native .dxpack.
+    let dxpk_sections: Vec<(SectionKind, Compression, Vec<u8>)> =
+        sections.iter().map(|(k, _, b)| (*k, Compression::None, b.clone())).collect();
+    let native_path = dir.join("model.dxpack");
+    std::fs::write(&native_path, encode_dxpk(&manifest, &dxpk_sections)).unwrap();
+
+    // Write XyloQ 1.0 using shared xyloq_layout constants.
+    let xyloq_path = dir.join("model.xyloq");
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let mut section_records: Vec<(u32, u16, Option<String>, u64)> = Vec::new();
+    let mut rows: Vec<(String, xyloq::Type, Vec<u32>, Vec<u8>)> =
+        vec![(xyloq_layout::MANIFEST_ROW.to_owned(), "blob", Vec::new(), manifest_bytes)];
+    for (idx, (kind, label, data)) in sections.iter().enumerate() {
+        let id = idx as u32;
+        let kind_u16 = *kind as u16;
+        if data.is_empty() {
+            section_records.push((id, kind_u16, None, 0));
+        } else {
+            let name = xyloq_layout::section_row_name(id, kind_u16, *label);
+            let (dtype, shape) = if id == 4 { ("f32", vec![4u32]) } else { ("blob", Vec::new()) };
+            rows.push((name.clone(), dtype, shape, data.clone()));
+            section_records.push((id, kind_u16, Some(name), data.len() as u64));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut writer = xyloq::Writer::new(&xyloq_path, xyloq::DEFAULT_BUDGET).unwrap();
+    for (name, dtype, shape, data) in &rows {
+        writer
+            .add_row(xyloq::RowSpec { name, dtype, shape, part: 0, length: data.len() as u64 }, data.as_slice())
+            .unwrap();
+    }
+    let tok_row = section_records[7].2.as_deref().unwrap();
+    let tmpl_row = section_records[8].2.as_deref().unwrap();
+    let sec_refs: Vec<(u32, u16, Option<&str>, u64)> =
+        section_records.iter().map(|(id, k, n, l)| (*id, *k, n.as_deref(), *l)).collect();
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        xyloq_layout::MANIFEST_ASSET_ID.to_owned(),
+        serde_json::json!([
+            xyloq_layout::ASSET_FORMAT_JSON,
+            xyloq_layout::ASSET_FORMAT_VERSION,
+            xyloq_layout::MANIFEST_ROW
+        ]),
+    );
+    assets.insert(
+        xyloq_layout::TOKENIZER_ASSET_ID.to_owned(),
+        serde_json::json!([xyloq_layout::ASSET_FORMAT_JSON, xyloq_layout::ASSET_FORMAT_VERSION, tok_row]),
+    );
+    assets.insert(
+        xyloq_layout::CHAT_TEMPLATE_ASSET_ID.to_owned(),
+        serde_json::json!([xyloq_layout::ASSET_FORMAT_UTF8, xyloq_layout::ASSET_FORMAT_VERSION, tmpl_row]),
+    );
+    let xq_manifest = serde_json::json!({
+        "requires": {},
+        "optional": {},
+        "graph": xyloq_layout::placeholder_graph(),
+        "assets": serde_json::Value::Object(assets),
+        "programs": {},
+        "extra": xyloq_layout::extra_metadata(xyloq_layout::MANIFEST_ROW, &sec_refs),
+    });
+    let raw_reader = writer.finish(xq_manifest, None).unwrap();
+
+    // Open both native and XyloQ (including under an unrelated extension to verify magic detection).
+    let renamed_path = dir.join("renamed.dxpack");
+    std::fs::copy(&xyloq_path, &renamed_path).unwrap();
+    let native = DxPackArchive::open(&native_path).unwrap();
+    for candidate in [&xyloq_path, &renamed_path] {
+        let xq = DxPackArchive::open(candidate).unwrap();
+        assert!(xq.is_xyloq());
+        assert!(xq.xyloq_reader().is_some());
+        assert!(!native.is_xyloq());
+        assert!(xq.verify(true).ok);
+        assert_eq!(native.manifest(), xq.manifest());
+        assert_eq!(native.toc().len(), xq.toc().len());
+        for id in 0..native.toc().len() as u32 {
+            assert_eq!(native.section_bytes(id).unwrap().as_ref(), xq.section_bytes(id).unwrap().as_ref());
+        }
+        for g in ["prefill_128", "multi_pool"] {
+            assert_eq!(native.graph_rmap_bytes(g).unwrap().as_ref(), xq.graph_rmap_bytes(g).unwrap().as_ref());
+            assert_eq!(native.graph_weight_bytes(g).unwrap(), xq.graph_weight_bytes(g).unwrap());
+        }
+        assert_eq!(native.host_tensor_f32("norms.f32").unwrap(), xq.host_tensor_f32("norms.f32").unwrap());
+        assert_eq!(native.host_tensor_bytes("raw.bin").unwrap().as_ref(), xq.host_tensor_bytes("raw.bin").unwrap().as_ref());
+        assert_eq!(native.host_tensor_bytes("empty.u8").unwrap().as_ref(), xq.host_tensor_bytes("empty.u8").unwrap().as_ref());
+        assert_eq!(
+            native.tokenizer_bytes().unwrap().map(Cow::into_owned),
+            xq.tokenizer_bytes().unwrap().map(Cow::into_owned)
+        );
+        assert_eq!(
+            native.chat_template_bytes().unwrap().map(Cow::into_owned),
+            xq.chat_template_bytes().unwrap().map(Cow::into_owned)
+        );
+    }
+
+    // from_bytes refuses XyloQ without creating temporary files.
+    let xyloq_bytes = std::fs::read(&xyloq_path).unwrap();
+    let err = DxPackArchive::from_bytes(xyloq_bytes.clone()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Invalid);
+
+    // Corrupt a payload row -> verify and section read fail with checksum error.
+    let inline_total: u64 = raw_reader.rows().map(|r| r.len.next_multiple_of(4096)).sum();
+    let payload_base = raw_reader.file_bytes() - inline_total;
+    let pool1_row_name = section_records[1].2.as_deref().unwrap();
+    let pool1_pos = (payload_base + raw_reader.row(pool1_row_name).unwrap().offset) as usize;
+    let manifest_pos = (payload_base + raw_reader.row(xyloq_layout::MANIFEST_ROW).unwrap().offset) as usize;
+
+    let mut bad_payload = xyloq_bytes.clone();
+    bad_payload[pool1_pos] ^= 0xff;
+    let bad_payload_path = dir.join("corrupt_payload.xyloq");
+    std::fs::write(&bad_payload_path, &bad_payload).unwrap();
+    let bad_arch = DxPackArchive::open(&bad_payload_path).unwrap();
+    assert!(!bad_arch.verify(true).ok);
+    let read_err = bad_arch.graph_weight_bytes("multi_pool").unwrap_err();
+    assert_eq!(read_err.kind, ErrorKind::Checksum);
+
+    // Corrupt embedded dxpack:manifest row -> open fails.
+    let mut bad_manifest = xyloq_bytes.clone();
+    bad_manifest[manifest_pos] ^= 0x01;
+    let bad_manifest_path = dir.join("corrupt_manifest.xyloq");
+    std::fs::write(&bad_manifest_path, &bad_manifest).unwrap();
+    assert!(DxPackArchive::open(&bad_manifest_path).is_err());
+
+    // Corrupt XyloQ header/manifest JSON -> open fails.
+    let mut bad_header = xyloq_bytes.clone();
+    bad_header[80] ^= 0x01;
+    let bad_header_path = dir.join("corrupt_header.xyloq");
+    std::fs::write(&bad_header_path, &bad_header).unwrap();
+    assert!(DxPackArchive::open(&bad_header_path).is_err());
+
+    // Truncated XyloQ file -> open fails.
+    let trunc_path = dir.join("truncated.xyloq");
+    std::fs::write(&trunc_path, &xyloq_bytes[..xyloq_bytes.len() - 16]).unwrap();
+    assert!(DxPackArchive::open(&trunc_path).is_err());
+}

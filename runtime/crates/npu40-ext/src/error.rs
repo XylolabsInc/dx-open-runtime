@@ -23,6 +23,9 @@ pub enum ExtRuntimeError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("XyloQ container error: {0}")]
+    XyloQ(#[from] xyloq::Error),
+
     #[error("invalid N40P magic: {0:?}")]
     InvalidMagic([u8; 4]),
 

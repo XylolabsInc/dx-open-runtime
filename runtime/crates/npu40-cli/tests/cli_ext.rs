@@ -492,3 +492,155 @@ fn bundle_run_mock_rejects_batched_gemm_v1_v2_pack() {
     assert!(stderr.contains(FEATURE_BATCHED_GEMM_V1), "{stderr}");
     assert!(stderr.contains("npu40-rt pack-llm"), "{stderr}");
 }
+
+#[test]
+fn cli_ext_xyloq_bundle_inspect_bundle_run_and_corruption_refusal() {
+    use npu40_ext::xyloq_layout;
+
+    let base = std::env::temp_dir().join(format!("npu40_cli_xyloq_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("mkdir");
+
+    let n40_bytes = build_min_n40_with_ext(false);
+    let native_bytes = build_min_n40pack(&n40_bytes, false);
+    let native = N40PackArchive::from_bytes(native_bytes).expect("parse native");
+
+    let mut manifest = native.manifest().clone();
+    for ch in &mut manifest.stream_chunks.chunks {
+        ch.file_offset = 0;
+    }
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+    let prog_row = xyloq_layout::entry_row_name(0, EntryKind::N40Subgraph.to_code(), "yolo.n40");
+    let mut rows: Vec<(String, &[u8])> = vec![
+        (
+            xyloq_layout::MANIFEST_ROW_NAME.to_owned(),
+            manifest_bytes.as_slice(),
+        ),
+        (prog_row, n40_bytes.as_slice()),
+    ];
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let xq_path = base.join("yolo.xyloq");
+    let mut writer = xyloq::Writer::new(&xq_path, xyloq::DEFAULT_BUDGET).expect("xyloq writer");
+    for (name, data) in rows {
+        writer
+            .add_row(
+                xyloq::RowSpec {
+                    name: &name,
+                    dtype: "blob",
+                    shape: &[],
+                    part: 0,
+                    length: data.len() as u64,
+                },
+                std::io::Cursor::new(data),
+            )
+            .expect("add row");
+    }
+    let mut functions = serde_json::Map::new();
+    functions.insert(
+        xyloq_layout::GRAPH_ENTRY_ID.to_owned(),
+        serde_json::json!({ "in": [["x", "u8"]], "body": [], "out": ["x"] }),
+    );
+    let mut entries = serde_json::Map::new();
+    entries.insert(
+        xyloq_layout::GRAPH_ENTRY_ID.to_owned(),
+        serde_json::json!({
+            "fn": xyloq_layout::GRAPH_ENTRY_ID,
+            "in": [["x", "u8", [1], "byte"]],
+            "out": [["y", "u8", [1], "byte"]],
+            "bounds": {},
+            "read": [],
+            "write": []
+        }),
+    );
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        xyloq_layout::MANIFEST_ASSET_ID.to_owned(),
+        serde_json::json!([
+            xyloq_layout::MANIFEST_ASSET_FORMAT,
+            1,
+            xyloq_layout::MANIFEST_ROW_NAME
+        ]),
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        xyloq_layout::EXTRA_FORMAT_KEY.to_owned(),
+        serde_json::json!(xyloq_layout::FORMAT_TAG),
+    );
+    extra.insert(
+        xyloq_layout::EXTRA_MANIFEST_ROW_KEY.to_owned(),
+        serde_json::json!(xyloq_layout::MANIFEST_ROW_NAME),
+    );
+    extra.insert(
+        xyloq_layout::EXTRA_VERSION_KEY.to_owned(),
+        serde_json::json!(native.header().version),
+    );
+    extra.insert(
+        xyloq_layout::EXTRA_FLAGS_KEY.to_owned(),
+        serde_json::json!(native.header().flags),
+    );
+    extra.insert(
+        xyloq_layout::EXTRA_RESERVED_KEY.to_owned(),
+        serde_json::json!(native.header().reserved),
+    );
+    let xq_manifest = serde_json::json!({
+        "requires": { "xyloq/core": [1, "1.0"] },
+        "optional": {},
+        "graph": {
+            "sets": {},
+            "functions": functions,
+            "entries": entries,
+            "states": {},
+            "resources": {}
+        },
+        "assets": assets,
+        "programs": {},
+        "extra": extra
+    });
+    writer.finish(xq_manifest, None).expect("finish xyloq");
+
+    // Rename copy with .n40pack extension to confirm CLI accepts XyloQ by file magic.
+    let renamed_path = base.join("yolo_magic.n40pack");
+    std::fs::copy(&xq_path, &renamed_path).expect("copy");
+
+    for path in [&xq_path, &renamed_path] {
+        let out = Command::new(npu40_rt_bin())
+            .args(["bundle-inspect"])
+            .arg(path)
+            .args(["--verify"])
+            .output()
+            .expect("bundle-inspect xyloq");
+        assert!(out.status.success(), "bundle-inspect failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Verify:        PASS"), "stdout: {stdout}");
+
+        let out = Command::new(npu40_rt_bin())
+            .args(["bundle-run"])
+            .arg(path)
+            .args(["--mock", "--mode", "global8", "--iters", "3"])
+            .output()
+            .expect("bundle-run xyloq");
+        assert!(out.status.success(), "bundle-run failed: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("3 iters"), "stdout: {stdout}");
+    }
+
+    // Corrupted .xyloq must be refused by bundle-inspect --verify.
+    let mut corrupted = std::fs::read(&xq_path).expect("read xyloq");
+    let last = corrupted.len() - 1;
+    corrupted[last] ^= 0xff;
+    let bad_path = base.join("corrupted.xyloq");
+    std::fs::write(&bad_path, &corrupted).expect("write corrupted");
+    let out = Command::new(npu40_rt_bin())
+        .args(["bundle-inspect"])
+        .arg(&bad_path)
+        .args(["--verify"])
+        .output()
+        .expect("bundle-inspect corrupted");
+    assert!(
+        !out.status.success(),
+        "corrupted .xyloq must fail bundle-inspect --verify"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
