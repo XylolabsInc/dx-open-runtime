@@ -37,6 +37,7 @@ pub enum HostOpKind {
     ShortConv,
     BankSwap,
     Sampling,
+    #[serde(rename = "swiglu", alias = "swi_glu")]
     SwiGlu,
     Embed,
     Other,

@@ -323,7 +323,8 @@ pub fn analyze_records(
     let mut total_host_us = 0.0f64;
     let mut host_map: BTreeMap<&str, HostAcc> = BTreeMap::new();
     for h in host_spans {
-        total_host_us += h.dur_us;
+        let dur_us = if h.dur_us.is_finite() { h.dur_us.max(0.0) } else { 0.0 };
+        total_host_us += dur_us;
         let entry = host_map.entry(h.label.as_str()).or_insert(HostAcc {
             op_kind: h.kind,
             calls: 0,
@@ -331,8 +332,8 @@ pub fn analyze_records(
             max_us: 0.0,
         });
         entry.calls += 1;
-        entry.total_us += h.dur_us;
-        entry.max_us = entry.max_us.max(h.dur_us);
+        entry.total_us += dur_us;
+        entry.max_us = entry.max_us.max(dur_us);
     }
 
     let accounted_us = total_fw_us + total_ioctl_us + total_batch_wall_us + total_host_us;
@@ -659,7 +660,7 @@ pub fn analyze_trace_json_with_peak(raw_json: &str, peak_bw_gbs: Option<f64>) ->
                         kind,
                         label: ev.name.clone(),
                         start_us: ts,
-                        dur_us: dur,
+                        dur_us: if dur.is_finite() { dur.max(0.0) } else { 0.0 },
                         layer: args.and_then(|a| a.get("layer")).and_then(|v| v.as_u64()).map(|v| v as u32),
                         token_pos: args.and_then(|a| a.get("token_pos")).and_then(|v| v.as_u64()).map(|v| v as u32),
                     });

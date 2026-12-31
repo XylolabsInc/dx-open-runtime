@@ -587,3 +587,82 @@ fn saved_v8_summary_infers_measured_gap_calls_without_zero_denominator() {
     assert!(table.contains("1.076"), "{table}");
     assert!(!table.contains("1.076(0/1)"), "{table}");
 }
+
+#[test]
+fn host_op_kind_serde_matches_as_str_and_parse() {
+    let all = [
+        HostOpKind::RmsNorm,
+        HostOpKind::Rope,
+        HostOpKind::Attention,
+        HostOpKind::OutlierMatvec,
+        HostOpKind::Fwht,
+        HostOpKind::ShortConv,
+        HostOpKind::BankSwap,
+        HostOpKind::Sampling,
+        HostOpKind::SwiGlu,
+        HostOpKind::Embed,
+        HostOpKind::Other,
+    ];
+    for kind in all {
+        assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(kind.as_str()));
+        assert_eq!(HostOpKind::parse(kind.as_str()), kind);
+        let roundtrip: HostOpKind = serde_json::from_value(serde_json::json!(kind.as_str())).unwrap();
+        assert_eq!(roundtrip, kind);
+    }
+    assert_eq!(serde_json::to_string(&HostOpKind::SwiGlu).unwrap(), "\"swiglu\"");
+    assert_eq!(serde_json::from_str::<HostOpKind>("\"swiglu\"").unwrap(), HostOpKind::SwiGlu);
+    assert_eq!(serde_json::from_str::<HostOpKind>("\"swi_glu\"").unwrap(), HostOpKind::SwiGlu);
+}
+
+#[test]
+fn analyze_clamps_negative_host_op_durations() {
+    let trace = r#"{
+      "displayTimeUnit": "ms",
+      "metadata": {"profiler": "dx-open-profiler", "version": 1, "model": "dense", "resident_lpddr5_bytes": 0},
+      "traceEvents": [
+        {"name": "l00_qkv", "cat": "npu_fw", "ph": "X", "pid": 1, "tid": 1, "ts": 0.0, "dur": 1000.0,
+         "args": {"graph": "l00_qkv", "fw_us": 1000.0, "wall_us": 1000.0, "weight_bytes": 4096, "rmap_bytes": 0,
+                  "io_bytes": 0, "is_batch": false, "batch_count": 1}},
+        {"name": "rms_norm", "cat": "host_op", "ph": "X", "pid": 3, "tid": 1, "ts": 1000.0, "dur": -500.0,
+         "args": {"op_kind": "rms_norm"}}
+      ]
+    }"#;
+    let sum = analyze_trace_json(trace).unwrap();
+    assert_eq!(sum.host_cpu_ms, 0.0);
+    assert_eq!(sum.host_cpu_pct, 0.0);
+    assert!((sum.npu_fw_pct - 100.0).abs() < 1e-6, "npu_fw_pct={}", sum.npu_fw_pct);
+    assert!((sum.total_wall_ms - 1.0).abs() < 1e-6);
+
+    let direct = analyze::analyze_records(
+        "dense",
+        0,
+        None,
+        &[NpuSpan {
+            graph: "l00_qkv".into(),
+            start_us: 0.0,
+            wall_us: 1000.0,
+            fw_us: Some(1000.0),
+            fw_work_us: 1000.0,
+            ioctl_us: Some(0.0),
+            async_ioctls: None,
+            weight_bytes: 4096,
+            rmap_bytes: 0,
+            io_bytes: 0,
+            is_batch: false,
+            batch_count: 1,
+            token_pos: None,
+        }],
+        &[HostSpan {
+            kind: HostOpKind::RmsNorm,
+            label: "rms_norm".into(),
+            start_us: 1000.0,
+            dur_us: -500.0,
+            layer: None,
+            token_pos: None,
+        }],
+        &[],
+        &[],
+    );
+    assert_eq!(direct.host_cpu_ms, 0.0);
+    assert!((direct.npu_fw_pct - 100.0).abs() < 1e-6);
+}
