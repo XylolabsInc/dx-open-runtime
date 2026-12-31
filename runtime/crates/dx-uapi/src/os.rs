@@ -246,6 +246,12 @@ pub enum Host {
     Window(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InFlight {
+    Fast(u32),
+    Legacy,
+}
+
 /// The `/dev/dxrt0` descriptor together with the host memory the driver may touch.
 #[derive(Debug)]
 pub struct Device {
@@ -253,13 +259,13 @@ pub struct Device {
     /// `None` after [`Device::submit_and_close`]; later calls then fail with EBADF.
     file: Option<OwnedFd>,
     buffers: Vec<DmaBuffer>,
-    /// Plan slot started via `EXEC_SUBMIT` and not yet completed by `EXEC_WAIT`.
-    in_flight: Option<u32>,
+    /// Active async plan (`EXEC_SUBMIT`) or legacy request not yet completed.
+    in_flight: Option<InFlight>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if let Some(slot) = self.in_flight
+        if let Some(InFlight::Fast(slot)) = self.in_flight
             && self.wait_slot(slot).is_ok()
         {
             self.in_flight = None;
@@ -303,12 +309,15 @@ impl Device {
 
     /// Currently in-flight async plan slot, if any.
     pub fn in_flight(&self) -> Option<u32> {
-        self.in_flight
+        match self.in_flight {
+            Some(InFlight::Fast(slot)) => Some(slot),
+            Some(InFlight::Legacy) | None => None,
+        }
     }
 
     fn ensure_idle(&self) -> io::Result<()> {
         if self.in_flight.is_some() {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "DMA plan already in flight"));
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "DMA request already in flight"));
         }
         Ok(())
     }
@@ -506,13 +515,40 @@ impl Device {
     /// One legacy request: submit with `cmd` (WRITE_INPUT_DMA_CH0 or NPU_RUN_REQ), then wait
     /// for its completion with READ_OUTPUT_DMA_CH0. The output DMA started by the submit lands
     /// before the read returns, so both run in this one `&mut self` call and no Rust
-    /// reference into the output buffer can be alive meanwhile. Errors name the command.
+    /// reference into the output buffer can be alive meanwhile. If `READ_OUTPUT_DMA_CH0` fails
+    /// after submission succeeds, the device stays guarded as in-flight until drop so host
+    /// buffers cannot be accessed, released, or reused while the transfer may still be active.
+    /// Errors name the command.
     pub fn run_legacy(
         &mut self,
         cmd: Command,
         request: &Request,
         input: Host,
         output: Host,
+    ) -> Result<Response, (Command, io::Error)> {
+        self.run_legacy_with(
+            cmd,
+            request,
+            (input, output),
+            |dev, c, r| {
+                // SAFETY: the driver reads the request, reads the input range and later writes
+                // the output range; both are owned by dev and outlive the descriptor.
+                unsafe { dev.message(c, 0, (r as *mut Request).cast(), 120) }
+            },
+            |dev, response| {
+                // SAFETY: the driver writes one Response record (the zero first word selects channel 0).
+                unsafe { dev.message(Command::ReadOutputDmaCh0, 0, (response as *mut Response).cast(), 40) }
+            },
+        )
+    }
+
+    fn run_legacy_with(
+        &mut self,
+        cmd: Command,
+        request: &Request,
+        (input, output): (Host, Host),
+        submit: impl FnOnce(&Self, Command, &mut Request) -> io::Result<()>,
+        wait: impl FnOnce(&Self, &mut Response) -> io::Result<()>,
     ) -> Result<Response, (Command, io::Error)> {
         if !matches!(cmd, Command::WriteInputDmaCh0 | Command::NpuRunReq) {
             return Err((cmd, io::Error::from(io::ErrorKind::InvalidInput)));
@@ -521,13 +557,11 @@ impl Device {
         let mut r = *request;
         r.input.data = self.address(input, r.input.size as usize).map_err(|e| (cmd, e))?;
         r.output.data = self.address(output, r.output.size as usize).map_err(|e| (cmd, e))?;
-        // SAFETY: the driver reads the request, reads the input range and later writes
-        // the output range; both are owned by self and outlive the descriptor.
-        unsafe { self.message(cmd, 0, (&mut r as *mut Request).cast(), 120) }.map_err(|e| (cmd, e))?;
+        submit(self, cmd, &mut r).map_err(|e| (cmd, e))?;
+        self.in_flight = Some(InFlight::Legacy);
         let mut response = Response::default();
-        // SAFETY: the driver writes one Response record (the zero first word selects channel 0).
-        unsafe { self.message(Command::ReadOutputDmaCh0, 0, (&mut response as *mut Response).cast(), 40) }
-            .map_err(|e| (Command::ReadOutputDmaCh0, e))?;
+        wait(self, &mut response).map_err(|e| (Command::ReadOutputDmaCh0, e))?;
+        self.in_flight = None;
         Ok(response)
     }
 
@@ -583,14 +617,14 @@ impl Device {
     pub fn exec_submit(&mut self, slot: u32) -> io::Result<()> {
         self.ensure_idle()?;
         self.submit_slot(slot)?;
-        self.in_flight = Some(slot);
+        self.in_flight = Some(InFlight::Fast(slot));
         Ok(())
     }
 
     /// EXEC_WAIT for the in-flight plan slot (dxm1-open 3.2+ async execution).
     /// Clears the in-flight guard once the driver confirms completion.
     pub fn exec_wait(&mut self, slot: u32) -> io::Result<()> {
-        if self.in_flight != Some(slot) {
+        if self.in_flight != Some(InFlight::Fast(slot)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no matching in-flight plan"));
         }
         let res = self.wait_slot(slot);
@@ -606,7 +640,7 @@ impl Device {
     pub fn submit(&mut self, slot: u32) -> io::Result<Submitted<'_>> {
         self.ensure_idle()?;
         self.submit_slot(slot)?;
-        self.in_flight = Some(slot);
+        self.in_flight = Some(InFlight::Fast(slot));
         Ok(Submitted { device: self, slot, waited: false })
     }
 
@@ -802,7 +836,7 @@ mod tests {
         let bytes = buffers.iter().map(|b| b.mmap_len).sum::<usize>();
         let before = UNMAPPED.get();
         // A closed mock descriptor makes both the explicit wait and the drop retry fail.
-        let mut dev = Device { window: None, file: None, buffers, in_flight: Some(3) };
+        let mut dev = Device { window: None, file: None, buffers, in_flight: Some(InFlight::Fast(3)) };
         assert_eq!(dev.exec_wait(3).unwrap_err().raw_os_error(), Some(libc::EBADF));
         assert_eq!(dev.in_flight(), Some(3));
         assert_eq!(UNMAPPED.get(), before);
@@ -814,7 +848,7 @@ mod tests {
 
     #[test]
     fn in_flight_guard_blocks_overlapping_submit_and_mismatched_wait() {
-        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(3) };
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(InFlight::Fast(3)) };
         assert_eq!(dev.in_flight(), Some(3));
         assert_eq!(dev.exec_submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(dev.exec(3, false).unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -830,35 +864,44 @@ mod tests {
     #[test]
     #[should_panic(expected = "in flight")]
     fn in_flight_guard_blocks_window_read() {
-        let dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(1) };
+        let dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(InFlight::Fast(1)) };
         let _ = dev.window();
     }
 
     #[test]
     #[should_panic(expected = "in flight")]
     fn in_flight_guard_blocks_window_write() {
-        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(1) };
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(InFlight::Fast(1)) };
         let _ = dev.window_mut();
     }
 
     #[test]
     #[should_panic(expected = "in flight")]
     fn in_flight_guard_blocks_buffer_read() {
-        let dev = Device { window: None, file: None, buffers: vec![DmaBuffer::new(4096).unwrap()], in_flight: Some(1) };
+        let dev = Device {
+            window: None,
+            file: None,
+            buffers: vec![DmaBuffer::new(4096).unwrap()],
+            in_flight: Some(InFlight::Fast(1)),
+        };
         let _ = dev.buffer(BufferId(0));
     }
 
     #[test]
     #[should_panic(expected = "in flight")]
     fn in_flight_guard_blocks_buffer_write() {
-        let mut dev =
-            Device { window: None, file: None, buffers: vec![DmaBuffer::new(4096).unwrap()], in_flight: Some(1) };
+        let mut dev = Device {
+            window: None,
+            file: None,
+            buffers: vec![DmaBuffer::new(4096).unwrap()],
+            in_flight: Some(InFlight::Fast(1)),
+        };
         let _ = dev.buffer_mut(BufferId(0));
     }
 
     #[test]
     fn submitted_drop_keeps_in_flight_on_wait_error() {
-        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(3) };
+        let mut dev = Device { window: None, file: None, buffers: Vec::new(), in_flight: Some(InFlight::Fast(3)) };
         {
             // Dropping without wait() invokes wait_slot(3) on closed test fd -> EBADF.
             let _guard = Submitted { device: &mut dev, slot: 3, waited: false };
@@ -867,6 +910,118 @@ mod tests {
         assert_eq!(dev.in_flight(), Some(3));
         assert_eq!(dev.exec_submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(dev.submit(3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn failed_legacy_read_blocks_buffer_access_and_resubmission() {
+        let req = Request {
+            input: Memory { size: 64, ..Memory::default() },
+            output: Memory { size: 64, ..Memory::default() },
+            ..Request::default()
+        };
+        let (in_id, out_id) = (BufferId(0), BufferId(1));
+        let (in_host, out_host) = (Host::Buffer(in_id, 0), Host::Buffer(out_id, 0));
+
+        // Submit failure or full completion must leave the device idle.
+        let mut ok_dev = Device {
+            window: None,
+            file: None,
+            buffers: vec![DmaBuffer::new(4096).unwrap(), DmaBuffer::new(4096).unwrap()],
+            in_flight: None,
+        };
+        let (cmd, err) = ok_dev
+            .run_legacy_with(
+                Command::WriteInputDmaCh0,
+                &req,
+                (in_host, out_host),
+                |_, _, _| Err(io::Error::from_raw_os_error(libc::EIO)),
+                |_, _| panic!("wait must not run when submit fails"),
+            )
+            .unwrap_err();
+        assert_eq!((cmd, err.raw_os_error()), (Command::WriteInputDmaCh0, Some(libc::EIO)));
+        assert!(ok_dev.ensure_idle().is_ok());
+        assert_eq!(ok_dev.buffer(out_id).len(), 4096);
+
+        let resp = ok_dev
+            .run_legacy_with(
+                Command::NpuRunReq,
+                &req,
+                (in_host, out_host),
+                |_, _, r| {
+                    assert_ne!(r.input.data, 0);
+                    assert_ne!(r.output.data, 0);
+                    Ok(())
+                },
+                |_, r| {
+                    r.req_id = 7;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(resp.req_id, 7);
+        assert!(ok_dev.ensure_idle().is_ok());
+        assert!(ok_dev.release(out_id, None).is_ok());
+
+        // When submit succeeds and ReadOutputDmaCh0 fails, the device must stay guarded.
+        for (submit_cmd, errno) in [(Command::WriteInputDmaCh0, libc::EINTR), (Command::NpuRunReq, libc::ETIMEDOUT)] {
+            let buffers = vec![DmaBuffer::new(4096).unwrap(), DmaBuffer::new(4096).unwrap()];
+            let bytes = buffers.iter().map(|b| b.mmap_len).sum::<usize>();
+            let before = UNMAPPED.get();
+            let mut dev = Device { window: None, file: None, buffers, in_flight: None };
+            let (cmd, err) = dev
+                .run_legacy_with(
+                    submit_cmd,
+                    &req,
+                    (in_host, out_host),
+                    |_, _, _| Ok(()),
+                    |_, _| Err(io::Error::from_raw_os_error(errno)),
+                )
+                .unwrap_err();
+            assert_eq!((cmd, err.raw_os_error()), (Command::ReadOutputDmaCh0, Some(errno)));
+            assert_eq!(dev.in_flight(), None);
+            assert_eq!(dev.ensure_idle().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.release(out_id, None).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.buffer_count(), 2);
+            assert_eq!(UNMAPPED.get(), before);
+            let (retry_cmd, retry_err) =
+                dev.run_legacy(Command::WriteInputDmaCh0, &req, in_host, out_host).unwrap_err();
+            assert_eq!((retry_cmd, retry_err.kind()), (Command::WriteInputDmaCh0, io::ErrorKind::WouldBlock));
+            let (retry_cmd, retry_err) = dev.run_legacy(Command::NpuRunReq, &req, in_host, out_host).unwrap_err();
+            assert_eq!((retry_cmd, retry_err.kind()), (Command::NpuRunReq, io::ErrorKind::WouldBlock));
+            assert_eq!(dev.write_mem(in_host, 0, 0, 64).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.read_mem(out_host, 0, 0, 64).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.exec(0, false).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.exec_submit(0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.submit(0).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(dev.exec_wait(0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(dev.ensure_idle().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dev.buffer(out_id);
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dev.buffer_mut(out_id);
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dev.window();
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = dev.window_mut();
+                }))
+                .is_err()
+            );
+            drop(dev);
+            assert_eq!(UNMAPPED.get() - before, bytes);
+        }
     }
 
     #[test]

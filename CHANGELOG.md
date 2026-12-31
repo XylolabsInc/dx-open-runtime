@@ -12,6 +12,8 @@ None of the published `-DEEPX` packs has outlier channels on its head or a promp
 
 Malformed packs, checkpoints and arguments now end in an error instead of a panic, an overflow or a large allocation: compressed sections with a false size, memory plans, `chains.txt`, CTC dimensions, Ling 3.0 slot and expert tables and tensor shapes, Gemma 4 KV sharing and windows, letterbox sizes, `--target` of `dx_open_vlm` and `--embed` of `dx_open_llm`. `dx_llm_generate` of the C API accepts one buffer as prompt and output.
 
+If the second ioctl of a legacy request fails (`dx_uapi::Device::run_legacy`), the device now stays marked as busy, so the buffers of a transfer that may still run cannot be read, released or reused.
+
 ## v0.7.4
 
 `dx_open_llm --prefill` now runs two prompt chunks at a time if the pack has 32-, 64- or 128-row prompt graphs and the card has room for the second chunk. The published packs work as they are, and the output tokens stay the same. `DX_PIPELINE_PREFILL=0` goes back to one chunk at a time.
