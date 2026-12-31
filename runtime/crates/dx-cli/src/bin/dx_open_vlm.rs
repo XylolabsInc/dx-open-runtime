@@ -297,6 +297,10 @@ impl RefScore {
         if raw.is_empty() || raw.len() != self.x.len() {
             return Err(Error::runtime("logit length mismatch against reference"));
         }
+        // -1 and below: a position without a target
+        if usize::try_from(target).is_ok_and(|t| t >= self.x.len()) {
+            return Err(Error::runtime(format!("target token {target} is outside the vocabulary of {}", self.x.len())));
+        }
         let softcap = self.softcap;
         for (dst, &r) in self.x.iter_mut().zip(raw) {
             *dst = f64::from(if softcap > 0.0 { (r / softcap).tanh() * softcap } else { r });
@@ -687,5 +691,26 @@ mod tests {
             parse_cli(&["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt", "--kv-dtype", "bf16"])
                 .unwrap();
         assert_eq!(bf16.kv_dtype, KvDtype::Bf16);
+    }
+
+    #[test]
+    fn target_outside_the_vocabulary_is_an_error() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("dx-open-vlm-cli-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = Guard(dir.clone());
+        let lp16 = dir.join("prompt.lp16");
+        std::fs::write(&lp16, [0u8; 8]).unwrap();
+        std::fs::write(lp16.with_extension("arg"), 0i32.to_ne_bytes()).unwrap();
+
+        let mut r = RefScore::open(&lp16, 4, 0.0).unwrap();
+        let err = r.score(&[0.1, 0.2, 0.3, 0.4], 4).unwrap_err();
+        assert!(!err.message.is_empty());
     }
 }
