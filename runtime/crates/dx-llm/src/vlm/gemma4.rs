@@ -99,7 +99,12 @@ impl Gemma4 {
         let (eps, vocab, eos) = (d.f32("eps")?, d.usize("vocab")?, d.list("eos")?);
         let (embed_scale, ple_scale) = (d.f32("embed_scale")?, d.f32("ple_embed_scale")?);
         let (types, source) = (d.text("layer_types")?, d.list("kv_source")?);
-        if [h, kv, gkv, hd, ghd].contains(&0) || h % kv != 0 || h % gkv != 0 {
+        if [dm, p, h, kv, gkv, hd, ghd].contains(&0)
+            || h % kv != 0
+            || h % gkv != 0
+            || !hd.is_multiple_of(2)
+            || !ghd.is_multiple_of(2)
+        {
             return Err(Error::runtime("heads must be a multiple of the KV heads, and head sizes non-zero"));
         }
         if w == 0 && types.bytes().take(l).any(|t| t != b'F') {
@@ -108,6 +113,9 @@ impl Gemma4 {
         let ple = Table16::open(&pack.join("ple.bf16"), vocab, l * p)?;
         let ple_norm = c.take(p)?;
         let g_ple = proj.id("ple_proj")?;
+        if (proj.graphs[g_ple].input, proj.graphs[g_ple].output) != (dm, l * p) {
+            return Err(Error::runtime("Gemma-4 ple_proj shape mismatch"));
+        }
         let (mut qkv_max, mut gu_max, mut state_bytes) = (0, 0, 0u64);
         let mut layers = Vec::with_capacity(l);
         let mut kv_entries = Vec::new();
@@ -161,8 +169,22 @@ impl Gemma4 {
                 g_ffn: proj.fused_ffn(i),
                 g_decode: proj.gemma4_decode_first.map(|g| g + i),
             };
+            let want_qkv = if shared { h * lhd } else { (h + 2 * kvh) * lhd };
+            let gu_out = proj.graphs[y.g_gu].output;
+            if (proj.graphs[y.g_qkv].input, proj.graphs[y.g_qkv].output) != (dm, want_qkv)
+                || (proj.graphs[y.g_o].input, proj.graphs[y.g_o].output) != (h * lhd, dm)
+                || proj.graphs[y.g_gu].input != dm
+                || gu_out == 0
+                || !gu_out.is_multiple_of(2)
+                || (proj.graphs[y.g_down].input, proj.graphs[y.g_down].output) != (gu_out / 2, dm)
+                || (proj.graphs[y.g_pg].input, proj.graphs[y.g_pg].output) != (dm, p)
+                || (proj.graphs[y.g_pu].input, proj.graphs[y.g_pu].output) != (p, dm)
+                || y.g_ffn.is_some_and(|gf| (proj.graphs[gf].input, proj.graphs[gf].output) != (dm, dm))
+            {
+                return Err(Error::runtime(format!("Gemma-4 graph shape mismatch at {b}")));
+            }
             qkv_max = qkv_max.max(proj.graphs[y.g_qkv].output);
-            gu_max = gu_max.max(proj.graphs[y.g_gu].output);
+            gu_max = gu_max.max(gu_out);
             raw_src.push(src);
             layers.push(y);
         }
@@ -179,6 +201,39 @@ impl Gemma4 {
                 return Err(Error::runtime("kv_source: every layer with its own KV must come before the shared ones"));
             }
             layers[i].kv_idx = src_to_kv[src];
+        }
+        if proj.prefill_seq > 0 {
+            let sfx = format!("_p{}", proj.prefill_seq);
+            if proj.has(&format!("ple_proj{sfx}")) {
+                let split = layers.iter().position(|y| y.shared).unwrap_or(l);
+                let check_pf = |name: &str, base: usize| -> Result<()> {
+                    let g = proj.id(name)?;
+                    if (proj.graphs[g].input, proj.graphs[g].output)
+                        != (proj.graphs[base].input, proj.graphs[base].output)
+                    {
+                        return Err(Error::runtime(format!("Gemma-4 prefill shape mismatch for {name}")));
+                    }
+                    Ok(())
+                };
+                check_pf(&format!("ple_proj{sfx}"), g_ple)?;
+                for (i, y) in layers.iter().enumerate().take(split) {
+                    let b = format!("l{i:02}");
+                    check_pf(&format!("{b}_qkv{sfx}"), y.g_qkv)?;
+                    check_pf(&format!("{b}_o{sfx}"), y.g_o)?;
+                    if y.g_ffn.is_some()
+                        && let Ok(gf) = proj.id(&format!("{b}_ffn{sfx}"))
+                    {
+                        if !proj.graphs[gf].fused || proj.graphs[gf].input != dm || proj.graphs[gf].output != dm {
+                            return Err(Error::runtime(format!("prefill FFN shape at layer {i}")));
+                        }
+                    } else {
+                        check_pf(&format!("{b}_gate_up{sfx}"), y.g_gu)?;
+                        check_pf(&format!("{b}_down{sfx}"), y.g_down)?;
+                    }
+                    check_pf(&format!("{b}_ple_gate{sfx}"), y.g_pg)?;
+                    check_pf(&format!("{b}_ple_up{sfx}"), y.g_pu)?;
+                }
+            }
         }
         let kv_store = Arc::new(kv_entries);
         let spin = Gemma4SpinPool::new(Arc::clone(&kv_store), h, hd.max(ghd), max_slots, threads);
@@ -224,7 +279,7 @@ impl Gemma4 {
             ple_ctx: vec![0.0; l * p],
             ple_in: vec![0.0; l * p],
             qkv: vec![0.0; qkv_max],
-            att: vec![0.0; h * ghd],
+            att: vec![0.0; h * hd.max(ghd)],
             o: vec![0.0; dm],
             gu: vec![0.0; gu_max],
             prod: vec![0.0; gu_max / 2],
@@ -514,7 +569,7 @@ impl Gemma4 {
         let mut pi = vec![0.0f32; n * lp];
         let mut xs = vec![0.0f32; n * d];
         let mut q = vec![0.0f32; n * qkv_max];
-        let mut a = vec![0.0f32; n * h * self.ghd];
+        let mut a = vec![0.0f32; n * h * self.hd.max(self.ghd)];
         let mut o = vec![0.0f32; n * d];
         let mut gu = vec![0.0f32; n * self.gu.len()];
         let mut pr = vec![0.0f32; n * self.prod.len()];
@@ -537,6 +592,9 @@ impl Gemma4 {
             let b = format!("l{l:02}");
             let gq = proj.id(&format!("{b}_qkv{sfx}"))?;
             let qw = proj.graphs[gq].output;
+            if qw != proj.graphs[self.layers[l].g_qkv].output {
+                return Err(Error::runtime(format!("Gemma-4 prefill qkv shape mismatch at layer {l}")));
+            }
             let aw = h * self.layers[l].hd;
             for r in 0..n {
                 rms_mode(
@@ -588,6 +646,9 @@ impl Gemma4 {
                 proj.run_batch_on(gf, &xs, n, &mut o, pool, t)?;
             } else {
                 let gg = proj.id(&format!("{b}_gate_up{sfx}"))?;
+                if proj.graphs[gg].output != proj.graphs[y.g_gu].output {
+                    return Err(Error::runtime(format!("Gemma-4 prefill gate_up shape mismatch at layer {l}")));
+                }
                 let ff = proj.graphs[gg].output / 2;
                 proj.run_batch_on(gg, &xs, n, &mut gu[..n * 2 * ff], pool, t)?;
                 for r in 0..n {

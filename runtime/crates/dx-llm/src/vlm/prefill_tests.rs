@@ -1628,3 +1628,230 @@ fn head_outliers_reach_every_head_path() {
     assert_eq!(unbatched_argmax, want_argmax, "unbatched head_argmax dropped head00 outliers");
     assert_eq!(batched_argmax, want_argmax, "batched head_argmax dropped head00 outliers");
 }
+
+#[test]
+fn gemma4_sliding_head_dim_larger_than_global_works() {
+    let p = crate::TestPack::new("vlm-gemma4-hd-gt-ghd");
+    let (l, d, ffn, h, kv, hd, ghd, gkv, ple_d, win, vocab) = (3usize, 64, 96, 4, 2, 16, 8, 2, 16, 8, 32);
+    let mut host = vec![1.0f32; ple_d];
+    let mut graphs = String::new();
+    let mut matrix_len = 0usize;
+    let mut add_graph = |name: &str, inp: usize, out: usize| {
+        writeln!(graphs, "{name} {inp} {out}").unwrap();
+        matrix_len += inp * out;
+    };
+    add_graph("ple_proj", d, l * ple_d);
+    for i in 0..l {
+        let full = i == 1;
+        let shared = i == 2;
+        let (lhd, kvh) = if full { (ghd, gkv) } else { (hd, kv) };
+        host.extend(vec![1.0; 5 * d]);
+        host.extend(vec![1.0; lhd]);
+        if !shared {
+            host.extend(vec![1.0; lhd]);
+        }
+        host.push(1.0);
+        let qkv_out = if shared { h * lhd } else { (h + 2 * kvh) * lhd };
+        add_graph(&format!("l{i:02}_qkv"), d, qkv_out);
+        add_graph(&format!("l{i:02}_o"), h * lhd, d);
+        add_graph(&format!("l{i:02}_gate_up"), d, 2 * ffn);
+        add_graph(&format!("l{i:02}_down"), ffn, d);
+        add_graph(&format!("l{i:02}_ple_gate"), d, ple_d);
+        add_graph(&format!("l{i:02}_ple_up"), ple_d, d);
+    }
+    host.extend(vec![1.0; d]);
+    host.extend((0..hd / 2).map(|i| 1.0 / 10_000.0f32.powf(2.0 * i as f32 / hd as f32)));
+    host.extend((0..ghd / 2).map(|i| 1.0 / 1_000_000.0f32.powf(2.0 * i as f32 / ghd as f32)));
+    writeln!(graphs, "head00 {d} {vocab}").unwrap();
+
+    let dims = format!(
+        "kind gemma4\nwidth {d}\nffn {ffn}\nlayers {l}\nheads {h}\nkv_heads {kv}\nhead_dim {hd}\n\
+         global_head_dim {ghd}\nglobal_kv_heads {gkv}\nple_dim {ple_d}\nwindow {win}\nvocab {vocab}\n\
+         eps 0.000001\neos 1 1\nembed_scale 8.0\nple_embed_scale 4.0\nlayer_types SFS\n\
+         kv_source 3 0 1 0\nsoftcap 30.0\nhost_floats {}\n",
+        host.len()
+    );
+    p.write("dims.txt", dims);
+    p.write("graphs.txt", graphs);
+    p.write("host.f32", bytemuck::cast_slice::<f32, u8>(&host));
+    let write_bf16 = |name: &str, n: usize, mut seed: u32| {
+        let bytes: Vec<u8> = (0..n)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * 0.1;
+                ((v.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        p.write(name, bytes);
+    };
+    write_bf16("embed.bf16", vocab * d, 11);
+    write_bf16("ple.bf16", vocab * l * ple_d, 23);
+    write_bf16("dense.bf16", matrix_len, 37);
+
+    let open = || {
+        let opts = ProjectorOptions {
+            graphs: None,
+            dense: Some(p.0.join("dense.bf16")),
+            host_fp32: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        let proj = Projector::open(&p.0, vocab, d, &opts).unwrap();
+        Vlm::open(&p.0, proj, 32, 1).unwrap()
+    };
+    let prompt = [2i64, 5, 7, 11];
+    let mut dec = open();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        dec.forward(tok, pos, pos + 1 == prompt.len(), &mut Timing::default()).unwrap();
+    }
+    let mut pf = open();
+    assert!(pf.prefill(&prompt, &mut Timing::default()).unwrap());
+    assert!(same(&dec.logits, &pf.logits));
+}
+
+#[test]
+fn gemma4_rejects_mismatched_decode_and_prefill_graph_shapes() {
+    let build = |tag: &str, bad_qkv_decode: bool, bad_gu_prefill: bool| {
+        let p = crate::TestPack::new(&format!("vlm-gemma4-bad-shape-{tag}"));
+        let (l, d, ffn, h, kv, hd, ghd, gkv, ple_d, win, vocab) = (1usize, 64, 96, 4, 2, 8, 16, 2, 16, 8, 32);
+        let mut host = vec![1.0f32; ple_d];
+        host.extend(vec![1.0; 5 * d + 2 * hd + 1]);
+        host.extend(vec![1.0; d + hd / 2 + ghd / 2]);
+        let qkv_out = if bad_qkv_decode { h * hd - 4 } else { (h + 2 * kv) * hd };
+        let gu_pf_out = if bad_gu_prefill { 2 * ffn + 32 } else { 2 * ffn };
+        let graphs = format!(
+            "ple_proj {d} {ple_d}\nl00_qkv {d} {qkv_out}\nl00_o {} {d}\nl00_gate_up {d} {}\n\
+             l00_down {ffn} {d}\nl00_ple_gate {d} {ple_d}\nl00_ple_up {ple_d} {d}\nhead00 {d} {vocab}\n",
+            h * hd,
+            2 * ffn
+        );
+        let prefill = format!(
+            "ple_proj_p16 {d} {ple_d} 16\nl00_qkv_p16 {d} {qkv_out} 16\nl00_o_p16 {} {d} 16\n\
+             l00_gate_up_p16 {d} {gu_pf_out} 16\nl00_down_p16 {ffn} {d} 16\n\
+             l00_ple_gate_p16 {d} {ple_d} 16\nl00_ple_up_p16 {ple_d} {d} 16\n",
+            h * hd
+        );
+        let dims = format!(
+            "kind gemma4\nwidth {d}\nffn {ffn}\nlayers {l}\nheads {h}\nkv_heads {kv}\nhead_dim {hd}\n\
+             global_head_dim {ghd}\nglobal_kv_heads {gkv}\nple_dim {ple_d}\nwindow {win}\nvocab {vocab}\n\
+             eps 0.000001\neos 1 1\nembed_scale 8.0\nple_embed_scale 4.0\nlayer_types S\n\
+             kv_source 1 0\nsoftcap 30.0\nhost_floats {}\n",
+            host.len()
+        );
+        p.write("dims.txt", dims);
+        p.write("graphs.txt", graphs);
+        p.write("prefill.txt", prefill);
+        p.write("host.f32", bytemuck::cast_slice::<f32, u8>(&host));
+        p.write("embed.bf16", vec![0u8; vocab * d * 2]);
+        p.write("ple.bf16", vec![0u8; vocab * l * ple_d * 2]);
+        let decode_scales = (d + ple_d)
+            + (d + qkv_out)
+            + (h * hd + d)
+            + (d + 2 * ffn)
+            + (ffn + d)
+            + (d + ple_d)
+            + (ple_d + d)
+            + (d + vocab);
+        let prefill_scales =
+            (d + ple_d) + (d + qkv_out) + (h * hd + d) + (d + gu_pf_out) + (ffn + d) + (d + ple_d) + (ple_d + d);
+        p.write("scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; decode_scales]));
+        p.write("scales_prefill.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; prefill_scales]));
+        let opts = ProjectorOptions {
+            graphs: Some(p.0.clone()),
+            dense: None,
+            host_fp32: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: true,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: false,
+            async_reap: false,
+        };
+        let (proj, _) = Projector::plan(&p.0, vocab, d, &opts, false, |_, g| Ok(mock_f32_model(g, g.seq > 1))).unwrap();
+        Vlm::open(&p.0, proj, 32, 1)
+    };
+
+    assert!(build("ok", false, false).is_ok());
+    assert!(build("short-qkv", true, false).is_err());
+    assert!(build("wide-pf-gu", false, true).is_err());
+}
+
+#[test]
+fn run_legacy_batch_rejects_short_buffers_and_seq1_device_graph() {
+    let f = Fixture::new(false, Sets::Dense);
+    let mut proj = f.open(1).proj;
+    let g = proj.id("l00_qkv").unwrap();
+    let (inp, out) = (proj.graphs[g].input, proj.graphs[g].output);
+    let mut t = Timing::default();
+    assert!(proj.run_batch(g, &vec![0.0; inp], 2, &mut vec![0.0; 2 * out], &mut t).is_err());
+    assert!(proj.run_batch(g, &vec![0.0; 2 * inp], 2, &mut vec![0.0; out], &mut t).is_err());
+    assert!(proj.run_batch(g, &[], 0, &mut [], &mut t).is_err());
+
+    let f_dev = Fixture::new(false, Sets::Legacy);
+    let mut opts = f_dev.options();
+    opts.prefill = false;
+    let (mut dev_proj, _) =
+        Projector::plan(&f_dev.dir, VOCAB, WIDTH, &opts, false, |_, g| Ok(mock_f32_model(g, false))).unwrap();
+    let g_seq1 = dev_proj.id("l00_qkv").unwrap();
+    assert_eq!(dev_proj.graphs[g_seq1].seq, 1);
+    assert!(
+        dev_proj
+            .run_batch(
+                g_seq1,
+                &vec![0.0; dev_proj.graphs[g_seq1].input],
+                1,
+                &mut vec![0.0; dev_proj.graphs[g_seq1].output],
+                &mut t
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn projector_rejects_missing_noncontiguous_or_oversized_head_shards() {
+    let make_opts = |dir: &PathBuf| ProjectorOptions {
+        graphs: Some(dir.clone()),
+        dense: None,
+        host_fp32: None,
+        submission: Submission::Automatic,
+        spin_us: 0,
+        batch: false,
+        prefill: false,
+        prefill_size: None,
+        outliers: false,
+        fused_ffn: false,
+        async_reap: false,
+    };
+    for (tag, graphs_txt, scale_n) in [
+        ("missing-head", "l00_qkv 64 64\n", 128usize),
+        ("non-contiguous", "head00 64 16\nl00_qkv 64 64\nhead01 64 16\n", 288),
+        ("oversized-head", "l00_qkv 64 64\nhead00 64 64\n", 256),
+    ] {
+        let p = crate::TestPack::new(&format!("vlm-bad-head-{tag}"));
+        p.write("graphs.txt", graphs_txt);
+        p.write("scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; scale_n]));
+        assert!(
+            Projector::plan(&p.0, 32, 64, &make_opts(&p.0), false, |_, g| Ok(mock_f32_model(g, false))).is_err(),
+            "expected head case {tag} to fail"
+        );
+    }
+}
+
+#[test]
+fn qwen3_rejects_invalid_attention_head_dims() {
+    for (from, to) in [("kv_heads 2\n", "kv_heads 0\n"), ("heads 4\n", "heads 5\n")] {
+        let f = Fixture::new(false, Sets::Dense);
+        let dims = fs::read_to_string(f.dir.join("dims.txt")).unwrap().replace(from, to);
+        fs::write(f.dir.join("dims.txt"), dims).unwrap();
+        let proj = Projector::open(&f.dir, VOCAB, WIDTH, &f.options()).unwrap();
+        assert!(Vlm::open(&f.dir, proj, CONTEXT, 1).is_err(), "expected {to:?} to fail");
+    }
+}

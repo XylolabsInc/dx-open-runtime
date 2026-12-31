@@ -140,6 +140,13 @@ impl Qwen35 {
             return Err(Error::runtime("qwen35 head dimension above 512"));
         }
         let linear = types.as_bytes().iter().take(l).any(|&t| t != b'F');
+        let has_full = types.as_bytes().iter().take(l).any(|&t| t == b'F');
+        if dm == 0 || f == 0 {
+            return Err(Error::runtime("invalid qwen35 model dimensions"));
+        }
+        if has_full && (h == 0 || kv == 0 || hd == 0 || !h.is_multiple_of(kv) || rot > hd || !rot.is_multiple_of(2)) {
+            return Err(Error::runtime("invalid qwen35 attention dimensions"));
+        }
         if linear && (k == 0 || dk == 0 || dv == 0 || hv == 0 || hk == 0 || !hv.is_multiple_of(hk)) {
             return Err(Error::runtime("invalid qwen35 DeltaNet dimensions"));
         }
@@ -200,6 +207,10 @@ impl Qwen35 {
             let want = if full { h * 2 * hd + 2 * kv * hd } else { conv_dim + value_dim + 2 * hv };
             if proj.graphs[y.g_in].output != want {
                 return Err(Error::runtime(format!("qwen35 in-proj rows mismatch at {b}")));
+            }
+            let want_out = if full { h * hd } else { value_dim };
+            if proj.graphs[y.g_out].input != want_out {
+                return Err(Error::runtime(format!("qwen35 out-proj cols mismatch at {b}")));
             }
             layers.push(y);
         }
@@ -1083,5 +1094,83 @@ mod tests {
                 assert!(same(&l_ref, &l_fast), "decode-only logits mismatch fast={fast} pos={pos}");
             }
         }
+    }
+
+    #[test]
+    fn qwen35_rejects_invalid_attention_dims_and_out_proj_width() {
+        let open = |pack: &TempPack, vocab: usize, width: usize| -> Result<Qwen35> {
+            let opts = ProjectorOptions {
+                graphs: None,
+                dense: Some(pack.0.join("dense.bf16")),
+                host_fp32: None,
+                prefill_size: None,
+                submission: Submission::Automatic,
+                spin_us: 0,
+                batch: false,
+                prefill: false,
+                outliers: false,
+                fused_ffn: false,
+                async_reap: false,
+            };
+            let proj = Projector::open(&pack.0, vocab, width, &opts)?;
+            Qwen35::open(&pack.0, &proj, 64, 1)
+        };
+
+        // Self-consistent packs whose invalid attention geometry must be rejected at open time.
+        {
+            let (pack, vocab, width) = build_qwen35_fixture();
+            let dims = fs::read_to_string(pack.0.join("dims.txt")).unwrap().replace("kv_heads 2\n", "kv_heads 0\n");
+            fs::write(pack.0.join("dims.txt"), dims).unwrap();
+            let graphs =
+                fs::read_to_string(pack.0.join("graphs.txt")).unwrap().replace("l01_in 128 96\n", "l01_in 128 64\n");
+            fs::write(pack.0.join("graphs.txt"), graphs).unwrap();
+            let mut dense = fs::read(pack.0.join("dense.bf16")).unwrap();
+            dense.truncate(dense.len() - 32 * width * 2);
+            fs::write(pack.0.join("dense.bf16"), dense).unwrap();
+            let err = open(&pack, vocab, width).err().expect("expected kv_heads 0 to fail");
+            assert!(err.to_string().contains("invalid qwen35 attention dimensions"), "{err}");
+        }
+        {
+            let (pack, vocab, width) = build_qwen35_fixture();
+            let dims = fs::read_to_string(pack.0.join("dims.txt")).unwrap().replace("heads 4\n", "heads 5\n");
+            fs::write(pack.0.join("dims.txt"), dims).unwrap();
+            let graphs = fs::read_to_string(pack.0.join("graphs.txt"))
+                .unwrap()
+                .replace("l01_in 128 96\n", "l01_in 128 112\n")
+                .replace("l01_out 32 128\n", "l01_out 40 128\n");
+            fs::write(pack.0.join("graphs.txt"), graphs).unwrap();
+            let mut dense = fs::read(pack.0.join("dense.bf16")).unwrap();
+            dense.resize(dense.len() + 24 * width * 2, 0);
+            fs::write(pack.0.join("dense.bf16"), dense).unwrap();
+            let err = open(&pack, vocab, width).err().expect("expected heads 5 to fail");
+            assert!(err.to_string().contains("invalid qwen35 attention dimensions"), "{err}");
+        }
+        {
+            let (pack, vocab, width) = build_qwen35_fixture();
+            let mut host = fs::read(pack.0.join("host.f32")).unwrap();
+            let old_n = host.len() / 4;
+            for _ in 0..6 {
+                host.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            fs::write(pack.0.join("host.f32"), host).unwrap();
+            let dims = fs::read_to_string(pack.0.join("dims.txt"))
+                .unwrap()
+                .replace("rotary_dim 4\n", "rotary_dim 16\n")
+                .replace(&format!("host_floats {old_n}\n"), &format!("host_floats {}\n", old_n + 6));
+            fs::write(pack.0.join("dims.txt"), dims).unwrap();
+            let err = open(&pack, vocab, width).err().expect("expected rotary_dim 16 to fail");
+            assert!(err.to_string().contains("invalid qwen35 attention dimensions"), "{err}");
+        }
+
+        // Oversized l00_out input width must be rejected at open time.
+        let (pack, vocab, width) = build_qwen35_fixture();
+        let graphs = fs::read_to_string(pack.0.join("graphs.txt")).unwrap().replace("l00_out 32 ", "l00_out 64 ");
+        fs::write(pack.0.join("graphs.txt"), graphs).unwrap();
+        let extra = vec![0u8; 32 * width * 2];
+        let mut dense = fs::read(pack.0.join("dense.bf16")).unwrap();
+        dense.extend_from_slice(&extra);
+        fs::write(pack.0.join("dense.bf16"), dense).unwrap();
+        let err = open(&pack, vocab, width).err().expect("expected oversized l00_out to fail");
+        assert!(err.to_string().contains("qwen35 out-proj cols mismatch"), "{err}");
     }
 }

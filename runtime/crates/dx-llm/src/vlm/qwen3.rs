@@ -228,6 +228,9 @@ impl Qwen3 {
             d.usize("kv_heads")?,
             d.usize("head_dim")?,
         );
+        if [dm, f, h, kv, hd].contains(&0) || !h.is_multiple_of(kv) || !hd.is_multiple_of(2) {
+            return Err(Error::runtime("invalid qwen3 dimensions"));
+        }
         let (eps, vocab, eos) = (d.f32("eps")?, d.usize("vocab")?, d.list("eos")?);
         let mut layers = Vec::with_capacity(l);
         let mut state_bytes = 0;

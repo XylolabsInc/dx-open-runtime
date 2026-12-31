@@ -67,8 +67,8 @@ pub fn start_token_id(pack: &Path) -> Option<i64> {
     })
 }
 
-fn align(v: u64, m: u64) -> u64 {
-    v.div_ceil(m) * m
+fn align(v: u64, m: u64) -> Result<u64> {
+    v.div_ceil(m).checked_mul(m).ok_or_else(|| Error::runtime("aligned size overflow"))
 }
 
 /// The whole file as little-endian f32 values, all finite.
@@ -546,8 +546,8 @@ impl Projector {
                 return Err(Error::runtime(format!("invalid or duplicate graph {}", r[0])));
             }
             let head = r[0].starts_with("head");
+            let padded = align(output as u64, 64)? as usize;
             p.index.insert(r[0].clone(), p.graphs.len());
-            let padded = align(output as u64, 64) as usize;
             p.graphs.push(Graph {
                 name: r[0].clone(),
                 input,
@@ -566,7 +566,7 @@ impl Projector {
                 .ok_or_else(|| Error::runtime("graph size overflow"))?;
             p.head_row.push(head_rows);
             if head {
-                head_rows += output;
+                head_rows = head_rows.checked_add(output).ok_or_else(|| Error::runtime("head size overflow"))?;
             } else {
                 off += input * output;
             }
@@ -575,13 +575,31 @@ impl Projector {
         if p.graphs.is_empty() {
             return Err(Error::runtime("no graphs"));
         }
+        let mut head_done = false;
+        let mut head_total = 0usize;
         for (g, graph) in p.graphs.iter().enumerate() {
             if graph.head {
+                if head_done {
+                    return Err(Error::runtime("head shards must be contiguous in graphs.txt"));
+                }
+                if graph.input != width {
+                    return Err(Error::runtime(format!(
+                        "head shard {} input {} != width {width}",
+                        graph.name, graph.input
+                    )));
+                }
                 if p.head_count == 0 {
                     p.head_first = g;
                 }
                 p.head_count += 1;
+                head_total =
+                    head_total.checked_add(graph.output).ok_or_else(|| Error::runtime("head size overflow"))?;
+            } else if p.head_count > 0 {
+                head_done = true;
             }
+        }
+        if p.head_count == 0 || head_total != vocab {
+            return Err(Error::runtime(format!("head shards cover {head_total} rows, expected vocab {vocab}")));
         }
         p.scaled.resize(max_in, 0.0);
         let outliers = o.outliers && pack.join("outliers.txt").exists();
@@ -654,8 +672,14 @@ impl Projector {
                     }
                 }
             }
+            let mut seen_ffn = std::collections::HashSet::new();
             for (name, d) in parse_ffn(&rows) {
-                let layer = &name[..name.len() - 4];
+                let Some(layer) = name.strip_suffix("_ffn").filter(|base| !base.is_empty()) else {
+                    return Err(Error::runtime(format!("invalid fused graph {name}")));
+                };
+                if d == 0 || !seen_ffn.insert(name.clone()) || p.index.contains_key(&name) {
+                    return Err(Error::runtime(format!("invalid or duplicate fused graph {name}")));
+                }
                 if strict && ["_up", "_down"].iter().any(|suffix| p.outlier_k[p.index[&format!("{layer}{suffix}")]] > 0)
                 {
                     continue;
@@ -665,8 +689,8 @@ impl Projector {
                         p.graphs[g].skip = true;
                     }
                 }
+                let padded = align(d as u64, 64)? as usize;
                 p.index.insert(name.clone(), p.graphs.len());
-                let padded = align(d as u64, 64) as usize;
                 p.graphs.push(Graph {
                     name,
                     input: d,
@@ -795,6 +819,10 @@ impl Projector {
                 p.row_io[idx] = row_io;
                 p.prefill_seq = if strict { p.prefill_seq.max(s) } else { s };
             }
+        }
+        let max_in = p.graphs.iter().map(|g| g.input).max().unwrap_or(0);
+        if p.scaled.len() < max_in {
+            p.scaled.resize(max_in, 0.0);
         }
         p.batch_in = prefill::prefault(batch_in, 0.0);
         p.batch_out = prefill::prefault(batch_out, 0.0);
@@ -964,8 +992,8 @@ impl Projector {
             if (is_fused && !fused_ffn) || selected.is_some_and(|want| want != seq) {
                 continue;
             }
+            let padded = if is_fused { output } else { align(output as u64, 64)? as usize };
             self.index.insert(r[0].clone(), self.graphs.len());
-            let padded = if is_fused { output } else { align(output as u64, 64) as usize };
             self.graphs.push(Graph {
                 name: r[0].clone(),
                 input,
@@ -1178,14 +1206,23 @@ impl Projector {
     fn run_legacy_batch(&mut self, g: usize, x: &[f32], n: usize, y: &mut [f32], t: &mut Timing) -> Result<()> {
         let (input, output, padded, s) =
             (self.graphs[g].input, self.graphs[g].output, self.graphs[g].padded, self.graphs[g].seq);
+        if n == 0 || n.checked_mul(input) != Some(x.len()) || n.checked_mul(output) != Some(y.len()) {
+            return Err(Error::runtime(format!("prefill projection shape {}", self.graphs[g].name)));
+        }
         if self.dense.is_some() {
             for r in 0..n {
                 self.run(g, &x[r * input..(r + 1) * input], &mut y[r * output..(r + 1) * output], t)?;
             }
             return Ok(());
         }
-        if n < 1 || n > s {
+        if s <= 1 || n > s {
             return Err(Error::runtime(format!("prefill rows exceed graph seq {}", self.graphs[g].name)));
+        }
+        if input.checked_mul(s).is_none_or(|need| self.batch_in.len() < need)
+            || padded.checked_mul(s).is_none_or(|need| self.batch_out.len() < need)
+            || self.scaled.len() < input
+        {
+            return Err(Error::runtime(format!("prefill scratch too small for {}", self.graphs[g].name)));
         }
         let so = self.scale_off[g];
         self.batch_in[..input * s].fill(0.0);
@@ -1724,7 +1761,6 @@ fn parse_ffn(records: &[Vec<String>]) -> Vec<(String, usize)> {
             let (Ok(d), Ok(_)) = (r[1].parse::<usize>(), r[2].parse::<usize>()) else { return None };
             Some((r[0].clone(), d))
         })
-        .filter(|(name, _)| name.len() > 4)
         .collect()
 }
 
@@ -2362,5 +2398,52 @@ mod tests {
         assert!(matches("l03_down", "_down") && !matches("l03_up", "_down"));
         assert!(matches("l03_down_p16", "l*_p16") && !matches("head00", "l*_p16"));
         assert!(!matches("l", "l*l"));
+    }
+
+    #[test]
+    fn non_strict_manifest_parsing_rejects_bad_ffn_names_and_align_overflow() {
+        let make_opts = |dir: &Path| ProjectorOptions {
+            graphs: Some(dir.to_path_buf()),
+            dense: None,
+            host_fp32: None,
+            submission: Submission::Automatic,
+            spin_us: 0,
+            batch: false,
+            prefill: false,
+            prefill_size: None,
+            outliers: false,
+            fused_ffn: true,
+            async_reap: false,
+        };
+
+        // (a) UTF-8 multi-byte name where len - 4 is inside a char, and (b) non-_ffn name.
+        for (tag, ffn_line) in [("utf8", "l00_éffn 64 128\n"), ("non-ffn", "l00_qkv 64 128\n")] {
+            let p = crate::TestPack::new(&format!("vlm-bad-ffn-{tag}"));
+            p.write("graphs.txt", "l00_qkv 64 64\nhead00 64 16\n");
+            p.write("scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; 208]));
+            p.write("ffn.txt", ffn_line);
+            let err = Projector::plan(&p.0, 16, 64, &make_opts(&p.0), false, |_, _| Ok(dx_rt::Model::default()))
+                .err()
+                .expect("expected ffn.txt error");
+            assert!(err.to_string().contains("invalid fused graph"), "case {tag}: {err}");
+        }
+
+        // (c) align overflow in graphs.txt and ffn.txt.
+        let p = crate::TestPack::new("vlm-align-overflow");
+        p.write("graphs.txt", format!("foo 0 {}\n", u64::MAX));
+        let err = Projector::plan(&p.0, 16, 64, &make_opts(&p.0), false, |_, _| Ok(dx_rt::Model::default()))
+            .err()
+            .expect("expected graphs.txt align overflow");
+        assert!(err.to_string().contains("aligned size overflow"), "{err}");
+
+        let p = crate::TestPack::new("vlm-ffn-align-overflow");
+        p.write("graphs.txt", "l00_qkv 64 64\nhead00 64 16\n");
+        p.write("scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; 208]));
+        p.write("ffn.txt", format!("l00_ffn {} 128\n", u64::MAX));
+        let err = Projector::plan(&p.0, 16, 64, &make_opts(&p.0), false, |_, _| Ok(dx_rt::Model::default()))
+            .err()
+            .expect("expected ffn.txt align overflow");
+        assert!(err.to_string().contains("aligned size overflow"), "{err}");
+        assert!(align(u64::MAX, 64).is_err());
     }
 }
