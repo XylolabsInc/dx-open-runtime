@@ -80,7 +80,10 @@ impl CtcDims {
             || f_model == 0
             || heads == 0
             || head_dim == 0
-            || heads * head_dim != d_model
+            // far above any model; the size arithmetic on these values stays in range
+            || layers > 1 << 10
+            || [d_model, f_model, heads, head_dim, max_pos, vocab, seq_len].into_iter().any(|v| v > 1 << 24)
+            || heads.checked_mul(head_dim) != Some(d_model)
             || context_size == 0
             || vocab == 0
             || ctc_shard == 0
@@ -1214,5 +1217,43 @@ mod tests {
             assert_eq!(CtcDims::load(&dir).is_ok(), ok, "max_pos {max_pos}, subsampling {sub}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflowing_dims_are_refused() {
+        let p = crate::TestPack::new("speech-1");
+
+        // 1. heads * head_dim overflows usize and wraps to d_model.
+        let half_bits = usize::BITS / 2;
+        let d_model = 1usize << half_bits;
+        let heads = d_model + 1;
+        let head_dim = d_model;
+        p.write("dims.txt", format!("2 {d_model} 16 {heads} {head_dim} 4 8 8 4 4\n"));
+        assert!(CtcDims::load(&p.0).is_err(), "expected CtcDims::load to reject overflowing heads * head_dim");
+
+        // 2. max_pos + 1 overflows usize in CtcDims::load.
+        p.write("dims.txt", format!("2 2 2 1 2 1 {} 2 2 1\n", usize::MAX));
+        assert!(CtcDims::load(&p.0).is_err(), "expected CtcDims::load to reject max_pos == usize::MAX");
+
+        // 3. 2 * max_pos + 1 overflows usize and wraps to 1 in CtcPack::load.
+        let high_bit = 1usize << (usize::BITS - 1);
+        p.write("dims.txt", format!("2 2 2 1 2 1 {high_bit} 2 2 1\n"));
+        let write_f32 = |name: &str, count: usize, val: f32| {
+            let mut bytes = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+            p.write(name, bytes);
+        };
+        write_f32("io_aux.f32", 6, 0.0);
+        write_f32("layers.f32", 2 * 74, 0.0);
+        write_f32("scales.f32", 360, 1.0);
+        assert!(CtcPack::load(&p.0).is_err(), "expected CtcPack::load to reject overflowing 2 * max_pos + 1");
+
+        // 4. d_model + vocab + d_model overflows usize and wraps to 1 in CtcPack::load.
+        let big_vocab = usize::MAX - 2;
+        p.write("dims.txt", format!("2 2 2 1 2 1 1 {big_vocab} {big_vocab} 1\n"));
+        write_f32("io_aux.f32", 1, 0.0);
+        assert!(CtcPack::load(&p.0).is_err(), "expected CtcPack::load to reject overflowing d + v + d");
     }
 }
