@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.7.6
+
+The release also has a prebuilt archive for Linux aarch64, and `install.sh --prebuilt` picks the one for your machine.
+
+Wrong results with no error:
+
+- Whisper AVX2/AVX-512 zero-offset INT8 packing double-rounded 9-bit inverse scales.
+- LFM3 dropped KV entries on thread or numerics changes and trailing fused-FFN prefill rows, truncated DeepStack residuals on width mismatch, and listed incomplete/untiled prefill graphs.
+- 4-width conv graphs with `filter < 4` read stale DMA bytes; missing or non-contiguous head shards zeroed logits or ran body graphs as heads.
+- Invalid TTS `--repetition-penalty`, vocabularies over 65,536, and non-finite `host.f32` gave bad logits, wrapped tokens, or token 0; `tts.json` read nested keys.
+- `dx_llm_forward` returned `wall_ms` `0.0`. `dx-python` labeled INT8 `"uint8"`, bit-cast wrong buffer types or endianness, accepted ints/lists, and used stale or zeroed inputs for omitted keys.
+- SwiGLU ops serialized as `"swi_glu"`, negative host-op times skewed percentages, and Ling 3 relative error dropped `NaN`.
+- RoPE offsets wrapped; bad buffer aliases overlapped or bound invalid addresses; skip-output flags were misplaced; padded NHWC RGB normalization mislabeled padding or failed.
+- `dx_open_pack` truncated `--abi`, `--loops`, `--spin-us` at 2³²; `dx_open_whisper` wrapped `--warmup` + `--runs` to zero.
+
+Crashes and hangs:
+
+- Failed KV spin-pool spawns leaked earlier workers, buffers, and CPU.
+- Oversized ShortConv kernels hung or panicked.
+- Overflows panicked or wrapped in dense rotary/MRoPE/prefill, LFM3 prefill, VLM alignment, Ling 3 configs (also zero dims), Whisper manifests/packs, tensors, KV sizing, `dx_open_pack` inputs, and `--max-new`/`--steps`.
+- Bad `chains.txt`, short `qkv_scales.f32`, and failed BF16-to-INT8 KV switches panicked dense decoding.
+- Bad Gemma 4 or Qwen3/3.5 dimensions, `filter > 4` conv graphs, oversized head shards, bad `ffn.txt` names, and invalid VLM batches panicked.
+- Extra Whisper graph indices, overlong `--force` sequences, and CTC packs with >16 subsampling layers panicked or risked OOM.
+
+Wrong or missing errors:
+
+- `dx_open.h` omitted `DxNumerics` and `DX_NUMERICS_*`.
+- Single-graph arena sessions got batch capacity 0 and ignored `packed_window`.
+- Oversized sharded-decode/whole-prefill packs failed instead of swapping banks.
+- Ling 3 rejected valid MLA (`v_head_dim != head_dim`), miscounted slot/expert memory, undersized coherent windows, and dropped non-integer slot entries.
+- Malformed or truncated `tts.json` was accepted.
+
 ## v0.7.5
 
 Wrong output that is fixed. v0.7.4 gave no error in these cases:

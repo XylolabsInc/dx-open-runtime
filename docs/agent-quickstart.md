@@ -50,13 +50,13 @@ The last line checks for [dx-open-driver](https://github.com/XylolabsInc/dx-open
 submission path. `--with-python` below also needs Python 3.11+ and
 `maturin` 1.9 or newer.
 
-Clone the `v0.7.5` release and build with its committed `Cargo.lock`. Run
+Clone the `v0.7.6` release and build with its committed `Cargo.lock`. Run
 Cargo from the repository root so it reads `.cargo/config.toml`. On a shared
 host, run `export CARGO_HOME="$(mktemp -d)"` first so parallel jobs never
 unpack the same crate at once (`File exists (os error 17)`).
 
 ```sh
-git clone --branch v0.7.5 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
+git clone --branch v0.7.6 --depth 1 https://github.com/XylolabsInc/dx-open-runtime.git
 cd dx-open-runtime
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/dx-build}" PREFIX="${PREFIX:-$HOME/.local}"
 cargo build --release --locked --manifest-path runtime/Cargo.toml
@@ -66,8 +66,8 @@ cargo build --release --locked --manifest-path runtime/Cargo.toml
 `install.sh` reuses that build, copies the eleven tools to `$PREFIX/bin` and
 runs `--help` on two of them. Add `--with-capi` for `libdx_open` and
 `dx_open.h`, or `--with-python` for the `dx_open` wheel. On Linux x86-64
-without Rust, `./scripts/install.sh --prebuilt --version v0.7.5` installs the
-v0.7.5 release binaries after checking them against `SHA256SUMS.txt`.
+without Rust, `./scripts/install.sh --prebuilt --version v0.7.6` installs the
+v0.7.6 release binaries after checking them against `SHA256SUMS.txt`.
 
 Every tool answers `--version` with the release and the commit it was built from.
 
@@ -109,8 +109,8 @@ Common failures:
 
 - `was built without AVX2/FMA` → `cargo` ran outside the repository, so it missed `.cargo/config.toml`, or a `RUSTFLAGS` variable replaced it. Run it from the repository root, or set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
 - `AVX2 and FMA are not available on this PC, but the dx-open-runtime tools need them.` → use a PC that has both, or pass them through to the virtual machine. Most Intel Core processors since Haswell (2013) and all AMD Ryzen processors have them. A slower build without them is possible from source: set `RUSTFLAGS="-C target-cpu=x86-64"` and `DX_ALLOW_GENERIC_BUILD=1`.
-- `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust 1.100 or newer, or use `--prebuilt`.
-- `Prebuilt tarballs ship for Linux x86_64 only.` → drop `--prebuilt` and build from source.
+- `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64).` → install Rust 1.100 or newer, or use `--prebuilt`.
+- `Prebuilt tarballs ship for Linux x86_64 and aarch64 only.` → drop `--prebuilt` and build from source.
 - `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with its `./install.sh --status`.
 - `EACCES` or `EBUSY` when opening `/dev/dxrt0` → add the [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions), or stop the client that `sudo fuser /dev/dxrt0` prints.
 - `dx_open_llm not found. Run ./scripts/install.sh first.` → run `./scripts/install.sh` or put `$PREFIX/bin` on `PATH`.
