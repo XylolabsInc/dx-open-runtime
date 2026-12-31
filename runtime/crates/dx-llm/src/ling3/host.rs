@@ -429,3 +429,105 @@ pub fn load_layers(root: &Path, threads: usize, layers: Option<usize>) -> Result
     };
     Ok((cfg, w, npu))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ErrorKind;
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const ONE_LAYER_MLA_CFG: &str = r#"{
+        "model_type": "bailing_hybrid",
+        "hidden_size": 4,
+        "num_hidden_layers": 1,
+        "vocab_size": 6,
+        "num_attention_heads": 2,
+        "head_dim": 2,
+        "short_conv_kernel_size": 2,
+        "kda_lower_bound": -5,
+        "kda_safe_gate": true,
+        "no_kda_lora": true,
+        "layer_group_size": 1,
+        "q_lora_rank": 2,
+        "kv_lora_rank": 4,
+        "qk_nope_head_dim": 2,
+        "qk_rope_head_dim": 2,
+        "v_head_dim": 2,
+        "rope_theta": 10000,
+        "rope_interleave": true,
+        "rope_scaling": null,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "n_group": 2,
+        "topk_group": 1,
+        "routed_scaling_factor": 2.5,
+        "first_k_dense_replace": 1,
+        "intermediate_size": 4,
+        "moe_intermediate_size": 4,
+        "moe_shared_expert_intermediate_size": 4,
+        "rms_norm_eps": 1e-06,
+        "score_function": "sigmoid",
+        "gated_attention_proj_granularity_type": "head_wise",
+        "num_nextn_predict_layers": 0,
+        "use_qkv_bias": false
+    }"#;
+
+    fn write_checkpoint(dir: &Path, overrides: &[(&str, &str, &[usize])]) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), ONE_LAYER_MLA_CFG).unwrap();
+
+        let base: [(&str, &str, &[usize]); 16] = [
+            ("model.word_embeddings.weight", "BF16", &[6, 4][..]),
+            ("model.norm.weight", "F32", &[4][..]),
+            ("model.layers.0.input_layernorm.weight", "F32", &[4][..]),
+            ("model.layers.0.post_attention_layernorm.weight", "F32", &[4][..]),
+            ("model.layers.0.attention.q_a_layernorm.weight", "F32", &[2][..]),
+            ("model.layers.0.attention.kv_a_layernorm.weight", "F32", &[4][..]),
+            ("model.layers.0.attention.kv_b_proj.weight", "BF16", &[8, 4][..]),
+            ("model.layers.0.attention.q_b_proj.weight", "BF16", &[8, 2][..]),
+            ("model.layers.0.attention.q_a_proj.weight", "BF16", &[2, 4][..]),
+            ("model.layers.0.attention.kv_a_proj_with_mqa.weight", "BF16", &[6, 4][..]),
+            ("model.layers.0.attention.g_proj.weight", "BF16", &[2, 4][..]),
+            ("model.layers.0.attention.dense.weight", "BF16", &[4, 4][..]),
+            ("model.layers.0.mlp.gate_proj.weight", "BF16", &[4, 4][..]),
+            ("model.layers.0.mlp.up_proj.weight", "BF16", &[4, 4][..]),
+            ("model.layers.0.mlp.down_proj.weight", "BF16", &[4, 4][..]),
+            ("lm_head.weight", "BF16", &[6, 4][..]),
+        ];
+
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, default_dtype, default_shape) in &base {
+            let (dtype, shape) = overrides
+                .iter()
+                .find(|&&(n, _, _)| n == name)
+                .map_or((default_dtype, default_shape), |&(_, d, s)| (d, s));
+            let width = if dtype == "BF16" { 2usize } else { 4usize };
+            let elems: usize = shape.iter().product();
+            let start = data.len();
+            data.resize(start + elems * width, 0u8);
+            let end = data.len();
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = Value::Object(header).to_string();
+        let mut file = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(header_bytes.as_bytes());
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+}

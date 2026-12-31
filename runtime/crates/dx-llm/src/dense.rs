@@ -3187,10 +3187,12 @@ impl Decoder {
                     if self.mega_o_scales.is_empty() { &[][..] } else { &self.mega_o_scales[i * q..(i + 1) * q] };
                 let row = &self.rotary[position * hd..(position + 1) * hd];
                 let (cos, sin) = row.split_at(hd / 2);
-                let prepared = if let Some(pg) = prev_direct_graph.take() {
+                // the previous output stays pending until the handoff is taken; the copy below needs it otherwise
+                let prepared = if let Some(pg) = prev_direct_graph {
                     if let (Some((prev_y, next_in)), Some(skv)) =
                         (active(&mut self.session)?.direct_handoff_f32_mut(pg, g_idx), self.spin_kv.as_mut())
                     {
+                        prev_direct_graph = None;
                         let (in_q, in_rest) = next_in.split_at_mut(q);
                         skv.step_attend_rope_scaled_with_copy(
                             i,
@@ -7216,5 +7218,97 @@ mod tests {
             let err = run_dir(dir, &[&[1, 2, 3]], 1).unwrap_err();
             assert!(err.to_string().contains("p00_qkv.dxnn"), "expected graph name in error: {err}");
         }
+    }
+
+    #[test]
+    fn untaken_handoff_keeps_the_previous_output() {
+        use dx_rt_test::MockCard;
+
+        const W: usize = 16;
+        const QKV: usize = 48;
+        let p = TestPack::new("dense-handoff");
+        p.write("dims.txt", "2 16 16 1 1 16 16 16 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+
+        let palette: [u16; 4] = [0x3c00, 0xb800, 0x3400, 0x3800];
+        let emb: Vec<u16> = (0..d.vocab * W).map(|i| palette[(i * 3 + i / W) % palette.len()]).collect();
+        p.write("embed_head.f16", bytemuck::cast_slice::<u16, u8>(&emb));
+        p.write("norms.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.norm_count()]));
+        p.write("balanced.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; W + QKV]));
+        let mut rotary = vec![0.0f32; d.rotary_rows * d.head_dim];
+        for row in rotary.chunks_exact_mut(d.head_dim) {
+            row[..d.head_dim / 2].fill(1.0);
+        }
+        p.write("rotary.f32", bytemuck::cast_slice::<f32, u8>(&rotary));
+        p.write("head_scale.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; W]));
+
+        write_dxnn(&p.0.join("l00_qkv.dxnn"), 1, W, QKV, b"q0", 960);
+        write_dxnn(&p.0.join("l00_mega.dxnn"), 1, 2 * W, QKV + W, b"m0", 960);
+        write_dxnn(&p.0.join("l01_mega.dxnn"), 1, 2 * W, W, b"m1", 960);
+        write_dxnn(&p.0.join("head00.dxnn"), 1, W, W, b"h0", 960);
+
+        let run = |max_v1_mapping: u32, threads: usize| -> Vec<f32> {
+            let (card, _guard) = MockCard::install(16 << 20, 0);
+            {
+                let mut c = card.lock().unwrap();
+                c.max_v1_mapping = max_v1_mapping;
+                c.exec_inf_us = Some(10);
+                c.eval = Some(Box::new(|slot, inp, out| {
+                    let read_f32 = |buf: &[u8], idx: usize| {
+                        let at = idx * 4;
+                        f32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+                    };
+                    let write_f32 = |buf: &mut [u8], idx: usize, val: f32| {
+                        let at = idx * 4;
+                        buf[at..at + 4].copy_from_slice(&val.to_le_bytes());
+                    };
+                    match slot {
+                        0 => {
+                            for i in 0..QKV {
+                                write_f32(out, i, 0.1 * (i + 1) as f32);
+                            }
+                        }
+                        1 => {
+                            for i in 0..QKV {
+                                write_f32(out, i, -5.0 - 0.1 * i as f32);
+                            }
+                            for i in 0..W {
+                                write_f32(out, QKV + i, 10.0 + 0.5 * i as f32);
+                            }
+                        }
+                        2 => {
+                            for i in 0..W {
+                                write_f32(out, i, read_f32(inp, i) + 2.0 * read_f32(inp, W + i));
+                            }
+                        }
+                        3 => {
+                            out[..W * 4].copy_from_slice(&inp[..W * 4]);
+                        }
+                        other => panic!("unexpected mock slot {other}"),
+                    }
+                }));
+            }
+            let mut dec = Decoder::new(&p.0, &p.0, 16, Submission::Fast, 0, false).unwrap();
+            assert!(dec.decode.mega && !dec.decode.split_mega);
+            dec.set_threads(threads).unwrap();
+            dec.forward(1, 0, true, &mut Timing::default()).unwrap();
+            dec.output().to_vec()
+        };
+
+        let baseline = run(dx_uapi::FAST_MAX_MAPPING, 1);
+        let window_zero_copy = run(dx_uapi::FAST_MAX_MAPPING, 2);
+        let fallback_buffer = run(dx_uapi::PAGE as u32, 2);
+
+        assert_eq!(
+            window_zero_copy.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            baseline.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "window zero-copy handoff must match non-zero-copy baseline"
+        );
+        assert_eq!(
+            fallback_buffer.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            baseline.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "direct handoff fallback must copy layer 0 output instead of reusing stale buffers"
+        );
     }
 }
