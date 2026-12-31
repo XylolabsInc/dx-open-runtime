@@ -15,4 +15,10 @@ fn header_is_current() {
     }
     let committed = std::fs::read(&path).unwrap_or_default();
     assert!(committed == generated, "include/dx_open.h is stale; run DX_BLESS=1 cargo test -p dx-capi --test header");
+    let header = std::str::from_utf8(&generated).expect("utf8 header");
+    for needle in
+        ["typedef enum DxNumerics", "DX_NUMERICS_DEFAULT = 0", "DX_NUMERICS_COMPAT30 = 1", "DX_NUMERICS_FAST = 2"]
+    {
+        assert!(header.contains(needle), "missing {needle:?} in dx_open.h");
+    }
 }

@@ -770,12 +770,14 @@ pub unsafe extern "C" fn dx_llm_forward(
         status((|| {
             // SAFETY: per the function contract.
             let m = unsafe { llm.as_mut() }.ok_or_else(null_arg)?;
+            let start = std::time::Instant::now();
             let mut t = Timing::default();
             m.0.forward(token, position, predict != 0, &mut t)?;
+            let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
             // SAFETY: per the function contract.
             if let Some(out) = unsafe { timing.as_mut() } {
                 *out = DxTiming {
-                    wall_ms: t.wall,
+                    wall_ms,
                     npu_ms: t.device,
                     runtime_ms: t.runtime,
                     head_ms: t.head_wall,
@@ -931,5 +933,59 @@ mod tests {
             }
             other => panic!("unexpected status: {other:?}"),
         }
+    }
+
+    #[test]
+    fn forward_populates_wall_ms() {
+        struct SleepingEngine {
+            logits: Vec<f32>,
+        }
+        impl Engine for SleepingEngine {
+            fn context(&self) -> usize {
+                16
+            }
+            fn vocab(&self) -> usize {
+                self.logits.len()
+            }
+            fn stop(&self, _token: u32) -> bool {
+                false
+            }
+            fn output(&self) -> &[f32] {
+                &self.logits
+            }
+            fn residency(&self) -> dx_rt::Residency {
+                dx_rt::Residency::default()
+            }
+            fn kv_bytes(&self) -> u64 {
+                0
+            }
+            fn head_shards(&self) -> usize {
+                1
+            }
+            fn head_batched(&self) -> bool {
+                false
+            }
+            fn forward(
+                &mut self,
+                _token: i64,
+                _position: i64,
+                _predict: bool,
+                timing: &mut Timing,
+            ) -> dx_rt::Result<()> {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                timing.device = 0.5;
+                timing.runtime = 1.0;
+                Ok(())
+            }
+        }
+
+        let mut llm = DxLlm(Box::new(SleepingEngine { logits: vec![0.0; 4] }));
+        let mut timing = DxTiming::default();
+        // SAFETY: `llm` and `timing` are valid pointers for this call.
+        let status = unsafe { dx_llm_forward(&mut llm, 0, 0, 1, &mut timing) };
+        assert_eq!(status, DxStatus::Ok);
+        assert!(timing.wall_ms >= 1.0, "expected wall_ms >= 1.0, got {}", timing.wall_ms);
+        assert_eq!(timing.npu_ms, 0.5);
+        assert_eq!(timing.runtime_ms, 1.0);
     }
 }

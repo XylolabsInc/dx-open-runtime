@@ -21,6 +21,16 @@ typedef enum DxStatus {
   DX_STATUS_INTERNAL = -6,
 } DxStatus;
 
+// Host arithmetic of a decoder, for [`dx_llm_set_numerics`].
+typedef enum DxNumerics {
+  // Dense: the 3.0 C++ order. LFM3: the deployed S2 runtime (f32 attention, Cephes `exp`).
+  DX_NUMERICS_DEFAULT = 0,
+  // LFM3 as in the 3.0 C++ runtime (f64 attention, C library `exp` in SwiGLU).
+  DX_NUMERICS_COMPAT30 = 1,
+  // Reordered sums and a polynomial `exp`; not bit-identical.
+  DX_NUMERICS_FAST = 2,
+} DxNumerics;
+
 // How graphs are submitted to the driver.
 typedef enum DxSubmission {
   // Execution ABI 3 when available, else the legacy combined path.

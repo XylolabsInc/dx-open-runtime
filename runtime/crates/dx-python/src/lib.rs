@@ -34,25 +34,78 @@ fn submission(name: &str) -> PyResult<Submission> {
     }
 }
 
+fn dtype_name(dtype: dx_rt::DType) -> &'static str {
+    match dtype {
+        dx_rt::DType::F32 => "float32",
+        dx_rt::DType::U8 => "uint8",
+        dx_rt::DType::I8 => "int8",
+    }
+}
+
+fn float_format_ok(fmt: &str) -> bool {
+    if cfg!(target_endian = "little") {
+        matches!(fmt, "f" | "<f" | "=f" | "@f" | "B")
+    } else {
+        matches!(fmt, "f" | ">f" | "=f" | "@f" | "B")
+    }
+}
+
+fn validate_runtime_inputs(
+    tensors: &[Tensor],
+    entries: Vec<(String, Vec<u8>)>,
+) -> std::result::Result<Vec<(String, Vec<u8>)>, String> {
+    for (name, data) in &entries {
+        let Some(tensor) = tensors.iter().find(|t| t.name == *name) else {
+            return Err(format!("unknown input {name}"));
+        };
+        let expected = tensor.logical_bytes();
+        if expected != data.len() {
+            return Err(format!("input {name} needs {expected} bytes, got {}", data.len()));
+        }
+    }
+    let missing: Vec<&str> =
+        tensors.iter().filter(|t| !entries.iter().any(|(name, _)| name == &t.name)).map(|t| t.name.as_str()).collect();
+    if !missing.is_empty() {
+        return Err(format!("missing inputs: {}", missing.join(", ")));
+    }
+    Ok(entries)
+}
+
 /// Copy any buffer-protocol object into bytes.
 fn raw_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     let py = obj.py();
-    let bytes = py.import("builtins")?.getattr("bytes")?.call1((obj,))?;
-    Ok(bytes.cast::<PyBytes>()?.as_bytes().to_vec())
+    let mv = py.import("builtins")?.getattr("memoryview")?.call1((obj,))?;
+    let res = (|| -> PyResult<Vec<u8>> {
+        let bytes = mv.call_method0("tobytes")?;
+        Ok(bytes.cast::<PyBytes>()?.as_bytes().to_vec())
+    })();
+    let _ = mv.call_method0("release");
+    res
 }
 
 fn floats(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
-    let raw = raw_bytes(obj)?;
-    if raw.len() % 4 != 0 {
-        return Err(PyValueError::new_err("expected float32 data"));
-    }
-    Ok(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_ne_bytes(c)).collect())
+    let py = obj.py();
+    let mv = py.import("builtins")?.getattr("memoryview")?.call1((obj,))?;
+    let res = (|| -> PyResult<Vec<f32>> {
+        let fmt: String = mv.getattr("format")?.extract()?;
+        if !float_format_ok(&fmt) {
+            return Err(PyValueError::new_err(format!("expected float32 or byte buffer, got format {fmt:?}")));
+        }
+        let bytes = mv.call_method0("tobytes")?;
+        let raw = bytes.cast::<PyBytes>()?.as_bytes();
+        if !raw.len().is_multiple_of(4) {
+            return Err(PyValueError::new_err("expected float32 data"));
+        }
+        Ok(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_ne_bytes(c)).collect())
+    })();
+    let _ = mv.call_method0("release");
+    res
 }
 
 fn tensor_dict<'py>(py: Python<'py>, t: &Tensor) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("name", &t.name)?;
-    d.set_item("dtype", if t.dtype == dx_rt::DType::F32 { "float32" } else { "uint8" })?;
+    d.set_item("dtype", dtype_name(t.dtype))?;
     d.set_item("shape", t.shape.clone())?;
     d.set_item("bytes", t.logical_bytes())?;
     Ok(d)
@@ -230,18 +283,15 @@ impl Runtime {
     /// Run with `{name: buffer}` inputs (logical layout, exact size). Returns
     /// `{name: bytes}` outputs.
     fn run<'py>(&mut self, py: Python<'py>, inputs: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+        let mut entries = Vec::with_capacity(inputs.len());
         for (name, value) in inputs.iter() {
             let name: String = name.extract()?;
             let data = raw_bytes(&value)?;
-            let dst = self.inner.input_data(&name).map_err(py_err)?;
-            if dst.len() != data.len() {
-                return Err(PyValueError::new_err(format!(
-                    "input {name} needs {} bytes, got {}",
-                    dst.len(),
-                    data.len()
-                )));
-            }
-            dst.copy_from_slice(&data);
+            entries.push((name, data));
+        }
+        let staged = validate_runtime_inputs(&self.inner.model().inputs, entries).map_err(PyValueError::new_err)?;
+        for (name, data) in staged {
+            self.inner.input_data(&name).map_err(py_err)?.copy_from_slice(&data);
         }
         let inner = &mut self.inner;
         py.detach(|| catch_panic(|| inner.run())).map_err(py_err)?;
@@ -370,4 +420,58 @@ fn dx_open(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Runtime>()?;
     m.add_class::<Llm>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tensor(name: &str, dtype: dx_rt::DType, channels: usize) -> Tensor {
+        Tensor {
+            name: name.to_owned(),
+            shape: vec![1, channels as u32],
+            offset: 0,
+            bytes: (channels * if dtype == dx_rt::DType::F32 { 4 } else { 1 }) as u32,
+            batch: 1,
+            rows: 1,
+            channels,
+            stride: channels * if dtype == dx_rt::DType::F32 { 4 } else { 1 },
+            dtype,
+            transpose: false,
+            blocked: dtype == dx_rt::DType::I8,
+        }
+    }
+
+    #[test]
+    fn dtype_name_maps_int8_distinct_from_uint8() {
+        assert_eq!(dtype_name(dx_rt::DType::F32), "float32");
+        assert_eq!(dtype_name(dx_rt::DType::U8), "uint8");
+        assert_eq!(dtype_name(dx_rt::DType::I8), "int8");
+    }
+
+    #[test]
+    fn float_format_rejects_non_native_f32_and_non_float_dtypes() {
+        assert!(float_format_ok("f"));
+        assert!(float_format_ok("=f"));
+        assert!(float_format_ok("B"));
+        assert!(!float_format_ok("i"));
+        assert!(!float_format_ok("d"));
+        assert!(!float_format_ok("e"));
+        if cfg!(target_endian = "little") {
+            assert!(float_format_ok("<f"));
+            assert!(!float_format_ok(">f"));
+        } else {
+            assert!(float_format_ok(">f"));
+            assert!(!float_format_ok("<f"));
+        }
+    }
+
+    #[test]
+    fn validate_runtime_inputs_rejects_missing_and_wrong_size() {
+        let tensors = vec![test_tensor("x0", dx_rt::DType::F32, 4), test_tensor("x1", dx_rt::DType::I8, 8)];
+        assert!(validate_runtime_inputs(&tensors, vec![]).is_err());
+        assert!(validate_runtime_inputs(&tensors, vec![("x0".into(), vec![0; 16])]).is_err());
+        assert!(validate_runtime_inputs(&tensors, vec![("x0".into(), vec![0; 8]), ("x1".into(), vec![0; 8])]).is_err());
+        assert!(validate_runtime_inputs(&tensors, vec![("x0".into(), vec![0; 16]), ("x1".into(), vec![0; 8])]).is_ok());
+    }
 }
