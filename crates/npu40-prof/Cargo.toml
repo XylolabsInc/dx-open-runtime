@@ -1,0 +1,20 @@
+[package]
+name = "npu40-prof"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-overhead Perfetto/Chrome Trace profiler, telemetry poller, and roofline analyzer for PCIe NPU card NPUs"
+
+[dependencies]
+npu40-ioctl.workspace = true
+npu40-n40.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

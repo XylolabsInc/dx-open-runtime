@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/npu40-n40",
+    "crates/npu40-ioctl",
+    "crates/npu40-prof",
+    "crates/npu40-rt",
+    "crates/npu40-ext",
+    "crates/npu40-cli",
+    "crates/npu40-ffi",
+]
+
+[workspace.package]
+version = "0.14.0"
+edition = "2024"
+rust-version = "1.89"
+license-file = "LICENSE"
+authors = ["Jiyong Youn (hletrd), Xylolabs Inc."]
+repository = "https://github.com/XylolabsInc/npu40-open-runtime"
+homepage = "https://github.com/XylolabsInc/npu40-open-runtime/blob/main/docs/README.md"
+
+[workspace.dependencies]
+npu40-n40 = { path = "crates/npu40-n40" }
+npu40-ioctl = { path = "crates/npu40-ioctl" }
+npu40-prof = { path = "crates/npu40-prof" }
+npu40-rt = { path = "crates/npu40-rt" }
+npu40-ext = { path = "crates/npu40-ext" }
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.5"
+libc = "0.2"
+lz4_flex = "0.14"
+memmap2 = "0.9"
+libm = "0.2"
+png = "0.18.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+unicode-normalization-alignments = "0.1.12"
+zstd = "0.14"
+zune-jpeg = "0.5.17"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

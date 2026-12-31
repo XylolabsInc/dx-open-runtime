@@ -1,0 +1,27 @@
+[package]
+name = "npu40-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "CLI tool (npu40-rt) for inspecting, running, benchmarking, and testing models for NPU40s (PCIe NPU card)"
+
+[[bin]]
+name = "npu40-rt"
+path = "src/main.rs"
+
+[dependencies]
+npu40-ext.workspace = true
+npu40-ioctl.workspace = true
+npu40-n40.workspace = true
+npu40-prof.workspace = true
+npu40-rt.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

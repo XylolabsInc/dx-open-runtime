@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: LicenseRef-Xylolabs-Proprietary-1.0
+
+//! Error types for `npu40-ext`.
+
+pub(crate) use npu40_rt::memory::guard_staged_dma;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ExtRuntimeError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("N40 parser error: {0}")]
+    N40(#[from] npu40_n40::N40Error),
+
+    #[error("device ioctl error: {0}")]
+    Ioctl(#[from] npu40_ioctl::IoctlError),
+
+    #[error("runtime error: {0}")]
+    Runtime(#[from] npu40_rt::RuntimeError),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("invalid N40P magic: {0:?}")]
+    InvalidMagic([u8; 4]),
+
+    #[error("unsupported N40P version {0} (supported: 1..=2)")]
+    UnsupportedVersion(u16),
+
+    #[error(
+        "this pack needs npu40-open-runtime {needed} or newer, and this is {running}; install a newer release"
+    )]
+    RuntimeTooOld { needed: String, running: String },
+
+    #[error("truncated N40P archive: need {needed} bytes at offset {offset}, total is {total}")]
+    Truncated {
+        offset: u64,
+        needed: u64,
+        total: u64,
+    },
+
+    #[error("N40P total_size mismatch: header says {header}, actual is {actual}")]
+    TotalSizeMismatch { header: u64, actual: u64 },
+
+    #[error("CRC-32 mismatch in {context}: expected 0x{expected:08x}, computed 0x{computed:08x}")]
+    Crc32Mismatch {
+        context: String,
+        expected: u32,
+        computed: u32,
+    },
+
+    #[error("SHA-256 mismatch in {context}: expected {expected}, computed {computed}")]
+    Sha256Mismatch {
+        context: String,
+        expected: String,
+        computed: String,
+    },
+
+    #[error("unaligned payload offset 0x{offset:x} in {context} (must be 4 KiB aligned)")]
+    UnalignedOffset { context: String, offset: u64 },
+
+    #[error("chunk size {bytes} exceeds maximum {max} bytes")]
+    InvalidChunkSize { bytes: u64, max: u64 },
+
+    #[error("unknown compression code {0}")]
+    UnknownCompression(u16),
+
+    #[error("unknown TOC entry kind code {0}")]
+    UnknownEntryKind(u16),
+
+    #[error("decompression error ({codec}): {message}")]
+    Decompression {
+        codec: &'static str,
+        message: String,
+    },
+
+    #[error("entry not found in .n40pack: {0}")]
+    EntryNotFound(String),
+
+    #[error("expert not found in ExpertTable: layer={layer}, expert={expert}")]
+    ExpertNotFound { layer: u32, expert: u32 },
+
+    #[error("missing dynamic parameter binding '{0}'")]
+    MissingDynParam(String),
+
+    #[error("invalid hybrid graph or operator config: {0}")]
+    InvalidGraph(String),
+
+    #[error("invalid multi-card mesh configuration: {0}")]
+    InvalidMesh(String),
+
+    #[error("validation error: {0}")]
+    DdrPlacement(String),
+
+    #[error("no room in bank 0 for the second I/O slot")]
+    SecondPrefillSlotUnavailable,
+
+    #[error("validation error: {0}")]
+    Validation(String),
+}
+
+pub type Result<T> = std::result::Result<T, ExtRuntimeError>;
