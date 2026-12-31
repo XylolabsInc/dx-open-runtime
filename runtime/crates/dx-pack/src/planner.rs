@@ -157,7 +157,12 @@ impl SharedWeightPlanner {
                 && g.weight_refs[0].direct_alias
                 && g.weight_refs[0].graph_weight_offset == 0
                 && g.weight_refs[0].byte_len == u64::from(g.weight_bytes)
-                && pool_bases.contains_key(&g.weight_refs[0].pool_id);
+                && manifest.weight_pools.iter().any(|p| {
+                    let r = &g.weight_refs[0];
+                    // an alias must lie inside its pool
+                    p.pool_id == r.pool_id
+                        && r.pool_offset.checked_add(r.byte_len).is_some_and(|end| end <= p.total_bytes)
+                });
 
             let (weight_offset, shared_pool_alias, pool_id) = if g.weight_bytes == 0 {
                 (0, true, None)

@@ -746,3 +746,50 @@ fn prepost_rejects_overflow_zero_stride_zero_std_and_zero_sample_rate() {
             .is_err()
     );
 }
+
+#[test]
+fn out_of_pool_slices_are_not_aliased() {
+    let pool_bytes = PAGE_ALIGN;
+    let planner = SharedWeightPlanner::default();
+    for pool_off in [2048u64, 8192, u64::MAX] {
+        let manifest = DxPackManifest {
+            format_version: DXPACK_MANIFEST_VERSION,
+            bundle_name: "shapes".into(),
+            created_by: "test".into(),
+            arch: sample_arch(ArchFamily::Qwen3),
+            weight_pools: vec![WeightPoolDesc {
+                pool_id: 0,
+                name: "main".into(),
+                section_id: 0,
+                total_bytes: pool_bytes,
+                logical_bytes: pool_bytes,
+                dedup_saved_bytes: 0,
+                direct_alias_saved_bytes: 0,
+                unique_chunks: 1,
+                reused_chunks: 0,
+                bitwidths: vec![8],
+            }],
+            graphs: vec![make_graph("oob_graph", GraphRole::Decode, 1, pool_bytes as u32, pool_off, true)],
+            host_tensors: vec![],
+            tokenizer_section_id: None,
+            chat_template_section_id: None,
+            hybrid_dag: None,
+            exec_chain: None,
+            metadata: BTreeMap::new(),
+        };
+        let plan = planner.plan(&manifest);
+        let g = plan.graph("oob_graph").expect("graph binding present");
+        assert!(
+            !g.shared_pool_alias,
+            "out-of-bounds pool_offset {pool_off} on {pool_bytes}-byte pool must not bind as shared_pool_alias"
+        );
+        if plan.fits_device {
+            assert!(
+                g.weight_offset
+                    .checked_add(u64::from(g.weight_bytes))
+                    .is_some_and(|end| end <= plan.device_capacity_bytes),
+                "dedicated fallback weight range must stay within device capacity"
+            );
+        }
+    }
+}
