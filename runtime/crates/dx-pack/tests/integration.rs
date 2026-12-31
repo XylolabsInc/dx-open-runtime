@@ -748,6 +748,55 @@ fn prepost_rejects_overflow_zero_stride_zero_std_and_zero_sample_rate() {
 }
 
 #[test]
+fn decompression_stops_at_the_declared_size() {
+    let payload: &[u8] = b"dxpack-test-payload";
+    let zstd_stored = ruzstd::encoding::compress_to_vec(payload, ruzstd::encoding::CompressionLevel::Fastest);
+    let lz4_stored = lz4_flex::block::compress(payload);
+
+    let err = dx_pack::format::decompress_bytes(&zstd_stored, Compression::Zstd, usize::MAX)
+        .expect_err("Zstd decompress with usize::MAX uncompressed_size must return Err");
+    assert!(!err.message.is_empty());
+
+    let err = dx_pack::format::decompress_bytes(&lz4_stored, Compression::Lz4, usize::MAX)
+        .expect_err("LZ4 decompress with usize::MAX uncompressed_size must return Err");
+    assert!(!err.message.is_empty());
+
+    let zeros = vec![0u8; 64 * 1024];
+    let expanding_zstd =
+        ruzstd::encoding::compress_to_vec(zeros.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let err = dx_pack::format::decompress_bytes(&expanding_zstd, Compression::Zstd, 16)
+        .expect_err("expanding Zstd stream must return Err when exceeding uncompressed_size");
+    assert!(!err.message.is_empty());
+
+    let manifest = DxPackManifest {
+        format_version: DXPACK_MANIFEST_VERSION,
+        bundle_name: "sizes".into(),
+        created_by: "test".into(),
+        arch: sample_arch(ArchFamily::Qwen3),
+        weight_pools: vec![],
+        graphs: vec![],
+        host_tensors: vec![],
+        tokenizer_section_id: None,
+        chat_template_section_id: None,
+        hybrid_dag: None,
+        exec_chain: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut raw = encode_dxpk(&manifest, &[(SectionKind::Custom, Compression::Zstd, payload.to_vec())]);
+    // Patch TOC entry 0's uncompressed_size (bytes 24..32) to u64::MAX and update header toc_crc32 (bytes 60..64).
+    raw[HEADER_SIZE + 24..HEADER_SIZE + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+    let toc_crc = crc32fast::hash(&raw[HEADER_SIZE..HEADER_SIZE + TOC_ENTRY_SIZE]);
+    raw[60..64].copy_from_slice(&toc_crc.to_le_bytes());
+
+    let res: dx_pack::Result<()> = match DxPackArchive::from_bytes(raw) {
+        Ok(arch) => arch.section_bytes(0).map(|_| ()),
+        Err(e) => Err(e),
+    };
+    let err = res.expect_err("archive section with u64::MAX uncompressed_size must return Err");
+    assert!(!err.message.is_empty());
+}
+
+#[test]
 fn out_of_pool_slices_are_not_aliased() {
     let pool_bytes = PAGE_ALIGN;
     let planner = SharedWeightPlanner::default();
