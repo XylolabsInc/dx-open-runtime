@@ -3,8 +3,9 @@
 
 //! Shared XyloQ 1.0 row naming and manifest layout constants for `npu40` bundles.
 //!
-//! This module is compiled by both `n40c-ext` (writer) and `npu40-ext` (reader) so both sides
-//! share one canonical definition of the XyloQ container layout for `.n40pack` bundles.
+//! This module is defined in `npu40-n40` and re-exported by both `n40c-ext` (writer) and
+//! `npu40-ext` (reader) so both sides share one canonical definition of the XyloQ container
+//! layout for `.n40pack` bundles.
 //!
 //! # Row Naming
 //!

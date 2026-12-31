@@ -47,7 +47,6 @@ pub mod portable_math;
 pub mod schema;
 pub mod smolvla;
 pub mod streaming;
-pub mod xyloq_layout;
 
 pub use archive::{
     BundleEntryMeta, BundleVerifyReport, CompressionKind, EntryKind, ExpertEntry, ExpertTable,
@@ -129,7 +128,7 @@ pub use schema::{
     XyloHybridGraph, XyloIoHints, XyloMesh, XyloQuant, YoloDecodeHint,
 };
 pub use streaming::{StreamingChunkUploader, UploadStats};
-pub use xyloq_layout::is_xyloq_path;
+pub use npu40_n40::xyloq_layout::{self, is_xyloq_path};
 
 #[cfg(test)]
 mod tests {

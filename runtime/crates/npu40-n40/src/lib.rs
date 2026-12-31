@@ -10,6 +10,7 @@ pub mod package;
 pub mod parser;
 pub mod reloc;
 mod target;
+pub mod xyloq_layout;
 
 pub use error::{N40Error, Result};
 pub use model::*;
