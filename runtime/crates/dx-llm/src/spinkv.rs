@@ -18,6 +18,45 @@ const SPIN_PARK_MS: u64 = 15;
 /// Hard wall-clock bound for worker completion loops so a wedged worker cannot deadlock decode forever.
 const WORKER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Signal workers to stop, wake parked threads, and join every spawned handle.
+fn stop_workers(stop: &AtomicBool, mu: &Mutex<()>, cv: &Condvar, workers: &mut Vec<JoinHandle<()>>) {
+    stop.store(true, Ordering::SeqCst);
+    {
+        let _guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_all();
+    }
+    for handle in workers.drain(..) {
+        let _ = handle.join();
+    }
+}
+
+/// Spawn `count` worker threads via `spawner`, stopping and joining any already-spawned
+/// workers if a later spawn fails so threads and `Arc` state are never leaked.
+fn spawn_workers<F, S>(
+    count: usize,
+    stop: &AtomicBool,
+    mu: &Mutex<()>,
+    cv: &Condvar,
+    mut make_task: F,
+    mut spawner: S,
+) -> Option<Vec<JoinHandle<()>>>
+where
+    F: FnMut(usize) -> Box<dyn FnOnce() + Send + 'static>,
+    S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+{
+    let mut workers = Vec::with_capacity(count);
+    for idx in 0..count {
+        match spawner(idx, make_task(idx)) {
+            Ok(handle) => workers.push(handle),
+            Err(_) => {
+                stop_workers(stop, mu, cv, &mut workers);
+                return None;
+            }
+        }
+    }
+    Some(workers)
+}
+
 /// Sets a shared panic flag on unwind so the coordinator never deadlocks waiting for a dead worker.
 struct PanicGuard<'a>(&'a AtomicBool);
 
@@ -260,6 +299,40 @@ impl SpinKvPool {
         fp32: bool,
         fast: bool,
     ) -> Option<Self> {
+        Self::new_inner_with_spawner(
+            convolution,
+            context,
+            kv_heads,
+            q_heads,
+            head_dim,
+            threads,
+            qk_norms,
+            qk_eps,
+            o_scales,
+            fp32,
+            fast,
+            |_, task| thread::Builder::new().name("dx-spinkv".into()).spawn(task),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner_with_spawner<S>(
+        convolution: &[bool],
+        context: usize,
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+        qk_norms: Vec<f32>,
+        qk_eps: f32,
+        o_scales: Vec<f32>,
+        fp32: bool,
+        fast: bool,
+        spawner: S,
+    ) -> Option<Self>
+    where
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         let mut layer_map = vec![usize::MAX; convolution.len()];
         let mut attn_layers = 0usize;
         for (i, &is_conv) in convolution.iter().enumerate() {
@@ -312,15 +385,18 @@ impl SpinKvPool {
 
         let block = context * head_dim + 64;
         let sblock = context + 16;
-        let mut workers = Vec::with_capacity(num_workers);
-        for &spec in &specs[1..] {
-            let s = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name("dx-spinkv".into())
-                .spawn(move || worker_loop(s, spec, attn_layers, context, head_dim, group, block, sblock))
-                .ok()?;
-            workers.push(handle);
-        }
+        let workers = spawn_workers(
+            num_workers,
+            &shared.stop,
+            &shared.mu,
+            &shared.cv,
+            |idx| {
+                let s = Arc::clone(&shared);
+                let spec = specs[idx + 1];
+                Box::new(move || worker_loop(s, spec, attn_layers, context, head_dim, group, block, sblock))
+            },
+            spawner,
+        )?;
 
         let shard0 = specs[0];
         let worker_kv_start = if shard0.split_kv { 0 } else { shard0.kv_count };
@@ -704,14 +780,7 @@ impl SpinKvPool {
 
 impl Drop for SpinKvPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        {
-            let _g = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cv.notify_all();
-        }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
-        }
+        stop_workers(&self.shared.stop, &self.shared.mu, &self.shared.cv, &mut self.workers);
     }
 }
 
@@ -1043,6 +1112,36 @@ impl Lfm3SpinPool {
         head_dim: usize,
         threads: usize,
     ) -> Option<Self> {
+        Self::with_kv(slots_per_layer, kv_heads, q_heads, head_dim, threads, None)
+    }
+
+    /// Like [`Self::new`], optionally seeding each attention layer's head-major KV ring `[kv_heads, slots, head_dim]`
+    /// from existing host storage so changing thread count or numerics mid-sequence preserves prior KV entries.
+    pub fn with_kv(
+        slots_per_layer: &[usize],
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+        init_kv: Option<&[(&[f32], &[f32])]>,
+    ) -> Option<Self> {
+        Self::new_with_spawner(slots_per_layer, kv_heads, q_heads, head_dim, threads, init_kv, |_, task| {
+            thread::Builder::new().name("dx-lfm3spin".into()).spawn(task)
+        })
+    }
+
+    fn new_with_spawner<S>(
+        slots_per_layer: &[usize],
+        kv_heads: usize,
+        q_heads: usize,
+        head_dim: usize,
+        threads: usize,
+        init_kv: Option<&[(&[f32], &[f32])]>,
+        spawner: S,
+    ) -> Option<Self>
+    where
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         let mut layer_map = vec![usize::MAX; slots_per_layer.len()];
         let mut layer_slots = Vec::new();
         let mut layer_offsets = Vec::new();
@@ -1088,21 +1187,65 @@ impl Lfm3SpinPool {
             cv: Condvar::new(),
         });
 
-        let mut workers = Vec::with_capacity(n_parts - 1);
-        for &(kv_start, kv_count) in &ranges[1..] {
-            let s = Arc::clone(&shared);
-            let ls = layer_slots.clone();
-            let lo = layer_offsets.clone();
-            let handle = thread::Builder::new()
-                .name("dx-lfm3spin".into())
-                .spawn(move || lfm3_worker_loop(s, kv_start, kv_count, group, head_dim, ls, lo, total_slots, max_slots))
-                .ok()?;
-            workers.push(handle);
-        }
+        let build_kv = |kv_start: usize, kv_count: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut kc = vec![0.0f32; kv_count * total_slots * head_dim];
+            let mut vc = vec![0.0f32; kv_count * total_slots * head_dim];
+            if let Some(src) = init_kv {
+                for (layer_idx, &al) in layer_map.iter().enumerate() {
+                    if al == usize::MAX || layer_idx >= src.len() {
+                        continue;
+                    }
+                    let slots = layer_slots[al];
+                    let loff = layer_offsets[al];
+                    let (lk, lv) = src[layer_idx];
+                    if lk.len() < kv_heads * slots * head_dim || lv.len() < kv_heads * slots * head_dim {
+                        continue;
+                    }
+                    let len = slots * head_dim;
+                    for gi in 0..kv_count {
+                        let h = kv_start + gi;
+                        let dst_base = (gi * total_slots + loff) * head_dim;
+                        let src_base = h * len;
+                        kc[dst_base..dst_base + len].copy_from_slice(&lk[src_base..src_base + len]);
+                        vc[dst_base..dst_base + len].copy_from_slice(&lv[src_base..src_base + len]);
+                    }
+                }
+            }
+            (kc, vc)
+        };
+
+        let workers = spawn_workers(
+            n_parts - 1,
+            &shared.stop,
+            &shared.mu,
+            &shared.cv,
+            |idx| {
+                let s = Arc::clone(&shared);
+                let ls = layer_slots.clone();
+                let lo = layer_offsets.clone();
+                let (kv_start, kv_count) = ranges[idx + 1];
+                let (k_cache, v_cache) = build_kv(kv_start, kv_count);
+                Box::new(move || {
+                    lfm3_worker_loop(
+                        s,
+                        kv_start,
+                        kv_count,
+                        group,
+                        head_dim,
+                        ls,
+                        lo,
+                        total_slots,
+                        max_slots,
+                        k_cache,
+                        v_cache,
+                    )
+                })
+            },
+            spawner,
+        )?;
 
         let (kv0_start, kv0_count) = ranges[0];
-        let k0 = vec![0.0f32; kv0_count * total_slots * head_dim];
-        let v0 = vec![0.0f32; kv0_count * total_slots * head_dim];
+        let (k0, v0) = build_kv(kv0_start, kv0_count);
         let probs0 = vec![0.0f32; group * max_slots];
         Some(Self {
             shared,
@@ -1119,6 +1262,10 @@ impl Lfm3SpinPool {
             probs0,
             layer_map,
         })
+    }
+
+    pub fn threads(&self) -> usize {
+        1 + self.workers.len()
     }
 
     /// Store `(key, value)` into each KV head ring buffer and run LFM3 gated attention in parallel.
@@ -1203,14 +1350,7 @@ impl Lfm3SpinPool {
 
 impl Drop for Lfm3SpinPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        {
-            let _guard = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        stop_workers(&self.shared.stop, &self.shared.mu, &self.shared.cv, &mut self.workers);
     }
 }
 
@@ -1225,10 +1365,10 @@ fn lfm3_worker_loop(
     layer_offsets: Vec<usize>,
     total_slots: usize,
     max_slots: usize,
+    mut k_cache: Vec<f32>,
+    mut v_cache: Vec<f32>,
 ) {
     let _panic_guard = PanicGuard(&s.panicked);
-    let mut k_cache = vec![0.0f32; kv_count * total_slots * hd];
-    let mut v_cache = vec![0.0f32; kv_count * total_slots * hd];
     let mut probs = vec![0.0f32; group * max_slots];
     let mut q_loc = vec![0.0f32; kv_count * group * hd];
     let mut g_loc = vec![0.0f32; kv_count * group];
@@ -1553,6 +1693,22 @@ impl Gemma4SpinPool {
         max_slots: usize,
         threads: usize,
     ) -> Option<Self> {
+        Self::new_with_spawner(kv_store, heads, max_hd, max_slots, threads, |_, task| {
+            thread::Builder::new().name("dx-g4spin".into()).spawn(task)
+        })
+    }
+
+    fn new_with_spawner<S>(
+        kv_store: Arc<Vec<RwLock<Gemma4LayerKv>>>,
+        heads: usize,
+        max_hd: usize,
+        max_slots: usize,
+        threads: usize,
+        spawner: S,
+    ) -> Option<Self>
+    where
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
+    {
         let n_parts = threads.min(heads).min(4);
         if n_parts < 2 || !heads.is_multiple_of(n_parts) || !max_hd.is_multiple_of(2) || kv_store.is_empty() {
             return None;
@@ -1575,15 +1731,18 @@ impl Gemma4SpinPool {
             mu: Mutex::new(()),
             cv: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(n_parts - 1);
-        for tid in 1..n_parts {
-            let s = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name("dx-g4spin".into())
-                .spawn(move || gemma4_worker_loop(s, tid, n_parts, heads, max_hd, max_slots))
-                .ok()?;
-            workers.push(handle);
-        }
+        let workers = spawn_workers(
+            n_parts - 1,
+            &shared.stop,
+            &shared.mu,
+            &shared.cv,
+            |idx| {
+                let s = Arc::clone(&shared);
+                let tid = idx + 1;
+                Box::new(move || gemma4_worker_loop(s, tid, n_parts, heads, max_hd, max_slots))
+            },
+            spawner,
+        )?;
         Some(Self { shared, workers, epoch: 0, heads, n_parts, probs0: vec![0.0; heads * max_slots] })
     }
 
@@ -1673,14 +1832,7 @@ impl Gemma4SpinPool {
 
 impl Drop for Gemma4SpinPool {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        {
-            let _lock = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        stop_workers(&self.shared.stop, &self.shared.mu, &self.shared.cv, &mut self.workers);
     }
 }
 
@@ -2168,5 +2320,79 @@ mod tests {
             kv1 = v.pop().unwrap().into_inner().unwrap();
             kv0 = v.pop().unwrap().into_inner().unwrap();
         }
+    }
+
+    #[test]
+    fn spin_pools_stop_and_join_workers_when_later_spawn_fails() {
+        let make_spawner = |name: &'static str, spawned: Arc<AtomicUsize>, exited: Arc<AtomicUsize>| {
+            move |idx: usize, task: Box<dyn FnOnce() + Send + 'static>| {
+                if idx == 1 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated EAGAIN"));
+                }
+                spawned.fetch_add(1, Ordering::SeqCst);
+                let exited = Arc::clone(&exited);
+                thread::Builder::new().name(name.into()).spawn(move || {
+                    task();
+                    exited.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        };
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        assert!(
+            SpinKvPool::new_inner_with_spawner(
+                &[false],
+                8,
+                4,
+                8,
+                8,
+                4,
+                Vec::new(),
+                1e-6,
+                Vec::new(),
+                false,
+                false,
+                make_spawner("dx-spinkv-test", Arc::clone(&spawned), Arc::clone(&exited)),
+            )
+            .is_none()
+        );
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        assert!(
+            Lfm3SpinPool::new_with_spawner(
+                &[4],
+                4,
+                8,
+                8,
+                4,
+                None,
+                make_spawner("dx-lfm3spin-test", Arc::clone(&spawned), Arc::clone(&exited)),
+            )
+            .is_none()
+        );
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        let kv_store = Arc::new(vec![RwLock::new(Gemma4LayerKv::new(8, 2, 4))]);
+        assert!(
+            Gemma4SpinPool::new_with_spawner(
+                Arc::clone(&kv_store),
+                4,
+                8,
+                4,
+                4,
+                make_spawner("dx-g4spin-test", Arc::clone(&spawned), Arc::clone(&exited)),
+            )
+            .is_none()
+        );
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&kv_store), 1);
     }
 }

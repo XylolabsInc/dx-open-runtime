@@ -132,6 +132,7 @@ struct GraphPlan {
 }
 
 impl GraphPlan {
+    #[cfg(test)]
     fn load(pack: &Path, dir: &Path) -> Result<Self> {
         Self::load_with_prefill(pack, dir, true)
     }
@@ -316,7 +317,7 @@ impl GraphPlan {
 
 /// Exactly the session order used by the decoder, including optional prefill.
 pub fn graphs(pack: &Path, graphs: &Path) -> Result<Vec<Projection>> {
-    Ok(GraphPlan::load(pack, graphs)?.graphs)
+    Ok(DeviceGraphs::select(pack, graphs, true)?.plan.graphs)
 }
 
 /// Device bytes needed to keep all graphs resident (checked against 3.5 GiB).
@@ -1685,15 +1686,16 @@ impl Lfm3 {
             Some(index as u32),
             Some(position as u32),
         );
-        if let (Some(spin), false) = (&mut self.spin_kv, self.double_attention) {
-            spin.step_attend(index, position, query, key, value, gates, &mut self.operator_out);
-            return;
-        }
-        // Head-major rings: `slots` rows per KV head.
+        // Head-major rings: `slots` rows per KV head. Always keep host KV rings authoritative
+        // so mid-sequence `set_threads` and `set_numerics` transitions preserve prior entries.
         for (h, (k, v)) in key.as_chunks::<HEAD_DIM>().0.iter().zip(value.as_chunks::<HEAD_DIM>().0).enumerate() {
             let at = (h * layer.slots + position % layer.slots) * HEAD_DIM;
             layer.keys[at..at + HEAD_DIM].copy_from_slice(k);
             layer.values[at..at + HEAD_DIM].copy_from_slice(v);
+        }
+        if let (Some(spin), false) = (&mut self.spin_kv, self.double_attention) {
+            spin.step_attend(index, position, query, key, value, gates, &mut self.operator_out);
+            return;
         }
         let count = (position + 1).min(layer.slots);
         let start = position + 1 - count;
@@ -2061,6 +2063,9 @@ fn prefill_ffn_fused(
             return Err(bad());
         }
         let rows = t.rows / 2;
+        if rows < count {
+            return Err(bad());
+        }
         let region = buf.get_mut(t.offset as usize..(t.offset + t.bytes) as usize).ok_or_else(bad)?;
         if region.len() != WIDTH * 2 * rows {
             return Err(bad());
@@ -2229,9 +2234,17 @@ impl Engine for Lfm3 {
     }
 
     fn set_numerics(&mut self, numerics: Numerics) {
+        let was_double = self.double_attention;
         self.fast = numerics == Numerics::Fast;
         self.double_attention = numerics == Numerics::Compat30;
         self.scalar_silu = numerics == Numerics::Compat30;
+        if was_double
+            && !self.double_attention
+            && self.next_position > 0
+            && let Some(threads) = self.spin_kv.as_ref().map(|s| s.threads())
+        {
+            self.rebuild_spin_kv(threads);
+        }
     }
 
     fn set_async_reap(&mut self, on: bool) {
@@ -2242,9 +2255,7 @@ impl Engine for Lfm3 {
 
     fn set_threads(&mut self, threads: usize) -> Result<()> {
         self.pool = crate::pool(threads)?;
-        let slots: Vec<usize> =
-            self.layers.iter().map(|l| if l.kind == Kind::Convolution { 0 } else { l.slots }).collect();
-        self.spin_kv = crate::spinkv::Lfm3SpinPool::new(&slots, KV_HEADS, HEADS, HEAD_DIM, threads);
+        self.rebuild_spin_kv(threads);
         Ok(())
     }
 
@@ -2320,7 +2331,10 @@ impl Engine for Lfm3 {
         if rows == 0 {
             return Err(Error::runtime("batched prefill unavailable"));
         }
-        if n == 0 || start + n > self.context || (start != 0 && start != self.next_position) {
+        if n == 0
+            || start.checked_add(n).is_none_or(|end| end > self.context)
+            || (start != 0 && start != self.next_position)
+        {
             return Err(Error::range("invalid LFM3 prefill range"));
         }
         let plan_ref = (!plan.is_empty()).then_some(plan);
@@ -2341,6 +2355,9 @@ impl Engine for Lfm3 {
                     }
                     let dst = &mut self.prefill.h[r * WIDTH..(r + 1) * WIDTH];
                     if let Some(embed) = plan_ref.and_then(|pl| pl.embed(start + c0 + r)) {
+                        if embed.len() != WIDTH {
+                            return Err(Error::invalid("invalid LFM3 prompt embedding width"));
+                        }
                         dst.copy_from_slice(embed);
                     } else if self.vision_token == Some(token)
                         && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len()
@@ -2358,6 +2375,9 @@ impl Engine for Lfm3 {
                 if let Some(pl) = plan_ref.filter(|pl| pl.has_deepstack()) {
                     for r in 0..count {
                         if let Some(ds) = pl.deepstack(start + c0 + r, i) {
+                            if ds.len() != WIDTH {
+                                return Err(Error::invalid("invalid LFM3 deepstack embedding width"));
+                            }
                             for (h, &v) in self.prefill.h[r * WIDTH..(r + 1) * WIDTH].iter_mut().zip(ds) {
                                 *h += v;
                             }
@@ -2438,6 +2458,14 @@ impl Engine for Lfm3 {
 }
 
 impl Lfm3 {
+    fn rebuild_spin_kv(&mut self, threads: usize) {
+        let slots: Vec<usize> =
+            self.layers.iter().map(|l| if l.kind == Kind::Convolution { 0 } else { l.slots }).collect();
+        let kv: Vec<(&[f32], &[f32])> = self.layers.iter().map(|l| (l.keys.as_slice(), l.values.as_slice())).collect();
+        let init = (self.next_position > 0).then_some(kv.as_slice());
+        self.spin_kv = crate::spinkv::Lfm3SpinPool::with_kv(&slots, KV_HEADS, HEADS, HEAD_DIM, threads, init);
+    }
+
     fn forward_embed_inner(
         &mut self,
         embed: &[f32],
@@ -2958,6 +2986,7 @@ mod tests {
         );
         assert!(!paths.iter().any(|p| matches!(*p, "l00_downA.dxnn" | "p00_down.dxnn" | "p00_gate_up.dxnn")));
         assert_eq!(both.groups().len(), 2 * LAYERS + 1);
+        assert_eq!(graphs(dir, dir).unwrap(), both.plan.graphs);
     }
 
     #[test]
@@ -3097,5 +3126,195 @@ mod tests {
             p.write("chains.txt", manifest);
             assert!(GraphPlan::load(&p.0, &p.0).is_err(), "expected GraphPlan::load to reject {label}");
         }
+    }
+
+    fn minimal_lfm3(pack: &TestPack, context: usize, prefill_rows: usize) -> Lfm3 {
+        let emb_path = pack.0.join("embed.bf16");
+        std::fs::write(&emb_path, vec![0u8; 2 * WIDTH]).unwrap();
+        let embedding = Table16::open(&emb_path, 1, WIDTH).unwrap();
+        let host = vec![1.0f32; host_elements()];
+        let mut layers = Vec::with_capacity(LAYERS);
+        let mut norm = 0usize;
+        for i in 0..LAYERS {
+            let k = kind(i);
+            let slots = if k == Kind::Sliding { context.min(WINDOW) } else { context };
+            let mut layer =
+                Layer { kind: k, slots, keys: Vec::new(), values: Vec::new(), conv: None, norms: norm, matrices: 0 };
+            norm += 4 * WIDTH;
+            if k == Kind::Convolution {
+                norm += FILTER * WIDTH;
+            } else {
+                layer.keys = vec![0.0; slots * KV_WIDTH];
+                layer.values = vec![0.0; slots * KV_WIDTH];
+                norm += 2 * HEAD_DIM;
+            }
+            layers.push(layer);
+        }
+        let mut prefill = Prefill::default();
+        if prefill_rows > 0 {
+            prefill.rows = prefill_rows;
+            prefill.h = vec![0.0; prefill_rows * WIDTH];
+        }
+        Lfm3 {
+            context,
+            embedding,
+            host,
+            plan: GraphPlan::default(),
+            scales: Vec::new(),
+            mega_o_scales: Vec::new(),
+            dense: None,
+            backend: None,
+            layers,
+            final_norm: norm,
+            inv_freq: norm + WIDTH,
+            hidden: vec![0.0; WIDTH],
+            normalized: vec![0.0; WIDTH],
+            operator_in: vec![0.0; 3 * WIDTH],
+            operator_out: vec![0.0; WIDTH],
+            projected: Vec::new(),
+            gate_up: Vec::new(),
+            product: Vec::new(),
+            logits: Vec::new(),
+            probabilities: vec![0.0; context * HEADS],
+            graph: 0,
+            scale: 0,
+            next_position: 0,
+            cache_bytes: 0,
+            batch_head: false,
+            ffn_slices: Vec::new(),
+            conv_sum: Vec::new(),
+            prefill,
+            shortconv_post_norm: false,
+            double_attention: false,
+            scalar_silu: false,
+            fast: false,
+            pool: None,
+            spin_kv: None,
+            vision_token: None,
+            vision_embeds: Vec::new(),
+            vision_cursor: 0,
+            profiler: None,
+            graph_names: Vec::new(),
+            cur_pos: None,
+        }
+    }
+
+    #[test]
+    fn set_threads_mid_sequence_preserves_kv_cache() {
+        let p = TestPack::new("lfm3-spinkv-switch");
+        let layer = 2usize; // Kind::Full
+        let inv: Vec<f32> = (0..HEAD_DIM / 2).map(|i| 0.01 * (i as f32 + 1.0)).collect();
+        let make_in = |pos: usize| -> Vec<f32> {
+            (0..QKV_GATE).map(|j| (((j * 17 + pos * 31) % 137) as f32 - 68.0) * 0.03).collect()
+        };
+
+        let mut reference = minimal_lfm3(&p, 16, 0);
+        let mut expected = Vec::new();
+        for pos in 0..4 {
+            let rotary = Rotary::new(&inv, pos);
+            reference.operator_in[..QKV_GATE].copy_from_slice(&make_in(pos));
+            reference.attention(layer, pos, &rotary);
+            reference.next_position = pos + 1;
+            expected.push(reference.operator_out.clone());
+        }
+
+        // 1 -> 2 threads mid-sequence.
+        let mut up = minimal_lfm3(&p, 16, 0);
+        for pos in 0..4 {
+            if pos == 2 {
+                up.set_threads(2).unwrap();
+            }
+            let rotary = Rotary::new(&inv, pos);
+            up.operator_in[..QKV_GATE].copy_from_slice(&make_in(pos));
+            up.attention(layer, pos, &rotary);
+            up.next_position = pos + 1;
+            assert!(
+                up.operator_out.iter().zip(&expected[pos]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "1->2 mismatch at pos {pos}"
+            );
+        }
+
+        // 2 -> 1 threads mid-sequence.
+        let mut down = minimal_lfm3(&p, 16, 0);
+        down.set_threads(2).unwrap();
+        for pos in 0..4 {
+            if pos == 2 {
+                down.set_threads(1).unwrap();
+            }
+            let rotary = Rotary::new(&inv, pos);
+            down.operator_in[..QKV_GATE].copy_from_slice(&make_in(pos));
+            down.attention(layer, pos, &rotary);
+            down.next_position = pos + 1;
+            assert!(
+                down.operator_out.iter().zip(&expected[pos]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "2->1 mismatch at pos {pos}"
+            );
+        }
+
+        // Compat30 -> Default transition with spin_kv active preserves KV written during Compat30.
+        let mut num = minimal_lfm3(&p, 16, 0);
+        num.set_threads(2).unwrap();
+        for pos in 0..4 {
+            if pos == 2 {
+                num.set_numerics(Numerics::Compat30);
+            } else if pos == 3 {
+                num.set_numerics(Numerics::Default);
+            }
+            let rotary = Rotary::new(&inv, pos);
+            num.operator_in[..QKV_GATE].copy_from_slice(&make_in(pos));
+            num.attention(layer, pos, &rotary);
+            num.next_position = pos + 1;
+            if pos == 3 {
+                assert!(
+                    num.operator_out.iter().zip(&expected[pos]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "Compat30->Default mismatch at pos {pos}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefill_ffn_fused_rejects_input_shorter_than_count() {
+        let p = TestPack::new("lfm3-ffn-fused-rows");
+        let path = p.0.join("p00_ffn_t1_0.dxnn");
+        crate::test_dxnn::write_vla_row_dxnn(
+            &path,
+            2,
+            WIDTH,
+            WIDTH,
+            "projection2",
+            1.0,
+            0.0,
+            33.0 / 8192.0,
+            &[1u8; 64],
+            960,
+        );
+        let (card, _guard) = dx_rt_test::MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        card.lock().unwrap().exec_inf_us = Some(5);
+        let mut session = Session::new(&[&path], Submission::Fast, 0).unwrap();
+        let f = FusedPrefillFfn { first: 0, slices: 1, group: None, inv_x: 1.0, k: 256.0 };
+        let in_s = vec![1.0f32; WIDTH];
+        let x = vec![0.0f32; 4 * WIDTH];
+        let mut y = vec![0.0f32; 4 * WIDTH];
+        let res =
+            prefill_ffn_fused(&mut session, None, f, None, None, None, &in_s, &x, 4, &mut y, &mut Timing::default());
+        assert!(res.is_err());
+        assert!(card.lock().unwrap().executed_slots.is_empty(), "must reject short input before executing on NPU");
+    }
+
+    #[test]
+    fn prefill_with_plan_validates_range_overflow_and_embed_width() {
+        let p = TestPack::new("lfm3-prefill-validate");
+        let mut m = minimal_lfm3(&p, 16, 4);
+        let err = m.prefill(&[1], usize::MAX, false, &mut Timing::default(), None).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::OutOfRange);
+
+        let splice = crate::multimodal::Splice {
+            token_id: 5,
+            tokens: crate::multimodal::SoftTokens::new(1, 1024, vec![0.5; 1024]).unwrap(),
+        };
+        let plan = PromptPlan::new(&[5], vec![splice], 1024).unwrap();
+        let err = m.prefill_with_plan(&[5], &plan, 0, false, &mut Timing::default(), None).unwrap_err();
+        assert_eq!(err.kind, crate::ErrorKind::InvalidArgument);
     }
 }
