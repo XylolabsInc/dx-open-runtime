@@ -212,6 +212,12 @@ struct SwiGlu {
 
 impl SwiGlu {
     fn load(ck: &Checkpoint, prefix: &str) -> Result<Self> {
+        let (gate, up) = (format!("{prefix}.gate_proj.weight"), format!("{prefix}.up_proj.weight"));
+        if ck.shape(&gate)? != ck.shape(&up)? {
+            return Err(Error::invalid(format!("{up}: shape differs from the gate projection")));
+        }
+        matrix_width(ck, &gate)?;
+        matrix_width(ck, &format!("{prefix}.down_proj.weight"))?;
         let mut gu = ck.bf16(&format!("{prefix}.gate_proj.weight"))?;
         gu.extend(ck.bf16(&format!("{prefix}.up_proj.weight"))?);
         let cols = ck.shape(&format!("{prefix}.gate_proj.weight"))?[1];
@@ -308,11 +314,19 @@ pub fn fold_q_b(s: mla::Shape, q_b: &[f32], kv_b: &[f32]) -> Vec<f32> {
     out
 }
 
+/// The column count of a tensor that must be a non-empty matrix.
+fn matrix_width(ck: &Checkpoint, name: &str) -> Result<usize> {
+    match *ck.shape(name)? {
+        [rows, cols] if rows > 0 && cols > 0 => Ok(cols),
+        ref shape => Err(Error::invalid(format!("{name}: a matrix expected, not {shape:?}"))),
+    }
+}
+
 fn bf16_rows(ck: &Checkpoint, names: &[String]) -> Result<Mat> {
-    let cols = ck.shape(&names[0])?[1];
+    let cols = matrix_width(ck, &names[0])?;
     let mut w = Vec::new();
     for n in names {
-        if ck.shape(n)?.get(1) != Some(&cols) {
+        if matrix_width(ck, n)? != cols {
             return Err(Error::invalid(format!("{n}: width differs from {}", names[0])));
         }
         w.extend(ck.bf16(n)?);
@@ -372,7 +386,13 @@ fn npu_layer(ck: &Checkpoint, cfg: &Config, i: usize) -> Result<NpuLayer> {
             (bf16_rows(ck, &names)?, None, bf16_rows(ck, &[t("o_proj")])?)
         }
         Mixer::Mla => {
-            let q = fold_q_b(m, &ck.f32(&t("q_b_proj"))?, &ck.f32(&t("kv_b_proj"))?);
+            let (q_b, kv_b) = (ck.f32(&t("q_b_proj"))?, ck.f32(&t("kv_b_proj"))?);
+            if q_b.len() != m.heads * (m.nope + m.rope) * m.q_rank
+                || kv_b.len() != m.heads * (m.nope + m.v_dim) * m.kv_rank
+            {
+                return Err(Error::invalid(format!("{a}: q_b_proj or kv_b_proj does not have the size of the config")));
+            }
+            let q = fold_q_b(m, &q_b, &kv_b);
             let names: Vec<String> = ["q_a_proj", "kv_a_proj_with_mqa", "g_proj"].map(t).into();
             (bf16_rows(ck, &names)?, Some(Mat::F32 { cols: m.q_rank, w: q }), bf16_rows(ck, &[t("dense")])?)
         }
@@ -529,5 +549,34 @@ mod tests {
         file.extend_from_slice(header_bytes.as_bytes());
         file.extend_from_slice(&data);
         std::fs::write(dir.join("model.safetensors"), file).unwrap();
+    }
+
+    #[test]
+    fn wrong_tensor_shapes_are_errors() {
+        let dir = std::env::temp_dir().join(format!("dx-llm-ling3-shapes-{}", std::process::id()));
+        let _guard = DirGuard(dir.clone());
+
+        // Sanity check: the unmodified minimal checkpoint loads cleanly.
+        write_checkpoint(&dir, &[]);
+        load_layers(&dir, 1, None).unwrap();
+
+        let cases: [(&str, &[(&str, &str, &[usize])]); 4] = [
+            ("1D lm_head.weight", &[("lm_head.weight", "BF16", &[24][..])][..]),
+            (
+                "zero-column SwiGLU gate/up",
+                &[
+                    ("model.layers.0.mlp.gate_proj.weight", "BF16", &[4, 0][..]),
+                    ("model.layers.0.mlp.up_proj.weight", "BF16", &[4, 0][..]),
+                ][..],
+            ),
+            ("mismatched up_proj shape", &[("model.layers.0.mlp.up_proj.weight", "BF16", &[2, 4][..])][..]),
+            ("short q_b_proj.weight", &[("model.layers.0.attention.q_b_proj.weight", "BF16", &[4, 2][..])][..]),
+        ];
+        for (label, overrides) in cases {
+            write_checkpoint(&dir, overrides);
+            let err = load_layers(&dir, 1, None).expect_err(label);
+            assert_eq!(err.kind, ErrorKind::InvalidArgument, "{label}: {err}");
+            assert!(!err.message.is_empty(), "{label}");
+        }
     }
 }
