@@ -882,21 +882,38 @@ pub(crate) fn prefill_project_fused<S: PrefillSession>(
         }
         return Ok(());
     }
-    // Fallback for multi-input (K > 4096): not used with rms_cfg or add_to_y on dense LFM2.5.
-    debug_assert!(rms_cfg.is_none() && !add_to_y);
-    prefill_project(
-        session,
-        pool,
-        graph,
-        graph_name,
-        profiler,
-        token_pos,
-        scales,
-        gain,
-        Rows { x, xs, k, y, ys, n },
-        count,
-        time,
-    )
+    // Several inputs (K > 4096): RMSNorm and the residual are applied around the plain projection.
+    let normalized = rms_cfg.map(|(nw, eps, fast)| {
+        let mut v = vec![0f32; count * k];
+        for (row, dst) in v.chunks_exact_mut(k).enumerate() {
+            let src = &x[row * xs..row * xs + k];
+            if fast {
+                rms_fast(src, nw, dst, eps);
+            } else {
+                rms(src, nw, dst, eps);
+            }
+        }
+        v
+    });
+    let (x, xs) = match &normalized {
+        Some(v) => (v.as_slice(), k),
+        None => (x, xs),
+    };
+    let mut sum = add_to_y.then(|| vec![0f32; count * n]);
+    let (out, out_stride) = match &mut sum {
+        Some(v) => (v.as_mut_slice(), n),
+        None => (&mut *y, ys),
+    };
+    let io = Rows { x, xs, k, y: out, ys: out_stride, n };
+    prefill_project(session, pool, graph, graph_name, profiler, token_pos, scales, gain, io, count, time)?;
+    if let Some(sum) = sum {
+        for (row, src) in sum.chunks_exact(n).enumerate() {
+            for (d, &v) in y[row * ys..row * ys + n].iter_mut().zip(src) {
+                *d += v;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fused prefill FFN with on-the-fly RMSNorm `(norm_w, eps, fast)` from `x` directly into DMA input
@@ -1551,5 +1568,176 @@ mod tests {
         .unwrap();
         assert_eq!(&y[..2], &[0.125, 0.0]);
         assert_eq!(reads.into_inner().unwrap(), [(0, 4), (0, 68), (0, 132), (1, 20), (1, 84), (1, 148)]);
+    }
+
+    #[test]
+    fn fused_projection_handles_several_inputs() {
+        const ROWS: usize = 4;
+        const COUNT: usize = 3;
+        const K: usize = 8;
+        const HALF: usize = K / 2;
+        const N: usize = 6;
+
+        struct MultiInputMock {
+            model: Model,
+            weights: Vec<f32>,
+        }
+
+        impl PrefillSession for MultiInputMock {
+            fn model(&self, graph: usize) -> Result<&Model> {
+                assert_eq!(graph, 0);
+                Ok(&self.model)
+            }
+
+            fn run_raw_with<R>(
+                &mut self,
+                graph: usize,
+                fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+                read: impl FnOnce(&Model, &[u8]) -> Result<R>,
+            ) -> Result<(Response, R)> {
+                assert_eq!(graph, 0);
+                let mut in_f = vec![0.0f32; self.model.input_bytes as usize / 4];
+                fill(&self.model, bytemuck::cast_slice_mut::<f32, u8>(&mut in_f))?;
+                let mut out_f = vec![0.0f32; ROWS * N];
+                for r in 0..ROWS {
+                    for o in 0..N {
+                        let sum: f32 = (0..K)
+                            .map(|c| {
+                                let v = if c < HALF {
+                                    in_f[r * HALF + c]
+                                } else {
+                                    in_f[ROWS * HALF + r * HALF + (c - HALF)]
+                                };
+                                self.weights[o * K + c] * v
+                            })
+                            .sum();
+                        out_f[r * N + o] = sum;
+                    }
+                }
+                let res = read(&self.model, bytemuck::cast_slice::<f32, u8>(&out_f))?;
+                Ok((Response::default(), res))
+            }
+
+            fn group_of(&self, _first: usize) -> Option<usize> {
+                None
+            }
+
+            fn run_group_with<R>(
+                &mut self,
+                _group: usize,
+                _fill: impl FnOnce(&Model, &mut [u8]) -> Result<()>,
+                _read: impl FnOnce(&[&Model], &[u8], &[usize]) -> Result<R>,
+            ) -> Result<(u64, R)> {
+                unreachable!()
+            }
+
+            fn last_exec(&self) -> Option<&ExecTiming> {
+                None
+            }
+        }
+
+        let half_bytes = (ROWS * HALF * 4) as u32;
+        let out_bytes = (ROWS * N * 4) as u32;
+        let mut session = MultiInputMock {
+            model: Model {
+                inputs: vec![tensor(0, ROWS, HALF, HALF * 4), tensor(half_bytes, ROWS, HALF, HALF * 4)],
+                outputs: vec![tensor(0, ROWS, N, N * 4)],
+                input_bytes: 2 * half_bytes,
+                output_bytes: out_bytes,
+                ..Model::default()
+            },
+            weights: (0..N * K).map(|i| (((i * 29 + 7) % 23) as f32 - 11.0) * 0.08).collect(),
+        };
+
+        let x: Vec<f32> = (0..ROWS * K).map(|i| ((i * 19 + 3) % 37) as f32 * 0.15 - 2.5).collect();
+        let scales: Vec<f32> = (0..K + N).map(|i| 0.5 + 0.125 * (i % 6) as f32).collect();
+        let nw: Vec<f32> = (0..K).map(|i| 0.6 + 0.2 * (i % 5) as f32).collect();
+        let eps = 1e-5f32;
+
+        // 1. Multi-input with rms_cfg = Some(...) must match separate RMSNorm + prefill_project.
+        let mut x_norm = vec![0.0f32; ROWS * K];
+        for r in 0..COUNT {
+            rms(&x[r * K..(r + 1) * K], &nw, &mut x_norm[r * K..(r + 1) * K], eps);
+        }
+        let mut ref_rms = vec![-9.0f32; ROWS * N];
+        let mut gain = vec![0.0f32; ROWS];
+        let mut t = Timing::default();
+        prefill_project(
+            &mut session,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &scales,
+            &mut gain,
+            Rows { x: &x_norm, xs: K, k: K, y: &mut ref_rms, ys: N, n: N },
+            COUNT,
+            &mut t,
+        )
+        .unwrap();
+
+        let mut got_rms = vec![-9.0f32; ROWS * N];
+        prefill_project_fused(
+            &mut session,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &scales,
+            &mut gain,
+            Rows { x: &x, xs: K, k: K, y: &mut got_rms, ys: N, n: N },
+            COUNT,
+            Some((&nw, eps, false)),
+            false,
+            &mut t,
+        )
+        .unwrap();
+        for (i, (&a, &b)) in ref_rms.iter().zip(&got_rms).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "multi-input rms mismatch at {i}: got {b}, expected {a}");
+        }
+
+        // 2. Multi-input with add_to_y = true must accumulate into non-zero y rather than overwrite.
+        let mut proj = vec![0.0f32; ROWS * N];
+        prefill_project(
+            &mut session,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &scales,
+            &mut gain,
+            Rows { x: &x, xs: K, k: K, y: &mut proj, ys: N, n: N },
+            COUNT,
+            &mut t,
+        )
+        .unwrap();
+        let base: Vec<f32> = (0..ROWS * N).map(|i| 3.5 + 0.25 * i as f32).collect();
+        let mut ref_add = base.clone();
+        for i in 0..COUNT * N {
+            ref_add[i] += proj[i];
+        }
+        let mut got_add = base;
+        prefill_project_fused(
+            &mut session,
+            None,
+            0,
+            None,
+            None,
+            None,
+            &scales,
+            &mut gain,
+            Rows { x: &x, xs: K, k: K, y: &mut got_add, ys: N, n: N },
+            COUNT,
+            None,
+            true,
+            &mut t,
+        )
+        .unwrap();
+        for (i, (&a, &b)) in ref_add.iter().zip(&got_add).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "multi-input add_to_y mismatch at {i}: got {b}, expected {a}");
+        }
     }
 }

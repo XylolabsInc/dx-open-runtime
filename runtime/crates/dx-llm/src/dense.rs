@@ -7311,4 +7311,108 @@ mod tests {
             "direct handoff fallback must copy layer 0 output instead of reusing stale buffers"
         );
     }
+
+    #[test]
+    fn k_split_prefill_matches_one_input() {
+        use crate::test_dxnn::write_dxnn_tensors;
+        use dx_rt_test::MockCard;
+
+        const ROWS: usize = 4;
+        const W: usize = 32;
+        const HALF: usize = W / 2;
+        const FFN: usize = 32;
+        const QKV: usize = 96;
+        const GU: usize = 64;
+
+        let p = TestPack::new("dense-ksplit");
+        p.write("dims.txt", "1 32 32 1 1 32 8 8 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+
+        let palette: [u16; 6] = [0x3c00, 0xb999, 0x3555, 0x3a00, 0xbb00, 0x3d00];
+        let emb: Vec<u16> = (0..d.vocab * W).map(|i| palette[(i * 5 + i / W * 3) % palette.len()]).collect();
+        p.write("embed_head.f16", bytemuck::cast_slice::<u16, u8>(&emb));
+        let norms: Vec<f32> = (0..d.norm_count()).map(|i| 0.5 + 0.1 * (i % 7) as f32).collect();
+        p.write("norms.f32", bytemuck::cast_slice::<f32, u8>(&norms));
+        let scales: Vec<f32> = (0..d.scale_count(false)).map(|i| 0.7 + 0.1 * (i % 5) as f32).collect();
+        p.write("balanced.f32", bytemuck::cast_slice::<f32, u8>(&scales));
+        let rotary: Vec<f32> = (0..d.rotary_rows)
+            .flat_map(|t| {
+                let half = d.head_dim / 2;
+                let cos = (0..half).map(move |j| (t as f32 * 0.1 * (j + 1) as f32).cos());
+                let sin = (0..half).map(move |j| (t as f32 * 0.1 * (j + 1) as f32).sin());
+                cos.chain(sin)
+            })
+            .collect();
+        p.write("rotary.f32", bytemuck::cast_slice::<f32, u8>(&rotary));
+
+        let dir_single = TestPack::new("dense-ksplit-single");
+        let dir_ksplit = TestPack::new("dense-ksplit-ksplit");
+        write_dxnn_tensors(&dir_single.0.join("p00_qkv.dxnn"), ROWS, &[W], &[QKV], b"q", 960);
+        write_dxnn_tensors(&dir_single.0.join("p00_o.dxnn"), ROWS, &[W], &[W], b"o", 960);
+        write_dxnn(&dir_single.0.join("p00_mlp_in.dxnn"), ROWS, W, GU, b"i", 960);
+        write_dxnn(&dir_single.0.join("p00_mlp_out.dxnn"), ROWS, FFN, W, b"m", 960);
+
+        write_dxnn_tensors(&dir_ksplit.0.join("p00_qkv.dxnn"), ROWS, &[HALF, HALF], &[QKV], b"q", 960);
+        write_dxnn_tensors(&dir_ksplit.0.join("p00_o.dxnn"), ROWS, &[HALF, HALF], &[W], b"o", 960);
+        write_dxnn(&dir_ksplit.0.join("p00_mlp_in.dxnn"), ROWS, W, GU, b"i", 960);
+        write_dxnn(&dir_ksplit.0.join("p00_mlp_out.dxnn"), ROWS, FFN, W, b"m", 960);
+
+        let make_weights = |out_w: usize, in_w: usize, seed: usize| -> Vec<f32> {
+            (0..out_w * in_w).map(|i| (((i * 29 + seed * 13 + 7) % 31) as f32 - 15.0) * 0.04).collect()
+        };
+        let mats = [
+            (W, QKV, make_weights(QKV, W, 1)),
+            (W, W, make_weights(W, W, 2)),
+            (W, GU, make_weights(GU, W, 3)),
+            (FFN, W, make_weights(W, FFN, 4)),
+        ];
+
+        let run = |graphs: &Path, ksplit: bool| -> Vec<f32> {
+            let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+            let mats_eval = mats.clone();
+            {
+                let mut c = card.lock().unwrap();
+                c.exec_inf_us = Some(10);
+                c.eval = Some(Box::new(move |slot, inp, out| {
+                    let s = slot as usize;
+                    let (k, n, ref w_mat) = mats_eval[s];
+                    let read_f32 = |idx: usize| {
+                        let at = idx * 4;
+                        f32::from_le_bytes(inp[at..at + 4].try_into().unwrap())
+                    };
+                    for r in 0..ROWS {
+                        for o in 0..n {
+                            let sum: f32 = (0..k)
+                                .map(|c_idx| {
+                                    let x_val = if ksplit && s < 2 {
+                                        if c_idx < HALF {
+                                            read_f32(r * HALF + c_idx)
+                                        } else {
+                                            read_f32(ROWS * HALF + r * HALF + (c_idx - HALF))
+                                        }
+                                    } else {
+                                        read_f32(r * k + c_idx)
+                                    };
+                                    w_mat[o * k + c_idx] * x_val
+                                })
+                                .sum();
+                            let at = (r * n + o) * 4;
+                            out[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+                        }
+                    }
+                }));
+            }
+            let dev = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+            let mut dec = Decoder::open_embed(&p.0, graphs, 16, dev).unwrap();
+            dec.embed(&[1, 2, 3], &mut Timing::default()).unwrap()
+        };
+
+        let single = run(&dir_single.0, false);
+        let ksplit = run(&dir_ksplit.0, true);
+        assert!(single.iter().any(|v| v.abs() > 0.1));
+        for (i, (&a, &b)) in single.iter().zip(&ksplit).enumerate() {
+            assert!((a - b).abs() <= 1e-5, "K-split prefill diverged at channel {i}: {b} vs {a}");
+        }
+    }
 }
