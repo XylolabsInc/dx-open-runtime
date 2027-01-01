@@ -6,7 +6,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const N40_MAGIC: [u8; 4] = [0x2e, 0x4d, 0x58, 0x51];
+/// Magic of a program file.
+pub const N40_MAGIC: [u8; 4] = *b".N40";
 pub const N40_SENTINEL: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 
 pub const NPU40_INTERNAL_START: u64 = 0x1_0000_0000;

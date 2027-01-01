@@ -11,7 +11,7 @@ pub enum N40Error {
     #[error("JSON parse error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("invalid N40 magic: expected [2e, 4d, 58, 51], got {0:02x?}")]
+    #[error("invalid N40 magic: expected \".N40\", got {0:02x?}")]
     InvalidMagic([u8; 4]),
 
     #[error("unsupported N40 format version: {0} (supported: 7, 8)")]
