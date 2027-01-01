@@ -52,7 +52,7 @@ Breakdown  : total=39.02 ms | NPU FW=10.56 ms (27.1%) | ...
 
 With a DX-M1 in the machine, install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with `dx_open_rt --info`. Then clone this repository and [run an LLM](#run-an-llm-on-the-dx-m1). One process can use the card at a time.
 
-To build from source, install Rust 1.100 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. Its `--help` lists the options for the C library and the Python module, and [runtime/README.md](runtime/README.md) and [docs/runtime-reference.md](docs/runtime-reference.md) cover the tools.
+To build from source, install Rust 1.101 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. Its `--help` lists the options for the C library and the Python module, and [runtime/README.md](runtime/README.md) and [docs/runtime-reference.md](docs/runtime-reference.md) cover the tools.
 
 ## Tools
 
@@ -67,7 +67,7 @@ To build from source, install Rust 1.100 or newer and a C compiler, clone this r
 | `dx_open_ctc` | Conformer CTC speech recognition (Granite Speech) |
 | `dx_open_rnnt` | Offline FastConformer RNN-T speech recognition (Nemotron 3.5 ASR) |
 | `dx_open_whisper` | Whisper speech recognition (large-v3-turbo and large-v3, three-core and legacy packs) |
-| `dx_open_pack` | Inspect, verify, plan and run `.dxpack` bundles |
+| `dx_open_pack` | Inspect, verify, plan and run DXPack and XyloQ bundles |
 | `dx_open_prof` | Summarize profiler traces; `demo` makes a synthetic one |
 
 ## npu40: PCIe NPU card and USB NPU stick
@@ -85,10 +85,15 @@ supported models are in [docs/npu40/README.md](docs/npu40/README.md).
 
 ## XyloQ
 
-XyloQ 1.0 is one bundle format for both backends. The compilers write it when
-the output name ends in `.xyloq`, and `dx_open_*` and `npu40-rt` detect it by
-its magic number wherever they take a `.dxpack` or `.n40pack`. The native
-formats stay as they are. The format and its reader are in [xyloq/](xyloq/).
+XyloQ 1.0 is one bundle format for both backends. Set the compiler's bundle
+output to `.xyloq` and use the runtime for the target you compiled for. The
+runtimes detect the format from the file header. Pass the bundle to
+`xyloq verify` to check its integrity before running it.
+
+The release workflow builds separate `xyloq-linux-x86_64.tar.gz` and
+`xyloq-linux-aarch64.tar.gz` CLI archives. For the spec and CLI build
+instructions, see [xyloq/](xyloq/). To quantize, compile and run the same ONNX
+model on both host simulators, follow the [XyloQ smoke test](docs/xyloq-e2e.md).
 
 ## Run an LLM on the DX-M1
 

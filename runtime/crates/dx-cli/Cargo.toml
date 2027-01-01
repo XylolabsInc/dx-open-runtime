@@ -54,6 +54,9 @@ path = "src/bin/dx_open_rnnt.rs"
 name = "dx_open_whisper"
 path = "src/bin/dx_open_whisper.rs"
 
+[features]
+sim = ["dx-pack/sim"]
+
 [dependencies]
 dx-rt.workspace = true
 dx-llm.workspace = true

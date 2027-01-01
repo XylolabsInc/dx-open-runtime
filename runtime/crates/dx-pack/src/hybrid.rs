@@ -98,15 +98,15 @@ impl GraphBackend for MockGraphBackend {
     }
 }
 
-/// Live DX-M1 hardware backend wrapping `dx_rt::Session` (64-bit Linux).
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+/// DX-M1 session backend for hardware or a simulated device.
+#[cfg(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
 #[derive(Debug)]
 pub struct DxRtBackend {
     session: dx_rt::Session,
     graph_indices: BTreeMap<String, usize>,
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
 impl DxRtBackend {
     /// Load named `.dxnn` graph files into a resident `dx_rt::Session`.
     pub fn open<P: AsRef<std::path::Path>>(
@@ -133,7 +133,7 @@ impl DxRtBackend {
     }
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
 impl GraphBackend for DxRtBackend {
     fn run_graph(&mut self, graph_name: &str, inputs: &[&TensorValue]) -> Result<Vec<TensorValue>> {
         let &idx = self

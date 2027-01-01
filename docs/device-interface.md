@@ -5,7 +5,7 @@
 
 ## Run without a card
 
-`dx_open_llm_sim`, `dx_open_vlm_sim`, `dx_open_vision_sim` and `dx_open_whisper_sim` are the tools of the same names with [`dxcc-sim`](https://github.com/XylolabsInc/dx-open-compiler/blob/main/docs/simulator.md) in place of the card. They are a separate workspace, `sim/`, need Rust 1.100 or newer and take the usual options, except profiling:
+`dx_open_llm_sim`, `dx_open_vlm_sim`, `dx_open_vision_sim`, `dx_open_whisper_sim` and `dx_open_pack_sim` run their runtime tools on the [compiler simulator](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/docs/simulator.md). Build them from the `sim/` workspace with Rust 1.101 or newer. They take the usual options, except profiling.
 
 ```sh
 cargo build --release --manifest-path sim/Cargo.toml --target-dir /tmp/dx-build

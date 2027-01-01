@@ -195,7 +195,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect and optionally verify a .n40pack (N40P v3/v4) unified bundle
+    /// Inspect and optionally verify a native .n40pack or XyloQ bundle
     BundleInspect {
         file: PathBuf,
         #[arg(long)]
@@ -490,9 +490,9 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Run a compiled ONNX `.n40pack` (`onnx_pack_v1`) multi-input graph on PCIe NPU card silicon, --mock, or --cpu-sim
+    /// Run a compiled ONNX bundle (.n40pack or XyloQ) on PCIe NPU card silicon, --mock, or --cpu-sim
     PackOnnx {
-        /// Path to the compiled ONNX `.n40pack` bundle
+        /// Path to the bundle containing an `onnx_pack_v1` plan
         pack: PathBuf,
         /// Input tensor file(s) (.npy f32/u8, repeatable or comma-separated in model input order;
         /// stacked `(N, ...)` files run all N frames in one pass)

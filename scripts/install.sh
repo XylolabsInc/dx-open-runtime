@@ -119,7 +119,7 @@ else
         echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux install (x86_64 or aarch64), or clone https://github.com/$REPO_SLUG first." >&2
         exit 1
     fi
-    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64)." >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.101+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64)." >&2; exit 1; }
 
     # Without an explicit target directory, build in a private one so parallel runs on a
     # shared host never share (or clobber) /tmp/dx-build.

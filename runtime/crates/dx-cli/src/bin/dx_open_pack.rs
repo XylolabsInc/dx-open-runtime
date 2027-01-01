@@ -369,8 +369,8 @@ fn dry_run_bundle(path: &Path, loops: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn run_live_bundle(
+#[cfg(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
+fn run_bundle(
     path: &Path,
     graph_filter: Option<&str>,
     inputs_dir: Option<&Path>,
@@ -448,12 +448,12 @@ fn run_live_bundle(
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-fn run_live_bundle(_: &Path, _: Option<&str>, _: Option<&Path>, _: Option<&Path>, _: u32) -> Result<()> {
+#[cfg(not(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64"))))]
+fn run_bundle(_: &Path, _: Option<&str>, _: Option<&Path>, _: Option<&Path>, _: u32) -> Result<()> {
     Err(Error::runtime("DX-M1 execution requires 64-bit Linux"))
 }
 
-#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[cfg(any(test, feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
 fn build_standalone_dxnn(meta: &serde_json::Value, rmap: &[u8], weight: &[u8]) -> Result<Vec<u8>> {
     let target = meta.get("target").and_then(|v| v.as_str()).unwrap_or("M1A_4K");
     let npu_name = meta.get("npu_graph_name").and_then(|v| v.as_str()).unwrap_or("npu_0");
@@ -622,7 +622,7 @@ fn dispatch(args: &[String]) -> Result<bool> {
                 }
                 i += 1;
             }
-            run_live_bundle(Path::new(file), graph.as_deref(), inputs.as_deref(), outputs.as_deref(), spin_us)?;
+            run_bundle(Path::new(file), graph.as_deref(), inputs.as_deref(), outputs.as_deref(), spin_us)?;
             Ok(true)
         }
         "quant" => {
@@ -637,7 +637,7 @@ fn dispatch(args: &[String]) -> Result<bool> {
     }
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     if version::printed("dx_open_pack") {
         return ExitCode::SUCCESS;
     }
@@ -894,9 +894,9 @@ mod tests {
         let bundle = dir.join("traversal.dxpack");
         std::fs::write(&bundle, make_dxpack(&traversal)).unwrap();
 
-        let res = run_live_bundle(&bundle, None, None, None, 0);
+        let res = run_bundle(&bundle, None, None, None, 0);
         assert!(res.is_err(), "expected traversal graph name to fail");
-        assert!(!escaped.exists(), "run_live_bundle wrote outside its temp directory to {}", escaped.display());
+        assert!(!escaped.exists(), "run_bundle wrote outside its temp directory to {}", escaped.display());
     }
 
     #[test]

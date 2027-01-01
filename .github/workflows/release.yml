@@ -33,27 +33,32 @@ jobs:
           arch=$(uname -m)
           cargo install -q --locked cargo-bundle-licenses
           (cd runtime && cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1)
+          mkdir -p "$RUNNER_TEMP/xyloq-licenses"
+          (cd xyloq/rust && cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/xyloq-licenses/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1)
           remap="--remap-path-prefix=$GITHUB_WORKSPACE=/build/xylo-npu-runtime --remap-path-prefix=$HOME/.cargo=/cargo"
           v3=""
           if [ "$arch" = x86_64 ]; then v3="-C target-cpu=x86-64-v3"; fi
           export CARGO_INCREMENTAL=0
           RUSTFLAGS="$v3 $remap" CARGO_TARGET_DIR="$RUNNER_TEMP/dx" cargo build -q --locked --release --manifest-path runtime/Cargo.toml
           RUSTFLAGS="$remap" CARGO_TARGET_DIR="$RUNNER_TEMP/npu40" cargo build -q --locked --release --manifest-path runtime/Cargo.toml -p npu40-cli
+          RUSTFLAGS="$remap" CARGO_TARGET_DIR="$RUNNER_TEMP/xyloq" cargo build -q --locked --release --manifest-path xyloq/rust/Cargo.toml --bin xyloq
           mkdir -p out
-          pack() {  # pack NAME BINDIR BIN...
-            local name=$1 bindir=$2 stage="$RUNNER_TEMP/stage-$1"
-            shift 2
+          pack() {  # pack NAME BINDIR LICENSE_DIR BIN...
+            local name=$1 bindir=$2 license_dir=$3 stage="$RUNNER_TEMP/stage-$1"
+            shift 3
             mkdir -p "$stage"
             for bin in "$@"; do
               cp "$bindir/$bin" "$stage/"
               strip --strip-debug "$stage/$bin"
             done
-            cp LICENSE NOTICE "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" "$stage/"
+            cp LICENSE NOTICE "$license_dir/THIRD-PARTY-LICENSES.txt" "$stage/"
             tar -C "$stage" -czf "out/$name-linux-$arch.tar.gz" "$@" LICENSE NOTICE THIRD-PARTY-LICENSES.txt
           }
-          pack dx-open-runtime "$RUNNER_TEMP/dx/release" dx_open_rt dx_open_llm dx_open_vlm dx_open_vision \
+          pack dx-open-runtime "$RUNNER_TEMP/dx/release" "$RUNNER_TEMP" dx_open_rt dx_open_llm dx_open_vlm dx_open_vision \
             dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof
-          pack npu40-open-runtime "$RUNNER_TEMP/npu40/release" npu40-rt
+          pack npu40-open-runtime "$RUNNER_TEMP/npu40/release" "$RUNNER_TEMP" npu40-rt
+          pack xyloq "$RUNNER_TEMP/xyloq/release" "$RUNNER_TEMP/xyloq-licenses" xyloq
+          python3 xyloq/spec/conformance/check.py -- "$RUNNER_TEMP/stage-xyloq/xyloq"
           rt="$RUNNER_TEMP/stage-npu40-open-runtime/npu40-rt"
           fixture=runtime/crates/npu40-ext/tests/fixtures/w6_k256_n128.n40
           test "$(head -c 4 "$fixture")" = '.N40'

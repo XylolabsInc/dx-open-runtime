@@ -10,8 +10,12 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+sim = ["dep:dx-rt", "dx-rt/sim"]
+
 [dependencies]
 dxnn.workspace = true
+dx-rt = { workspace = true, optional = true }
 xyloq.workspace = true
 bytemuck.workspace = true
 serde.workspace = true

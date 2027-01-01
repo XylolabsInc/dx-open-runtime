@@ -1,6 +1,7 @@
 # XyloQ 1.0
 
-XyloQ 1.0 stores inference graphs, tensors, state declarations and optional device programs. This repository provides the specification, a conformance runner, Rust and Python libraries, a command line tool and a C interface.
+XyloQ 1.0 stores inference graphs, tensors, state declarations and optional
+device programs. See the [format specification](spec/SPEC.md) for the file layout.
 
 ## Quickstart with agents
 
@@ -15,7 +16,9 @@ and check the caller's trust and target policy before dispatch.
 
 ## Slowstart for humans
 
-Use Rust stable and Python 3.10 or later on Linux or macOS. From the repository root, build the CLI and inspect the portable example.
+Use Rust 1.101 or later and Python 3.10 or later on Linux or macOS. Run these
+commands from the `xyloq/` directory to build the CLI and inspect the portable
+example.
 
 ```sh
 build_dir="$(mktemp -d "${TMPDIR:-/tmp}/xyloq.XXXXXX")"
@@ -29,7 +32,12 @@ python3 spec/conformance/check.py -- "$build_dir/release/xyloq"
 
 Run Python file operations from this checkout with `PYTHONPATH=python python3 -m xyloq`. Use `from-safetensors INPUT OUTPUT` and `to-safetensors INPUT OUTPUT` to convert plain tensors. Install the `graph` extra for the NumPy reference evaluator and the `signatures` extra for Ed25519 verification. [Rust API](rust/README.md) · [C ABI](rust/c/README.md) · [Conformance](spec/conformance/README.md)
 
-Runtimes can borrow verified row bytes from a read-only mapping, walk typed schedules and entry state bindings, and relocate instruction images into their own buffers. [Runtime interfaces](rust/README.md)
+After checking row digests, a runtime can borrow row bytes from a read-only
+mapping, walk typed schedules and entry state bindings, and relocate instruction
+images into its own buffers. [Runtime interfaces](rust/README.md)
+
+The [XyloQ smoke test](../docs/xyloq-e2e.md) runs bundles from both compilers
+through the runtime simulators.
 
 ## File contents
 

@@ -32,3 +32,31 @@ jobs:
       - run: |
           cargo check --locked --manifest-path runtime/Cargo.toml
           cargo check --locked --manifest-path sim/Cargo.toml
+
+  xyloq-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: XylolabsInc/xylo-npu-compiler
+          ref: ca5340b45a3f8b945c02a6c5c72602e753c0b5e7
+          path: compiler-checkout
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build compilers, simulators and XyloQ CLI
+        run: |
+          set -euo pipefail
+          cargo build --locked --target-dir "$RUNNER_TEMP/compiler" --manifest-path compiler-checkout/Cargo.toml -p dxcc -p n40c
+          cargo build --locked --target-dir "$RUNNER_TEMP/runtime" --manifest-path runtime/Cargo.toml -p npu40-cli
+          cargo build --locked --target-dir "$RUNNER_TEMP/sim" --manifest-path sim/Cargo.toml --bin dx_open_pack_sim
+          cargo build --locked --target-dir "$RUNNER_TEMP/xyloq" --manifest-path xyloq/rust/Cargo.toml --bin xyloq
+      - name: Verify XyloQ and run both backends
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/compiler/debug:$RUNNER_TEMP/runtime/debug:$RUNNER_TEMP/sim/debug:$RUNNER_TEMP/xyloq/debug:$PATH"
+          python3 xyloq/spec/conformance/check.py -- xyloq
+          python3 tests/xyloq_e2e.py

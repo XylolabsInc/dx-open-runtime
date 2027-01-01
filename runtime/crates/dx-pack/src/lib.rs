@@ -30,7 +30,7 @@ pub use format::{
     FLAG_HAS_SHARED_WEIGHT_POOL, HEADER_SIZE, PAGE_ALIGN, SectionKind, TOC_ENTRY_SIZE, TOC_FLAG_PAGE_ALIGNED, TocEntry,
     sha256_bytes,
 };
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(any(feature = "sim", all(target_os = "linux", target_pointer_width = "64")))]
 pub use hybrid::DxRtBackend;
 pub use hybrid::{GraphBackend, HybridGraphExecutor, MockGraphBackend, TensorValue};
 pub use model_config::{DeclarativeModelConfig, WorkloadClass};

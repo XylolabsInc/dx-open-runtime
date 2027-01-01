@@ -251,11 +251,13 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "dx-llm",
+ "dx-pack",
  "dx-profiler",
  "dx-rt",
  "dx-uapi",
  "dxcc-sim",
  "dxnn",
+ "serde_json",
 ]
 
 [[package]]

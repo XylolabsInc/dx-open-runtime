@@ -25,7 +25,7 @@ export PATH="$HOME/.local/bin:$PATH"
 npu40-rt info --mock
 ```
 
-From source (Rust 1.100 or newer):
+From source (Rust 1.101 or newer):
 
 ```sh
 git clone https://github.com/XylolabsInc/xylo-npu-runtime.git
@@ -59,6 +59,11 @@ npu40-rt profile-report trace.json --top 10
 ```
 
 Run `npu40-rt <command> --help` for full flags.
+
+To verify and run a XyloQ ONNX bundle on the host, use
+`npu40-rt bundle-inspect model.xyloq --verify` and
+`npu40-rt pack-onnx model.xyloq --cpu-sim --inputs input.npy --out-npy output.npy`.
+See the [XyloQ smoke test](../xyloq-e2e.md) for the matching compiler commands.
 
 ## Workspace crates
 

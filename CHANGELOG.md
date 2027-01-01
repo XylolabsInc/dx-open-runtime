@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Build a standalone `xyloq` CLI archive for Linux x86-64 and aarch64. Run the format conformance suite on each staged binary before publishing.
+- Run DX-M1 XyloQ bundles through the runtime host simulator. The cross-backend smoke test compiles one quantized model per target and checks both runtime outputs against FP32 ONNX.
+
 ## v0.16.1
 
 The Linux release workflow now checks the `.N40` header of the W6 test program and runs `npu40-rt inspect --verify-checksums` on it for both x86-64 and aarch64. Packs that work with v0.16.0 still work with this release.

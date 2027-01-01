@@ -39,7 +39,7 @@ says:
 ```sh
 uname -sm                     # Linux x86_64 to run models (the build and host-only checks also work on macOS)
 grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo && echo avx2-fma-ok  # avx2-fma-ok, on Linux x86_64 only
-rustc --version               # rustc 1.100.0 or newer (rust-version in runtime/Cargo.toml)
+rustc --version               # rustc 1.101.0 or newer (rust-version in runtime/Cargo.toml)
 git --version; cc --version | head -1   # any git and C compiler
 df -Pk /tmp | awk 'NR==2 {print ($4 >= 2097152) ? "disk-ok" : "need 2 GiB"}'  # disk-ok
 dkms status -m dxm1-open      # needs the device: dxm1-open/3.2.3, <kernel>, x86_64: installed
@@ -109,7 +109,7 @@ Common failures:
 
 - `was built without AVX2/FMA` → `cargo` ran outside the repository, so it missed `.cargo/config.toml`, or a `RUSTFLAGS` variable replaced it. Run it from the repository root, or set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
 - `AVX2 and FMA are not available on this PC, but the dx-open-runtime tools need them.` → use a PC that has both, or pass them through to the virtual machine. Most Intel Core processors since Haswell (2013) and all AMD Ryzen processors have them. A slower build without them is possible from source: set `RUSTFLAGS="-C target-cpu=x86-64"` and `DX_ALLOW_GENERIC_BUILD=1`.
-- `Missing cargo (install Rust 1.100+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64).` → install Rust 1.100 or newer, or use `--prebuilt`.
+- `Missing cargo (install Rust 1.101+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64).` → install Rust 1.101 or newer, or use `--prebuilt`.
 - `Prebuilt tarballs ship for Linux x86_64 and aarch64 only.` → drop `--prebuilt` and build from source.
 - `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with its `./install.sh --status`.
 - `EACCES` or `EBUSY` when opening `/dev/dxrt0` → add the [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions), or stop the client that `sudo fuser /dev/dxrt0` prints.
