@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+# Build the Linux release archives from a tag and attach them to its GitHub release.
+name: Release archives
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build and pack
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          cargo install -q --locked cargo-bundle-licenses
+          (cd runtime && cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1)
+          remap="--remap-path-prefix=$GITHUB_WORKSPACE=/build/xylo-npu-runtime --remap-path-prefix=$HOME/.cargo=/cargo"
+          v3=""
+          if [ "$arch" = x86_64 ]; then v3="-C target-cpu=x86-64-v3"; fi
+          export CARGO_INCREMENTAL=0
+          RUSTFLAGS="$v3 $remap" CARGO_TARGET_DIR="$RUNNER_TEMP/dx" cargo build -q --locked --release --manifest-path runtime/Cargo.toml
+          RUSTFLAGS="$remap" CARGO_TARGET_DIR="$RUNNER_TEMP/npu40" cargo build -q --locked --release --manifest-path runtime/Cargo.toml -p npu40-cli
+          mkdir -p out
+          pack() {  # pack NAME BINDIR BIN...
+            local name=$1 bindir=$2 stage="$RUNNER_TEMP/stage-$1"
+            shift 2
+            mkdir -p "$stage"
+            for bin in "$@"; do
+              cp "$bindir/$bin" "$stage/"
+              strip --strip-debug "$stage/$bin"
+            done
+            cp LICENSE NOTICE "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" "$stage/"
+            tar -C "$stage" -czf "out/$name-linux-$arch.tar.gz" "$@" LICENSE NOTICE THIRD-PARTY-LICENSES.txt
+          }
+          pack dx-open-runtime "$RUNNER_TEMP/dx/release" dx_open_rt dx_open_llm dx_open_vlm dx_open_vision \
+            dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof
+          pack npu40-open-runtime "$RUNNER_TEMP/npu40/release" npu40-rt
+          "$RUNNER_TEMP/npu40/release/npu40-rt" selftest --mock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archives-${{ matrix.os }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  attach:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          cd out
+          sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber
