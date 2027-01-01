@@ -90,10 +90,16 @@ output to `.xyloq` and use the runtime for the target you compiled for. The
 runtimes detect the format from the file header. Pass the bundle to
 `xyloq verify` to check its integrity before running it.
 
-The release workflow builds separate `xyloq-linux-x86_64.tar.gz` and
-`xyloq-linux-aarch64.tar.gz` CLI archives. For the spec and CLI build
-instructions, see [xyloq/](xyloq/). To quantize, compile and run the same ONNX
-model on both host simulators, follow the [XyloQ smoke test](docs/xyloq-e2e.md).
+[Runtime v0.17.0](https://github.com/XylolabsInc/xylo-npu-runtime/releases/tag/v0.17.0)
+provides Linux x86-64 and aarch64 archives for both backends and a separate
+`xyloq` CLI archive for each architecture. See [xyloq/](xyloq/) for the spec
+and CLI build instructions.
+
+The [XyloQ smoke test](docs/xyloq-e2e.md) passed end to end in simulation on
+both backends. On a small linear model, the minimum cosine similarity to
+FP32 was 0.999961 on DX-M1 and 0.999134 on npu40. Card runs covered DX-M1
+runtime cases only, including one fixture reproduced with runtime v0.16.1.
+The XyloQ bundle and npu40 still await card runs.
 
 ## Run an LLM on the DX-M1
 
@@ -110,7 +116,7 @@ dx_open_rt --caps
 python3 -m venv ~/.venvs/dx
 . ~/.venvs/dx/bin/activate
 pip install huggingface-hub "tokenizers<1"
-git clone --branch v0.15.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-runtime.git
+git clone --branch v0.17.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-runtime.git
 cd xylo-npu-runtime
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
 ```

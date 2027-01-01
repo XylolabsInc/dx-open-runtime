@@ -203,7 +203,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     if command == "--version" || command == "-V" {
-        println!("XyloQ 1.0");
+        println!("xyloq {} (XyloQ 1.0)", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     if command == "--help" || command == "-h" || command == "help" {

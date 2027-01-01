@@ -6,7 +6,7 @@
 ## Prerequisites
 
 - Prebuilt install (Linux `x86_64` only): `curl`, `tar`, and `sha256sum` (or `shasum`).
-- Source build (Linux or macOS): Rust 1.89 or newer (`edition = "2024"`, workspace version `0.14.0`), `cargo`, and a C compiler for bundled dependencies (`zstd`).
+- Source build (Linux or macOS): Rust 1.101 or newer, `cargo`, and a C compiler for bundled dependencies (`zstd`).
 - PCIe NPU card: Linux with [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) loaded (`/dev/npu40_0` by default).
 - USB NPU stick: Linux with [npu40-open-usb-driver](https://github.com/XylolabsInc/npu40-open-usb-driver) loaded (`/dev/npu40_usb0` by default).
 

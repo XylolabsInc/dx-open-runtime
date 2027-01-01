@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.17.0
 
 - Build a standalone `xyloq` CLI archive for Linux x86-64 and aarch64. Run the format conformance suite on each staged binary before publishing.
 - Run DX-M1 XyloQ bundles through the runtime host simulator. The cross-backend smoke test compiles one quantized model per target and checks both runtime outputs against FP32 ONNX.

@@ -40,7 +40,8 @@ def check_stage(root, rust):
             raise AssertionError("unknown prefix interpreted as supported")
         result = subprocess.run([rust, "info", header], capture_output=True, timeout=20)
         assert result.returncode == 1 and b"unsupported" in result.stderr and reason in result.stderr
-    assert command(rust, "--version") == b"XyloQ 1.0\n"
+    release = (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip().removeprefix("v")
+    assert command(rust, "--version") == f"xyloq {release} (XyloQ 1.0)\n".encode()
     assert subprocess.check_output([sys.executable, "-m", "xyloq", "--version"], timeout=20) == b"XyloQ 1.0\n"
 
     manifest = _portable_manifest()

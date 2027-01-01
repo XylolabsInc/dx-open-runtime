@@ -28,9 +28,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build and pack
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           arch=$(uname -m)
+          test "$(cat VERSION)" = "$RELEASE_TAG"
+          commit=$(git rev-parse HEAD)
+          version=${RELEASE_TAG#v}
           cargo install -q --locked cargo-bundle-licenses
           (cd runtime && cargo bundle-licenses --format yaml --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES.txt" >/dev/null 2>&1)
           mkdir -p "$RUNNER_TEMP/xyloq-licenses"
@@ -39,7 +44,7 @@ jobs:
           v3=""
           if [ "$arch" = x86_64 ]; then v3="-C target-cpu=x86-64-v3"; fi
           export CARGO_INCREMENTAL=0
-          RUSTFLAGS="$v3 $remap" CARGO_TARGET_DIR="$RUNNER_TEMP/dx" cargo build -q --locked --release --manifest-path runtime/Cargo.toml
+          DX_OPEN_RELEASE=1 RUSTFLAGS="$v3 $remap" CARGO_TARGET_DIR="$RUNNER_TEMP/dx" cargo build -q --locked --release --manifest-path runtime/Cargo.toml -p dx-cli
           RUSTFLAGS="$remap" CARGO_TARGET_DIR="$RUNNER_TEMP/npu40" cargo build -q --locked --release --manifest-path runtime/Cargo.toml -p npu40-cli
           RUSTFLAGS="$remap" CARGO_TARGET_DIR="$RUNNER_TEMP/xyloq" cargo build -q --locked --release --manifest-path xyloq/rust/Cargo.toml --bin xyloq
           mkdir -p out
@@ -50,6 +55,14 @@ jobs:
             for bin in "$@"; do
               cp "$bindir/$bin" "$stage/"
               strip --strip-debug "$stage/$bin"
+              case "$bin" in
+                dx_open_*) expected="$bin, dx-open-runtime $RELEASE_TAG (commit ${commit:0:12})" ;;
+                npu40-rt) expected="$bin $version (commit ${commit:0:12})" ;;
+                xyloq) expected="$bin $version (XyloQ 1.0)" ;;
+              esac
+              reported=$("$stage/$bin" --version)
+              printf '%s\n' "$reported"
+              test "$reported" = "$expected"
             done
             cp LICENSE NOTICE "$license_dir/THIRD-PARTY-LICENSES.txt" "$stage/"
             tar -C "$stage" -czf "out/$name-linux-$arch.tar.gz" "$@" LICENSE NOTICE THIRD-PARTY-LICENSES.txt
