@@ -14,7 +14,6 @@ from xyloq.wire import ROW, envelope, sha
 COUNT = 1_000_000
 BUDGET = 112 << 20
 DEFAULT_CAP = 160
-RSS_CAP = 160
 REFUSAL = 16 << 20
 
 
@@ -37,12 +36,15 @@ def make(path):
 
 
 def child():
-    cap = int(sys.argv[2]) << 20
-    resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    cap = int(sys.argv[2]) * 1024
     out = subprocess.run(sys.argv[3:], capture_output=True)
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     sys.stdout.buffer.write(out.stdout)
     sys.stderr.buffer.write(out.stderr)
-    print(f"peak_kib={resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss}", file=sys.stderr)
+    print(f"peak_kib={peak}", file=sys.stderr)
+    if peak >= cap:
+        print(f"RSS miss: {peak} KiB >= {cap} KiB", file=sys.stderr)
+        raise SystemExit(2)
     raise SystemExit(out.returncode)
 
 
@@ -81,7 +83,7 @@ def scale(path, rust, cap):
         t = median(times[1:])
         assert t < 10_000_000_000, ("open time miss", key, t)
         verify_rss = int(verified.stderr.split(b"peak_kib=")[-1])
-        assert max(*rss, verify_rss) < RSS_CAP * 1024, ("RSS miss", key, rss, verify_rss)
+        assert max(*rss, verify_rss) < cap * 1024, ("RSS miss", key, rss, verify_rss)
         result[key] = dict(median_ns=t, samples_ns=times[1:], peak_kib=max(rss), verify_peak_kib=verify_rss)
     print(json.dumps(dict(rows=COUNT, file_bytes=path.stat().st_size, allocated_bytes=path.stat().st_blocks * 512,
                           root=expected, budget=BUDGET, cap=cap << 20, refuse_budget=REFUSAL, results=result), indent=2))
