@@ -54,7 +54,11 @@ jobs:
           pack dx-open-runtime "$RUNNER_TEMP/dx/release" dx_open_rt dx_open_llm dx_open_vlm dx_open_vision \
             dx_open_vla dx_open_tts dx_open_ctc dx_open_rnnt dx_open_whisper dx_open_pack dx_open_prof
           pack npu40-open-runtime "$RUNNER_TEMP/npu40/release" npu40-rt
-          "$RUNNER_TEMP/npu40/release/npu40-rt" selftest --mock
+          rt="$RUNNER_TEMP/stage-npu40-open-runtime/npu40-rt"
+          fixture=runtime/crates/npu40-ext/tests/fixtures/w6_k256_n128.n40
+          test "$(head -c 4 "$fixture")" = '.N40'
+          "$rt" inspect "$fixture" --verify-checksums
+          "$rt" selftest --mock
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archives-${{ matrix.os }}
@@ -79,4 +83,4 @@ jobs:
           cd out
           sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" ./*.tar.gz SHA256SUMS.txt -R "$GITHUB_REPOSITORY"

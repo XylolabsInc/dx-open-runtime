@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.16.1
+
+The Linux release workflow now checks the `.N40` header of the W6 test program and runs `npu40-rt inspect --verify-checksums` on it for both x86-64 and aarch64. Packs that work with v0.16.0 still work with this release.
+
 ## v0.16.0
 
 Breaking for npu40: program files now open with the magic `.N40`. The converted packs on Hugging Face need `npu40-rt` from this release or later, and it no longer loads packs in the earlier layout. To build your own, use `n40c` from xylo-npu-compiler v0.12.0 or later. The DEEPX tools are unchanged.
