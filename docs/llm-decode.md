@@ -32,7 +32,7 @@ LM-head shards `headNN` hold consecutive vocabulary ranges and run as one group,
 
 ## Ling-3.0 (experimental)
 
-[Ling-3.0-tiny-DEEPX](https://huggingface.co/Xylolabs/Ling-3.0-tiny-DEEPX) decodes at 19 tokens/s with 128 and with 512 prompt tokens on a DX-M1 with firmware 2.8.1 ([benchmarks](https://huggingface.co/Xylolabs/Ling-3.0-tiny-DEEPX/blob/main/BENCHMARKS.md)). To build a pack yourself, use `ling3_plus.py` of dx-open-compiler v0.2.0 or newer; `--shared-bits 6` and `--cal-ids` give a pack of the same size and similar quality in the simulator, which has not run on a card. Export a pack again if the runner refuses it because `ling3.json` has no `mla_q_rows`.
+[Ling-3.0-tiny-DEEPX](https://huggingface.co/Xylolabs/Ling-3.0-tiny-DEEPX) decodes at 19 tokens/s with 128 and with 512 prompt tokens on a DX-M1 with firmware 2.8.1, with embeddings, routing, norms, the attention mixers and sampling on the host CPU ([benchmarks](https://huggingface.co/Xylolabs/Ling-3.0-tiny-DEEPX/blob/main/BENCHMARKS.md)). To build a pack yourself, use `ling3_plus.py` of dx-open-compiler v0.2.0 or newer; `--shared-bits 6` and `--cal-ids` give a pack of the same size and similar quality in the simulator, which has not run on a card. Export a pack again if the runner refuses it because `ling3.json` has no `mla_q_rows`.
 
 ```sh
 dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
