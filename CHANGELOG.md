@@ -2,7 +2,7 @@
 
 ## v0.16.0
 
-Breaking for npu40: program files now open with the magic `.N40`, and `npu40-rt` no longer loads packs made by earlier releases. Use packs built by `n40c` from xylo-npu-compiler v0.12.0 or later. The DEEPX tools are unchanged.
+Breaking for npu40: program files now open with the magic `.N40`. The converted packs on Hugging Face need `npu40-rt` from this release or later, and it no longer loads packs in the earlier layout. To build your own, use `n40c` from xylo-npu-compiler v0.12.0 or later. The DEEPX tools are unchanged.
 
 ## v0.7.6
 
