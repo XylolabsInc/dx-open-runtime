@@ -90,16 +90,26 @@ output to `.xyloq` and use the runtime for the target you compiled for. The
 runtimes detect the format from the file header. Pass the bundle to
 `xyloq verify` to check its integrity before running it.
 
-[Runtime v0.17.0](https://github.com/XylolabsInc/xylo-npu-runtime/releases/tag/v0.17.0)
+[Runtime v0.18.0](https://github.com/XylolabsInc/xylo-npu-runtime/releases/tag/v0.18.0)
 provides Linux x86-64 and aarch64 archives for both backends and a separate
 `xyloq` CLI archive for each architecture. See [xyloq/](xyloq/) for the spec
 and CLI build instructions.
 
 The [XyloQ smoke test](docs/xyloq-e2e.md) passed end to end in simulation on
 both backends. On a small linear model, the minimum cosine similarity to
-FP32 was 0.999961 on DX-M1 and 0.999134 on npu40. Card runs covered DX-M1
-runtime cases only, including one fixture reproduced with runtime v0.16.1.
-The XyloQ bundle and npu40 still await card runs.
+FP32 was 0.999961 on DX-M1 and 0.999134 on npu40.
+One DX-M1 card ran all four frames from the compiler v0.13.0 smoke bundle.
+The runtime simulator and card produced identical 4,096-byte outputs.
+npu40 card execution is untested.
+
+## DX-M1 card checks
+
+On one DX-M1, the two Qwen3-VL 2B vision frames matched simulation byte
+for byte. Vision took 1.858 s at 448×448 and 3.373 s at 640×480.
+The card’s greedy text prefixes matched the FP32 vision reference on both prompts
+(8 of 8 and 7 of 7 IDs). The 448×448 run
+processed its prompt at 5.467 tokens/s and decoded at 5.102 tokens/s. The
+640×480 run reached 5.014 and 4.714 tokens/s.
 
 ## Run an LLM on the DX-M1
 
@@ -116,7 +126,7 @@ dx_open_rt --caps
 python3 -m venv ~/.venvs/dx
 . ~/.venvs/dx/bin/activate
 pip install huggingface-hub "tokenizers<1"
-git clone --branch v0.17.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-runtime.git
+git clone --branch v0.18.0 --depth 1 https://github.com/XylolabsInc/xylo-npu-runtime.git
 cd xylo-npu-runtime
 ./scripts/run-llm.sh --model Xylolabs/Qwen3-0.6B-DEEPX --prompt "The capital of France is" --max-new 32
 ```

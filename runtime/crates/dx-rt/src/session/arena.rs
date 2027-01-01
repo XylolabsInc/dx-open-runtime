@@ -109,6 +109,14 @@ impl SessionPlan {
         self
     }
 
+    /// Try to register any shared-input [`Session::arena_batch`] transfers that do not fit the
+    /// eventual mapping. Each pair is (input bytes, through the last output excluding its scratch).
+    /// Check [`Session::packed_arena_dma`] after load before choosing a batch over single calls.
+    pub fn with_arena_batch_io(mut self, pairs: &[(u32, u32)]) -> Self {
+        self.arena_batch_io = pairs.to_vec();
+        self
+    }
+
     /// Describe the exact upload and readback lengths used by the packed arena. The loader
     /// registers any pairs that do not fit the eventual coherent window, before mapping it.
     pub fn with_arena_io(mut self, pairs: &[(u32, u32)]) -> Self {
@@ -174,6 +182,52 @@ impl Arena {
 }
 
 impl ArenaCall {
+    /// Plan a contiguous `dxcc resident-move` v1. All positions are byte offsets and
+    /// `dst` begins after a 256-byte unused input. If the source overlaps the call's
+    /// I/O, `staging` must name a reserved row with its own preceding guard.
+    /// Validate every invocation before submitting the first one.
+    pub fn row_move(
+        graph: usize,
+        model: &Model,
+        arena_bytes: u64,
+        src: u64,
+        dst: u64,
+        staging: Option<u64>,
+    ) -> Result<Vec<Self>> {
+        const GUARD: u64 = 256;
+        let row_bytes = u64::from(model.weight.size);
+        if model.input_bytes != GUARD as u32
+            || model.output_bytes != model.weight.size
+            || model.output_arena != model.weight.size
+            || row_bytes == 0
+            || u64::from(model.commands) != 2 * row_bytes.div_ceil(128 * 1024)
+            || !row_bytes.is_multiple_of(GUARD)
+        {
+            return Err(Error::invalid("expected a contiguous resident move v1 graph"));
+        }
+        let input_at =
+            |out: u64| out.checked_sub(GUARD).ok_or_else(|| Error::invalid("resident move needs a preceding guard"));
+        let input = input_at(dst)?;
+        span(src, row_bytes, arena_bytes)?;
+        let io_bytes = GUARD + row_bytes;
+        span(input, io_bytes, arena_bytes)?;
+        if !overlaps(src, row_bytes, input, io_bytes) {
+            return Ok(vec![Self { graph, input, row: Some(src) }]);
+        }
+
+        let stage = staging.ok_or_else(|| Error::invalid("overlapping resident move needs a staging row"))?;
+        let stage_input = input_at(stage)?;
+        span(stage_input, io_bytes, arena_bytes)?;
+        if overlaps(stage_input, io_bytes, input, io_bytes) {
+            return Err(Error::invalid("resident move staging overlaps destination I/O"));
+        }
+        let calls = [Self { graph, input: stage_input, row: Some(src) }, Self { graph, input, row: Some(stage) }];
+        for call in &calls {
+            call.validate(model, arena_bytes)?;
+        }
+        Ok(calls.to_vec())
+    }
+
     pub fn validate(&self, m: &Model, bytes: u64) -> Result<()> {
         self.validate_bound(m, bytes, ArenaBinding::default())
     }
@@ -256,12 +310,19 @@ impl ArenaCall {
 }
 
 impl Session {
+    /// Move a row between guarded arena locations. Both PCIe transfers are suppressed.
+    /// The graph must be a validated contiguous `dxcc resident-move` v1 export.
+    pub fn arena_move_row(&mut self, graph: usize, src: u64, dst: u64, staging: Option<u64>) -> Result<u64> {
+        let calls = ArenaCall::row_move(graph, self.model(graph)?, self.arena_bytes(), src, dst, staging)?;
+        calls.into_iter().try_fold(0, |total, call| Ok(total + u64::from(self.arena_call(call, None, None)?)))
+    }
+
     /// Arena bytes, or zero without an arena.
     pub fn arena_bytes(&self) -> u64 {
         self.arena.as_ref().map_or(0, |a| a.bytes)
     }
 
-    /// DMA path for a packed arena's known combined input and exact readback lengths.
+    /// DMA path for an arena batch's combined input and exact readback lengths.
     pub fn packed_arena_dma(&self, input: u32, output: u32) -> Option<&'static str> {
         self.arena.as_ref()?;
         let span = PAGE + u64::from(input) + u64::from(output);
@@ -313,25 +374,21 @@ impl Session {
         if upload.is_some_and(|u| u.len() != input) || read.as_ref().is_some_and(|r| r.len() != output) {
             return Err(Error::invalid("arena call I/O size mismatch"));
         }
-        let need = PAGE as usize
-            + if upload.is_some() || read.is_some() { input } else { 0 }
-            + if read.is_some() { output } else { 0 };
-        if need > self.device.os.window_len() {
-            return Err(Error::runtime("arena call I/O exceeds the execution window"));
-        }
         let plan = call.plan(m, &g.request, state, self.spin, (upload.is_some(), read.is_some()), binding)?;
+        let io = self.arena_call_dma(&plan, output as u64)?;
+        let (in_host, out_host) = io.unwrap_or((Host::Window(PAGE as usize), Host::Window(PAGE as usize + input)));
         if let Some(u) = upload {
-            host_mut(&mut self.device.os, Host::Window(PAGE as usize), input).copy_from_slice(u);
+            host_mut(&mut self.device.os, in_host, input).copy_from_slice(u);
         }
         if read.is_some() {
-            host_mut(&mut self.device.os, Host::Window(PAGE as usize + input), output).fill(0xFF);
+            host_mut(&mut self.device.os, out_host, output).fill(0xFF);
         }
         let slot = plan.slot;
         self.arena.as_mut().unwrap().failed = true;
         #[cfg(not(all(not(test), feature = "sim")))]
-        self.device.install(&plan, None)?;
+        self.device.install(&plan, io)?;
         #[cfg(all(not(test), feature = "sim"))]
-        self.device.install_bound(&plan, g.request.cmd_offset)?;
+        self.device.install_bound(&plan, io, g.request.cmd_offset)?;
         // A failed submission or completion leaves the DMA window fenced.
         self.pending = true;
         self.device.execute(slot, false)?;
@@ -340,7 +397,7 @@ impl Session {
             c.skip_call();
         }
         if let Some(r) = read {
-            r.copy_from_slice(&host(&self.device.os, Host::Window(PAGE as usize + input), output)[..output]);
+            r.copy_from_slice(&host(&self.device.os, out_host, output)[..output]);
         }
         self.pending = false;
         self.arena.as_mut().unwrap().failed = false;
@@ -410,10 +467,10 @@ impl Session {
                 return Err(Error::invalid("arena row overlaps the batch I/O"));
             }
         }
-        if PAGE + extent > self.device.os.window_len() as u64 {
-            return Err(Error::runtime("arena batch I/O exceeds the execution window"));
-        }
-        self.run_group(&plan, &spans, upload, read)
+        // The final scratch region stays on the device. All preceding gaps are transferred.
+        let (offset, len) = spans[members.len() - 1];
+        let io = self.group_dma(plan.input_bytes, (offset + len) as u64, true)?;
+        self.run_group(&plan, &spans, io, upload, read)
     }
 
     /// [`Session::arena_batch`] with the outputs next to each other, so that only they are copied back: every member
@@ -427,7 +484,28 @@ impl Session {
         upload: &[u8],
         read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
-        let PackedPlan { plan, spans, .. } = self.packed_plan(input, members, upload.len(), false)?;
+        self.arena_packed_prefix(input, members, upload, None, read)
+    }
+
+    /// Like [`Session::arena_packed`], optionally stopping the contiguous readback partway
+    /// through the last output. This never changes command placement or device storage.
+    pub fn arena_packed_prefix(
+        &mut self,
+        input: u64,
+        members: &[PackedMember],
+        upload: &[u8],
+        last_bytes: Option<u32>,
+        read: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        let PackedPlan { mut plan, mut spans, .. } = self.packed_plan(input, members, upload.len(), false, true)?;
+        if let Some(bytes) = last_bytes {
+            let i = members.len() - 1;
+            if bytes == 0 || bytes > plan.graph[i].output_bytes || !bytes.is_multiple_of(64) {
+                return Err(Error::invalid("invalid final packed output prefix"));
+            }
+            plan.graph[i].output_bytes = bytes;
+            spans[i].1 = bytes as usize;
+        }
         #[cfg(all(not(test), feature = "sim"))]
         if self.arena.as_ref().is_some_and(|arena| arena.packed_graph_metadata) {
             for (i, member) in members.iter().enumerate() {
@@ -438,7 +516,47 @@ impl Session {
                     .map_err(|e| Error::system("packed command metadata", &e))?;
             }
         }
-        self.run_group(&plan, &spans, upload, read)
+        self.run_group(&plan, &spans, None, upload, read)
+    }
+
+    /// [`Session::arena_packed`] with `SKIP_OUT`: upload `upload` at `input`, run the packed
+    /// command lists so every member writes its output straight into device memory behind `input`,
+    /// and skip copying outputs back to the host. A follow-up [`Session::arena_call`] with
+    /// `upload: None` (`SKIP_IN`) can consume those outputs in place.
+    pub fn arena_packed_no_read(&mut self, input: u64, members: &[PackedMember], upload: &[u8]) -> Result<u64> {
+        self.packed_no_read(input, members, upload.len(), Some(upload))
+    }
+
+    /// Consume an existing input range in the arena, leaving every output there too.
+    /// The lists must have been built for this exact input length and member order.
+    pub fn arena_packed_resident(&mut self, input: u64, members: &[PackedMember], input_bytes: usize) -> Result<u64> {
+        self.packed_no_read(input, members, input_bytes, None)
+    }
+
+    fn packed_no_read(
+        &mut self,
+        input: u64,
+        members: &[PackedMember],
+        input_bytes: usize,
+        upload: Option<&[u8]>,
+    ) -> Result<u64> {
+        let PackedPlan { mut plan, spans, .. } = self.packed_plan(input, members, input_bytes, false, false)?;
+        if upload.is_none() {
+            plan.flags |= SKIP_IN;
+        }
+        #[cfg(all(not(test), feature = "sim"))]
+        if self.arena.as_ref().is_some_and(|arena| arena.packed_graph_metadata) {
+            for (i, member) in members.iter().enumerate() {
+                let original = self.graphs[member.graph].request.cmd_offset;
+                self.device
+                    .os
+                    .remember_packed_graph(plan.graph[i].cmd_offset, original)
+                    .map_err(|e| Error::system("packed command metadata", &e))?;
+            }
+        }
+        let (last_offset, last_bytes) = spans[spans.len() - 1];
+        let io = self.arena_call_dma(&plan, (last_offset + last_bytes) as u64)?;
+        self.run_arena_group_no_read(&plan, spans.len(), io, upload)
     }
 
     /// A packed batch with zero-copy access to the combined upload and readback ranges, using the coherent window
@@ -453,7 +571,7 @@ impl Session {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
         read: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<(u64, R)> {
-        let PackedPlan { plan, spans, io } = self.packed_plan(input, members, input_bytes, true)?;
+        let PackedPlan { plan, spans, io } = self.packed_plan(input, members, input_bytes, true, true)?;
         self.run_arena_group(&plan, &spans, io, true, fill, read)
     }
 
@@ -463,6 +581,7 @@ impl Session {
         members: &[PackedMember],
         input_bytes: usize,
         registered: bool,
+        read_out: bool,
     ) -> Result<PackedPlan> {
         if self.is_in_flight() {
             return Err(Error::runtime("previous request incomplete"));
@@ -487,7 +606,7 @@ impl Session {
             let m = &g.model;
             let binding = ArenaBinding { cmds: Some(p.cmds), input_bytes: Some(sent), ..Default::default() };
             let call = ArenaCall { graph: p.graph, input, row: p.row };
-            let mut one = call.plan(m, &g.request, state, self.spin, (true, true), binding)?;
+            let mut one = call.plan(m, &g.request, state, self.spin, (true, read_out), binding)?;
             // The driver puts the next output this far behind; the member's scratch lies further back.
             let len = u64::from(m.output_bytes).next_multiple_of(64);
             one.graph[0].output_arena = len as u32;
@@ -516,30 +635,53 @@ impl Session {
             }
         }
         let &(last_off, last_len) = spans.last().expect("validated nonempty batch");
-        let read_bytes = last_off as u64 + last_len as u64;
-        let io = if PAGE + u64::from(sent) + read_bytes <= self.device.os.window_len() as u64 {
-            None
-        } else {
-            if !registered {
-                return Err(Error::runtime("packed group I/O exceeds the execution window"));
-            }
-            let read_u32 = u32::try_from(read_bytes).map_err(|_| Error::invalid("packed group output too large"))?;
-            let Some(&in_id) = self.inputs.get(&sent) else {
-                return Err(Error::runtime(format!(
-                    "packed group I/O ({sent} + {read_u32} B) exceeds window without registered input buffer"
-                )));
-            };
-            let Some(&out_id) = self.outputs.get(&read_u32) else {
-                return Err(Error::runtime(format!(
-                    "packed group I/O ({sent} + {read_u32} B) exceeds window without registered output buffer"
-                )));
-            };
-            if self.pinned != self.inputs.len() + self.outputs.len() {
-                return Err(Error::runtime("packed group registered DMA buffers are not pinned"));
-            }
-            Some((Host::Buffer(in_id, 0), Host::Buffer(out_id, 0)))
-        };
+        let io = if read_out { self.group_dma(sent, (last_off + last_len) as u64, registered)? } else { None };
         Ok(PackedPlan { plan, spans, io })
+    }
+
+    fn arena_call_dma(&self, plan: &Plan, read_bytes: u64) -> Result<Option<(Host, Host)>> {
+        let input = plan.input_bytes;
+        // FAST_PLAN checks both lengths in coherent mode, even with SKIP_IN or SKIP_OUT.
+        if PAGE + u64::from(input) + read_bytes <= self.device.os.window_len() as u64 {
+            return Ok(None);
+        }
+        let endpoint = |skip, len, pool: &std::collections::BTreeMap<u32, _>| {
+            if plan.flags & skip != 0 {
+                // The driver only needs a paired nonzero address and never transfers here.
+                return Ok(Host::Window(0));
+            }
+            u32::try_from(len)
+                .ok()
+                .and_then(|len| pool.get(&len))
+                .filter(|_| self.pinned == self.inputs.len() + self.outputs.len())
+                .map(|&id| Host::Buffer(id, 0))
+                .ok_or_else(|| Error::runtime(format!("arena call needs a registered {len}-byte DMA buffer")))
+        };
+        Ok(Some((endpoint(SKIP_IN, u64::from(input), &self.inputs)?, endpoint(SKIP_OUT, read_bytes, &self.outputs)?)))
+    }
+
+    fn group_dma(&self, sent: u32, read_bytes: u64, registered: bool) -> Result<Option<(Host, Host)>> {
+        if PAGE + u64::from(sent) + read_bytes <= self.device.os.window_len() as u64 {
+            return Ok(None);
+        }
+        if !registered {
+            return Err(Error::runtime("packed group I/O exceeds the execution window"));
+        }
+        let read = u32::try_from(read_bytes).map_err(|_| Error::invalid("arena group output too large"))?;
+        let Some(&in_id) = self.inputs.get(&sent) else {
+            return Err(Error::runtime(format!(
+                "arena group I/O ({sent} + {read} B) exceeds window without registered input buffer"
+            )));
+        };
+        let Some(&out_id) = self.outputs.get(&read) else {
+            return Err(Error::runtime(format!(
+                "arena group I/O ({sent} + {read} B) exceeds window without registered output buffer"
+            )));
+        };
+        if self.pinned != self.inputs.len() + self.outputs.len() {
+            return Err(Error::runtime("arena group registered DMA buffers are not pinned"));
+        }
+        Ok(Some((Host::Buffer(in_id, 0), Host::Buffer(out_id, 0))))
     }
 
     /// Run a checked group plan. `spans`: every member's output offset and length from the start of the output range.
@@ -547,13 +689,14 @@ impl Session {
         &mut self,
         plan: &Plan,
         spans: &[(usize, usize)],
+        io: Option<(Host, Host)>,
         upload: &[u8],
         mut read: impl FnMut(usize, &[u8]) -> Result<()>,
     ) -> Result<u64> {
         self.run_arena_group(
             plan,
             spans,
-            None,
+            io,
             false,
             |buf| {
                 buf.copy_from_slice(upload);
@@ -620,6 +763,44 @@ impl Session {
         self.pending = false;
         self.arena.as_mut().unwrap().failed = false;
         Ok((us, out))
+    }
+
+    fn run_arena_group_no_read(
+        &mut self,
+        plan: &Plan,
+        count: usize,
+        io: Option<(Host, Host)>,
+        upload: Option<&[u8]>,
+    ) -> Result<u64> {
+        let input_bytes = plan.input_bytes as usize;
+        if let Some(bytes) = upload {
+            let input = io.map_or(Host::Window(PAGE as usize), |(input, _)| input);
+            host_mut(&mut self.device.os, input, input_bytes).copy_from_slice(bytes);
+        }
+        let results = count * size_of::<crate::Response>();
+        host_mut(&mut self.device.os, Host::Window(0), results).fill(0);
+        let slot = plan.slot;
+        // Both stay set after any error below: no later call of any kind runs in this session.
+        self.arena.as_mut().unwrap().failed = true;
+        self.pending = true;
+        self.device.install(plan, io)?;
+        self.device.execute(slot, true)?;
+        if let Some(c) = &mut self.output_check {
+            c.skip_call();
+        }
+        let mut us = 0u64;
+        let mut ids = [0u32; dx_uapi::MAX_OPS];
+        for i in 0..count {
+            let result = self.device.result(i)?;
+            if ids[..i].contains(&result.req_id) {
+                return Err(Error::runtime("duplicate batch completion"));
+            }
+            ids[i] = result.req_id;
+            us += u64::from(result.inf_time);
+        }
+        self.pending = false;
+        self.arena.as_mut().unwrap().failed = false;
+        Ok(us)
     }
 
     /// Arena bytes a batch of `members` spans from its input: the input and every output region.
@@ -1014,6 +1195,41 @@ mod tests {
         }
         // The carrier's output region follows the lists, so no slot call may start inside it.
         assert_eq!(carried.extent(&expert), 316_608);
+    }
+
+    #[test]
+    fn resident_row_move_checks_guards_before_dispatch() {
+        let m = graph(256, 512, 2, 512);
+        let direct = |src, dst, staging| ArenaCall::row_move(2, &m, 4096, src, dst, staging);
+        assert_eq!(direct(1024, 256, None).unwrap(), [ArenaCall { graph: 2, input: 0, row: Some(1024) }]);
+        assert_eq!(
+            direct(1024, 1280, Some(2560)).unwrap(),
+            [
+                ArenaCall { graph: 2, input: 2304, row: Some(1024) },
+                ArenaCall { graph: 2, input: 1024, row: Some(2560) }
+            ],
+        );
+        assert!(direct(1024, 1280, None).is_err());
+        assert!(direct(1024, 1280, Some(1536)).is_err());
+        assert!(direct(1024, 1280, Some(896)).is_err());
+        assert!(direct(1024, 0, None).is_err());
+        assert!(direct(1024, 4096, None).is_err());
+        assert!(direct(u64::MAX - 63, 256, None).is_err());
+        assert!(direct(1025, 256, None).is_err());
+        let extra_scratch = Model { output_arena: 576, ..m };
+        assert!(ArenaCall::row_move(0, &extra_scratch, 4096, 1024, 256, None).is_err());
+    }
+
+    #[test]
+    fn tiled_row_move_requires_a_pair_of_commands_per_chunk() {
+        let bytes = 128 * 1024 + 256;
+        let calls = |count| {
+            let m = graph(256, bytes, count, bytes);
+            ArenaCall::row_move(1, &m, 1 << 20, 1 << 19, 256, None)
+        };
+        assert_eq!(calls(4).unwrap().len(), 1);
+        assert!(calls(2).is_err());
+        assert!(calls(6).is_err());
     }
 
     #[test]

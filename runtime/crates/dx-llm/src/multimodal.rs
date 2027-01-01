@@ -549,6 +549,59 @@ pub fn preprocess_image(image: &RgbImage, hint: &RgbNormalizeHint) -> Result<Vec
     }
 }
 
+/// Arrange raw `u8` RGB pixels into the target tensor layout (`NCHW` or `NHWC`) as unnormalized
+/// `[0.0, 255.0]` FP32 values without applying host mean/std/scale arithmetic (for Step-A NPU
+/// graphs that fuse image normalization on-device).
+pub fn raw_image_f32(rgb: &[u8], width: u32, height: u32, hint: &RgbNormalizeHint) -> Result<Vec<f32>> {
+    if width == 0 || height == 0 {
+        return Err(Error::invalid("RGB buffer length does not match width * height * 3"));
+    }
+    let pixels =
+        (width as usize).checked_mul(height as usize).ok_or_else(|| Error::invalid("RGB dimensions overflow"))?;
+    let total = pixels.checked_mul(3).ok_or_else(|| Error::invalid("RGB buffer size overflow"))?;
+    if rgb.len() != total {
+        return Err(Error::invalid("RGB buffer length does not match width * height * 3"));
+    }
+    let ch_map = if hint.bgr { [2usize, 1, 0] } else { [0, 1, 2] };
+    match hint.output_layout {
+        TensorLayout::Nchw => {
+            let mut out = vec![0.0f32; total];
+            let (c0, rest) = out.split_at_mut(pixels);
+            let (c1, c2) = rest.split_at_mut(pixels);
+            for (p, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                c0[p] = f32::from(px[ch_map[0]]);
+                c1[p] = f32::from(px[ch_map[1]]);
+                c2[p] = f32::from(px[ch_map[2]]);
+            }
+            Ok(out)
+        }
+        TensorLayout::Nhwc => {
+            let row_elems =
+                (width as usize).checked_mul(3).ok_or_else(|| Error::invalid("RGB row width overflow"))?;
+            let min_stride_bytes =
+                row_elems.checked_mul(4).ok_or_else(|| Error::invalid("RGB row byte stride overflow"))?;
+            let row_stride = match hint.nhwc_stride_bytes {
+                Some(b) if (b as usize) >= min_stride_bytes && b.is_multiple_of(4) => (b as usize) / 4,
+                _ => row_elems,
+            };
+            let out_elems = (height as usize)
+                .checked_mul(row_stride)
+                .ok_or_else(|| Error::invalid("NHWC output tensor size overflow"))?;
+            let mut out = vec![0.0f32; out_elems];
+            for y in 0..height as usize {
+                let src = &rgb[y * row_elems..(y + 1) * row_elems];
+                let dst = &mut out[y * row_stride..y * row_stride + row_elems];
+                for (px, d) in src.as_chunks::<3>().0.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
+                    d[0] = f32::from(px[ch_map[0]]);
+                    d[1] = f32::from(px[ch_map[1]]);
+                    d[2] = f32::from(px[ch_map[2]]);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 /// Preprocess an audio waveform into a log-Mel spectrogram `[n_frames, n_mels]` using
 /// `dx-pack`'s Mel pipeline (resampling if the WAV rate differs from `hint.sample_rate`).
 pub fn preprocess_audio(wav: &AudioWaveform, hint: &AudioMelHint) -> Result<Vec<f32>> {
@@ -599,14 +652,76 @@ pub fn encode_vision_graph(
     submission: Submission,
     spin_us: u32,
 ) -> Result<SoftTokens> {
+    encode_vision_graph_with_step_a(graph, image, width, preset, false, submission, spin_us)
+}
+
+/// Like [`encode_vision_graph`], with opt-in `npu_step_a` mode (`--npu-vision-step-a`, off by
+/// default). When `npu_step_a` is `true`, host RGB mean/std/scale normalization is skipped: `.ppm`
+/// inputs are passed directly as raw `u8` bytes (for `DType::U8` NPU graphs) or unnormalized
+/// `[0, 255]` FP32 values (for `DType::F32` Step-A graphs that fuse image normalization on-device).
+pub fn encode_vision_graph_with_step_a(
+    graph: &Path,
+    image: &Path,
+    width: usize,
+    preset: VisionPreset,
+    npu_step_a: bool,
+    submission: Submission,
+    spin_us: u32,
+) -> Result<SoftTokens> {
     let model = dx_rt::inspect(graph)?;
-    if model.inputs.len() != 1 || model.inputs[0].dtype != DType::F32 {
+    if model.inputs.len() != 1 {
+        return Err(Error::invalid(format!("vision encoder {} must take one input", graph.display())));
+    }
+    let dtype = model.inputs[0].dtype;
+    if !npu_step_a && dtype != DType::F32 {
         return Err(Error::invalid(format!("vision encoder {} must take one FP32 input", graph.display())));
     }
+    if npu_step_a && !matches!(dtype, DType::F32 | DType::U8) {
+        return Err(Error::invalid(format!(
+            "Step-A vision encoder {} must take one FP32 or UINT8 input",
+            graph.display()
+        )));
+    }
     let hint = read_io_hints(graph).and_then(|io| io.rgb_normalize).unwrap_or_else(|| preset.rgb_hint());
+    if npu_step_a && dtype == DType::U8 {
+        if !is_ppm_path(image) {
+            return Err(Error::invalid(format!(
+                "UINT8 Step-A vision encoder {} requires a .ppm RGB image input",
+                graph.display()
+            )));
+        }
+        let rgb = RgbImage::from_ppm(image)?;
+        let raw = if let Some(lb) = &hint.letterbox {
+            PrePostProcessor::letterbox_rgb(&rgb.rgb, rgb.width, rgb.height, lb)
+                .map_err(|e| Error::invalid(e.to_string()))?
+                .0
+        } else {
+            rgb.rgb
+        };
+        let expected = model.inputs[0].logical_bytes();
+        if raw.len() != expected {
+            return Err(Error::invalid(format!(
+                "vision input has {} bytes, encoder {} expects {expected}",
+                raw.len(),
+                graph.display()
+            )));
+        }
+        let outputs = run_single_graph_raw(graph, &raw, submission, spin_us)?;
+        return outputs_to_soft_tokens(outputs, width, preset.deepstack_layers());
+    }
     let input = if is_ppm_path(image) {
         let rgb = RgbImage::from_ppm(image)?;
-        preprocess_image(&rgb, &hint)?
+        if npu_step_a {
+            if let Some(lb) = &hint.letterbox {
+                let (resized, _) = PrePostProcessor::letterbox_rgb(&rgb.rgb, rgb.width, rgb.height, lb)
+                    .map_err(|e| Error::invalid(e.to_string()))?;
+                raw_image_f32(&resized, lb.target_width, lb.target_height, &hint)?
+            } else {
+                raw_image_f32(&rgb.rgb, rgb.width, rgb.height, &hint)?
+            }
+        } else {
+            preprocess_image(&rgb, &hint)?
+        }
     } else {
         load_tensor_f32(image)?
     };
@@ -657,6 +772,10 @@ pub fn encode_audio_graph(
 }
 
 fn run_single_graph_f32(graph: &Path, input: &[f32], submission: Submission, spin_us: u32) -> Result<Vec<Vec<f32>>> {
+    run_single_graph_raw(graph, bytemuck::cast_slice(input), submission, spin_us)
+}
+
+fn run_single_graph_raw(graph: &Path, input: &[u8], submission: Submission, spin_us: u32) -> Result<Vec<Vec<f32>>> {
     crate::check_graphs([graph])?;
     let mut session = Session::new(&[graph], submission, spin_us)?;
     let model = session.model(0)?;
@@ -666,7 +785,7 @@ fn run_single_graph_f32(graph: &Path, input: &[f32], submission: Submission, spi
     let mut outputs: Vec<Vec<f32>> = model.outputs.iter().map(|o| vec![0.0f32; o.elements()]).collect();
     let mut out_bytes: Vec<&mut [u8]> =
         outputs.iter_mut().map(|v| bytemuck::cast_slice_mut(v.as_mut_slice())).collect();
-    session.run(0, &[bytemuck::cast_slice(input)], &mut out_bytes)?;
+    session.run(0, &[input], &mut out_bytes)?;
     Ok(outputs)
 }
 
@@ -756,6 +875,8 @@ pub struct VisionSpec {
     pub image: PathBuf,
     pub token_id: Option<i64>,
     pub preset: VisionPreset,
+    /// Opt-in Step-A mode (`--npu-vision-step-a`, default `false`): skip host image normalization.
+    pub npu_step_a: bool,
 }
 
 /// CLI-specified audio encoder job (`--audio-graph FILE --audio FILE`).
@@ -821,7 +942,8 @@ impl MediaInputs {
                 .token_id
                 .or_else(|| v.preset.default_token_id())
                 .ok_or_else(|| Error::invalid("--vision-graph requires --image-token ID for this vision preset"))?;
-            let tokens = encode_vision_graph(&v.graph, &v.image, width, v.preset, submission, spin_us)?;
+            let tokens =
+                encode_vision_graph_with_step_a(&v.graph, &v.image, width, v.preset, v.npu_step_a, submission, spin_us)?;
             out.push(Splice { token_id, tokens });
         }
         if let Some(a) = &self.audio {
@@ -1084,5 +1206,19 @@ mod tests {
         let mut bad_npy = b"\x93NUMPY\x02\x00".to_vec();
         bad_npy.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_npy_f32(&bad_npy).is_err());
+    }
+
+    #[test]
+    fn raw_image_f32_skips_host_normalization_in_nchw_and_nhwc() {
+        let rgb = [10u8, 20, 30, 40, 50, 60]; // 2x1 RGB
+        let mut hint = VisionPreset::Qwen3Vl.rgb_hint();
+        hint.letterbox = None;
+        let nchw = raw_image_f32(&rgb, 2, 1, &hint).unwrap();
+        assert_eq!(nchw, [10.0, 40.0, 20.0, 50.0, 30.0, 60.0]);
+
+        hint.output_layout = TensorLayout::Nhwc;
+        hint.bgr = true;
+        let nhwc_bgr = raw_image_f32(&rgb, 2, 1, &hint).unwrap();
+        assert_eq!(nhwc_bgr, [30.0, 20.0, 10.0, 60.0, 50.0, 40.0]);
     }
 }

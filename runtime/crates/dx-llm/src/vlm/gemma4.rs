@@ -9,6 +9,7 @@ use crate::kernels::{attend_bf16_ring_scaled, attend_f32_ring_scaled, attend_q8_
 use crate::multimodal::PromptPlan;
 use crate::pack::Table16;
 use crate::spinkv::{Gemma4LayerKv, Gemma4SpinPool};
+use crate::step_a::NormSlot;
 use crate::{Error, KvDtype, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
@@ -347,9 +348,14 @@ impl Gemma4 {
         t: &mut Timing,
     ) -> Result<()> {
         let eps = self.eps;
+        let step_a = proj.has_step_a();
         if start || self.layers[l].g_decode.is_none() {
             let rows = proj.graphs[self.layers[l].g_qkv].output;
-            rms_mode(fast, &self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
+            if step_a {
+                proj.step_a_rmsnorm(l, NormSlot::In, &self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&self.layers[l].in_norm), &mut self.x, eps);
+            }
             proj.run(self.layers[l].g_qkv, &self.x, &mut self.qkv[..rows], t)?;
         }
         let (h, hd) = (self.h, self.layers[l].hd);
@@ -389,11 +395,16 @@ impl Gemma4 {
             return Ok(());
         }
         proj.run(y.g_o, &self.att[..h * hd], &mut self.o, t)?;
-        rms_in_place_mode(fast, &mut self.o, Some(&y.post_attn), eps);
-        for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
-            *v += o;
+        if step_a {
+            proj.step_a_rmsnorm_residual(l, NormSlot::PostOp, &mut self.hidden, &self.o, t)?;
+            proj.step_a_rmsnorm(l, NormSlot::PreFfn, &self.hidden, &mut self.x, t)?;
+        } else {
+            rms_in_place_mode(fast, &mut self.o, Some(&y.post_attn), eps);
+            for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
+                *v += o;
+            }
+            rms_mode(fast, &self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
         }
-        rms_mode(fast, &self.hidden, Some(&y.pre_ffn), &mut self.x, eps);
         if let Some(g) = y.g_ffn {
             proj.run_raw(g, &self.x, &mut self.o, t)?;
         } else {
@@ -408,9 +419,13 @@ impl Gemma4 {
             }
             proj.run(y.g_down, &self.prod[..ff], &mut self.o, t)?;
         }
-        rms_in_place_mode(fast, &mut self.o, Some(&y.post_ffn), eps);
-        for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
-            *v += o;
+        if step_a {
+            proj.step_a_rmsnorm_residual(l, NormSlot::PostFfn, &mut self.hidden, &self.o, t)?;
+        } else {
+            rms_in_place_mode(fast, &mut self.o, Some(&y.post_ffn), eps);
+            for (v, &o) in self.hidden.iter_mut().zip(&self.o) {
+                *v += o;
+            }
         }
         proj.run(y.g_pg, &self.hidden, &mut self.pg, t)?;
         let p = self.p;
@@ -422,9 +437,13 @@ impl Gemma4 {
             }
         }
         proj.run(y.g_pu, &self.pg, &mut self.pu, t)?;
-        rms_in_place_mode(fast, &mut self.pu, Some(&y.post_ple), eps);
-        for (v, &u) in self.hidden.iter_mut().zip(&self.pu) {
-            *v = (*v + u) * y.scalar;
+        if step_a {
+            proj.step_a_rmsnorm_residual_scaled(l, &mut self.hidden, &self.pu, t)?;
+        } else {
+            rms_in_place_mode(fast, &mut self.pu, Some(&y.post_ple), eps);
+            for (v, &u) in self.hidden.iter_mut().zip(&self.pu) {
+                *v = (*v + u) * y.scalar;
+            }
         }
         Ok(())
     }
@@ -441,28 +460,51 @@ impl Gemma4 {
         t: &mut Timing,
     ) -> Result<()> {
         self.check_decode_prompt(plan)?;
+        let step_a = proj.has_step_a();
         proj.run(self.g_ple, &self.emb, &mut self.ple_ctx, t)?;
-        let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
-        self.ple_combine(ple_token, &mut ctx, &mut pin, fast);
-        (self.ple_ctx, self.ple_in) = (ctx, pin);
+        if step_a {
+            proj.step_a_gemma4_ple_combine(ple_token, &self.ple_ctx, &mut self.ple_in, t)?;
+        } else {
+            let (mut ctx, mut pin) = (std::mem::take(&mut self.ple_ctx), std::mem::take(&mut self.ple_in));
+            self.ple_combine(ple_token, &mut ctx, &mut pin, fast);
+            (self.ple_ctx, self.ple_in) = (ctx, pin);
+        }
         self.hidden.copy_from_slice(&self.emb);
         self.set_ropes(pos);
         for l in 0..self.l {
             self.decode_layer(proj, pool, l, pos, l == 0, fast, t)?;
             if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
-                for (h, &v) in self.hidden.iter_mut().zip(ds) {
-                    *h += v;
+                if step_a {
+                    proj.step_a_residual_add_in_place(&mut self.hidden, ds, t)?;
+                } else {
+                    for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                        *h += v;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn prepare_token(&mut self, token: usize, pos: usize, plan: Option<&PromptPlan>) -> Result<usize> {
+    fn prepare_token(
+        &mut self,
+        proj: &mut Projector,
+        token: usize,
+        pos: usize,
+        plan: Option<&PromptPlan>,
+        t: &mut Timing,
+    ) -> Result<usize> {
         if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
-            self.emb.copy_from_slice(embed);
+            if proj.has_step_a() {
+                proj.step_a_vision_splice(embed, &mut self.emb, t)?;
+            } else {
+                self.emb.copy_from_slice(embed);
+            }
             // Gemma-4 uses the pad ID for the PLE lookup of multimodal placeholder tokens.
             Ok(0)
+        } else if proj.has_step_a() {
+            proj.step_a_embed(token, &mut self.emb, t)?;
+            Ok(token)
         } else {
             self.c.lookup(token, &mut self.emb, self.embed_scale)?;
             Ok(token)
@@ -482,11 +524,15 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<()> {
-        let ple_token = self.prepare_token(token, pos, plan)?;
+        let ple_token = self.prepare_token(proj, token, pos, plan, t)?;
         self.forward_prepared(proj, pool, Some(ple_token), pos, plan, fast, t)?;
         if predict {
             // The final softcap is monotonic; the scorer applies it, argmax does not need it.
-            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            if proj.has_step_a() {
+                proj.step_a_final_norm(&self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            }
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
@@ -507,10 +553,18 @@ impl Gemma4 {
         if embed.len() != self.d {
             return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
         }
-        self.emb.copy_from_slice(embed);
+        if proj.has_step_a() {
+            proj.step_a_vision_splice(embed, &mut self.emb, t)?;
+        } else {
+            self.emb.copy_from_slice(embed);
+        }
         self.forward_prepared(proj, pool, Some(0), pos, None, fast, t)?;
         if predict {
-            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            if proj.has_step_a() {
+                proj.step_a_final_norm(&self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            }
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
@@ -527,8 +581,11 @@ impl Gemma4 {
         fast: bool,
         t: &mut Timing,
     ) -> Result<usize> {
-        let ple_token = self.prepare_token(token, pos, plan)?;
+        let ple_token = self.prepare_token(proj, token, pos, plan, t)?;
         self.forward_prepared(proj, pool, Some(ple_token), pos, plan, fast, t)?;
+        if proj.has_step_a() {
+            return proj.step_a_head_argmax(&self.hidden, false, t);
+        }
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head_argmax(&self.x, t)
     }
@@ -727,7 +784,7 @@ impl Gemma4 {
             if let [token] = chunk {
                 // A one-row tail only needs the decode graphs. The earlier chunks already filled
                 // the own-KV caches, and this call also runs the shared layers for the final row.
-                let ple_token = self.prepare_token(*token, start, plan)?;
+                let ple_token = self.prepare_token(proj, *token, start, plan, t)?;
                 self.forward_prepared(proj, pool, Some(ple_token), start, plan, fast, t)?;
                 return Ok(true);
             }

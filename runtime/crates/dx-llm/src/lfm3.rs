@@ -28,6 +28,7 @@ use crate::pack::{MappedFloats, Table16, floats, positive};
 use crate::prefill::{Rows, each_row, prefill_fused_ffn};
 use crate::quant::{TwoPlane, device_input_block, device_input_q, fill_blocks};
 use crate::shortconv::{ChainSpec, ShortConv, load_chains};
+use crate::step_a::{NormSlot, StepAManifest, StepARuntime, build_arena};
 use crate::{DeviceOptions, Engine, Error, Numerics, Result, RowSink, Timing, add_residual, flag, ms};
 use dx_profiler::{GraphMeta, HostOpKind, Profiler};
 use dx_rt::{DType, Model, Residency, Session, SessionPlan, Submission};
@@ -404,6 +405,48 @@ impl Backend {
         )?;
         check_residency(session.residency().device_bytes)?;
         Ok(Self { session })
+    }
+
+    fn with_step_a_options(
+        graphs: &[Projection],
+        groups: &[(usize, usize)],
+        manifest: StepAManifest,
+        device: DeviceOptions,
+    ) -> Result<(Self, StepARuntime)> {
+        if graphs.is_empty() {
+            return Err(Error::invalid("empty LFM3 graph list"));
+        }
+        let mut paths: Vec<PathBuf> = graphs.iter().map(|g| g.path.clone()).collect();
+        let ids = manifest.append_graphs(&mut paths);
+        let plan = SessionPlan::open(&paths)?;
+        for (g, m) in graphs.iter().zip(plan.models()) {
+            let inputs: usize = m.inputs.iter().map(|t| t.elements()).sum();
+            if g.input != 0
+                && (m.inputs.is_empty()
+                    || m.inputs.iter().any(|t| t.dtype != DType::F32)
+                    || inputs != g.input
+                    || m.outputs.len() != 1
+                    || m.outputs[0].dtype != DType::F32
+                    || m.outputs[0].elements() != g.padded)
+            {
+                return Err(Error::runtime(format!("unexpected LFM3 DXNN I/O in {}", g.path.display())));
+            }
+        }
+        let base_bytes = plan.memory_for(device.submission, groups, None)?.device_bytes();
+        check_residency(base_bytes)?;
+        let budget = RESIDENT_LIMIT.saturating_sub(base_bytes);
+        let (arena, layout) = build_arena(&manifest, &ids, plan.models(), budget)?;
+        let plan = plan.with_arena(arena).with_weight_verification(device.verify_shared_weights);
+        let total_bytes = plan.memory_for(device.submission, groups, None)?.device_bytes() + layout.arena_bytes;
+        check_residency(total_bytes)?;
+        let session = if groups.is_empty() {
+            plan.load(device.submission, device.spin_us)?
+        } else {
+            plan.load_with_groups(device.submission, device.spin_us, groups)?
+        };
+        check_residency(session.residency().device_bytes)?;
+        let step_a = StepARuntime::new(manifest, ids, layout)?;
+        Ok((Self { session }, step_a))
     }
 
     /// One projection with in-place input and output (see `Session::run_f32_with`).
@@ -892,6 +935,7 @@ pub struct Lfm3 {
     mega_o_scales: Vec<f32>,
     dense: Option<MappedFloats>,
     backend: Option<Backend>,
+    step_a: Option<StepARuntime>,
     layers: Vec<Layer>,
     final_norm: usize,
     inv_freq: usize,
@@ -1048,6 +1092,25 @@ pub fn plan(pack: &Path, graph_dir: &Path, prefill_graphs: bool, submission: Sub
     Ok((selected.plan.graphs.len(), bytes))
 }
 
+/// Graph count, total device storage, and Step-A arena bytes for `dx_open_llm --lfm3 --npu-step-a`.
+pub fn plan_step_a(pack: &Path, graph_dir: &Path, step_a_dir: &Path, submission: Submission) -> Result<(usize, u64, u64)> {
+    let manifest = StepAManifest::open(step_a_dir)?;
+    manifest.check_model("lfm3", WIDTH, VOCAB, LAYERS)?;
+    let selected = DeviceGraphs::select(pack, graph_dir, false)?;
+    let groups = selected.groups();
+    let mut paths: Vec<PathBuf> = selected.plan.graphs.iter().map(|g| g.path.clone()).collect();
+    let ids = manifest.append_graphs(&mut paths);
+    let plan = SessionPlan::open(&paths)?;
+    let base_bytes = plan.memory_for(submission, &groups, None)?.device_bytes();
+    check_residency(base_bytes)?;
+    let budget = RESIDENT_LIMIT.saturating_sub(base_bytes);
+    let (arena, layout) = build_arena(&manifest, &ids, plan.models(), budget)?;
+    let plan = plan.with_arena(arena);
+    let total_bytes = plan.memory_for(submission, &groups, None)?.device_bytes() + layout.arena_bytes;
+    check_residency(total_bytes)?;
+    Ok((paths.len(), total_bytes, layout.arena_bytes))
+}
+
 impl Lfm3 {
     /// `prefill` loads the `pXX_*` batched-prefill graphs when the graph directory has them;
     /// without it they stay on disk and take no device memory.
@@ -1073,11 +1136,39 @@ impl Lfm3 {
         )
     }
 
+    /// Load an LFM3 decoder with Step-A NPU graphs and tables (`step_a_manifest.json`).
+    pub fn with_step_a(
+        pack: &Path,
+        graph_dir: &Path,
+        step_a_dir: &Path,
+        context: usize,
+        use_batch: bool,
+        device: DeviceOptions,
+    ) -> Result<Self> {
+        let manifest = StepAManifest::open(step_a_dir)?;
+        manifest.check_model("lfm3", WIDTH, VOCAB, LAYERS)?;
+        Self::open_inner(pack, graph_dir, None, Some(manifest), context, use_batch, false, device)
+    }
+
     /// Load an LFM3 decoder with optional shared-weight read-back at load.
     pub fn with_options(
         pack: &Path,
         graph_dir: &Path,
         fp32: Option<&Path>,
+        context: usize,
+        use_batch: bool,
+        prefill_graphs: bool,
+        device: DeviceOptions,
+    ) -> Result<Self> {
+        Self::open_inner(pack, graph_dir, fp32, None, context, use_batch, prefill_graphs, device)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        pack: &Path,
+        graph_dir: &Path,
+        fp32: Option<&Path>,
+        step_a_manifest: Option<StepAManifest>,
         context: usize,
         use_batch: bool,
         prefill_graphs: bool,
@@ -1150,6 +1241,7 @@ impl Lfm3 {
             mega_o_scales,
             dense,
             backend: None,
+            step_a: None,
             layers,
             final_norm: norm,
             inv_freq: norm + WIDTH,
@@ -1184,7 +1276,13 @@ impl Lfm3 {
             cur_pos: None,
         };
         if model.dense.is_none() {
-            let backend = Backend::with_group_options(&model.plan.graphs, &groups, &packed, device)?;
+            let (backend, step_a) = if let Some(manifest) = step_a_manifest {
+                let (b, sa) = Backend::with_step_a_options(&model.plan.graphs, &groups, manifest, device)?;
+                (b, Some(sa))
+            } else {
+                (Backend::with_group_options(&model.plan.graphs, &groups, &packed, device)?, None)
+            };
+            model.step_a = step_a;
             model.ffn_slices = vec![None; model.plan.graphs.len()];
             for &(first, t) in &decode_groups {
                 model.ffn_slices[first] = backend.session.group_of(first).map(|id| (id, t));
@@ -1810,6 +1908,14 @@ impl Lfm3 {
         Rotary::new(&self.host[base..base + HEAD_DIM / 2], position)
     }
 
+    fn residual_layer(&mut self, layer: usize, slot: NormSlot, norm: usize, time: &mut Timing) -> Result<()> {
+        if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+            return sa.rmsnorm_residual(&mut backend.session, layer, slot, &mut self.hidden, &self.projected, time);
+        }
+        self.residual(norm);
+        Ok(())
+    }
+
     fn residual(&mut self, norm: usize) {
         let _g = Profiler::scope_host(
             self.profiler.as_deref(),
@@ -1825,7 +1931,9 @@ impl Lfm3 {
 
     fn predict_next(&mut self, time: &mut Timing) -> Result<()> {
         let fast = self.fast;
-        {
+        if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+            sa.final_rmsnorm(&mut backend.session, &self.hidden, &mut self.normalized, time)?;
+        } else {
             let _g = Profiler::scope_host(
                 self.profiler.as_deref(),
                 HostOpKind::RmsNorm,
@@ -2410,14 +2518,28 @@ impl Engine for Lfm3 {
         if token < 0 || token >= VOCAB as i64 {
             return Err(Error::range("invalid LFM3 token or position"));
         }
-        let mut embed = [0.0f32; WIDTH];
         if self.vision_token == Some(token) && (self.vision_cursor + 1) * WIDTH <= self.vision_embeds.len() {
+            let mut embed = [0.0f32; WIDTH];
             let off = self.vision_cursor * WIDTH;
             embed.copy_from_slice(&self.vision_embeds[off..off + WIDTH]);
             self.vision_cursor += 1;
-        } else {
-            crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), &mut embed, 1.0);
+            return self.forward_embed(&embed, position, predict, time);
         }
+        if self.step_a.is_some() {
+            if position < 0
+                || position >= self.context as i64
+                || (position != 0 && position as usize != self.next_position)
+            {
+                return Err(Error::range("invalid LFM3 token or position"));
+            }
+            let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) else {
+                unreachable!("step_a requires NPU backend");
+            };
+            sa.embed_token(&mut backend.session, token as usize, &mut self.hidden, time)?;
+            return self.forward_from_hidden(None, position as usize, predict, time);
+        }
+        let mut embed = [0.0f32; WIDTH];
+        crate::host_simd::bf16_scale_into(self.embedding.row(token as usize), &mut embed, 1.0);
         self.forward_embed(&embed, position, predict, time)
     }
 
@@ -2436,11 +2558,38 @@ impl Engine for Lfm3 {
         self.forward_embed_inner(embed, Some(plan), position, predict, time)
     }
 
+    fn forward_embed_with_plan_greedy(
+        &mut self,
+        embed: &[f32],
+        plan: &PromptPlan,
+        position: i64,
+        time: &mut Timing,
+    ) -> Result<usize> {
+        if self.step_a.is_some() {
+            self.forward_embed_inner(embed, Some(plan), position, false, time)?;
+            let skip_final_norm = self.plan.mega || !self.plan.chains.is_empty();
+            let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) else {
+                unreachable!("step_a requires NPU backend");
+            };
+            return sa.head_argmax(&mut backend.session, &self.hidden, skip_final_norm, time);
+        }
+        self.forward_embed_inner(embed, Some(plan), position, true, time)?;
+        Ok(crate::kernels::argmax(&self.logits))
+    }
+
     fn forward_greedy(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
         self.forward_argmax(token, position, time)
     }
 
     fn forward_argmax(&mut self, token: i64, position: i64, time: &mut Timing) -> Result<usize> {
+        if self.step_a.is_some() {
+            self.forward(token, position, false, time)?;
+            let skip_final_norm = self.plan.mega || !self.plan.chains.is_empty();
+            let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) else {
+                unreachable!("step_a requires NPU backend");
+            };
+            return sa.head_argmax(&mut backend.session, &self.hidden, skip_final_norm, time);
+        }
         if self.dense.is_some() || !self.batch_head {
             self.forward(token, position, true, time)?;
             return Ok(crate::kernels::argmax(&self.logits));
@@ -2474,7 +2623,6 @@ impl Lfm3 {
         predict: bool,
         time: &mut Timing,
     ) -> Result<()> {
-        let fast = self.fast;
         if embed.len() != WIDTH
             || position < 0
             || position >= self.context as i64
@@ -2483,6 +2631,23 @@ impl Lfm3 {
             return Err(Error::range("invalid LFM3 embedding width or position"));
         }
         let position = position as usize;
+        if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+            sa.vision_splice(&mut backend.session, embed, &mut self.hidden, time)?;
+        } else {
+            let _g = Profiler::scope_host(self.profiler.as_deref(), HostOpKind::Embed, "embed", None, Some(position as u32));
+            self.hidden.copy_from_slice(embed);
+        }
+        self.forward_from_hidden(plan, position, predict, time)
+    }
+
+    fn forward_from_hidden(
+        &mut self,
+        plan: Option<&PromptPlan>,
+        position: usize,
+        predict: bool,
+        time: &mut Timing,
+    ) -> Result<()> {
+        let fast = self.fast;
         let has_ds = plan.is_some_and(|p| p.has_deepstack_at(position));
         if has_ds && (!self.plan.chains.is_empty() || self.plan.mega) {
             return Err(Error::invalid(
@@ -2493,10 +2658,6 @@ impl Lfm3 {
         self.next_position = position + 1;
         self.graph = 0;
         self.scale = 0;
-        {
-            let _g = Profiler::scope_host(self.profiler.as_deref(), HostOpKind::Embed, "embed", None, self.cur_pos);
-            self.hidden.copy_from_slice(embed);
-        }
         let full = Rotary::new(&self.host[self.inv_freq..self.inv_freq + HEAD_DIM / 2], position);
         let sliding = Rotary::new(&self.host[self.inv_freq + HEAD_DIM / 2..self.inv_freq + HEAD_DIM], position);
         if !self.plan.chains.is_empty() {
@@ -2692,7 +2853,9 @@ impl Lfm3 {
         }
         for i in 0..LAYERS {
             let (norm, mut weight) = (self.layers[i].norms, self.layers[i].matrices);
-            {
+            if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+                sa.layer_rmsnorm(&mut backend.session, i, NormSlot::In, &self.hidden, &mut self.normalized, time)?;
+            } else {
                 let _g = Profiler::scope_host(
                     self.profiler.as_deref(),
                     HostOpKind::RmsNorm,
@@ -2708,6 +2871,7 @@ impl Lfm3 {
                     let name = self.graph_names.get(self.graph).map_or("lfm3_shortconv", String::as_str);
                     (p, name, self.cur_pos)
                 });
+                let use_step_a = self.step_a.is_some();
                 conv.run(
                     &mut self.backend.as_mut().expect("NPU backend").session,
                     self.graph,
@@ -2715,8 +2879,9 @@ impl Lfm3 {
                     &self.normalized,
                     &self.scales[self.scale..self.scale + WIDTH],
                     |y| {
-                        // Some packs calibrate the residual with a separate post-operator norm.
-                        if self.shortconv_post_norm {
+                        if use_step_a {
+                            self.projected.copy_from_slice(y);
+                        } else if self.shortconv_post_norm {
                             rms3(fast, y, &self.host[norm + WIDTH..norm + 2 * WIDTH], &mut self.projected);
                             add_residual(&mut self.hidden, &self.projected);
                         } else {
@@ -2726,11 +2891,28 @@ impl Lfm3 {
                     time,
                     prof,
                 )?;
+                if use_step_a {
+                    let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) else {
+                        unreachable!("step_a requires NPU backend");
+                    };
+                    if self.shortconv_post_norm {
+                        sa.rmsnorm_residual(
+                            &mut backend.session,
+                            i,
+                            NormSlot::PostOp,
+                            &mut self.hidden,
+                            &self.projected,
+                            time,
+                        )?;
+                    } else {
+                        sa.residual_add_in_place(&mut backend.session, &mut self.hidden, &self.projected, time)?;
+                    }
+                }
                 self.graph += 1;
                 self.scale = self.plan.scales[i][2];
             } else if self.plan.fused_conv && self.layers[i].kind == Kind::Convolution {
                 self.run_fused_conv(i, position, time)?;
-                self.residual(norm + WIDTH);
+                self.residual_layer(i, NormSlot::PostOp, norm + WIDTH, time)?;
             } else {
                 self.project(Buf::Normalized, Buf::OperatorIn(operator_rows(i)), &mut weight, time)?;
                 match self.layers[i].kind {
@@ -2739,9 +2921,11 @@ impl Lfm3 {
                     Kind::Sliding => self.attention(i, position, &sliding),
                 }
                 self.project(Buf::OperatorOut, Buf::Projected, &mut weight, time)?;
-                self.residual(norm + WIDTH);
+                self.residual_layer(i, NormSlot::PostOp, norm + WIDTH, time)?;
             }
-            {
+            if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+                sa.layer_rmsnorm(&mut backend.session, i, NormSlot::PreFfn, &self.hidden, &mut self.normalized, time)?;
+            } else {
                 let _g = Profiler::scope_host(
                     self.profiler.as_deref(),
                     HostOpKind::RmsNorm,
@@ -2767,10 +2951,14 @@ impl Lfm3 {
                 }
                 self.project(Buf::Product, Buf::Projected, &mut weight, time)?;
             }
-            self.residual(norm + 3 * WIDTH);
+            self.residual_layer(i, NormSlot::PostFfn, norm + 3 * WIDTH, time)?;
             if let Some(ds) = plan.and_then(|p| p.deepstack(position, i)) {
-                for (h, &v) in self.hidden.iter_mut().zip(ds) {
-                    *h += v;
+                if let (Some(backend), Some(sa)) = (self.backend.as_mut(), self.step_a.as_mut()) {
+                    sa.residual_add_in_place(&mut backend.session, &mut self.hidden, ds, time)?;
+                } else {
+                    for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                        *h += v;
+                    }
                 }
             }
         }
@@ -3164,6 +3352,7 @@ mod tests {
             mega_o_scales: Vec::new(),
             dense: None,
             backend: None,
+            step_a: None,
             layers,
             final_norm: norm,
             inv_freq: norm + WIDTH,

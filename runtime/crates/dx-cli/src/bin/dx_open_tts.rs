@@ -5,7 +5,7 @@
 #[path = "../version.rs"]
 mod version;
 
-use dx_llm::tts::{TtsDecoder, TtsOptions, plan};
+use dx_llm::tts::{TtsDecoder, TtsOptions, plan, plan_step_a};
 use dx_llm::{Error, Result, Submission};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -28,6 +28,7 @@ struct Args {
     submission: Submission,
     fast_math: bool,
     async_reap: bool,
+    npu_step_a: bool,
     trace: bool,
     plan_only: bool,
 }
@@ -37,7 +38,7 @@ fn usage() {
         "dx_open_tts --pack DIR --graphs DIR (--plan | --prompt-embeds FILE --trailing FILE --pad-embed FILE --output DIR)\n\
          \t[--max-frames N] [--min-frames N] [--ctx N] [--repetition-penalty F]\n\
          \t[--teacher-force REF_CODES.u16] [--trace] [--repeat N]\n\
-         \t[--fast] [--spin-us N] [--fast-math] [--async-reap]"
+         \t[--fast] [--spin-us N] [--fast-math] [--async-reap] [--npu-step-a]"
     );
 }
 
@@ -63,6 +64,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<Args> {
         submission: Submission::Fast,
         fast_math: false,
         async_reap: dx_rt::DEFAULT_ASYNC_REAP,
+        npu_step_a: false,
         trace: false,
         plan_only: false,
     };
@@ -117,6 +119,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<Args> {
             }
             "--fast-math" => a.fast_math = true,
             "--async-reap" => a.async_reap = true,
+            "--npu-step-a" => a.npu_step_a = true,
             "--trace" => a.trace = true,
             "--plan" => a.plan_only = true,
             other => return Err(Error::invalid(format!("unknown option {other}"))),
@@ -147,17 +150,35 @@ fn read_u16(path: &Path) -> Result<Vec<u16>> {
 fn run_cli() -> Result<()> {
     let a = parse_args()?;
     if a.plan_only {
-        let p = plan(&a.pack, &a.graphs, a.submission)?;
-        let out = serde_json::json!({
-            "graphs": p.graph_count,
-            "device_bytes": p.device_bytes,
-            "graph_bytes": p.graph_bytes,
-            "io_bytes": p.io_bytes,
-            "shared_weight_bytes": p.shared_weight_bytes,
-            "talker_layers": p.config.talker_layers,
-            "cp_layers": p.config.cp_layers,
-            "num_code_groups": p.config.num_code_groups,
-        });
+        let out = if a.npu_step_a {
+            let p = plan_step_a(&a.pack, &a.graphs, a.submission)?;
+            serde_json::json!({
+                "npu_step_a": true,
+                "graphs": p.graph_count,
+                "arena_bytes": p.arena_bytes,
+                "embed_table_bytes": p.embed_table_bytes,
+                "embed_stride": p.embed_stride,
+                "device_bytes": p.device_bytes,
+                "graph_bytes": p.graph_bytes,
+                "io_bytes": p.io_bytes,
+                "shared_weight_bytes": p.shared_weight_bytes,
+                "talker_layers": p.config.talker_layers,
+                "cp_layers": p.config.cp_layers,
+                "num_code_groups": p.config.num_code_groups,
+            })
+        } else {
+            let p = plan(&a.pack, &a.graphs, a.submission)?;
+            serde_json::json!({
+                "graphs": p.graph_count,
+                "device_bytes": p.device_bytes,
+                "graph_bytes": p.graph_bytes,
+                "io_bytes": p.io_bytes,
+                "shared_weight_bytes": p.shared_weight_bytes,
+                "talker_layers": p.config.talker_layers,
+                "cp_layers": p.config.cp_layers,
+                "num_code_groups": p.config.num_code_groups,
+            })
+        };
         println!("{}", serde_json::to_string_pretty(&out).unwrap());
         return Ok(());
     }
@@ -185,10 +206,11 @@ fn run_cli() -> Result<()> {
             spin_us: a.spin_us,
             fast_math: a.fast_math,
             async_reap: a.async_reap,
+            npu_step_a: a.npu_step_a,
         },
     )?;
     let res = dec.residency();
-    let record_logits = a.trace || teacher.is_some();
+    let record_logits = a.trace || (teacher.is_some() && !a.npu_step_a);
     let device = if dx_rt::SIMULATED { "simulated" } else { "card" };
     dx_llm::driver::write_path_info(Some(out_dir), env!("CARGO_BIN_NAME"), device, &[])?;
 
@@ -268,8 +290,12 @@ mod tests {
     fn async_reap_defaults_off_and_opts_in() {
         let base = parse_args_from(["--pack", "p", "--graphs", "g", "--plan"].map(String::from)).unwrap();
         assert!(!base.async_reap);
+        assert!(!base.npu_step_a);
         assert_eq!(base.spin_us, dx_rt::DEFAULT_SPIN_US);
         assert_eq!(base.submission, Submission::Fast);
+        let opt_step_a =
+            parse_args_from(["--pack", "p", "--graphs", "g", "--plan", "--npu-step-a"].map(String::from)).unwrap();
+        assert!(opt_step_a.npu_step_a);
         let err_comb =
             parse_args_from(["--pack", "p", "--graphs", "g", "--plan", "--combined"].map(String::from)).unwrap_err();
         assert_eq!(err_comb.kind, dx_rt::ErrorKind::InvalidArgument);

@@ -29,6 +29,7 @@ pub mod rnnt;
 pub mod sample;
 mod shortconv;
 mod spinkv;
+pub mod step_a;
 #[cfg(test)]
 mod test_dxnn;
 pub mod tts;
@@ -367,6 +368,17 @@ pub trait Engine {
     /// logit materialization when the decoder supports fused head argmax.
     fn forward_greedy(&mut self, token: i64, position: i64, timing: &mut Timing) -> Result<usize> {
         self.forward(token, position, true, timing)?;
+        Ok(crate::kernels::argmax(self.output()))
+    }
+    /// Run one predicting spliced-embedding step and return its greedy argmax token ID.
+    fn forward_embed_with_plan_greedy(
+        &mut self,
+        embed: &[f32],
+        plan: &multimodal::PromptPlan,
+        position: i64,
+        timing: &mut Timing,
+    ) -> Result<usize> {
+        self.forward_embed_with_plan(embed, plan, position, true, timing)?;
         Ok(crate::kernels::argmax(self.output()))
     }
     /// Device temperature sampling. Engines that produce host logits leave

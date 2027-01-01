@@ -27,12 +27,13 @@ const USAGE: &str = concat!(
         [--ctx N] [--max-new N] [--repeat N] [--ignore-eos] [--trace] [--continuation-only] [--fast-math]
         [--kv-dtype fp32|bf16|int8] [--async-reap]
         [--split|--v2|--fast] [--spin-us N] [--no-batch] [--prefill] [--outliers] [--no-fused-ffn]
+        [--npu-step-a] [--step-a-dir DIR]
         [--verify-shared-weights]
         [--prefill-split-rows T] [--prefill-reference] [--prefill-chunked] [--threads N] [--ref DIR] [--stop ID,ID]
         [--mamba-naive] [--compare-prefill] [--prefill-seq 16|128]
         [--temperature T] [--seed N]
         [--embeds FILE --splice-token ID | --splice ID:FILE] [--deepstack LAYER:FILE]
-        [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME]]
+        [--vision-graph FILE --image FILE [--image-token ID] [--vision-preset NAME] [--npu-vision-step-a]]
         [--audio-graph FILE --audio FILE [--audio-token ID] [--audio-preset NAME]]"
 );
 
@@ -64,6 +65,8 @@ struct Options {
     prefill_size: Option<usize>,
     outliers: bool,
     fused_ffn: bool,
+    npu_step_a: bool,
+    step_a_dir: Option<PathBuf>,
     mamba_naive: bool,
     compare_prefill: bool,
     temperature: f32,
@@ -106,6 +109,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
         prefill_size: None,
         outliers: false,
         fused_ffn: true,
+        npu_step_a: false,
+        step_a_dir: None,
         mamba_naive: false,
         compare_prefill: false,
         temperature: 0.0,
@@ -119,6 +124,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     let mut image_path: Option<PathBuf> = None;
     let mut image_token: Option<i64> = None;
     let mut vision_preset = VisionPreset::Qwen3Vl;
+    let mut vision_step_a = false;
     let mut audio_graph: Option<PathBuf> = None;
     let mut audio_path: Option<PathBuf> = None;
     let mut audio_token: Option<i64> = None;
@@ -140,8 +146,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
             "--prefill-chunked" => o.prefill_chunked = true,
             "--outliers" => o.outliers = true,
             "--no-fused-ffn" => o.fused_ffn = false,
+            "--npu-step-a" => o.npu_step_a = true,
             "--mamba-naive" => o.mamba_naive = true,
             "--compare-prefill" => o.compare_prefill = true,
+            "--npu-vision-step-a" => vision_step_a = true,
             "--fast" => o.submission = Submission::Fast,
             "--v2" => o.submission = Submission::Combined,
             "--split" => o.submission = Submission::Split,
@@ -150,6 +158,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
                 match a.as_str() {
                     "--pack" => o.pack = v.into(),
                     "--graphs" => o.graphs = Some(v.into()),
+                    "--step-a-dir" => {
+                        o.step_a_dir = Some(v.into());
+                        o.npu_step_a = true;
+                    }
                     "--fp32" => o.dense = Some(v.into()),
                     "--host-fp32" => o.host_fp32 = Some(v.into()),
                     "--output" => o.output = v.into(),
@@ -220,8 +232,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
     if vision_graph.is_some() != image_path.is_some() {
         return Err(Error::invalid("--vision-graph and --image must be provided together"));
     }
+    if vision_step_a && vision_graph.is_none() {
+        return Err(Error::invalid("--npu-vision-step-a requires --vision-graph and --image"));
+    }
     if let (Some(graph), Some(image)) = (vision_graph, image_path) {
-        o.media.vision = Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset });
+        o.media.vision =
+            Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset, npu_step_a: vision_step_a });
     }
     if audio_graph.is_some() != audio_path.is_some() {
         return Err(Error::invalid("--audio-graph and --audio must be provided together"));
@@ -233,6 +249,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options> {
         || o.output.as_os_str().is_empty()
         || o.ids.is_empty()
         || usize::from(o.graphs.is_some()) + usize::from(o.dense.is_some()) + usize::from(o.host_fp32.is_some()) != 1
+        || (o.npu_step_a
+            && (o.graphs.is_none() || o.prefill || matches!(o.submission, Submission::Combined | Submission::Split)))
         || (o.compare_prefill && !o.prefill)
         || !o.temperature.is_finite()
         || o.temperature < 0.0
@@ -567,7 +585,15 @@ fn run() -> Result<()> {
         fused_ffn: o.fused_ffn,
         async_reap: o.async_reap,
     };
-    let proj = Projector::open_with_weight_verification(&o.pack, vocab, width, &options, o.verify_shared_weights)?;
+    let proj = if o.npu_step_a {
+        let step_a_dir = o
+            .step_a_dir
+            .clone()
+            .unwrap_or_else(|| o.graphs.as_ref().expect("validated").join("step_a"));
+        Projector::open_with_step_a(&o.pack, vocab, width, &options, &step_a_dir, o.verify_shared_weights)?
+    } else {
+        Projector::open_with_weight_verification(&o.pack, vocab, width, &options, o.verify_shared_weights)?
+    };
     let mut m = Vlm::open(&o.pack, proj, o.context, o.threads.max(1))?;
     if o.fast_math {
         m.set_numerics(Numerics::Fast);
@@ -697,6 +723,43 @@ mod tests {
             parse_cli(&["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt", "--kv-dtype", "bf16"])
                 .unwrap();
         assert_eq!(bf16.kv_dtype, KvDtype::Bf16);
+
+        let sa =
+            parse_cli(&["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt", "--npu-step-a"]).unwrap();
+        assert!(sa.npu_step_a);
+        assert!(sa.step_a_dir.is_none());
+
+        let sa_dir = parse_cli(&[
+            "--pack",
+            "p",
+            "--graphs",
+            "g",
+            "--output",
+            "o",
+            "--ids",
+            "i.txt",
+            "--step-a-dir",
+            "sa",
+        ])
+        .unwrap();
+        assert!(sa_dir.npu_step_a);
+        assert_eq!(sa_dir.step_a_dir.as_deref(), Some(Path::new("sa")));
+
+        assert!(
+            parse_cli(&[
+                "--pack",
+                "p",
+                "--graphs",
+                "g",
+                "--output",
+                "o",
+                "--ids",
+                "i.txt",
+                "--npu-step-a",
+                "--prefill",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -726,5 +789,23 @@ mod tests {
         assert!(check_context_fit(4, usize::MAX, true, 320).is_ok());
         assert!(check_context_fit(4, 316, false, 320).is_ok());
         assert!(check_context_fit(4, 317, false, 320).is_err());
+    }
+
+    #[test]
+    fn npu_vision_step_a_flag_is_off_by_default_and_requires_vision_graph() {
+        let base = ["--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt"];
+        assert!(parse_cli(&[base[0], base[1], base[2], base[3], base[4], base[5], base[6], base[7], "--npu-vision-step-a"]).is_err());
+
+        let with_vis = [
+            "--pack", "p", "--graphs", "g", "--output", "o", "--ids", "i.txt", "--vision-graph", "v.dxnn", "--image",
+            "img.ppm",
+        ];
+        let def = parse_cli(&with_vis).unwrap();
+        assert!(!def.media.vision.as_ref().unwrap().npu_step_a);
+
+        let mut opt_args = with_vis.to_vec();
+        opt_args.push("--npu-vision-step-a");
+        let opt = parse_cli(&opt_args).unwrap();
+        assert!(opt.media.vision.as_ref().unwrap().npu_step_a);
     }
 }

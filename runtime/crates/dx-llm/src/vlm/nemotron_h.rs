@@ -8,6 +8,7 @@
 
 use super::math::{KvValue, attend_cached, rms, silu, softplus};
 use super::{Common, Dims, Projector, for_heads};
+use crate::step_a::NormSlot;
 use crate::{Error, Result, RowSink, Timing};
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -311,6 +312,51 @@ impl NemotronH {
         }
     }
 
+    fn forward_body(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        timing: &mut Timing,
+    ) -> Result<()> {
+        if pos == 0 {
+            self.reset();
+        }
+        let step_a = proj.has_step_a();
+        if step_a {
+            proj.step_a_embed(token, &mut self.hidden, timing)?;
+        } else {
+            self.common.lookup(token, &mut self.hidden, 1.0)?;
+        }
+        let s = self.s;
+        let mut x = vec![0.0; s.d];
+        let mut o = vec![0.0; s.d];
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            if step_a {
+                proj.step_a_rmsnorm(l, NormSlot::In, &self.hidden, &mut x, timing)?;
+            } else {
+                rms(&self.hidden, Some(&layer.norm), &mut x, s.eps);
+            }
+            if let Some(g) = layer.fused {
+                proj.run_raw(g, &x, &mut o, timing)?;
+            } else {
+                let mut first = vec![0.0; proj.graphs[layer.first].output];
+                proj.run_on(layer.first, &x, &mut first, pool, timing)?;
+                let core = mix(s, &mut layer.block, &first, 1, pos, false, pool);
+                proj.run_on(layer.second, &core, &mut o, pool, timing)?;
+            }
+            if step_a {
+                proj.step_a_residual_add_in_place(&mut self.hidden, &o, timing)?;
+            } else {
+                for (h, &v) in self.hidden.iter_mut().zip(&o) {
+                    *h += v;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
@@ -322,31 +368,28 @@ impl NemotronH {
         predict: bool,
         timing: &mut Timing,
     ) -> Result<()> {
-        if pos == 0 {
-            self.reset();
-        }
-        self.common.lookup(token, &mut self.hidden, 1.0)?;
-        let s = self.s;
-        for layer in &mut self.layers {
-            let mut x = vec![0.0; s.d];
-            rms(&self.hidden, Some(&layer.norm), &mut x, s.eps);
-            let mut o = vec![0.0; s.d];
-            if let Some(g) = layer.fused {
-                proj.run_raw(g, &x, &mut o, timing)?;
-            } else {
-                let mut first = vec![0.0; proj.graphs[layer.first].output];
-                proj.run_on(layer.first, &x, &mut first, pool, timing)?;
-                let core = mix(s, &mut layer.block, &first, 1, pos, false, pool);
-                proj.run_on(layer.second, &core, &mut o, pool, timing)?;
-            }
-            for (h, v) in self.hidden.iter_mut().zip(o) {
-                *h += v;
-            }
-        }
+        self.forward_body(proj, pool, token, pos, timing)?;
         if predict {
             self.predict(proj, pool, &self.hidden, logits, timing)?;
         }
         Ok(())
+    }
+
+    pub fn forward_greedy(
+        &mut self,
+        proj: &mut Projector,
+        pool: Option<&ThreadPool>,
+        token: usize,
+        pos: usize,
+        timing: &mut Timing,
+    ) -> Result<usize> {
+        self.forward_body(proj, pool, token, pos, timing)?;
+        if proj.has_step_a() {
+            return proj.step_a_head_argmax(&self.hidden, false, timing);
+        }
+        let mut x = vec![0.0; self.s.d];
+        rms(&self.hidden, Some(&self.final_norm), &mut x, self.s.eps);
+        proj.head_argmax(&x, timing)
     }
 
     fn predict(
@@ -358,7 +401,11 @@ impl NemotronH {
         timing: &mut Timing,
     ) -> Result<()> {
         let mut x = vec![0.0; self.s.d];
-        rms(hidden, Some(&self.final_norm), &mut x, self.s.eps);
+        if proj.has_step_a() {
+            proj.step_a_final_norm(hidden, &mut x, timing)?;
+        } else {
+            rms(hidden, Some(&self.final_norm), &mut x, self.s.eps);
+        }
         proj.head_on(&x, logits, pool, timing)
     }
 

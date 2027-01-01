@@ -36,8 +36,8 @@ LM-head shards `headNN` hold consecutive vocabulary ranges and run as one group,
 
 ```sh
 dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
-dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--batch-packed] [--batch-tails] [--profile] [--ignore-eos]
+dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N] [--host-route]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--batch-packed] [--batch-tails] [--host-route] [--profile] [--ignore-eos]
 dx_open_llm --ling3-plan PACK
 ```
 
@@ -62,6 +62,7 @@ Each `--ids` file has one line of token IDs. Decoding is greedy. The generated I
 | `--batch` | off | run calls that share an input as one group; same results; fails if the driver's window is too small for the largest group |
 | `--batch-packed` | off | `--batch` with less data copied back per group |
 | `--batch-tails` | off | run a projection and its split-off rows as one group |
+| `--host-route` | off | run MoE routing and combining on the host even when the pack has NPU router and combine graphs |
 | `--profile` | off | print calls, mean wall time, mean time on the card and total per kind of graph |
 
 `--batch-packed` and `--batch-tails` together take 6.9 MB more device memory than `--ling3-plan` prints. A run stops with an error if a graph has probably not written its output.

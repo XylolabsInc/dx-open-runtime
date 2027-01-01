@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XylolabsInc/xylo-npu-compiler
-          ref: 6d6698a1b427aa6fa4053d1d2f3cc9a5516cfe01
+          ref: 74b5912257af00b5149deb9b82640431ae98a756
           path: compiler-checkout
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable

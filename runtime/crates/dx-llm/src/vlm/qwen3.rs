@@ -7,6 +7,7 @@ use super::prefill::{self, Attention, PrefillSets, prefault};
 use super::{Common, Projector, for_heads};
 use crate::kernels::{attend_bf16_ring_scaled, attend_q8_ring_scaled, f32_to_bf16, quant_row_i8};
 use crate::multimodal::PromptPlan;
+use crate::step_a::NormSlot;
 use crate::{Error, KvDtype, Result, Timing};
 use rayon::ThreadPool;
 use std::path::Path;
@@ -346,15 +347,24 @@ impl Qwen3 {
     ) -> Result<()> {
         self.rope_table.fill(pos, &self.inv, &mut self.rope);
         let s = self.shape();
+        let step_a = proj.has_step_a();
         for (l, y) in self.layers.iter_mut().enumerate() {
-            rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
+            if step_a {
+                proj.step_a_rmsnorm(l, NormSlot::In, &self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&y.in_norm), &mut self.x, s.eps);
+            }
             proj.run(y.g_qkv, &self.x, &mut self.qkv, t)?;
             attention(s, y, &mut self.qkv, pos, &mut self.att, &self.rope, &mut self.probs, fast, self.kv_dtype, pool);
             proj.run(y.g_o, &self.att, &mut self.o, t)?;
-            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
-                *h += o;
+            if step_a {
+                proj.step_a_residual_rmsnorm(l, NormSlot::Post, &mut self.hidden, &self.o, &mut self.x, t)?;
+            } else {
+                for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
+                    *h += o;
+                }
+                rms_mode(fast, &self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
             }
-            rms_mode(fast, &self.hidden, Some(&y.post_norm), &mut self.x, s.eps);
             if let Some(g) = y.g_ffn {
                 proj.run_raw(g, &self.x, &mut self.o, t)?;
             } else {
@@ -371,12 +381,20 @@ impl Qwen3 {
                 }
                 proj.run(y.g_down, &self.prod, &mut self.o, t)?;
             }
-            for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
-                *h += o;
+            if step_a {
+                proj.step_a_residual_add_in_place(&mut self.hidden, &self.o, t)?;
+            } else {
+                for (h, &o) in self.hidden.iter_mut().zip(&self.o) {
+                    *h += o;
+                }
             }
             if let Some(ds) = plan.and_then(|p| p.deepstack(pos, l)) {
-                for (h, &v) in self.hidden.iter_mut().zip(ds) {
-                    *h += v;
+                if step_a {
+                    proj.step_a_residual_add_in_place(&mut self.hidden, ds, t)?;
+                } else {
+                    for (h, &v) in self.hidden.iter_mut().zip(ds) {
+                        *h += v;
+                    }
                 }
             }
         }
@@ -397,13 +415,23 @@ impl Qwen3 {
         t: &mut Timing,
     ) -> Result<()> {
         if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
-            self.hidden.copy_from_slice(embed);
+            if proj.has_step_a() {
+                proj.step_a_vision_splice(embed, &mut self.hidden, t)?;
+            } else {
+                self.hidden.copy_from_slice(embed);
+            }
+        } else if proj.has_step_a() {
+            proj.step_a_embed(token, &mut self.hidden, t)?;
         } else {
             self.c.lookup(token, &mut self.hidden, 1.0)?;
         }
         self.forward_hidden(proj, pool, pos, plan, fast, t)?;
         if predict {
-            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            if proj.has_step_a() {
+                proj.step_a_final_norm(&self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            }
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
@@ -424,10 +452,18 @@ impl Qwen3 {
         if embed.len() != self.d {
             return Err(Error::invalid(format!("embed width {} != model width {}", embed.len(), self.d)));
         }
-        self.hidden.copy_from_slice(embed);
+        if proj.has_step_a() {
+            proj.step_a_vision_splice(embed, &mut self.hidden, t)?;
+        } else {
+            self.hidden.copy_from_slice(embed);
+        }
         self.forward_hidden(proj, pool, pos, None, fast, t)?;
         if predict {
-            rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            if proj.has_step_a() {
+                proj.step_a_final_norm(&self.hidden, &mut self.x, t)?;
+            } else {
+                rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
+            }
             proj.head(&self.x, logits, t)?;
         }
         Ok(())
@@ -445,11 +481,20 @@ impl Qwen3 {
         t: &mut Timing,
     ) -> Result<usize> {
         if let Some(embed) = plan.and_then(|p| p.embed(pos)) {
-            self.hidden.copy_from_slice(embed);
+            if proj.has_step_a() {
+                proj.step_a_vision_splice(embed, &mut self.hidden, t)?;
+            } else {
+                self.hidden.copy_from_slice(embed);
+            }
+        } else if proj.has_step_a() {
+            proj.step_a_embed(token, &mut self.hidden, t)?;
         } else {
             self.c.lookup(token, &mut self.hidden, 1.0)?;
         }
         self.forward_hidden(proj, pool, pos, plan, fast, t)?;
+        if proj.has_step_a() {
+            return proj.step_a_head_argmax(&self.hidden, false, t);
+        }
         rms_mode(fast, &self.hidden, Some(&self.final_norm), &mut self.x, self.eps);
         proj.head_argmax(&self.x, t)
     }

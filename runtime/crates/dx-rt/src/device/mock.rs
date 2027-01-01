@@ -650,6 +650,9 @@ impl MockDevice {
         let out_bytes = plan.graph[..count].split_last().map_or(0, |(last, leading)| {
             leading.iter().map(|g| g.output_arena as usize).sum::<usize>() + last.output_bytes as usize
         });
+        if io.is_none() && PAGE as usize + plan.input_bytes as usize + out_bytes > self.window.len() {
+            return Err(io::Error::from_raw_os_error(libc::ERANGE));
+        }
         if plan.flags & dx_uapi::SKIP_IN == 0 && !self.host_fits(input, plan.input_bytes as usize) {
             return Err(io::Error::from_raw_os_error(libc::ERANGE));
         }

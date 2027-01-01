@@ -9,11 +9,19 @@
 
 use crate::pack::Table16;
 use crate::{Error, Residency, Result, Submission, Timing, add_residual, kernels, ms};
-use dx_rt::{DType, Model, Response, Session, SessionPlan};
+use dx_rt::{Arena, ArenaCall, DType, Model, Response, Session, SessionPlan};
 use dx_uapi::MappedFile;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const STEP_A_ARGMAX_CHANNELS: usize = 64;
+const STEP_A_ARGMAX_IDX_LANE: usize = 16;
+const TALKER_SUPPRESS_BIAS: f32 = -1.0e9;
+
+fn step_a_embed_stride(dim: usize) -> u64 {
+    (2 * dim + 64) as u64
+}
 
 /// Target single-session DX-M1 resident device DRAM budget (3.5 GiB, matching `lfm3` and `vlm`).
 pub const RESIDENT_LIMIT: u64 = 7 << 29;
@@ -442,6 +450,217 @@ pub struct TtsPlan {
     pub shared_weight_bytes: u64,
 }
 
+/// Device-independent residency plan for Step-A NPU Qwen3-TTS 0.6B execution (mega blocks +
+/// fused layer-0 norm+QKV + device-resident 2-plane codec embedding table with `embed_acc` +
+/// on-device Talker penalty/suppression/argmax and CP head argmax).
+#[derive(Debug)]
+pub struct TtsStepAPlan {
+    pub config: TtsConfig,
+    pub graph_count: usize,
+    pub arena_bytes: u64,
+    pub embed_table_bytes: u64,
+    pub embed_stride: u64,
+    pub device_bytes: u64,
+    pub device_limit: u64,
+    pub graph_bytes: u64,
+    pub io_bytes: u64,
+    pub shared_weight_bytes: u64,
+}
+
+struct StepAPrep {
+    manifest: Vec<GraphEntry>,
+    paths: Vec<PathBuf>,
+    embed_table: PathBuf,
+    embed_table_bytes: u64,
+    embed_stride: u64,
+    embed_acc_graph: usize,
+    acc_base: u64,
+    d_bytes: u64,
+    arena_bytes: u64,
+}
+
+impl StepAPrep {
+    fn arena(&self) -> Arena {
+        Arena { bytes: self.arena_bytes, tables: Vec::new(), files: vec![(0, self.embed_table.clone())] }
+    }
+}
+
+fn prepare_step_a(
+    cfg: &TtsConfig,
+    manifest: &[GraphEntry],
+    mega: bool,
+    graphs_dir: &Path,
+) -> Result<(StepAPrep, SessionPlan)> {
+    if !mega {
+        return Err(Error::invalid("--npu-step-a requires mega-block TTS graphs"));
+    }
+    if cfg.talker_dim != cfg.cp_dim {
+        return Err(Error::invalid("--npu-step-a currently supports 0.6B packs where talker_dim == cp_dim"));
+    }
+    let d = cfg.talker_dim;
+    if !(64..=4032).contains(&d) || !d.is_multiple_of(64) {
+        return Err(Error::invalid(format!(
+            "--npu-step-a requires 64-aligned model width in 64..=4032, got {d}"
+        )));
+    }
+    if !(64..=32768).contains(&cfg.talker_vocab) || !cfg.talker_vocab.is_multiple_of(64) {
+        return Err(Error::invalid(format!(
+            "--npu-step-a requires 64-aligned talker_vocab in 64..=32768, got {}",
+            cfg.talker_vocab
+        )));
+    }
+    if !(64..=65472).contains(&cfg.cp_vocab) || !cfg.cp_vocab.is_multiple_of(64) {
+        return Err(Error::invalid(format!(
+            "--npu-step-a requires 64-aligned cp_vocab in 64..=65472, got {}",
+            cfg.cp_vocab
+        )));
+    }
+    if manifest.len() + 2 > dx_uapi::FAST_MAX_PLANS as usize {
+        return Err(Error::invalid(format!(
+            "Step-A TTS requires {} graphs plus an arena plan slot, exceeding the fast-path plan limit {}",
+            manifest.len() + 1,
+            dx_uapi::FAST_MAX_PLANS
+        )));
+    }
+
+    let stride = step_a_embed_stride(d);
+    let embed_rows = cfg.embed_rows()?;
+    let embed_table_bytes = (embed_rows as u64)
+        .checked_mul(stride)
+        .ok_or_else(|| Error::invalid("Step-A embedding table byte size overflow"))?;
+    let embed_table = graphs_dir.join("embed_table.bin");
+    let table_meta = std::fs::metadata(&embed_table)
+        .map_err(|_| Error::invalid(format!("missing Step-A embedding table {}", embed_table.display())))?;
+    if table_meta.len() != embed_table_bytes {
+        return Err(Error::invalid(format!(
+            "{} has {} bytes, expected {embed_table_bytes} ({embed_rows} x {stride})",
+            embed_table.display(),
+            table_meta.len()
+        )));
+    }
+
+    let (_, _, tn) = cfg.talker_qkv_dims()?;
+    let (_, _, cn) = cfg.cp_qkv_dims()?;
+    let t_head_idx = 1 + cfg.talker_layers;
+    let cp_base = 2 + cfg.talker_layers;
+    let cp_head_base = cp_base + 1 + cfg.cp_layers;
+
+    let mut step_manifest = Vec::with_capacity(manifest.len() + 1);
+    let mut paths = Vec::with_capacity(manifest.len() + 1);
+    for (idx, entry) in manifest.iter().enumerate() {
+        let (name, kind, in_dim, out_dim) = if idx == 0 {
+            ("t00_norm_qkv".to_owned(), GraphKind::Linear, d, tn)
+        } else if idx == t_head_idx {
+            let in_d = d
+                .checked_add(3 * cfg.talker_vocab)
+                .ok_or_else(|| Error::invalid("t_head_argmax input size overflow"))?;
+            ("t_head_argmax".to_owned(), GraphKind::Linear, in_d, STEP_A_ARGMAX_CHANNELS)
+        } else if idx == cp_base {
+            ("cp0_norm_qkv".to_owned(), GraphKind::Linear, d, cn)
+        } else if idx >= cp_head_base {
+            (format!("{}_argmax", entry.name), GraphKind::Linear, d, STEP_A_ARGMAX_CHANNELS)
+        } else {
+            (entry.name.clone(), entry.kind, entry.in_dim, entry.out_dim)
+        };
+        paths.push(graphs_dir.join(format!("{name}.dxnn")));
+        step_manifest.push(GraphEntry { name, kind, in_dim, out_dim });
+    }
+    let embed_acc_graph = step_manifest.len();
+    step_manifest.push(GraphEntry { name: "embed_acc".to_owned(), kind: GraphKind::Linear, in_dim: d, out_dim: 2 * d });
+    paths.push(graphs_dir.join("embed_acc.dxnn"));
+
+    for p in &paths {
+        if !p.is_file() {
+            return Err(Error::invalid(format!("missing Step-A graph {}", p.display())));
+        }
+    }
+
+    let sp = SessionPlan::open(&paths)?;
+    validate_compiled_models(&step_manifest, sp.models())?;
+
+    let embed_acc_m = &sp.models()[embed_acc_graph];
+    if u64::from(embed_acc_m.weight.size) != stride {
+        return Err(Error::invalid(format!(
+            "embed_acc.dxnn WEIGHT size {} != expected stride {stride}",
+            embed_acc_m.weight.size
+        )));
+    }
+    let d_bytes_u32 = u32::try_from(4 * d).map_err(|_| Error::invalid("d_bytes overflow"))?;
+    let tn_bytes_u32 = u32::try_from(4 * tn).map_err(|_| Error::invalid("talker qkv bytes overflow"))?;
+    let cn_bytes_u32 = u32::try_from(4 * cn).map_err(|_| Error::invalid("cp qkv bytes overflow"))?;
+    if embed_acc_m.input_bytes != d_bytes_u32 || embed_acc_m.output_bytes != 2 * d_bytes_u32 {
+        return Err(Error::invalid(format!(
+            "embed_acc.dxnn I/O ({}, {}) != ({}, {})",
+            embed_acc_m.input_bytes,
+            embed_acc_m.output_bytes,
+            d_bytes_u32,
+            2 * d_bytes_u32
+        )));
+    }
+
+    let d_bytes = u64::from(d_bytes_u32);
+    let acc_base = embed_table_bytes;
+    let t00_nq_m = &sp.models()[0];
+    let cp0_nq_m = &sp.models()[cp_base];
+    if t00_nq_m.input_bytes != d_bytes_u32 || t00_nq_m.output_bytes != tn_bytes_u32 {
+        return Err(Error::invalid(format!(
+            "t00_norm_qkv.dxnn I/O ({}, {}) != ({}, {})",
+            t00_nq_m.input_bytes, t00_nq_m.output_bytes, d_bytes_u32, tn_bytes_u32
+        )));
+    }
+    if cp0_nq_m.input_bytes != d_bytes_u32 || cp0_nq_m.output_bytes != cn_bytes_u32 {
+        return Err(Error::invalid(format!(
+            "cp0_norm_qkv.dxnn I/O ({}, {}) != ({}, {})",
+            cp0_nq_m.input_bytes, cp0_nq_m.output_bytes, d_bytes_u32, cn_bytes_u32
+        )));
+    }
+    let max_tail = u64::from(embed_acc_m.output_arena)
+        .max(d_bytes + u64::from(cp0_nq_m.output_arena))
+        .max(d_bytes + u64::from(t00_nq_m.output_arena));
+    let arena_bytes = (acc_base + (cfg.num_code_groups as u64) * d_bytes + max_tail).next_multiple_of(dx_uapi::PAGE);
+
+    let prep = StepAPrep {
+        manifest: step_manifest,
+        paths,
+        embed_table,
+        embed_table_bytes,
+        embed_stride: stride,
+        embed_acc_graph,
+        acc_base,
+        d_bytes,
+        arena_bytes,
+    };
+    Ok((prep, sp))
+}
+
+/// Inspect a Qwen3-TTS 0.6B pack for `--npu-step-a` execution, validating all Step-A graphs,
+/// the device-resident embedding table, and total residency budget without opening `/dev/dxrt0`.
+pub fn plan_step_a(pack_dir: &Path, graphs_dir: &Path, submission: Submission) -> Result<TtsStepAPlan> {
+    let submission = require_fast_submission(submission)?;
+    let config = TtsConfig::load(&pack_dir.join("tts.json"))?;
+    let manifest = read_manifest(&pack_dir.join("graphs.txt"))?;
+    let mega = validate_manifest(&config, &manifest)?;
+    let (prep, sp) = prepare_step_a(&config, &manifest, mega, graphs_dir)?;
+    let mem = sp.memory_for(submission, &[], None)?;
+    let total_device_bytes = mem
+        .device_bytes()
+        .checked_add(prep.arena_bytes)
+        .ok_or_else(|| Error::invalid("Step-A device byte count overflow"))?;
+    check_residency_budget(total_device_bytes)?;
+    Ok(TtsStepAPlan {
+        config,
+        graph_count: prep.manifest.len(),
+        arena_bytes: prep.arena_bytes,
+        embed_table_bytes: prep.embed_table_bytes,
+        embed_stride: prep.embed_stride,
+        device_bytes: total_device_bytes,
+        device_limit: RESIDENT_LIMIT,
+        graph_bytes: mem.graph_bytes,
+        io_bytes: mem.io_bytes,
+        shared_weight_bytes: mem.shared_weight_bytes,
+    })
+}
+
 /// Inspect a Qwen3-TTS pack and validate its fast-path contract, DXNN bindings, and residency
 /// budget without opening `/dev/dxrt0`.
 pub fn plan(pack_dir: &Path, graphs_dir: &Path, submission: Submission) -> Result<TtsPlan> {
@@ -474,6 +693,7 @@ pub struct TtsOptions {
     pub spin_us: u32,
     pub fast_math: bool,
     pub async_reap: bool,
+    pub npu_step_a: bool,
 }
 
 /// Result of generating or teacher-forcing one Qwen3-TTS utterance.
@@ -684,6 +904,7 @@ pub trait TtsSession {
         fill: impl FnOnce(&mut [f32]),
         read: impl FnOnce(&[f32]) -> R,
     ) -> Result<(Response, R)>;
+    fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32>;
 }
 
 impl TtsSession for Session {
@@ -719,12 +940,34 @@ impl TtsSession for Session {
     ) -> Result<(Response, R)> {
         Session::run_f32_with(self, graph, fill, read)
     }
+
+    fn arena_call(&mut self, call: ArenaCall, upload: Option<&[u8]>, read: Option<&mut [u8]>) -> Result<u32> {
+        Session::arena_call(self, call, upload, read)
+    }
+}
+
+struct StepAState {
+    embed_acc_graph: usize,
+    embed_stride: u64,
+    acc_base: u64,
+    d_bytes: u64,
+    talker_head_in: Vec<f32>,
+    io_bytes: Vec<u8>,
+    last_talker_code: usize,
+    last_cp_code: usize,
+}
+
+impl StepAState {
+    fn acc_slot(&self, slot: usize) -> u64 {
+        self.acc_base + (slot as u64) * self.d_bytes
+    }
 }
 
 /// Live DX-M1 Qwen3-TTS 12 Hz codec decoder.
 pub struct TtsDecoder<S: TtsSession = Session> {
     cfg: TtsConfig,
     mega: bool,
+    step_a: Option<StepAState>,
     session: S,
     load_ms: f64,
     fast_math: bool,
@@ -736,7 +979,7 @@ pub struct TtsDecoder<S: TtsSession = Session> {
     cp_final_norm: Vec<f32>,
     mtp_w: Vec<f32>,
     mtp_b: Vec<f32>,
-    embed: Table16,
+    embed: Option<Table16>,
     talker_rope: Rotary,
     cp_rope: Rotary,
     talker_kv: KvCache,
@@ -815,12 +1058,28 @@ impl<S: TtsSession> TtsDecoder<S> {
         let manifest = read_manifest(&pack_dir.join("graphs.txt"))?;
         let mega = validate_manifest(&cfg, &manifest)?;
 
-        let paths: Vec<PathBuf> = manifest.iter().map(|g| graphs_dir.join(format!("{}.dxnn", g.name))).collect();
-        crate::check_quant(pack_dir, &[graphs_dir], &paths)?;
-        let sp = SessionPlan::open(&paths)?;
-        validate_compiled_models(&manifest, sp.models())?;
-        let mem = sp.memory_for(submission, &[], None)?;
-        check_residency_budget(mem.device_bytes())?;
+        let (loaded_manifest, paths, sp, step_a_prep) = if opts.npu_step_a {
+            let (prep, sp) = prepare_step_a(&cfg, &manifest, mega, graphs_dir)?;
+            crate::check_quant(pack_dir, &[graphs_dir], &prep.paths)?;
+            let mem = sp.memory_for(submission, &[], None)?;
+            let total_device_bytes = mem
+                .device_bytes()
+                .checked_add(prep.arena_bytes)
+                .ok_or_else(|| Error::invalid("Step-A device byte count overflow"))?;
+            check_residency_budget(total_device_bytes)?;
+            let sp = sp.with_arena(prep.arena());
+            let loaded_manifest = prep.manifest.clone();
+            let paths = prep.paths.clone();
+            (loaded_manifest, paths, sp, Some(prep))
+        } else {
+            let paths: Vec<PathBuf> = manifest.iter().map(|g| graphs_dir.join(format!("{}.dxnn", g.name))).collect();
+            crate::check_quant(pack_dir, &[graphs_dir], &paths)?;
+            let sp = SessionPlan::open(&paths)?;
+            validate_compiled_models(&manifest, sp.models())?;
+            let mem = sp.memory_for(submission, &[], None)?;
+            check_residency_budget(mem.device_bytes())?;
+            (manifest, paths, sp, None)
+        };
 
         // Validate deterministic host byte ceiling and embedding byte extent before allocating or opening `/dev/dxrt0`.
         host_workspace_bytes(&cfg, max_ctx, cp_max)?;
@@ -849,35 +1108,62 @@ impl<S: TtsSession> TtsDecoder<S> {
         let cp_logits = try_vec_f32(cfg.cp_vocab, "cp logits")?;
         let next_embed = try_vec_f32(cfg.talker_dim, "next embed")?;
 
-        // Load scales via zero-copy mmap and fallible per-graph slice copies.
-        let total_scale_elems = manifest
-            .iter()
-            .filter(|g| g.kind == GraphKind::Linear)
-            .try_fold(0usize, |acc, g| acc.checked_add(g.in_dim))
-            .ok_or_else(|| Error::invalid("scale element count overflow"))?;
-        let scale_bytes = check_alloc_bytes(total_scale_elems, 4, "scales.f32")?;
-        if scale_bytes > MAX_HOST_BYTES {
-            return Err(Error::invalid("pack/scales.f32 exceeds host memory budget"));
-        }
-        let scales_path = pack_dir.join("scales.f32");
-        let scales_map = if scale_bytes > 0 {
-            Some(MappedFile::open(&scales_path, scale_bytes).map_err(|_| Error::runtime("invalid pack/scales.f32"))?)
+        let step_a = if let Some(prep) = &step_a_prep {
+            let talker_head_in = try_vec_f32(cfg.talker_dim + 3 * cfg.talker_vocab, "step-a talker head input")?;
+            let max_io_bytes = 4 * t_qkv_dim.max(cp_qkv_dim).max(2 * cfg.talker_dim);
+            let mut io_bytes = try_reserve_vec::<u8>(max_io_bytes, "step-a arena io")?;
+            io_bytes.resize(max_io_bytes, 0);
+            Some(StepAState {
+                embed_acc_graph: prep.embed_acc_graph,
+                embed_stride: prep.embed_stride,
+                acc_base: prep.acc_base,
+                d_bytes: prep.d_bytes,
+                talker_head_in,
+                io_bytes,
+                last_talker_code: 0,
+                last_cp_code: 0,
+            })
         } else {
             None
         };
-        let scale_raw = scales_map.as_ref().map_or(&[][..], MappedFile::as_bytes);
-        let mut scales = try_reserve_vec::<Vec<f32>>(manifest.len(), "graph scales")?;
-        let mut s_off = 0usize;
-        for g in &manifest {
-            if g.kind == GraphKind::Linear {
-                let b_len = check_alloc_bytes(g.in_dim, 4, "graph scale slice")?;
-                let slice = try_copy_f32_le_bytes(&scale_raw[s_off..s_off + b_len], "graph scales", true)?;
-                scales.push(slice);
-                s_off += b_len;
-            } else {
-                scales.push(Vec::new());
+
+        // Load scales via zero-copy mmap and fallible per-graph slice copies (unused in Step A).
+        let scales = if opts.npu_step_a {
+            Vec::new()
+        } else {
+            let total_scale_elems = loaded_manifest
+                .iter()
+                .filter(|g| g.kind == GraphKind::Linear)
+                .try_fold(0usize, |acc, g| acc.checked_add(g.in_dim))
+                .ok_or_else(|| Error::invalid("scale element count overflow"))?;
+            let scale_bytes = check_alloc_bytes(total_scale_elems, 4, "scales.f32")?;
+            if scale_bytes > MAX_HOST_BYTES {
+                return Err(Error::invalid("pack/scales.f32 exceeds host memory budget"));
             }
-        }
+            let scales_path = pack_dir.join("scales.f32");
+            let scales_map = if scale_bytes > 0 {
+                Some(
+                    MappedFile::open(&scales_path, scale_bytes)
+                        .map_err(|_| Error::runtime("invalid pack/scales.f32"))?,
+                )
+            } else {
+                None
+            };
+            let scale_raw = scales_map.as_ref().map_or(&[][..], MappedFile::as_bytes);
+            let mut scales = try_reserve_vec::<Vec<f32>>(loaded_manifest.len(), "graph scales")?;
+            let mut s_off = 0usize;
+            for g in &loaded_manifest {
+                if g.kind == GraphKind::Linear {
+                    let b_len = check_alloc_bytes(g.in_dim, 4, "graph scale slice")?;
+                    let slice = try_copy_f32_le_bytes(&scale_raw[s_off..s_off + b_len], "graph scales", true)?;
+                    scales.push(slice);
+                    s_off += b_len;
+                } else {
+                    scales.push(Vec::new());
+                }
+            }
+            scales
+        };
 
         // Load host norms and MTP weights via zero-copy mmap and fallible slice copies.
         let host_path = pack_dir.join("host.f32");
@@ -935,9 +1221,13 @@ impl<S: TtsSession> TtsDecoder<S> {
             (take(&mut rest, mtp_elems, "mtp weight")?, take(&mut rest, cfg.cp_dim, "mtp bias")?)
         };
 
-        let embed = Table16::open(&pack_dir.join("embed.bf16"), embed_rows, cfg.talker_dim)?;
+        let embed = if opts.npu_step_a {
+            None
+        } else {
+            Some(Table16::open(&pack_dir.join("embed.bf16"), embed_rows, cfg.talker_dim)?)
+        };
 
-        let session = load_session(sp, &paths, &manifest)?;
+        let session = load_session(sp, &paths, &loaded_manifest)?;
         let load_ms = ms(t0);
 
         Ok(Self {
@@ -963,6 +1253,7 @@ impl<S: TtsSession> TtsDecoder<S> {
             next_embed,
             cfg,
             mega,
+            step_a,
             session,
             load_ms,
             fast_math: opts.fast_math,
@@ -984,6 +1275,10 @@ impl<S: TtsSession> TtsDecoder<S> {
 
     pub fn is_mega(&self) -> bool {
         self.mega
+    }
+
+    pub fn is_step_a(&self) -> bool {
+        self.step_a.is_some()
     }
 
     pub fn load_ms(&self) -> f64 {
@@ -1306,17 +1601,258 @@ impl<S: TtsSession> TtsDecoder<S> {
     }
 
     fn embed_talker(&self, id: usize, out: &mut [f32]) {
-        let row = self.embed.row(id);
+        let row = self.embed.as_ref().expect("host embed table").row(id);
         for (o, &b) in out.iter_mut().zip(row.iter()) {
             *o = kernels::bf16(b);
         }
     }
 
     fn embed_cp(&self, group_idx: usize, id: usize, out: &mut [f32]) {
-        let row = self.embed.row(self.cfg.talker_vocab + group_idx * self.cfg.cp_vocab + id);
+        let row = self
+            .embed
+            .as_ref()
+            .expect("host embed table")
+            .row(self.cfg.talker_vocab + group_idx * self.cfg.cp_vocab + id);
         for (o, &b) in out.iter_mut().zip(row.iter()) {
             *o = kernels::bf16(b);
         }
+    }
+
+    /// Run `embed_acc.dxnn` on the DX-M1 arena: rebinds `WEIGHT` to `embed_table[row_idx]`,
+    /// reads `acc_in` from `acc_slot(slot)` (uploading `upload_acc` on group 0, else `SKIP_IN`),
+    /// writes `[acc_out | row]` to `[acc_slot(slot + 1) | acc_slot(slot + 2)]`, and copies either
+    /// `row` (`read_acc == false`) or `acc_out` (`read_acc == true`) raw FP32 bytes into `dst_out`.
+    fn run_embed_acc_step_a(
+        &mut self,
+        slot: usize,
+        row_idx: usize,
+        upload_acc: Option<&[f32]>,
+        read_acc: bool,
+        dst_out: &mut [f32],
+        time: &mut Timing,
+    ) -> Result<()> {
+        let d = self.cfg.talker_dim;
+        let d_bytes = 4 * d;
+        let out_bytes = 2 * d_bytes;
+        let sa = self.step_a.as_mut().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+        let graph = sa.embed_acc_graph;
+        let input_off = sa.acc_slot(slot);
+        let row_off = (row_idx as u64)
+            .checked_mul(sa.embed_stride)
+            .ok_or_else(|| Error::range("embedding table row offset overflow"))?;
+        let upload_buf = match upload_acc {
+            Some(src) => {
+                let mut tmp = vec![0u8; d_bytes];
+                f32_to_le_bytes(src, &mut tmp);
+                Some(tmp)
+            }
+            None => None,
+        };
+        let start = Instant::now();
+        let us = self.session.arena_call(
+            ArenaCall { graph, input: input_off, row: Some(row_off) },
+            upload_buf.as_deref(),
+            Some(&mut sa.io_bytes[..out_bytes]),
+        )?;
+        time.runtime += ms(start);
+        time.device += f64::from(us) / 1000.0;
+        let slice = if read_acc { &sa.io_bytes[..d_bytes] } else { &sa.io_bytes[d_bytes..out_bytes] };
+        le_bytes_to_f32(slice, dst_out);
+        Ok(())
+    }
+
+    fn talker_step_step_a(
+        &mut self,
+        pos: usize,
+        input_embed: Option<&[f32]>,
+        run_head: bool,
+        time: &mut Timing,
+    ) -> Result<()> {
+        let d = self.cfg.talker_dim;
+        let h = self.cfg.talker_heads;
+        let kv = self.cfg.talker_kv;
+        let hd = self.cfg.talker_hd;
+        let qw = h * hd;
+        let kw = kv * hd;
+        let n = qw + 2 * kw;
+        let eps = self.cfg.rms_norm_eps;
+        let fast = self.fast_math;
+
+        if let Some(emb) = input_embed {
+            self.t_hidden.copy_from_slice(emb);
+            run_ffn_graph(&mut self.session, 0, &self.t_hidden, &mut self.t_qkv, time)?;
+        } else {
+            // Decode frame: h0 already sits in device arena at acc_slot(num_code_groups) and in self.t_hidden.
+            let qkv_bytes = 4 * n;
+            let sa = self.step_a.as_mut().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            let in_off = sa.acc_slot(self.cfg.num_code_groups);
+            let start = Instant::now();
+            let us = self.session.arena_call(
+                ArenaCall { graph: 0, input: in_off, row: None },
+                None,
+                Some(&mut sa.io_bytes[..qkv_bytes]),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            le_bytes_to_f32(&sa.io_bytes[..qkv_bytes], &mut self.t_qkv);
+        }
+
+        let (cos, sin) = self.talker_rope.slice(pos);
+        for l in 0..self.cfg.talker_layers {
+            let is_last = l + 1 == self.cfg.talker_layers;
+            let (q_slice, kv_slice) = self.t_qkv.split_at_mut(qw);
+            let (k_slice, v_slice) = kv_slice.split_at_mut(kw);
+            for head in q_slice.chunks_exact_mut(hd) {
+                kernels::rms_in_place(head, &self.talker_norms[l].q_norm, eps);
+                kernels::rotate(head, cos, sin);
+            }
+            for head in k_slice.chunks_exact_mut(hd) {
+                kernels::rms_in_place(head, &self.talker_norms[l].k_norm, eps);
+                kernels::rotate(head, cos, sin);
+            }
+            self.talker_kv.write(l, pos, k_slice, v_slice);
+
+            if is_last && !run_head {
+                break;
+            }
+
+            kernels::attend(
+                q_slice,
+                &self.talker_kv.k[l],
+                &self.talker_kv.v[l],
+                &mut self.t_probs[..=pos],
+                &mut self.t_attn,
+                kv,
+                hd,
+                fast,
+            );
+
+            run_mega_graph(
+                &mut self.session,
+                1 + l,
+                &self.t_attn,
+                &mut self.t_hidden,
+                &mut self.t_proj,
+                &mut self.t_qkv,
+                &mut self.t_past_hidden,
+                qw,
+                d,
+                n,
+                is_last,
+                time,
+            )?;
+        }
+
+        if run_head {
+            let head_idx = 1 + self.cfg.talker_layers;
+            let sa = self.step_a.as_mut().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            sa.talker_head_in[..d].copy_from_slice(&self.t_past_hidden);
+            let code0 = run_argmax_graph(
+                &mut self.session,
+                head_idx,
+                &sa.talker_head_in,
+                self.cfg.talker_vocab,
+                "t_head_argmax",
+                time,
+            )?;
+            sa.last_talker_code = code0;
+        }
+        Ok(())
+    }
+
+    fn cp_step_step_a(
+        &mut self,
+        cp_pos: usize,
+        arena_in: Option<u64>,
+        head_step: Option<usize>,
+        time: &mut Timing,
+    ) -> Result<()> {
+        let d = self.cfg.cp_dim;
+        let h = self.cfg.cp_heads;
+        let kv = self.cfg.cp_kv;
+        let hd = self.cfg.cp_hd;
+        let qw = h * hd;
+        let kw = kv * hd;
+        let n = qw + 2 * kw;
+        let eps = self.cfg.rms_norm_eps;
+        let fast = self.fast_math;
+        let cp_base = 2 + self.cfg.talker_layers;
+        let (cos, sin) = self.cp_rope.slice(cp_pos);
+
+        if let Some(in_off) = arena_in {
+            let qkv_bytes = 4 * n;
+            let sa = self.step_a.as_mut().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            let start = Instant::now();
+            let us = self.session.arena_call(
+                ArenaCall { graph: cp_base, input: in_off, row: None },
+                None,
+                Some(&mut sa.io_bytes[..qkv_bytes]),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            le_bytes_to_f32(&sa.io_bytes[..qkv_bytes], &mut self.cp_qkv);
+        } else {
+            run_ffn_graph(&mut self.session, cp_base, &self.cp_hidden, &mut self.cp_qkv, time)?;
+        }
+
+        for l in 0..self.cfg.cp_layers {
+            let is_last = l + 1 == self.cfg.cp_layers;
+            let (q_slice, kv_slice) = self.cp_qkv.split_at_mut(qw);
+            let (k_slice, v_slice) = kv_slice.split_at_mut(kw);
+            for head in q_slice.chunks_exact_mut(hd) {
+                kernels::rms_in_place(head, &self.cp_norms[l].q_norm, eps);
+                kernels::rotate(head, cos, sin);
+            }
+            for head in k_slice.chunks_exact_mut(hd) {
+                kernels::rms_in_place(head, &self.cp_norms[l].k_norm, eps);
+                kernels::rotate(head, cos, sin);
+            }
+            self.cp_kv.write(l, cp_pos, k_slice, v_slice);
+
+            if is_last && head_step.is_none() {
+                break;
+            }
+
+            kernels::attend(
+                q_slice,
+                &self.cp_kv.k[l],
+                &self.cp_kv.v[l],
+                &mut self.cp_probs[..=cp_pos],
+                &mut self.cp_attn,
+                kv,
+                hd,
+                fast,
+            );
+
+            run_mega_graph(
+                &mut self.session,
+                cp_base + 1 + l,
+                &self.cp_attn,
+                &mut self.cp_hidden,
+                &mut self.cp_proj,
+                &mut self.cp_qkv,
+                &mut self.cp_norm,
+                qw,
+                d,
+                n,
+                is_last,
+                time,
+            )?;
+        }
+
+        if let Some(s) = head_step {
+            let head_idx = cp_base + 1 + self.cfg.cp_layers + s;
+            let code_s = run_argmax_graph(
+                &mut self.session,
+                head_idx,
+                &self.cp_norm,
+                self.cfg.cp_vocab,
+                "cp_head_argmax",
+                time,
+            )?;
+            self.step_a.as_mut().expect("Step-A state").last_cp_code = code_s;
+        }
+        Ok(())
     }
 
     /// Run autoregressive greedy synthesis or teacher-forced trace capture.
@@ -1392,6 +1928,11 @@ impl<S: TtsSession> TtsDecoder<S> {
             .map_err(|_| Error::runtime("failed to allocate seen token buffer"))?;
         let mut talker_logits_out = Vec::new();
         let mut cp_logits_out = Vec::new();
+        if record_logits && self.step_a.is_some() {
+            return Err(Error::invalid(
+                "--npu-step-a runs on-device head argmax and does not materialize full logits for --trace",
+            ));
+        }
         if record_logits {
             let t_cap = target_frames
                 .checked_mul(self.cfg.talker_vocab)
@@ -1408,6 +1949,114 @@ impl<S: TtsSession> TtsDecoder<S> {
             cp_logits_out
                 .try_reserve_exact(cp_cap)
                 .map_err(|_| Error::runtime("failed to allocate cp logits trace"))?;
+        }
+
+        if self.step_a.is_some() {
+            let v = self.cfg.talker_vocab;
+            let use_rep_penalty = (repetition_penalty - 1.0).abs() > 1e-6;
+            let inv_rep_penalty = 1.0 / repetition_penalty;
+            {
+                let sa = self.step_a.as_mut().unwrap();
+                sa.talker_head_in[..d].fill(0.0);
+                sa.talker_head_in[d..d + v].fill(1.0);
+                sa.talker_head_in[d + v..d + 2 * v].fill(1.0);
+                let bias = &mut sa.talker_head_in[d + 2 * v..d + 3 * v];
+                bias.fill(0.0);
+                for slot in &mut bias[self.cfg.suppress_start..] {
+                    *slot = TALKER_SUPPRESS_BIAS;
+                }
+                bias[self.cfg.codec_eos_id] = if 0 < min_frames { TALKER_SUPPRESS_BIAS } else { 0.0 };
+            }
+
+            let t_prefill = Instant::now();
+            for p in 0..prefill_len {
+                let emb = &prompt_embeds[p * d..(p + 1) * d];
+                self.talker_step_step_a(p, Some(emb), p + 1 == prefill_len, &mut time)?;
+            }
+            let prefill_ms = ms(t_prefill);
+
+            let mut talker_ms = 0.0f64;
+            let mut cp_ms = 0.0f64;
+            let mut row_tmp = try_vec_f32(d, "step-a embed row")?;
+            let t_decode = Instant::now();
+
+            let mut frame = 0usize;
+            while frame < target_frames {
+                let code0 = if let Some(tc) = teacher_codes {
+                    usize::from(tc[frame * groups])
+                } else {
+                    self.step_a.as_ref().unwrap().last_talker_code
+                };
+                if teacher_codes.is_none() && code0 == self.cfg.codec_eos_id {
+                    break;
+                }
+                codes.push(u16::try_from(code0).map_err(|_| Error::invalid("talker code exceeds u16"))?);
+
+                {
+                    let sa = self.step_a.as_mut().unwrap();
+                    if use_rep_penalty && code0 < v {
+                        sa.talker_head_in[d + code0] = repetition_penalty;
+                        sa.talker_head_in[d + v + code0] = inv_rep_penalty;
+                    }
+                    sa.talker_head_in[d + 2 * v + self.cfg.codec_eos_id] =
+                        if frame + 1 < min_frames { TALKER_SUPPRESS_BIAS } else { 0.0 };
+                }
+
+                let t_cp = Instant::now();
+                // CP pos 0: identity copy of t_past_hidden (0.6B: talker_dim == cp_dim).
+                self.cp_hidden.copy_from_slice(&self.t_past_hidden);
+                self.cp_step_step_a(0, None, None, &mut time)?;
+
+                // CP pos 1 (group 0): embed_acc loads trail into slot 0, decodes code0 -> [slot 1: acc0, slot 2: e0].
+                let trail = if frame < trail_len { &trailing[frame * d..(frame + 1) * d] } else { pad_embed };
+                self.run_embed_acc_step_a(0, code0, Some(trail), false, &mut row_tmp, &mut time)?;
+                self.cp_hidden.copy_from_slice(&row_tmp);
+                let slot2 = self.step_a.as_ref().unwrap().acc_slot(2);
+                self.cp_step_step_a(1, Some(slot2), Some(0), &mut time)?;
+
+                for s in 0..self.cfg.residual_groups() {
+                    let code_s = if let Some(tc) = teacher_codes {
+                        usize::from(tc[frame * groups + 1 + s])
+                    } else {
+                        self.step_a.as_ref().unwrap().last_cp_code
+                    };
+                    codes.push(u16::try_from(code_s).map_err(|_| Error::invalid("residual code exceeds u16"))?);
+                    let g = s + 1;
+                    let row_idx = self.cfg.talker_vocab + s * self.cfg.cp_vocab + code_s;
+                    if s + 1 < self.cfg.residual_groups() {
+                        self.run_embed_acc_step_a(g, row_idx, None, false, &mut row_tmp, &mut time)?;
+                        self.cp_hidden.copy_from_slice(&row_tmp);
+                        let row_slot = self.step_a.as_ref().unwrap().acc_slot(g + 2);
+                        self.cp_step_step_a(s + 2, Some(row_slot), Some(s + 1), &mut time)?;
+                    } else if frame + 1 < target_frames {
+                        self.run_embed_acc_step_a(g, row_idx, None, true, &mut row_tmp, &mut time)?;
+                        self.t_hidden.copy_from_slice(&row_tmp);
+                    }
+                }
+                cp_ms += ms(t_cp);
+
+                frame += 1;
+                if frame < target_frames {
+                    let t_tk = Instant::now();
+                    self.talker_step_step_a(prefill_len + frame - 1, None, true, &mut time)?;
+                    talker_ms += ms(t_tk);
+                }
+            }
+            let decode_ms = ms(t_decode);
+
+            return Ok(TtsRun {
+                codes,
+                frames: frame,
+                prefill_tokens: prefill_len,
+                prefill_ms,
+                decode_ms,
+                talker_ms,
+                cp_ms,
+                npu_fw_ms: time.device,
+                npu_rt_ms: time.runtime,
+                talker_logits: talker_logits_out,
+                cp_logits: cp_logits_out,
+            });
         }
 
         let mut tmp_emb = try_vec_f32(d, "tmp embed")?;
@@ -1469,7 +2118,7 @@ impl<S: TtsSession> TtsDecoder<S> {
                 };
                 codes.push(u16::try_from(code_s).map_err(|_| Error::invalid("residual code exceeds u16"))?);
                 add_embed_row(
-                    &self.embed,
+                    self.embed.as_ref().expect("host embed table"),
                     self.cfg.talker_vocab + s * self.cfg.cp_vocab + code_s,
                     &mut self.next_embed,
                 );
@@ -1517,6 +2166,74 @@ fn check_slice_len(kind: &str, graph: usize, got: usize, expected: usize) -> Res
         return Err(Error::invalid(format!("graph[{graph}] {kind} buffer has {got} floats, expected {expected}")));
     }
     Ok(())
+}
+
+fn f32_to_le_bytes(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    for (&v, chunk) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+        *chunk = v.to_le_bytes();
+    }
+}
+
+fn le_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len() * 4);
+    for (o, &chunk) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+        *o = f32::from_le_bytes(chunk);
+    }
+}
+
+fn parse_argmax_output(out: &[f32], vocab: usize, label: &str) -> Result<usize> {
+    if out.len() < STEP_A_ARGMAX_CHANNELS {
+        return Err(Error::runtime(format!("{label} output too short ({} < {STEP_A_ARGMAX_CHANNELS})", out.len())));
+    }
+    let idx_f = out[STEP_A_ARGMAX_IDX_LANE];
+    if !idx_f.is_finite() || idx_f < 0.0 || idx_f.fract() != 0.0 {
+        return Err(Error::runtime(format!("{label} returned non-integer argmax index {idx_f}")));
+    }
+    let idx = idx_f as usize;
+    if idx >= vocab {
+        return Err(Error::runtime(format!("{label} returned out-of-range argmax index {idx} (vocab {vocab})")));
+    }
+    Ok(idx)
+}
+
+fn run_argmax_graph<S: TtsSession>(
+    session: &mut S,
+    graph: usize,
+    x: &[f32],
+    vocab: usize,
+    label: &str,
+    time: &mut Timing,
+) -> Result<usize> {
+    let start = Instant::now();
+    let (r, idx) = if let Some(dst) = session.direct_input_f32_mut(graph) {
+        check_slice_len("direct argmax input", graph, dst.len(), x.len())?;
+        dst[..x.len()].copy_from_slice(x);
+        let r = session.submit_direct(graph)?;
+        let y = session.direct_output_f32(graph).ok_or_else(|| Error::runtime("missing direct argmax output"))?;
+        let idx = parse_argmax_output(y, vocab, label)?;
+        (r, idx)
+    } else {
+        let in_ok = Cell::new(true);
+        let (r, res) = session.run_f32_with(
+            graph,
+            |dst| {
+                if dst.len() < x.len() {
+                    in_ok.set(false);
+                } else {
+                    dst[..x.len()].copy_from_slice(x);
+                }
+            },
+            |y| parse_argmax_output(y, vocab, label),
+        )?;
+        if !in_ok.get() {
+            return Err(Error::invalid(format!("graph[{graph}] staged argmax input buffer length mismatch")));
+        }
+        (r, res?)
+    };
+    time.runtime += ms(start);
+    time.device += f64::from(r.inf_time) / 1000.0;
+    Ok(idx)
 }
 
 fn run_linear_norm<S: TtsSession>(
@@ -2163,6 +2880,7 @@ mod tests {
             spin_us: dx_rt::DEFAULT_SPIN_US,
             fast_math: false,
             async_reap: false,
+            npu_step_a: false,
         };
         let err = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Model);
@@ -2193,6 +2911,7 @@ mod tests {
             spin_us: dx_rt::DEFAULT_SPIN_US,
             fast_math: false,
             async_reap: false,
+            npu_step_a: false,
         };
 
         for bad_sub in [Submission::Combined, Submission::Split] {
@@ -2343,6 +3062,7 @@ mod tests {
                 spin_us: dx_rt::DEFAULT_SPIN_US,
                 fast_math: false,
                 async_reap: false,
+                npu_step_a: false,
             };
             let err = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Runtime);
@@ -2359,6 +3079,7 @@ mod tests {
                 spin_us: dx_rt::DEFAULT_SPIN_US,
                 fast_math: false,
                 async_reap: false,
+                npu_step_a: false,
             };
             let err = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Runtime);
@@ -2383,6 +3104,7 @@ mod tests {
                 spin_us: dx_rt::DEFAULT_SPIN_US,
                 fast_math: false,
                 async_reap: false,
+                npu_step_a: false,
             };
             let mut dec = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap();
             let prompt = vec![0.25f32; 2 * 32];
@@ -2418,6 +3140,7 @@ mod tests {
                 spin_us: dx_rt::DEFAULT_SPIN_US,
                 fast_math: false,
                 async_reap: false,
+                npu_step_a: false,
             };
 
             let prompt = vec![0.25f32; 3 * t_dim];
@@ -2525,6 +3248,7 @@ mod tests {
                 spin_us: 1000,
                 fast_math: false,
                 async_reap: true,
+                npu_step_a: false,
             };
             let mut dec = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap();
             let staged = rows == 2;
@@ -2693,6 +3417,7 @@ mod tests {
             spin_us: dx_rt::DEFAULT_SPIN_US,
             fast_math: false,
             async_reap: false,
+            npu_step_a: false,
         };
         let mut dec = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap();
         let prompt = vec![0.25f32; 2 * 32];
@@ -2746,6 +3471,7 @@ mod tests {
                 spin_us: dx_rt::DEFAULT_SPIN_US,
                 fast_math: false,
                 async_reap: false,
+                npu_step_a: false,
             };
             assert!(open_mock(&dir.join("pack"), &dir.join("graphs"), opts).is_err());
             assert!(card.lock().unwrap().calls.is_empty(), "{tag}: must not open device on non-finite host.f32");
@@ -2775,5 +3501,307 @@ mod tests {
         let truncated = &nested[..nested.len() - 1];
         let err2 = TtsConfig::parse(truncated).unwrap_err();
         assert_eq!(err2.kind, ErrorKind::InvalidArgument);
+    }
+
+    fn build_synthetic_step_a_pack(dir: &Path) -> TtsConfig {
+        let pack = dir.join("pack");
+        let graphs = dir.join("graphs");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&graphs).unwrap();
+
+        let cfg = TtsConfig {
+            talker_layers: 2,
+            talker_dim: 64,
+            talker_ffn: 128,
+            talker_heads: 2,
+            talker_kv: 2,
+            talker_hd: 32,
+            talker_vocab: 128,
+            cp_layers: 2,
+            cp_dim: 64,
+            cp_ffn: 128,
+            cp_heads: 2,
+            cp_kv: 2,
+            cp_hd: 32,
+            cp_vocab: 64,
+            num_code_groups: 4,
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            codec_eos_id: 80,
+            suppress_start: 64,
+        };
+        let json = format!(
+            r#"{{"talker_layers":{},"talker_dim":{},"talker_ffn":{},"talker_heads":{},"talker_kv":{},"talker_hd":{},"talker_vocab":{},"cp_layers":{},"cp_dim":{},"cp_ffn":{},"cp_heads":{},"cp_kv":{},"cp_hd":{},"cp_vocab":{},"num_code_groups":{},"rope_theta":{},"rms_norm_eps":{},"codec_eos_id":{},"suppress_start":{}}}"#,
+            cfg.talker_layers,
+            cfg.talker_dim,
+            cfg.talker_ffn,
+            cfg.talker_heads,
+            cfg.talker_kv,
+            cfg.talker_hd,
+            cfg.talker_vocab,
+            cfg.cp_layers,
+            cfg.cp_dim,
+            cfg.cp_ffn,
+            cfg.cp_heads,
+            cfg.cp_kv,
+            cfg.cp_hd,
+            cfg.cp_vocab,
+            cfg.num_code_groups,
+            cfg.rope_theta,
+            cfg.rms_norm_eps,
+            cfg.codec_eos_id,
+            cfg.suppress_start
+        );
+        std::fs::write(pack.join("tts.json"), json).unwrap();
+
+        let (tq, _, tn) = cfg.talker_qkv_dims().unwrap();
+        let (cq, _, cn) = cfg.cp_qkv_dims().unwrap();
+        let manifest_text = format!(
+            "t00_qkv linear {} {tn}\n\
+             t0_mega mega {} {}\n\
+             t1_mega mega {} {}\n\
+             t_head linear {} {}\n\
+             cp0_qkv linear {} {cn}\n\
+             cp0_mega mega {} {}\n\
+             cp1_mega mega {} {}\n\
+             cp_h0 linear {} {}\n\
+             cp_h1 linear {} {}\n\
+             cp_h2 linear {} {}\n",
+            cfg.talker_dim,
+            tq + cfg.talker_dim,
+            tn + cfg.talker_dim,
+            tq + cfg.talker_dim,
+            cfg.talker_dim,
+            cfg.talker_dim,
+            cfg.talker_vocab,
+            cfg.cp_dim,
+            cq + cfg.cp_dim,
+            cn + cfg.cp_dim,
+            cq + cfg.cp_dim,
+            cfg.cp_dim,
+            cfg.cp_dim,
+            cfg.cp_vocab,
+            cfg.cp_dim,
+            cfg.cp_vocab,
+            cfg.cp_dim,
+            cfg.cp_vocab,
+        );
+        std::fs::write(pack.join("graphs.txt"), manifest_text).unwrap();
+
+        // Write host.f32 (Q/K norms still run on host in Step A); deliberately omit embed.bf16 and scales.f32.
+        let mut host = Vec::new();
+        for _ in 0..cfg.talker_layers {
+            host.extend(std::iter::repeat_n(1.0f32, cfg.talker_dim * 2 + cfg.talker_hd * 2));
+        }
+        host.extend(std::iter::repeat_n(1.0f32, cfg.talker_dim));
+        for _ in 0..cfg.cp_layers {
+            host.extend(std::iter::repeat_n(1.0f32, cfg.cp_dim * 2 + cfg.cp_hd * 2));
+        }
+        host.extend(std::iter::repeat_n(1.0f32, cfg.cp_dim));
+        write_f32(&pack.join("host.f32"), &host);
+
+        let stride = step_a_embed_stride(cfg.talker_dim) as usize;
+        let embed_rows = cfg.embed_rows().unwrap();
+        let mut table = vec![0u8; embed_rows * stride];
+        for r in 0..embed_rows {
+            table[r * stride] = ((r % 250) + 1) as u8;
+        }
+        std::fs::write(graphs.join("embed_table.bin"), &table).unwrap();
+
+        let w64 = |tag: u8| {
+            let mut w = [0u8; 64];
+            w[0] = tag;
+            w
+        };
+        write_dxnn(&graphs.join("t00_norm_qkv.dxnn"), 1, cfg.talker_dim, tn, &w64(251), 960);
+        write_dxnn(&graphs.join("t0_mega.dxnn"), 1, tq + cfg.talker_dim, tn + cfg.talker_dim, &w64(252), 960);
+        write_dxnn(&graphs.join("t1_mega.dxnn"), 1, tq + cfg.talker_dim, cfg.talker_dim, &w64(252), 960);
+        write_dxnn(
+            &graphs.join("t_head_argmax.dxnn"),
+            1,
+            cfg.talker_dim + 3 * cfg.talker_vocab,
+            STEP_A_ARGMAX_CHANNELS,
+            &w64(253),
+            960,
+        );
+        write_dxnn(&graphs.join("cp0_norm_qkv.dxnn"), 1, cfg.cp_dim, cn, &w64(254), 960);
+        write_dxnn(&graphs.join("cp0_mega.dxnn"), 1, cq + cfg.cp_dim, cn + cfg.cp_dim, &w64(255), 960);
+        write_dxnn(&graphs.join("cp1_mega.dxnn"), 1, cq + cfg.cp_dim, cfg.cp_dim, &w64(255), 960);
+        for s in 0..cfg.residual_groups() {
+            write_dxnn(
+                &graphs.join(format!("cp_h{s}_argmax.dxnn")),
+                1,
+                cfg.cp_dim,
+                STEP_A_ARGMAX_CHANNELS,
+                &w64(253),
+                960,
+            );
+        }
+        write_dxnn(
+            &graphs.join("embed_acc.dxnn"),
+            1,
+            cfg.talker_dim,
+            2 * cfg.talker_dim,
+            &vec![0u8; stride],
+            960,
+        );
+        cfg
+    }
+
+    #[test]
+    fn step_a_plan_rejects_non_mega_1_7b_and_missing_table_before_device_open() {
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        card.lock().unwrap().async_features = dx_uapi::FEATURE_ASYNC;
+
+        let dir_17b = temp_dir("step_a_17b");
+        build_synthetic_pack(&dir_17b, 64, 32, true, 1, 960);
+        let err_17b = plan_step_a(&dir_17b.join("pack"), &dir_17b.join("graphs"), Submission::Fast).unwrap_err();
+        assert_eq!(err_17b.kind, ErrorKind::InvalidArgument);
+        assert!(err_17b.message.contains("talker_dim == cp_dim"), "{err_17b}");
+
+        let dir_plain = temp_dir("step_a_plain");
+        build_synthetic_pack(&dir_plain, 64, 64, false, 1, 960);
+        let err_plain = plan_step_a(&dir_plain.join("pack"), &dir_plain.join("graphs"), Submission::Fast).unwrap_err();
+        assert_eq!(err_plain.kind, ErrorKind::InvalidArgument);
+        assert!(err_plain.message.contains("mega-block"), "{err_plain}");
+
+        let dir_notbl = temp_dir("step_a_notbl");
+        build_synthetic_step_a_pack(&dir_notbl);
+        std::fs::remove_file(dir_notbl.join("graphs/embed_table.bin")).unwrap();
+        let err_tbl = plan_step_a(&dir_notbl.join("pack"), &dir_notbl.join("graphs"), Submission::Fast).unwrap_err();
+        assert_eq!(err_tbl.kind, ErrorKind::InvalidArgument);
+        assert!(err_tbl.message.contains("embed_table.bin"), "{err_tbl}");
+
+        assert!(card.lock().unwrap().calls.is_empty(), "rejected Step-A plans must not touch device");
+        for d in [dir_17b, dir_plain, dir_notbl] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn step_a_decoder_runs_end_to_end_with_arena_embeds_penalty_and_argmax() {
+        let dir = temp_dir("step_a_run");
+        let cfg = build_synthetic_step_a_pack(&dir);
+        let d = cfg.talker_dim;
+        let v = cfg.talker_vocab;
+
+        let p = plan_step_a(&dir.join("pack"), &dir.join("graphs"), Submission::Fast).unwrap();
+        assert_eq!(p.graph_count, 11);
+        assert_eq!(p.embed_stride, step_a_embed_stride(d));
+        assert_eq!(p.embed_table_bytes, (cfg.embed_rows().unwrap() as u64) * p.embed_stride);
+        assert!(p.arena_bytes > p.embed_table_bytes);
+        assert!(p.device_bytes < RESIDENT_LIMIT);
+
+        let suppress_start = cfg.suppress_start;
+        let codec_eos_id = cfg.codec_eos_id;
+        let (card, _guard) = MockCard::install(16 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            c.async_features = dx_uapi::FEATURE_ASYNC;
+            c.exec_inf_us = Some(100);
+            let mut talker_calls = 0usize;
+            c.eval = Some(Box::new(move |slot, inp_bytes, out_bytes| {
+                let inp_f32: &[f32] = bytemuck::cast_slice(inp_bytes);
+                let out_f32: &mut [f32] = bytemuck::cast_slice_mut(out_bytes);
+                out_f32.fill(0.0);
+                if slot == 3 {
+                    // t_head_argmax: verify penalty/suppression slices on each frame.
+                    assert_eq!(inp_f32.len(), d + 3 * v);
+                    let neg_mul = &inp_f32[d..d + v];
+                    let pos_mul = &inp_f32[d + v..d + 2 * v];
+                    let bias = &inp_f32[d + 2 * v..d + 3 * v];
+                    assert_eq!(bias[suppress_start], TALKER_SUPPRESS_BIAS);
+                    assert_eq!(bias[suppress_start + 1], TALKER_SUPPRESS_BIAS);
+                    let pick = match talker_calls {
+                        0 => {
+                            assert_eq!(neg_mul[7], 1.0);
+                            assert_eq!(bias[codec_eos_id], TALKER_SUPPRESS_BIAS);
+                            7usize
+                        }
+                        1 => {
+                            assert!((neg_mul[7] - 1.25).abs() < 1e-6);
+                            assert!((pos_mul[7] - 0.8).abs() < 1e-6);
+                            assert_eq!(bias[codec_eos_id], TALKER_SUPPRESS_BIAS);
+                            11usize
+                        }
+                        2 => {
+                            assert!((neg_mul[7] - 1.25).abs() < 1e-6);
+                            assert!((neg_mul[11] - 1.25).abs() < 1e-6);
+                            assert_eq!(bias[codec_eos_id], 0.0);
+                            codec_eos_id
+                        }
+                        _ => 0usize,
+                    };
+                    talker_calls += 1;
+                    out_f32[0] = 5.0;
+                    out_f32[STEP_A_ARGMAX_IDX_LANE] = pick as f32;
+                } else if (7..=9).contains(&slot) {
+                    // cp_h0..2_argmax: return distinct code per residual group.
+                    let s = (slot - 7) as usize;
+                    out_f32[0] = 3.0;
+                    out_f32[STEP_A_ARGMAX_IDX_LANE] = (3 + s) as f32;
+                } else {
+                    for (i, o) in out_f32.iter_mut().enumerate() {
+                        *o = ((i as f32 + 1.0) * 0.01) + ((slot as f32) * 0.0001);
+                    }
+                }
+            }));
+        }
+
+        let opts = TtsOptions {
+            max_ctx: 64,
+            submission: Submission::Fast,
+            spin_us: dx_rt::DEFAULT_SPIN_US,
+            fast_math: false,
+            async_reap: false,
+            npu_step_a: true,
+        };
+        let mut dec = open_mock(&dir.join("pack"), &dir.join("graphs"), opts).unwrap();
+        assert!(dec.is_step_a());
+
+        let prompt = vec![0.25f32; 2 * d];
+        let trailing = vec![0.1f32; d];
+        let pad = vec![0.05f32; d];
+
+        // --trace (record_logits = true) is rejected explicitly under Step A.
+        let err_trace = dec.run(&prompt, &trailing, &pad, 4, 2, 1.25, None, true).unwrap_err();
+        assert_eq!(err_trace.kind, ErrorKind::InvalidArgument);
+        assert!(err_trace.message.contains("does not materialize full logits"), "{err_trace}");
+
+        // Autoregressive greedy run: frame 0 -> [7, 3, 4, 5], frame 1 -> [11, 3, 4, 5], frame 2 -> EOS (80).
+        let r = dec.run(&prompt, &trailing, &pad, 4, 2, 1.25, None, false).unwrap();
+        assert_eq!(r.frames, 2);
+        assert_eq!(r.codes, vec![7, 3, 4, 5, 11, 3, 4, 5]);
+        assert!(r.talker_logits.is_empty());
+        assert!(r.cp_logits.is_empty());
+
+        // Verify rebound embed_table.bin row tags were executed in exact codec-group order.
+        let expected_rows: Vec<usize> = vec![
+            7,
+            v + 3,
+            v + cfg.cp_vocab + 4,
+            v + 2 * cfg.cp_vocab + 5,
+            11,
+            v + 3,
+            v + cfg.cp_vocab + 4,
+            v + 2 * cfg.cp_vocab + 5,
+        ];
+        let expected_tags: Vec<u8> = expected_rows.iter().map(|&r| ((r % 250) + 1) as u8).collect();
+        let observed_embed_tags: Vec<u8> = card
+            .lock()
+            .unwrap()
+            .executed_weights
+            .iter()
+            .filter_map(|w| w.first().copied().filter(|&b| (1..=250).contains(&b)))
+            .collect();
+        assert_eq!(observed_embed_tags, expected_tags);
+
+        // Teacher forcing without logit recording also succeeds under Step A.
+        let tf = vec![2u16, 1, 2, 3, 4, 5, 6, 7];
+        let r_tf = dec.run(&prompt, &trailing, &pad, 10, 0, 1.05, Some(&tf), false).unwrap();
+        assert_eq!(r_tf.frames, 2);
+        assert_eq!(r_tf.codes, tf);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

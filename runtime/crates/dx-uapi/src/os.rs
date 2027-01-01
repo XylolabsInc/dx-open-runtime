@@ -23,7 +23,8 @@
 use crate::abi::{
     Capabilities, CapabilitiesV2, Chain, Command, DXRT_IOCTL_EXEC_BATCH, DXRT_IOCTL_EXEC_CHAIN, DXRT_IOCTL_EXEC_SUBMIT,
     DXRT_IOCTL_EXEC_SYNC, DXRT_IOCTL_EXEC_WAIT, DXRT_IOCTL_FAST_CAPS, DXRT_IOCTL_FAST_CAPS_V2, DXRT_IOCTL_FAST_PLAN,
-    DXRT_IOCTL_MESSAGE, DeviceInfo, Direction, Memory, Message, Plan, Registration, Request, Response, Transfer,
+    DXRT_IOCTL_MESSAGE, DeviceInfo, Direction, Memory, Message, Plan, Registration, Request, Response, SKIP_IN,
+    SKIP_OUT, Transfer,
 };
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -565,8 +566,9 @@ impl Device {
         Ok(response)
     }
 
-    /// FAST_PLAN. With `io`, the plan copies from and to owned buffers; otherwise it
-    /// uses the mapping.
+    /// FAST_PLAN. With `io`, active transfers use owned buffers. A skipped
+    /// direction still needs a nonzero address to select the driver's buffer mode.
+    /// Without `io`, the driver validates the whole coherent window footprint.
     pub fn install_plan(&mut self, plan: &Plan, io: Option<(Host, Host)>) -> io::Result<()> {
         self.ensure_idle()?;
         let mut p = *plan;
@@ -576,8 +578,8 @@ impl Device {
             let count = (p.count as usize).clamp(1, p.graph.len());
             let read: u64 = p.graph[..count - 1].iter().map(|g| u64::from(g.output_arena)).sum::<u64>()
                 + u64::from(p.graph[count - 1].output_bytes);
-            p.input_va = self.address(input, p.input_bytes as usize)?;
-            p.output_va = self.address(output, read as usize)?;
+            p.input_va = self.address(input, if p.flags & SKIP_IN == 0 { p.input_bytes as usize } else { 1 })?;
+            p.output_va = self.address(output, if p.flags & SKIP_OUT == 0 { read as usize } else { 1 })?;
         }
         // SAFETY: the driver reads the plan and keeps the owned addresses until close.
         check(unsafe { libc::ioctl(self.fd(), DXRT_IOCTL_FAST_PLAN as _, &mut p as *mut Plan) })

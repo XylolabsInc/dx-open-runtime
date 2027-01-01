@@ -20,7 +20,7 @@ pub(super) use mock::mock_projections;
 
 const RESIDENT_LIMIT: u64 = 7 << 29;
 
-fn check_residency(bytes: u64) -> Result<()> {
+pub(super) fn check_residency(bytes: u64) -> Result<()> {
     if bytes >= RESIDENT_LIMIT {
         return Err(Error::invalid(format!("VLA graph set exceeds the 3.5 GiB residency limit ({bytes} bytes)")));
     }
@@ -28,11 +28,42 @@ fn check_residency(bytes: u64) -> Result<()> {
 }
 
 pub(super) trait Projections: Debug + Send {
+    fn step_a(&self) -> bool {
+        false
+    }
+
     fn fused(&self, id: OpId) -> bool;
     fn run(&mut self, id: OpId, op: &Op, x: &[f32], timing: &mut Timing) -> Result<Vec<f32>>;
 
     fn run_profiled(&mut self, id: OpId, op: &Op, x: &[f32], t: &mut Timing, p: &VisionProfile) -> Result<Vec<f32>> {
         p.measure(Phase::HostLinear, || self.run(id, op, x, t))
+    }
+
+    fn run_residual(
+        &mut self,
+        _id: OpId,
+        _op: &Op,
+        _x: &[f32],
+        _residual: &[f32],
+        _timing: &mut Timing,
+    ) -> Result<Vec<f32>> {
+        Err(Error::invalid("residual-fused NPU graphs require --npu-step-a"))
+    }
+
+    fn run_residual_profiled(
+        &mut self,
+        id: OpId,
+        op: &Op,
+        x: &[f32],
+        residual: &[f32],
+        t: &mut Timing,
+        p: &VisionProfile,
+    ) -> Result<Vec<f32>> {
+        p.measure(Phase::HostLinear, || self.run_residual(id, op, x, residual, t))
+    }
+
+    fn embed_tokens(&mut self, _tokens: &[u32], _width: usize, _timing: &mut Timing) -> Result<Vec<f32>> {
+        Err(Error::invalid("NPU token embedding requires --npu-step-a"))
     }
 }
 
@@ -1011,6 +1042,7 @@ mod tests {
         };
         let x = [-1.0, 0.25, -0.5, 0.0, 1.0, -0.43, 0.382, 0.12];
         let mut runner = Runner {
+            attention: None,
             c: &c,
             layout: &layout,
             host: &host,
@@ -1039,6 +1071,7 @@ mod tests {
             scratch: projections.scratch,
         };
         let mut runner = Runner {
+            attention: None,
             c: &c,
             layout: &layout,
             host: &host,

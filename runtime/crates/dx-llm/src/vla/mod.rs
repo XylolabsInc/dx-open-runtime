@@ -13,6 +13,7 @@ mod pack;
 mod profile;
 mod projection;
 pub mod score;
+mod step_a;
 #[cfg(test)]
 mod tests;
 mod vector;
@@ -23,8 +24,8 @@ use crate::vlm::math::{Rope, gelu_tanh, rms_in_place, silu};
 use crate::{Error, Result, Timing, ms};
 use file_sums::{FileSums, exists_or_broken};
 use math::{
-    Kv, Mask, attend, attend_qkv, euler, layer_norm, layer_norm_into, patches, rope_table, rotate, shuffle,
-    time_embedding,
+    Kv, Mask, attend, attend_qkv, euler, layer_norm, layer_norm_into, patches, patches_raw, rope_table, rotate,
+    shuffle, time_embedding,
 };
 use pack::{Config, ExpertAttention, ExpertNorm, Ffn, Heads, Layer, Layout, Model, Norm, OpId, Tensors};
 use profile::{Measure, Off, Phase};
@@ -42,9 +43,11 @@ const ACTION_ROWS: usize = 64;
 const MAX_STEPS: usize = 1000;
 
 /// Projection mode. The host variant only opens the pack's host tensors and FP32 matrices.
+/// `GraphsStepA` enables the opt-in Step A NPU path (off by default) for SmolVLA-base.
 #[derive(Clone, Copy, Debug)]
 pub enum Weights<'a> {
     Graphs(&'a Path),
+    GraphsStepA(&'a Path),
     HostFp32(&'a Path),
 }
 
@@ -80,6 +83,18 @@ pub struct ActionChunk {
     pub timings: Vec<StageTiming>,
 }
 
+/// Diagnostic only. Capture one complete trajectory for independent device replay.
+#[derive(Debug, Default)]
+pub struct FlowTrace {
+    pub attention: std::collections::BTreeMap<String, Vec<f32>>,
+    pub noise: Vec<f32>,
+    pub velocity: Vec<f32>,
+    pub time_rows: Vec<f32>,
+    pub projected: Vec<f32>,
+    pub scale: Vec<f32>,
+    pub offset: Vec<f32>,
+}
+
 #[derive(Debug)]
 pub struct Vla {
     config: Config,
@@ -91,13 +106,27 @@ pub struct Vla {
 }
 
 impl Vla {
+    /// CPU oracle for testing raw patch layout before projection.
+    #[doc(hidden)]
+    pub fn camera_reference(&self, image: &Image) -> Result<(Vec<f32>, &[f32])> {
+        if image.size() != Some(image.pixels.len()) {
+            return Err(Error::invalid("invalid camera byte count"));
+        }
+        Ok((patches_raw(image, &self.config), &self.host[self.layout.vision_pos]))
+    }
+
     pub fn open(pack: &Path, weights: Weights<'_>) -> Result<Self> {
         let sums = FileSums::for_pack(pack)?;
         let config = Config::open_checked(&pack.join("vla.txt"), sums.as_ref())?;
         let layout = Layout::new(&config);
         // `token_embed.bf16` (vocab x prefix width) replaces the FP32 table; host.f32 then holds it empty.
+        // In Step A mode, token embeddings live in the device arena (`embed.dxnn` + `embed_table.bin`)
+        // and `token_embed.bf16` is not mapped on the host.
         let bf16_path = pack.join("token_embed.bf16");
-        let token_embed = if exists_or_broken(&bf16_path) {
+        let has_bf16 = exists_or_broken(&bf16_path);
+        let token_embed = if matches!(weights, Weights::GraphsStepA(_)) {
+            None
+        } else if has_bf16 {
             let table = Table16::open(&bf16_path, config.vocab, config.prefix.width)?;
             if let Some(sums) = &sums {
                 sums.check(&bf16_path, table.as_bytes())?;
@@ -117,7 +146,7 @@ impl Vla {
         let host = Tensors::open_checked(
             &pack.join("host.f32"),
             layout.host.iter().enumerate().map(|(i, (name, count))| {
-                (name.as_str(), if token_embed.is_some() && i == layout.token_embed { 0 } else { *count })
+                (name.as_str(), if has_bf16 && i == layout.token_embed { 0 } else { *count })
             }),
             sums.as_ref(),
         )?;
@@ -128,6 +157,9 @@ impl Vla {
         }
         let projections: Box<dyn Projections> = match weights {
             Weights::Graphs(dir) => Box::new(DeviceProjections::open(pack, dir, &layout, sums.as_ref())?),
+            Weights::GraphsStepA(dir) => {
+                Box::new(step_a::StepAProjections::open(pack, dir, &config, &layout, sums.as_ref())?)
+            }
             Weights::HostFp32(file) => {
                 // Host FP32 weights may lie outside the pack: check them only when listed.
                 let host_sums = sums.as_ref().filter(|s| s.lists(file));
@@ -148,6 +180,17 @@ impl Vla {
         }
         match weights {
             Weights::HostFp32(file) => files.push(file.to_path_buf()),
+            Weights::GraphsStepA(dir) => {
+                files.push(dir.to_path_buf());
+                if let Ok(config) = Config::open(&pack.join("vla.txt")) {
+                    let layout = Layout::new(&config);
+                    files.extend(step_a::input_files(pack, dir, &layout));
+                } else {
+                    files.push(pack.join(step_a::STEP_A_MANIFEST));
+                    files.push(dir.join(step_a::EMBED_GRAPH));
+                    files.push(dir.join(step_a::EMBED_TABLE));
+                }
+            }
             Weights::Graphs(dir) => {
                 files.push(dir.to_path_buf());
                 for name in [
@@ -220,7 +263,7 @@ impl Vla {
     }
 
     pub fn infer(&mut self, obs: &Observation, options: InferenceOptions) -> Result<ActionChunk> {
-        self.infer_with(obs, options, &Off)
+        self.infer_with(obs, options, &Off, None)
     }
 
     /// Run one observation and collect a detailed profile of its vision stage.
@@ -230,8 +273,15 @@ impl Vla {
         options: InferenceOptions,
     ) -> Result<(ActionChunk, VisionProfile)> {
         let profile = VisionProfile::default();
-        let chunk = self.infer_with(obs, options, &profile)?;
+        let chunk = self.infer_with(obs, options, &profile, None)?;
         Ok((chunk, profile))
+    }
+
+    /// Materialize the inputs and reference outputs of the flow graphs, outside measurements.
+    pub fn trace_flow(&mut self, obs: &Observation, options: InferenceOptions) -> Result<(ActionChunk, FlowTrace)> {
+        let mut trace = FlowTrace::default();
+        let chunk = self.infer_with(obs, options, &Off, Some(&mut trace))?;
+        Ok((chunk, trace))
     }
 
     fn infer_with(
@@ -239,6 +289,7 @@ impl Vla {
         obs: &Observation,
         options: InferenceOptions,
         profile: &impl Measure,
+        mut trace: Option<&mut FlowTrace>,
     ) -> Result<ActionChunk> {
         let c = &self.config;
         let steps = options.steps.unwrap_or(c.steps);
@@ -253,6 +304,7 @@ impl Vla {
             token_embed: self.token_embed.as_ref(),
             projections: self.projections.as_mut(),
             exact: self.exact_host_math,
+            attention: trace.as_ref().map(|_| Default::default()),
         };
         let stage = Instant::now();
         let mut prefix = runner.vision_cameras(&obs.cameras, &mut t, profile)?;
@@ -270,12 +322,26 @@ impl Vla {
 
         let mut x = obs.noise.clone().unwrap_or_else(|| seeded_noise(options.seed, CHUNK_ROWS * c.action_pad));
         let noise_fingerprint = observation::fingerprint(x.iter().flat_map(|v| v.to_le_bytes()));
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.noise.clone_from(&x);
+            trace.scale.extend_from_slice(&self.host[self.layout.action_scale]);
+            trace.offset.extend_from_slice(&self.host[self.layout.action_offset]);
+        }
         euler(
             &mut x,
             steps,
-            |time, x, t| runner.velocity(x, time, &cache, &rope, prefix_rows, t),
+            |time, x, t| {
+                let v = runner.velocity(x, time, &cache, &rope, prefix_rows, t, trace.as_deref_mut())?;
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.velocity.extend_from_slice(&v);
+                }
+                Ok(v)
+            },
             |step, time| timings.push(StageTiming { stage: Stage::Denoise(step + 1), time }),
         )?;
+        if let (Some(trace), Some(rows)) = (trace, runner.attention) {
+            trace.attention = rows;
+        }
         if x.iter().any(|x| !x.is_finite()) {
             return Err(Error::runtime("non-finite flow state"));
         }
@@ -306,6 +372,7 @@ struct Runner<'a> {
     token_embed: Option<&'a Table16>,
     projections: &'a mut dyn Projections,
     exact: bool,
+    attention: Option<std::collections::BTreeMap<String, Vec<f32>>>,
 }
 
 impl Runner<'_> {
@@ -325,8 +392,44 @@ impl Runner<'_> {
             return Err(Error::runtime(format!("non-finite output of {}", op.name)));
         }
         // Unfused row graphs are bias-free on both passes. Add the host bias once to the combined result.
-        if let Some(id) = op.bias {
+        // In Step A mode every linear graph folds its bias into the M1A hardware prefix.
+        if !self.projections.step_a()
+            && let Some(id) = op.bias
+        {
             p.measure(Phase::Copy, || add_rows(&mut output, &self.host[id]));
+        }
+        if let Some(rows) = &mut self.attention
+            && matches!(
+                op.name.as_str(),
+                "vision_00_qkv" | "prefix_00_qkv" | "expert_00_qkv" | "expert_01_q" | "expert_01_k" | "expert_01_v"
+            )
+            && !rows.contains_key(&op.name)
+        {
+            rows.insert(op.name.clone(), output.clone());
+        }
+        Ok(output)
+    }
+
+    fn project_residual(&mut self, id: OpId, x: &[f32], residual: &[f32], timing: &mut Timing) -> Result<Vec<f32>> {
+        self.project_residual_with(id, x, residual, timing, &Off)
+    }
+
+    fn project_residual_with(
+        &mut self,
+        id: OpId,
+        x: &[f32],
+        residual: &[f32],
+        timing: &mut Timing,
+        p: &impl Measure,
+    ) -> Result<Vec<f32>> {
+        let op = &self.layout.ops[id];
+        debug_assert!(!x.is_empty() && x.len().is_multiple_of(op.input));
+        if !vector::all_finite(x) || !vector::all_finite(residual) {
+            return Err(Error::runtime(format!("non-finite input to {}", op.name)));
+        }
+        let output = p.project_residual(self.projections, id, op, x, residual, timing)?;
+        if !vector::all_finite(&output) {
+            return Err(Error::runtime(format!("non-finite output of {}", op.name)));
         }
         Ok(output)
     }
@@ -386,6 +489,30 @@ impl Runner<'_> {
         self.project_with(ffn.down, &hidden, timing, p)
     }
 
+    fn ffn_residual_with(&mut self, ffn: &Ffn, x: &[f32], timing: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
+        if self.projections.fused(ffn.fused) {
+            return self.project_with(ffn.fused, x, timing, p);
+        }
+        let mut up = self.project_with(ffn.up, x, timing, p)?;
+        if ffn.split == 0 {
+            p.measure(Phase::Gelu, || vector::gelu(&mut up, self.exact));
+            return self.project_residual_with(ffn.down, &up, x, timing, p);
+        }
+        let f = ffn.split;
+        let activation = match self.c.model {
+            Model::SmolVla => silu,
+            Model::Pi05 => gelu_tanh,
+        };
+        let mut hidden = vec![0.0; up.len() / 2];
+        hidden.par_chunks_exact_mut(f).zip(up.par_chunks_exact(2 * f)).for_each(|(y, row)| {
+            let (gate, up) = row.split_at(f);
+            for ((y, &g), &u) in y.iter_mut().zip(gate).zip(up) {
+                *y = activation(g) * u;
+            }
+        });
+        self.project_residual_with(ffn.down, &hidden, x, timing, p)
+    }
+
     fn finish_layer(
         &mut self,
         x: &mut [f32],
@@ -414,6 +541,21 @@ impl Runner<'_> {
     fn vision(&mut self, image: &Image, t: &mut Timing, p: &impl Measure) -> Result<Vec<f32>> {
         let c = self.c;
         let layout = self.layout;
+        if self.projections.step_a() {
+            let input = p.measure(Phase::Patches, || patches_raw(image, c));
+            let mut x = self.project_residual_with(layout.patches, &input, &self.host[layout.vision_pos], t, p)?;
+            drop(input);
+            let heads = Heads { q: c.vision_heads, kv: c.vision_heads, dim: c.vision.width / c.vision_heads };
+            for layer in &layout.vision {
+                let qkv = self.project_with(layer.qkv, &x, t, p)?;
+                let att = math::attend_vision(&qkv, heads, self.exact, p);
+                drop(qkv);
+                x = self.project_residual_with(layer.out, &att, &x, t, p)?;
+                x = self.ffn_residual_with(&layer.ffn, &x, t, p)?;
+            }
+            let tokens = p.measure(Phase::Shuffle, || shuffle(x, c.grid(), c.vision.width, c.shuffle));
+            return self.project_with(layout.connector, &tokens, t, p);
+        }
         let input = p.measure(Phase::Patches, || patches(image, c));
         let mut x = self.project_with(layout.patches, &input, t, p)?;
         drop(input);
@@ -437,6 +579,15 @@ impl Runner<'_> {
     fn embed_prefix(&mut self, obs: &Observation, prefix: &mut Vec<f32>, t: &mut Timing) -> Result<()> {
         let c = self.c;
         let w = c.prefix.width;
+        if self.projections.step_a() {
+            prefix.extend(self.projections.embed_tokens(&obs.tokens, w, t)?);
+            if let Some(state) = &self.layout.state {
+                let mut input = vec![0.0; c.state_pad];
+                input[..obs.state.len()].copy_from_slice(&obs.state);
+                prefix.extend(self.project(state.op, &input, t)?);
+            }
+            return Ok(());
+        }
         if let Some(table) = self.token_embed {
             for &token in &obs.tokens {
                 prefix.extend(table.row(token as usize).iter().map(|&v| bf16(v) * c.text_gain));
@@ -469,13 +620,22 @@ impl Runner<'_> {
             Model::SmolVla => Mask::StateLast,
             Model::Pi05 => Mask::Full,
         };
-        let mut normed = Vec::with_capacity(x.len());
+        let mut normed = Vec::with_capacity(if self.projections.step_a() { 0 } else { x.len() });
         for (i, layer) in layout.prefix.iter().enumerate() {
-            normed.clone_from(&x);
-            self.norm(&mut normed, &layer.attn_norm, c.prefix.eps);
-            let mut qkv = self.project(layer.qkv, &normed, t)?;
+            let mut qkv = if self.projections.step_a() {
+                self.project(layer.qkv, &x, t)?
+            } else {
+                normed.clone_from(&x);
+                self.norm(&mut normed, &layer.attn_norm, c.prefix.eps);
+                self.project(layer.qkv, &normed, t)?
+            };
             let (att, kv) = attend_qkv(&mut qkv, h, rope, None, mask, self.exact);
-            self.finish_layer(&mut x, layer, &att, c.prefix.eps, t, &Off)?;
+            if self.projections.step_a() {
+                x = self.project_residual(layer.out, &att, &x, t)?;
+                x = self.ffn_residual_with(&layer.ffn, &x, t, &Off)?;
+            } else {
+                self.finish_layer(&mut x, layer, &att, c.prefix.eps, t, &Off)?;
+            }
             if cache.len() < layout.expert.len() && c.prefix_layer(cache.len()) == i {
                 match layout.expert[cache.len()].attention {
                     ExpertAttention::Joint(_) => cache.push(kv),
@@ -539,6 +699,7 @@ impl Runner<'_> {
         rope: &[Rope],
         prefix_rows: usize,
         t: &mut Timing,
+        trace: Option<&mut FlowTrace>,
     ) -> Result<Vec<f32>> {
         let c = self.c;
         let layout = self.layout;
@@ -546,6 +707,10 @@ impl Runner<'_> {
         let h = c.heads;
         let mut x = self.project(layout.action_in, noisy, t)?;
         let mut cond = time_embedding(time, w, c.min_period, c.max_period);
+        if let Some(trace) = trace {
+            trace.projected.extend_from_slice(&x);
+            trace.time_rows.extend_from_slice(&cond);
+        }
         match c.model {
             Model::SmolVla => {
                 let mut joined = Vec::with_capacity(CHUNK_ROWS * 2 * w);
@@ -564,30 +729,54 @@ impl Runner<'_> {
             Model::SmolVla => Mask::Causal,
             Model::Pi05 => Mask::Full,
         };
-        let mut normed = Vec::with_capacity(x.len());
+        let mut normed = Vec::with_capacity(if self.projections.step_a() { 0 } else { x.len() });
         for (layer, prefix) in layout.expert.iter().zip(cache) {
-            normed.clone_from(&x);
-            let gate = self.conditioned_norm(&mut normed, &layer.attn_norm, &cond, t)?;
-            let att = match layer.attention {
-                ExpertAttention::Cross { query, .. } => {
-                    let mut q = self.project(query, &normed, t)?;
-                    // Cross-attention uses positions relative to the start of the suffix.
-                    rotate(&mut q, h.query(), h.dim, rope);
-                    attend(&q, h, None, prefix, Mask::Full, self.exact)
-                }
-                ExpertAttention::Joint(qkv) => {
-                    let mut rows = self.project(qkv, &normed, t)?;
-                    attend_qkv(&mut rows, h, &rope[prefix_rows..], Some(prefix), mask, self.exact).0
-                }
+            let (att, gate) = if self.projections.step_a() {
+                let att = match layer.attention {
+                    ExpertAttention::Cross { query, .. } => {
+                        let mut q = self.project(query, &x, t)?;
+                        // Cross-attention uses positions relative to the start of the suffix.
+                        rotate(&mut q, h.query(), h.dim, rope);
+                        attend(&q, h, None, prefix, Mask::Full, self.exact)
+                    }
+                    ExpertAttention::Joint(qkv) => {
+                        let mut rows = self.project(qkv, &x, t)?;
+                        attend_qkv(&mut rows, h, &rope[prefix_rows..], Some(prefix), mask, self.exact).0
+                    }
+                };
+                (att, None)
+            } else {
+                normed.clone_from(&x);
+                let gate = self.conditioned_norm(&mut normed, &layer.attn_norm, &cond, t)?;
+                let att = match layer.attention {
+                    ExpertAttention::Cross { query, .. } => {
+                        let mut q = self.project(query, &normed, t)?;
+                        // Cross-attention uses positions relative to the start of the suffix.
+                        rotate(&mut q, h.query(), h.dim, rope);
+                        attend(&q, h, None, prefix, Mask::Full, self.exact)
+                    }
+                    ExpertAttention::Joint(qkv) => {
+                        let mut rows = self.project(qkv, &normed, t)?;
+                        attend_qkv(&mut rows, h, &rope[prefix_rows..], Some(prefix), mask, self.exact).0
+                    }
+                };
+                (att, gate)
             };
-            let mut delta = self.project(layer.out, &att, t)?;
-            add_residual(&mut x, &delta, gate.as_deref());
-            delta.copy_from_slice(&x);
-            let gate = self.conditioned_norm(&mut delta, &layer.ffn_norm, &cond, t)?;
-            let delta = self.ffn(&layer.ffn, &delta, t)?;
-            add_residual(&mut x, &delta, gate.as_deref());
+            if self.projections.step_a() {
+                x = self.project_residual(layer.out, &att, &x, t)?;
+                x = self.ffn_residual_with(&layer.ffn, &x, t, &Off)?;
+            } else {
+                let mut delta = self.project(layer.out, &att, t)?;
+                add_residual(&mut x, &delta, gate.as_deref());
+                delta.copy_from_slice(&x);
+                let gate = self.conditioned_norm(&mut delta, &layer.ffn_norm, &cond, t)?;
+                let delta = self.ffn(&layer.ffn, &delta, t)?;
+                add_residual(&mut x, &delta, gate.as_deref());
+            }
         }
-        self.conditioned_norm(&mut x, &layout.expert_norm, &cond, t)?;
+        if !self.projections.step_a() {
+            self.conditioned_norm(&mut x, &layout.expert_norm, &cond, t)?;
+        }
         self.project(layout.action_out, &x, t)
     }
 
@@ -624,5 +813,30 @@ fn add_residual(x: &mut [f32], delta: &[f32], gate: Option<&[f32]>) {
 fn add(x: &mut [f32], delta: &[f32]) {
     for (x, &d) in x.iter_mut().zip(delta) {
         *x += d;
+    }
+}
+
+impl FlowTrace {
+    /// Independent reference for the first vision and prefix attention,
+    /// and the first joint and cross layers at the first Euler step.
+    #[doc(hidden)]
+    pub fn attention_reference(&self) -> (Vec<f32>, Vec<f32>) {
+        let r = &self.attention;
+        let h = Heads { q: 15, kv: 5, dim: 64 };
+        let vh = Heads { q: 12, kv: 12, dim: 64 };
+        let mut p = r["prefix_00_qkv"].clone();
+        let mut j = r["expert_00_qkv"].clone();
+        let mut c = r["expert_01_q"].clone();
+        let rows = p.len() / 1600;
+        let rope = rope_table(64, 10000., rows + 50);
+        let mut out = math::attend_vision(&r["vision_00_qkv"], vh, true, &Off);
+        let (a, kv) = attend_qkv(&mut p, h, &rope, None, Mask::StateLast, true);
+        out.extend(a);
+        out.extend(attend_qkv(&mut j, h, &rope[rows..], Some(&kv), Mask::Causal, true).0);
+        let pair = Kv::new(&r["expert_01_k"], &r["expert_01_v"], h);
+        rotate(&mut c, 960, 64, &rope);
+        out.extend(attend(&c, h, None, &pair, Mask::Full, true));
+        let table = rope.into_iter().flat_map(|r| r.cos.into_iter().chain(r.sin)).collect();
+        (out, table)
     }
 }

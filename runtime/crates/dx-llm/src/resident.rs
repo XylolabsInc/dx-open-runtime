@@ -3,6 +3,20 @@
 //! Qwen3 decode with resident projections, activations and FP32 KV.
 //! The host selects row addresses. A schedule is checked before device open.
 
+pub mod ling3_full;
+pub mod ling3_kda;
+pub mod ling3_mla;
+pub mod ling3_moe;
+pub mod openpilot;
+pub mod qwen3_vl;
+pub mod qwen3_vl_full;
+pub mod qwen3_vl_vision;
+pub mod smolvla;
+pub mod smolvla_attention;
+pub mod smolvla_camera;
+pub mod smolvla_prefix;
+pub mod tts;
+
 use crate::{Engine, Error, Residency, Result, Timing, check_quant, dense::Dimensions, ms, pack};
 use dx_rt::{DType, ResidentCall, ResidentSession, SessionPlan};
 use std::{
@@ -13,7 +27,7 @@ use std::{
     time::Instant,
 };
 
-const LIMIT: u64 = (4096 - 80) << 20;
+pub(crate) const LIMIT: u64 = (4096 - 80) << 20;
 const HD: usize = 128;
 const GUARD: usize = 64; // unused input of row-transfer graphs, in FP32 words
 

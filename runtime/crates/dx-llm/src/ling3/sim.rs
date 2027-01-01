@@ -43,8 +43,9 @@ pub struct SimDevice {
     work: PathBuf,
     trace: Option<Trace>,
     graphs: Vec<SimGraph>,
-    /// Every expert table, laid out as [`super::device::arena_tables`] does.
+    /// Every expert table (and optional embedding table), laid out as [`super::device::arena_tables`] does.
     tables: Vec<SimTable>,
+    embed_base: Option<u64>,
     /// Calls run and their wall milliseconds.
     pub calls: usize,
     pub ms: f64,
@@ -59,7 +60,7 @@ struct SimTable {
 }
 
 /// Table bases at 4 KiB boundaries from the table files' sizes (nothing is read).
-fn table_bases(m: &Manifest) -> Result<(Vec<Option<u64>>, Vec<SimTable>)> {
+fn table_bases(m: &Manifest) -> Result<(Vec<Option<u64>>, Vec<SimTable>, Option<u64>)> {
     let (mut bases, mut tables, mut at) = (Vec::new(), Vec::new(), 0u64);
     for l in &m.layers {
         match &l.experts {
@@ -74,7 +75,18 @@ fn table_bases(m: &Manifest) -> Result<(Vec<Option<u64>>, Vec<SimTable>)> {
             }
         }
     }
-    Ok((bases, tables))
+    let embed_base = match m.embed.as_ref().and_then(|e| e.table.as_ref()) {
+        None => None,
+        Some(path) => {
+            let len = std::fs::metadata(path)
+                .map_err(|err| Error::system(&path.display().to_string(), &err))?
+                .len();
+            let base = at;
+            tables.push(SimTable { base, bytes: len, file: path.clone() });
+            Some(base)
+        }
+    };
+    Ok((bases, tables, embed_base))
 }
 
 /// Run one call: `sim` is a program, or the Unix socket of a server that takes the same arguments as one
@@ -116,7 +128,7 @@ impl SimDevice {
                 weight: u64::from(g.weight.size),
             });
         }
-        let (bases, mut tables) = table_bases(m)?;
+        let (bases, mut tables, embed_base) = table_bases(m)?;
         for t in &mut tables {
             t.file = absolute(&t.file)?;
         }
@@ -126,10 +138,29 @@ impl SimDevice {
             trace: trace.map(|t| Trace::new(t, m)).transpose()?,
             graphs,
             tables,
+            embed_base,
             calls: 0,
             ms: 0.0,
         };
         Ok((dev, bases))
+    }
+
+    /// Arena base offset of the pre-built FP32 embedding table file, if the manifest named one.
+    pub fn embed_base(&self) -> Option<u64> {
+        self.embed_base
+    }
+
+    /// Register an FP32 embedding table file (synthesized once from the checkpoint) in the simulator's
+    /// virtual arena and return its base offset.
+    pub fn register_embed_table(&mut self, file: PathBuf) -> Result<u64> {
+        let absolute = std::path::absolute(&file).map_err(|e| Error::system(&file.display().to_string(), &e))?;
+        let len = std::fs::metadata(&absolute)
+            .map_err(|e| Error::system(&absolute.display().to_string(), &e))?
+            .len();
+        let base = self.tables.iter().map(|t| (t.base + t.bytes).next_multiple_of(4096)).max().unwrap_or(0);
+        self.tables.push(SimTable { base, bytes: len, file: absolute });
+        self.embed_base = Some(base);
+        Ok(base)
     }
 
     fn graph(&self, graph: usize) -> Result<&SimGraph> {
@@ -236,8 +267,23 @@ pub fn open_sim(
     let m = Manifest::load(&path)?.without_slots();
     let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
-    let (dev, bases) = SimDevice::new(&m, sim, work, trace)?;
-    let npu = DeviceNpu::new(&m, &cfg, dev, &bases)?;
+    let (mut dev, bases) = SimDevice::new(&m, sim, work, trace)?;
+    let embed_base = if m.embed.is_some() {
+        match dev.embed_base() {
+            Some(b) => Some(b),
+            None => {
+                let table_path = work.join("embed_table.bin");
+                let bytes: Vec<u8> =
+                    w.embed.iter().flat_map(|&b| crate::kernels::bf16(b).to_le_bytes()).collect();
+                std::fs::write(&table_path, &bytes)
+                    .map_err(|e| Error::system(&table_path.display().to_string(), &e))?;
+                Some(dev.register_embed_table(table_path)?)
+            }
+        }
+    } else {
+        None
+    };
+    let npu = DeviceNpu::new_with_embed(&m, &cfg, dev, &bases, embed_base)?;
     Ok((cfg, w, npu))
 }
 
@@ -287,9 +333,10 @@ mod tests {
             e("b.bin")
         );
         let m = Manifest::parse(&text, &dir).unwrap();
-        let (bases, tables) = table_bases(&m).unwrap();
+        let (bases, tables, embed_base) = table_bases(&m).unwrap();
         assert_eq!(bases, [None, Some(0), Some(8192)]);
         assert_eq!(tables.iter().map(|t| (t.base, t.bytes)).collect::<Vec<_>>(), [(0, 5000), (8192, 4096)]);
+        assert_eq!(embed_base, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

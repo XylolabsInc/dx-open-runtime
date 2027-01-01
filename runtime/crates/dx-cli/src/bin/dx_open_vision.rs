@@ -6,7 +6,7 @@
 mod version;
 
 use dx_llm::ctc::LinearBackend;
-use dx_llm::vision::{VisionEncoder, VisionTiming};
+use dx_llm::vision::{StepABackend, VisionEncoder, VisionTiming};
 use dx_llm::{Error, Result, Submission};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -18,7 +18,7 @@ use std::time::Duration;
 const TOOL: &str = env!("CARGO_BIN_NAME");
 const USAGE: &str = concat!(
     env!("CARGO_BIN_NAME"),
-    " --pack DIR (--graphs DIR [--sim DXCC_SIM] | --fp32 DENSE.bf16)
+    " --pack DIR (--graphs DIR [--sim DXCC_SIM] [--npu-step-a] | --fp32 DENSE.bf16)
                --pixels F.f32 [--pixels F.f32 ...] --output DIR [--repeat N] [--threads N]
                [--model-config CONFIG.json] [--split|--v2|--fast] [--spin-us N] [--allow-generic-build]"
 );
@@ -32,6 +32,7 @@ struct Options {
     model_config: Option<PathBuf>,
     sim: Option<PathBuf>,
     fp32: Option<PathBuf>,
+    npu_step_a: bool,
     repeat: usize,
     threads: usize,
     submission: Submission,
@@ -44,7 +45,7 @@ impl Options {
         let (mut pack, mut graphs, mut output, mut model_config, mut sim, mut fp32) =
             (None, None, None, None, None, None);
         let (mut repeat, mut threads, mut spin_us) = (1, 1, 0);
-        let (mut submission, mut allow_generic_build) = (Submission::Automatic, false);
+        let (mut submission, mut allow_generic_build, mut npu_step_a) = (Submission::Automatic, false, false);
         let mut pixels = Vec::new();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -61,6 +62,7 @@ impl Options {
                 "--model-config" => model_config = Some(value()?.into()),
                 "--sim" => sim = Some(value()?.into()),
                 "--fp32" => fp32 = Some(value()?.into()),
+                "--npu-step-a" => npu_step_a = true,
                 "--repeat" => repeat = positive(&flag, &value()?)?,
                 "--threads" => threads = positive(&flag, &value()?)?,
                 "--spin-us" => spin_us = value()?.parse().map_err(|_| Error::invalid("invalid --spin-us"))?,
@@ -75,6 +77,9 @@ impl Options {
         if sim.is_some() && fp32.is_some() {
             return Err(Error::invalid("choose one of --sim and --fp32"));
         }
+        if npu_step_a && (graphs.is_none() || fp32.is_some()) {
+            return Err(Error::invalid("--npu-step-a requires --graphs (cannot be combined with --fp32)"));
+        }
         if (graphs.is_none() && fp32.is_none()) || pixels.is_empty() {
             return Err(Error::invalid(USAGE));
         }
@@ -86,6 +91,7 @@ impl Options {
             model_config,
             sim,
             fp32,
+            npu_step_a,
             repeat,
             threads,
             submission,
@@ -145,6 +151,43 @@ fn run(o: Options) -> Result<()> {
         vision.read_pixels(path)?;
     }
     let mut work = SimWork(None);
+    let device = if o.fp32.is_some() {
+        "host"
+    } else if o.sim.is_some() || dx_rt::SIMULATED {
+        "simulated"
+    } else {
+        "card"
+    };
+    dx_llm::driver::write_path_info(Some(&o.output), TOOL, device, &[vision.attention_path()])?;
+
+    if o.npu_step_a {
+        let graphs = o.graphs.as_deref().ok_or_else(|| Error::invalid(USAGE))?;
+        let mut backend: Box<dyn StepABackend + '_> = match &o.sim {
+            Some(sim) => {
+                let dir = o.output.join(format!("sim-work-{}", std::process::id()));
+                fs::create_dir(&dir).map_err(|e| Error::system(&format!("mkdir {}", dir.display()), &e))?;
+                Box::new(vision.sim_step_a_backend(sim, graphs, work.0.insert(dir))?)
+            }
+            None => Box::new(vision.device_step_a_backend(graphs, o.submission, o.spin_us)?),
+        };
+        for (path, output) in o.pixels.iter().zip(&outputs) {
+            let pixels = vision.read_pixels(path)?;
+            for rep in 1..=o.repeat {
+                let (embeddings, timing) = vision.encode_step_a_with_backend(&mut *backend, &pixels)?;
+                if rep == 1 {
+                    File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(output)
+                        .and_then(|mut file| file.write_all(bytemuck::cast_slice(&embeddings.data)))
+                        .map_err(|e| Error::system(&format!("write {}", output.display()), &e))?;
+                }
+                print_timing(path, rep, timing);
+            }
+        }
+        return Ok(());
+    }
+
     let mut backend: Box<dyn LinearBackend + '_> = match (&o.fp32, &o.sim, &o.graphs) {
         (Some(dense), _, _) => Box::new(vision.fp32_backend(dense)?),
         (_, Some(sim), Some(graphs)) => {
@@ -156,14 +199,6 @@ fn run(o: Options) -> Result<()> {
         _ => return Err(Error::invalid(USAGE)),
     };
 
-    let device = if o.fp32.is_some() {
-        "host"
-    } else if o.sim.is_some() || dx_rt::SIMULATED {
-        "simulated"
-    } else {
-        "card"
-    };
-    dx_llm::driver::write_path_info(Some(&o.output), TOOL, device, &[vision.attention_path()])?;
     for (path, output) in o.pixels.iter().zip(&outputs) {
         let pixels = vision.read_pixels(path)?;
         for rep in 1..=o.repeat {
@@ -243,8 +278,20 @@ mod tests {
         assert_eq!((opts.repeat, opts.threads, opts.pixels.len()), (2, 3, 2));
         assert_eq!(opts.model_config, Some(PathBuf::from("cfg")));
         assert!(opts.graphs.is_none());
+        assert!(!opts.npu_step_a);
         assert!(parse(&["--threads", "0"]).is_err());
         assert!(parse(&["--sim", "sim"]).is_err());
+        assert!(parse(&["--npu-step-a"]).is_err());
+    }
+
+    #[test]
+    fn npu_step_a_flag_is_off_by_default_and_opt_in_with_graphs() {
+        let base = ["--pack", "p", "--graphs", "g", "--pixels", "a.f32", "--output", "out"];
+        let parse = |extra: &[&str]| Options::parse(base.iter().chain(extra).map(|s| (*s).into()));
+        let default_opts = parse(&[]).unwrap().unwrap();
+        assert!(!default_opts.npu_step_a);
+        let step_a_opts = parse(&["--npu-step-a"]).unwrap().unwrap();
+        assert!(step_a_opts.npu_step_a);
     }
 
     #[test]

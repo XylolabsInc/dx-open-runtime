@@ -163,8 +163,8 @@ impl Device {
     }
 
     #[cfg(all(not(test), feature = "sim"))]
-    pub fn install_bound(&mut self, plan: &Plan, original: u32) -> Result<()> {
-        self.os.install_bound_plan(plan, original).map_err(|e| Error::system("FAST_PLAN", &e))
+    pub fn install_bound(&mut self, plan: &Plan, io: Option<(Host, Host)>, original: u32) -> Result<()> {
+        self.os.install_bound_plan(plan, io, original).map_err(|e| Error::system("FAST_PLAN", &e))
     }
 
     /// Plans started so far.

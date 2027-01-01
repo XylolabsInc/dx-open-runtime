@@ -43,3 +43,8 @@ held-out activations beyond the calibration range.
 
 The smoke test runs on the host. It verifies format admission and numerical
 execution of the synthetic model through both runtime paths.
+
+The DX-M1 bundle generated with compiler v0.13.0 also ran on one DX-M1 card
+with runtime v0.18.0. The card and runtime simulator produced identical
+4,096-byte outputs across four frames. The minimum cosine similarity to FP32
+was 0.999961. The npu40 test remains a simulation check.

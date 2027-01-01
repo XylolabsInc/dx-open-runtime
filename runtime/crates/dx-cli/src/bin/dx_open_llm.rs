@@ -17,6 +17,7 @@ use dx_llm::{
     DeviceOptions, Engine, Error, KvDtype, Numerics, Profiler, Result, Submission, dense, lfm3, moe, npu_attn, resident,
 };
 use std::collections::BTreeSet;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use std::time::Instant;
 const USAGE: &str = concat!(
     env!("CARGO_BIN_NAME"),
     " --pack DIR --graphs DIR --output DIR --ids FILE [--ids FILE ...]
-            [--resident-dir DIR | --hybrid | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
+            [--resident-dir DIR | --hybrid | --npu-step-a [--step-a-dir DIR] | --npu-attn DIR [--npu-attn-group | --npu-attn-layer]]
             [--lfm3] [--fp32 FILE]
             [--plan] [--embed [--planes 1|2] [--pack-texts]] [--continuation-only]
             [--ctx N] [--max-new N] [--temperature T] [--seed N] [--trace] [--ref-topk DIR]
@@ -54,6 +55,8 @@ struct Options {
     seed: u64,
     lfm3: bool,
     hybrid: bool,
+    npu_step_a: bool,
+    step_a_dir: Option<PathBuf>,
     resident_dir: Option<PathBuf>,
     npu_attn: Option<PathBuf>,
     npu_attn_group: bool,
@@ -105,6 +108,8 @@ fn parse(args: &[String]) -> Result<Options> {
         seed: 0,
         lfm3: false,
         hybrid: false,
+        npu_step_a: false,
+        step_a_dir: None,
         resident_dir: None,
         npu_attn: None,
         npu_attn_group: false,
@@ -156,6 +161,7 @@ fn parse(args: &[String]) -> Result<Options> {
         let option = args[i].as_str();
         match option {
             "--hybrid" => o.hybrid = true,
+            "--npu-step-a" => o.npu_step_a = true,
             "--npu-attn-group" => o.npu_attn_group = true,
             "--npu-attn-layer" => o.npu_attn_layer = true,
             "--lfm3" => o.lfm3 = true,
@@ -181,6 +187,10 @@ fn parse(args: &[String]) -> Result<Options> {
                 let value = args.get(i).ok_or_else(|| Error::invalid(format!("missing value for {option}")))?;
                 match option {
                     "--pack" => o.pack = Some(value.into()),
+                    "--step-a-dir" => {
+                        o.step_a_dir = Some(value.into());
+                        o.npu_step_a = true;
+                    }
                     "--resident-dir" => o.resident_dir = Some(value.into()),
                     "--npu-attn" => o.npu_attn = Some(value.into()),
                     "--graphs" => o.graphs = Some(value.into()),
@@ -272,7 +282,8 @@ fn parse(args: &[String]) -> Result<Options> {
         return Err(Error::invalid("--vision-graph and --image must be provided together"));
     }
     if let (Some(graph), Some(image)) = (vision_graph, image_path) {
-        o.media.vision = Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset });
+        o.media.vision =
+            Some(VisionSpec { graph, image, token_id: image_token, preset: vision_preset, npu_step_a: false });
     }
     if audio_graph.is_some() != audio_path.is_some() {
         return Err(Error::invalid("--audio-graph and --audio must be provided together"));
@@ -280,10 +291,11 @@ fn parse(args: &[String]) -> Result<Options> {
     if let (Some(graph), Some(audio)) = (audio_graph, audio_path) {
         o.media.audio = Some(AudioSpec { graph, audio, token_id: audio_token, preset: audio_preset });
     }
-    if (o.hybrid && (o.resident_dir.is_some() || (o.plan && !o.batch_packed) || o.lfm3))
+    if (o.hybrid && (o.resident_dir.is_some() || (o.plan && !o.batch_packed) || o.lfm3 || o.npu_step_a))
         || (o.lfm3 && o.resident_dir.is_some())
-        || (o.batch_packed && (o.resident_dir.is_some() || o.npu_attn.is_some() || o.embed))
-        || (o.npu_attn.is_some() && (o.hybrid || o.lfm3 || o.resident_dir.is_some()))
+        || (o.batch_packed && (o.resident_dir.is_some() || o.npu_attn.is_some() || o.embed || o.npu_step_a))
+        || (o.npu_attn.is_some() && (o.hybrid || o.lfm3 || o.resident_dir.is_some() || o.npu_step_a))
+        || (o.npu_step_a && (o.resident_dir.is_some() || o.embed || o.prefill || o.prefill_dir.is_some() || o.fp32.is_some()))
         || ((o.npu_attn_group || o.npu_attn_layer) && o.npu_attn.is_none())
         || (o.npu_attn_group && o.npu_attn_layer)
     {
@@ -623,6 +635,70 @@ fn npu_attn_options(o: &Options) -> Result<()> {
     Ok(())
 }
 
+fn run_step_a(o: &Options, start: Instant) -> Result<()> {
+    if !text_only(o)
+        || o.async_reap
+        || matches!(o.submission, Submission::Combined | Submission::Split)
+        || o.verify_shared_weights
+    {
+        return Err(Error::invalid(
+            "--npu-step-a requires text decode with synchronous execution ABI 3, without prefill graphs",
+        ));
+    }
+    let (pack, graphs) = (o.pack.as_ref().expect("validated"), o.graphs.as_ref().expect("validated"));
+    let context = o.context as usize;
+    let need_logits = o.trace || o.reference.is_some() || o.temperature > 0.0;
+    let plan = dense::Decoder::plan_step_a_with_logits(pack, graphs, context, o.submission, need_logits)?;
+    let mode = match plan.mode {
+        dense::StepAMode::Mega => "mega",
+        dense::StepAMode::Layers => "layers",
+    };
+    println!(
+        "step_a=1 mode={mode} ctx={context} graphs={} embed_stride={} embed_table_bytes={} arena_bytes={} stage_scale={} head_norm={} argmax_reduce={} logits_head={} device_bytes={}",
+        plan.graphs,
+        plan.embed_stride,
+        plan.embed_table_bytes,
+        plan.arena_bytes,
+        usize::from(plan.has_stage_scale),
+        usize::from(plan.has_head_norm),
+        usize::from(plan.has_argmax_reduce),
+        usize::from(plan.has_logits_head),
+        plan.device_bytes
+    );
+    if o.plan {
+        return Ok(());
+    }
+    let output = o.output.as_ref().expect("validated");
+    std::fs::create_dir_all(output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
+    let device =
+        DeviceOptions { submission: o.submission, spin_us: o.spin_us, verify_shared_weights: o.verify_shared_weights };
+    let mut engine = dense::Decoder::with_step_a_with_logits(pack, graphs, context, o.batch, device, need_logits)?;
+    run_all(&mut engine, o, &[], start)
+}
+
+fn run_lfm3_step_a(o: &Options, start: Instant) -> Result<()> {
+    if matches!(o.submission, Submission::Combined | Submission::Split) {
+        return Err(Error::invalid("--lfm3 --npu-step-a requires execution ABI 3 (--fast or automatic)"));
+    }
+    let (pack, graphs) = (o.pack.as_ref().expect("validated"), o.graphs.as_ref().expect("validated"));
+    let step_a_dir = o.step_a_dir.clone().unwrap_or_else(|| graphs.join("step_a"));
+    let context = o.context as usize;
+    let (graph_count, device_bytes, arena_bytes) = lfm3::plan_step_a(pack, graphs, &step_a_dir, o.submission)?;
+    println!(
+        "step_a=1 kind=lfm3 ctx={context} graphs={graph_count} arena_bytes={arena_bytes} device_bytes={device_bytes}"
+    );
+    if o.plan {
+        return Ok(());
+    }
+    let output = o.output.as_ref().expect("validated");
+    std::fs::create_dir_all(output).map_err(|e| Error::system(&output.display().to_string(), &e))?;
+    let splices = o.media.resolve(lfm3::WIDTH, o.submission, o.spin_us)?;
+    let device =
+        DeviceOptions { submission: o.submission, spin_us: o.spin_us, verify_shared_weights: o.verify_shared_weights };
+    let mut engine = lfm3::Lfm3::with_step_a(pack, graphs, &step_a_dir, context, o.batch, device)?;
+    run_all(&mut engine, o, &splices, start)
+}
+
 fn run_npu_attn(o: &Options, start: Instant) -> Result<()> {
     npu_attn_options(o)?;
     let (pack, graphs) = (o.pack.as_ref().expect("validated"), o.graphs.as_ref().expect("validated"));
@@ -909,6 +985,12 @@ fn run(args: &[String]) -> Result<()> {
     if o.npu_attn.is_some() {
         return run_npu_attn(&o, start);
     }
+    if o.npu_step_a {
+        if o.lfm3 {
+            return run_lfm3_step_a(&o, start);
+        }
+        return run_step_a(&o, start);
+    }
     if !o.lfm3
         && !o.hybrid
         && !o.batch_packed
@@ -961,8 +1043,9 @@ fn run(args: &[String]) -> Result<()> {
 
 const LING3_USAGE: &str =
     "dx_open_llm --ling3-host CKPT --ids FILE [--ids FILE ...] [--max-new N] [--threads N] [--ctx N] [--layers N] [--ignore-eos]
-dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N]
-dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--batch-packed] [--batch-tails] [--profile] [--ignore-eos]
+dx_open_llm --ling3-sim PACK --ids FILE [--ids FILE ...] [--steps N | --score-logits FILE] [--sim DXCC_SIM] [--threads N] [--trace DIR] [--ctx N] [--host-route]
+dx_open_llm --ling3 PACK --ids FILE [--ids FILE ...] [--steps N | --score-logits FILE] [--threads N] [--trace DIR] [--ctx N] [--verify-tables] [--batch] [--batch-packed] [--batch-tails] [--host-route] [--profile] [--ignore-eos]
+    --score-logits FILE: one prompt, little-endian FP32 vocabulary rows for each observed next token
 dx_open_llm --ling3-plan PACK";
 
 /// Options of `--ling3-host`, `--ling3-sim` and `--ling3`.
@@ -973,10 +1056,13 @@ struct Ling3Options {
     context: usize,
     sim: PathBuf,
     trace: Option<PathBuf>,
+    score_logits: Option<PathBuf>,
     /// Run only the model's first layers (`--ling3-host`).
     layers: Option<usize>,
     /// Keep decoding past the end-of-text token, for timing.
     ignore_eos: bool,
+    /// Force host-side MoE routing and combining even when the pack has NPU router/combine graphs.
+    host_route: bool,
 }
 
 fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
@@ -987,29 +1073,43 @@ fn ling3_options(args: &[String], sim: bool) -> Result<Ling3Options> {
         context: 2048,
         sim: std::env::var_os("DXCC_SIM").map_or_else(|| "dxcc-sim".into(), PathBuf::from),
         trace: None,
+        score_logits: None,
         layers: None,
         ignore_eos: false,
+        host_route: false,
     };
     let mut rest = args.iter();
+    let mut explicit_steps = false;
     while let Some(flag) = rest.next() {
         if flag == "--ignore-eos" {
             o.ignore_eos = true;
             continue;
         }
+        if flag == "--host-route" && sim {
+            o.host_route = true;
+            continue;
+        }
         let value = rest.next().ok_or_else(|| Error::invalid(LING3_USAGE))?;
         match (flag.as_str(), sim) {
             ("--ids", _) => o.ids.push(PathBuf::from(value)),
-            ("--max-new", false) | ("--steps", true) => o.max_new = number::<usize>(value)?,
+            ("--max-new", false) | ("--steps", true) => {
+                explicit_steps = true;
+                o.max_new = number::<usize>(value)?;
+            }
             ("--threads", _) => o.threads = number::<usize>(value)?,
             ("--ctx", _) => o.context = number::<usize>(value)?,
             ("--sim", true) => o.sim = PathBuf::from(value),
             ("--trace", true) => o.trace = Some(PathBuf::from(value)),
+            ("--score-logits", true) => o.score_logits = Some(PathBuf::from(value)),
             ("--layers", false) => o.layers = Some(number::<usize>(value)?),
             _ => return Err(Error::invalid(LING3_USAGE)),
         }
     }
     if o.ids.is_empty() {
         return Err(Error::invalid(LING3_USAGE));
+    }
+    if o.score_logits.is_some() && (o.ids.len() != 1 || explicit_steps || o.ignore_eos) {
+        return Err(Error::invalid("--score-logits requires one --ids file and no generation options"));
     }
     Ok(o)
 }
@@ -1035,6 +1135,27 @@ fn ling3_prompts(
             .into_iter()
             .map(|t| u32::try_from(t).map_err(|_| Error::invalid(format!("token {t}"))))
             .collect::<Result<_>>()?;
+        if let Some(output) = &o.score_logits {
+            if prompt.len() < 2 || prompt.iter().any(|&id| id as usize >= runner.config().vocab_size) {
+                return Err(Error::invalid(format!("{}: scoring needs at least two valid token IDs", path.display())));
+            }
+            check_ling3_context(path, prompt.len() - 1, 0, o.context)?;
+            runner.reset();
+            let output_error = |e| Error::system(&output.display().to_string(), &e);
+            let file = std::fs::File::create_new(output).map_err(output_error)?;
+            let mut writer = BufWriter::new(file);
+            let mut row = vec![0; runner.config().vocab_size * 4];
+            for &id in &prompt[..prompt.len() - 1] {
+                let logits = runner.step(npu, id)?;
+                for (bytes, logit) in row.chunks_exact_mut(4).zip(logits) {
+                    bytes.copy_from_slice(&logit.to_le_bytes());
+                }
+                writer.write_all(&row).map_err(output_error)?;
+            }
+            writer.flush().map_err(output_error)?;
+            eprintln!("{tag}: scored {} rows", prompt.len() - 1);
+            return Ok(());
+        }
         check_ling3_context(path, prompt.len(), o.max_new, o.context)?;
         runner.reset();
         // The first token ends the prompt; the ones after it are decode steps.
@@ -1118,12 +1239,25 @@ fn run_ling3(args: &[String]) -> Result<()> {
         None => None,
     };
     let (cfg, weights, mut npu) = dx_llm::ling3::device::open_with(&path, dx_rt_default_spin(), false, verify, groups)?;
+    npu.set_host_moe(o.host_route);
     npu.device_mut().trace = trace;
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     if !sim {
         eprintln!("ling3: loaded {} in {:.1} s", path.display(), start.elapsed().as_secs_f64());
     }
+    if groups.batch {
+        let r = npu.device().session.residency();
+        eprintln!(
+            "ling3: mapped_bytes={} pinned_buffers={} batch_head={}",
+            r.mapped_bytes,
+            r.pinned_buffers,
+            npu.batches_head()
+        );
+    }
     if !npu.has_head() {
+        if o.score_logits.is_some() {
+            return Err(Error::invalid("--score-logits requires a pack with an LM head"));
+        }
         eprintln!("ling3: the pack has no head; logits are zero and the tokens mean nothing");
     }
     write_path_info(o.trace.as_deref(), env!("CARGO_BIN_NAME"), if sim { "simulated" } else { "card" }, &[])?;
@@ -1168,9 +1302,13 @@ fn run_ling3_sim(args: &[String]) -> Result<()> {
     let work = std::env::temp_dir().join(format!("dx-ling3-sim-{}", std::process::id()));
     let start = Instant::now();
     let (cfg, weights, mut npu) = dx_llm::ling3::sim::open_sim(&pack, &o.sim, &work, o.trace.as_deref())?;
+    npu.set_host_moe(o.host_route);
     let mut runner = dx_llm::ling3::runner::Runner::new(cfg, weights, o.context, o.threads)?;
     eprintln!("ling3-sim: opened {} in {:.1} s", pack.display(), start.elapsed().as_secs_f64());
     if !npu.has_head() {
+        if o.score_logits.is_some() {
+            return Err(Error::invalid("--score-logits requires a pack with an LM head"));
+        }
         eprintln!("ling3-sim: the pack has no head; logits are zero and the tokens mean nothing");
     }
     write_path_info(o.trace.as_deref(), env!("CARGO_BIN_NAME"), "simulated", &[])?;
@@ -1330,6 +1468,12 @@ mod tests {
         assert_eq!(int8.kv_dtype, KvDtype::Int8);
 
         assert!(parse(&args(&["--kv-dtype", "fp16"])).is_err());
+
+        let lfm3_sa = parse(&args(&["--lfm3", "--npu-step-a"])).unwrap();
+        assert!(lfm3_sa.lfm3 && lfm3_sa.npu_step_a && lfm3_sa.step_a_dir.is_none());
+        let lfm3_sa_dir = parse(&args(&["--lfm3", "--step-a-dir", "sa"])).unwrap();
+        assert!(lfm3_sa_dir.lfm3 && lfm3_sa_dir.npu_step_a && lfm3_sa_dir.step_a_dir.as_deref() == Some(Path::new("sa")));
+        assert!(parse(&args(&["--lfm3", "--npu-step-a", "--prefill"])).is_err());
     }
 
     #[test]
@@ -1557,5 +1701,27 @@ mod tests {
         assert!(check_ling3_context(Path::new("prompt.ids"), 2, usize::MAX, 16).is_err());
         assert!(check_ling3_context(Path::new("prompt.ids"), 2, 14, 16).is_ok());
         assert!(check_ling3_context(Path::new("prompt.ids"), 2, 15, 16).is_err());
+    }
+
+    #[test]
+    fn ling3_options_parses_host_route() {
+        let base: Vec<String> = ["--ids", "p.ids"].into_iter().map(String::from).collect();
+        assert!(!ling3_options(&base, true).unwrap().host_route);
+        let with_flag: Vec<String> = ["--ids", "p.ids", "--host-route"].into_iter().map(String::from).collect();
+        assert!(ling3_options(&with_flag, true).unwrap().host_route);
+        assert!(ling3_options(&with_flag, false).is_err());
+    }
+    #[test]
+    fn parses_npu_step_a_flag_and_rejects_incompatible_modes() {
+        let sa = parse(&args(&["--npu-step-a", "--fast"])).unwrap();
+        assert!(sa.npu_step_a);
+        assert!(parse(&args(&["--npu-step-a", "--hybrid"])).is_err());
+        assert!(parse(&args(&["--npu-step-a", "--prefill"])).is_err());
+        assert!(parse(&args(&["--npu-step-a", "--embed"])).is_err());
+        assert!(parse(&args(&["--npu-step-a", "--resident-dir", "r"])).is_err());
+        assert!(parse(&args(&["--npu-step-a", "--npu-attn", "a"])).is_err());
+        // --npu-step-a allows --trace and --temperature > 0 (when headXX.dxnn shards exist).
+        assert!(parse(&args(&["--npu-step-a", "--trace"])).is_ok());
+        assert!(parse(&args(&["--npu-step-a", "--temperature", "0.7"])).is_ok());
     }
 }

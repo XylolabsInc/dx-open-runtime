@@ -905,3 +905,106 @@ fn timing_charges_firmware_and_io_once() {
     );
     assert_total(timing);
 }
+
+#[test]
+fn step_a_graph_validation_checks_flat_rank2_shapes() {
+    let fixture = Fixture::new();
+    let encoder = fixture.load(1).unwrap();
+    let graphs = fixture.0.join("step_a_graphs");
+    fs::create_dir_all(&graphs).unwrap();
+    for (id, g) in encoder.pack.graphs.iter().enumerate() {
+        let k_pad = g.input.next_multiple_of(64);
+        let extra_pad = encoder.pack.step_a_extra_width(id).next_multiple_of(64);
+        let out_pad = g.output.next_multiple_of(64);
+        write_dxnn(
+            &graphs.join(format!("{}.dxnn", g.name)),
+            1,
+            g.seq * (k_pad + extra_pad),
+            g.seq * out_pad,
+            b"w",
+            960,
+        );
+    }
+    let paths = encoder.pack.graph_paths(&graphs).unwrap();
+    assert_eq!(encoder.pack.check_step_a_models(&paths).unwrap().len(), encoder.pack.graphs.len());
+
+    // Dropping the concatenated pos_embed slice from patch must be rejected before opening a session.
+    let patch_g = &encoder.pack.graphs[0];
+    write_dxnn(
+        &graphs.join("patch.dxnn"),
+        1,
+        patch_g.seq * patch_g.input.next_multiple_of(64),
+        patch_g.seq * patch_g.output.next_multiple_of(64),
+        b"w",
+        960,
+    );
+    let err = encoder.pack.check_step_a_models(&paths).unwrap_err().to_string();
+    assert!(err.contains("patch.dxnn") && err.contains("Step-A graph"), "{err}");
+}
+
+#[test]
+fn step_a_encoder_matches_reference_with_zero_extra_launches() {
+    #[derive(Default)]
+    struct MockStepA {
+        called: Vec<usize>,
+        saw_raw_pixels: bool,
+        saw_pos: bool,
+        saw_o_res: bool,
+        saw_down_res: bool,
+    }
+    impl StepABackend for MockStepA {
+        fn run_step_a(&mut self, op: StepAOp<'_>, out: &mut [f32], timing: &mut ProjectionTiming) -> Result<()> {
+            self.called.push(op.graph_id);
+            timing.record(Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+            match op.graph_id {
+                0 => {
+                    // Patch must receive raw [0, 1] pixels (row 0 lane 0 == 0.0, not -1.0) and pos_embed.
+                    self.saw_raw_pixels = (op.x[0] - 0.0).abs() < 1e-6 && (op.x[1] - 0.5).abs() < 1e-6;
+                    let pos = op.extra.expect("patch must receive pos_embed");
+                    self.saw_pos = pos.len() == op.rows * op.n;
+                    for r in 0..op.rows {
+                        for c in 0..op.n {
+                            out[r * op.n + c] = 2.0 * (op.x[r * op.k + c] - 0.5) + pos[r * op.n + c];
+                        }
+                    }
+                }
+                4 | 7 => {
+                    // o_proj / down_proj receive residual hidden in `extra`; zero linear -> output = residual.
+                    let res = op.extra.expect("residual graph must receive hidden");
+                    if op.graph_id == 4 {
+                        self.saw_o_res = true;
+                    } else {
+                        self.saw_down_res = true;
+                    }
+                    out.copy_from_slice(res);
+                }
+                8 => {
+                    // embed_proj fuses unweighted RMSNorm + identity projection.
+                    assert!(op.extra.is_none());
+                    let mut normed = op.x.to_vec();
+                    norm_in_place(None, &mut normed, op.k, None, 1e-6)?;
+                    for r in 0..op.rows {
+                        out[r * op.n..(r + 1) * op.n].copy_from_slice(&normed[r * op.k..r * op.k + op.n]);
+                    }
+                }
+                _ => {
+                    assert!(op.extra.is_none());
+                    out.fill(0.0);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let encoder = fixture.load(1).unwrap();
+    let pixels = Fixture::pixels();
+    let mut mock = MockStepA::default();
+    let (tokens, timing) = encoder.encode_step_a_with_backend(&mut mock, &pixels).unwrap();
+    assert_eq!(mock.called, (0..9).collect::<Vec<_>>());
+    assert!(mock.saw_raw_pixels && mock.saw_pos && mock.saw_o_res && mock.saw_down_res);
+    assert_eq!(timing.calls, 9);
+    assert_eq!((tokens.rows, tokens.width), (2, 3));
+    close(&tokens.data, &expected_embeddings());
+    assert_total(timing);
+}

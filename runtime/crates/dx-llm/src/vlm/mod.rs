@@ -43,6 +43,7 @@ mod qwen35;
 
 use crate::multimodal::PromptPlan;
 use crate::pack::{MappedFloats, Table16};
+use crate::step_a::{NormSlot, StepAManifest, StepARuntime, build_arena};
 use crate::{Error, KvDtype, Numerics, Result, RowSink, Timing, ms};
 use dx_rt::{Residency, Session, SessionMemory, SessionPlan, Submission};
 use math::nth_element;
@@ -279,6 +280,7 @@ pub struct Projector {
     ffn_low: Vec<f32>,
     pub ffn_graphs: usize,
     gemma4_decode_first: Option<usize>,
+    step_a: Option<StepARuntime>,
 }
 
 /// How a [`Projector`] runs its graphs.
@@ -367,6 +369,213 @@ impl Projector {
         Ok(p)
     }
 
+    /// Open a projector with Step-A NPU graphs and tables (`step_a_manifest.json`) attached
+    /// to the same resident [`Session`] and persistent device arena.
+    pub fn open_with_step_a(
+        pack: &Path,
+        vocab: usize,
+        width: usize,
+        o: &ProjectorOptions,
+        step_a_dir: &Path,
+        verify_shared_weights: bool,
+    ) -> Result<Self> {
+        if o.dense.is_some() || o.host_fp32.is_some() || o.graphs.is_none() {
+            return Err(Error::invalid("--npu-step-a requires --graphs (device NPU backend)"));
+        }
+        if o.prefill {
+            return Err(Error::invalid("--npu-step-a is for single-token decode and cannot be combined with --prefill"));
+        }
+        let dims = Dims::open(&pack.join("dims.txt"))?;
+        let kind = dims.text("kind")?;
+        let layers = dims.usize("layers")?;
+        let strict = kind == "nemotron_h";
+        let manifest = StepAManifest::open(step_a_dir)?;
+        manifest.check_model(&kind, width, vocab, layers)?;
+
+        let (mut p, mut paths) = Self::plan(pack, vocab, width, o, strict, |path, _| dx_rt::inspect(path))?;
+        if let Some(dir) = &o.graphs {
+            if p.ffn_shards.is_empty() {
+                crate::check_quant(pack, &[dir], &paths)?;
+            } else {
+                let mut overrides = BTreeMap::new();
+                for (&g, &(first_sid, shard_count)) in &p.ffn_shards {
+                    overrides.insert(p.graphs[g].name.clone(), paths[first_sid..first_sid + shard_count].to_vec());
+                }
+                crate::check_quant_with_overrides(pack, &[dir], &paths, &overrides)?;
+            }
+        }
+        let ids = manifest.append_graphs(&mut paths);
+        let mut plan = SessionPlan::open(&paths)?;
+        if !p.ffn_groups.is_empty() {
+            if ffn_shards::compact_decode_enabled() {
+                plan = plan.with_compact_decode_groups(true);
+            }
+            if ffn_shards::compact_prefill_enabled() {
+                plan = plan.with_compact_prefill_outputs(true);
+            }
+        }
+        let base_mem = plan.memory_for(o.submission, &p.ffn_groups, p.pinned_graphs().as_ref())?;
+        let budget = RESIDENT_LIMIT.saturating_sub(base_mem.device_bytes());
+        let (arena, arena_layout) = build_arena(&manifest, &ids, plan.models(), budget)?;
+        plan = plan.with_arena(arena).with_weight_verification(verify_shared_weights);
+        let mut memory = plan.memory_for(o.submission, &p.ffn_groups, p.pinned_graphs().as_ref())?;
+        memory.io_bytes = memory.io_bytes.saturating_add(arena_layout.arena_bytes);
+        if !strict {
+            eprintln!("planned_device_bytes={} step_a_arena_bytes={}", memory.device_bytes(), arena_layout.arena_bytes);
+        }
+        p.check_device_memory(memory)?;
+        let mut session = match (p.ffn_groups.is_empty(), p.pinned_graphs()) {
+            (true, Some(range)) => plan.load_with_pinned_io(o.submission, o.spin_us, range, project::DMA_BUDGET)?,
+            (true, None) => plan.load(o.submission, o.spin_us)?,
+            (false, Some(range)) => {
+                plan.load_with_groups_and_pinned_io(o.submission, o.spin_us, &p.ffn_groups, range, project::DMA_BUDGET)?
+            }
+            (false, None) => plan.load_with_groups(o.submission, o.spin_us, &p.ffn_groups)?,
+        };
+        session.set_async_reap(o.async_reap);
+        let arena_bytes = session.arena_bytes();
+        let live = session.residency();
+        p.session = Some(session);
+        p.apply_live_residency_with_arena(live, arena_bytes)?;
+        p.step_a = Some(StepARuntime::new(manifest, ids, arena_layout)?);
+        if std::env::var_os("ZOO_ZERO").is_some() {
+            p.zero_offsets()?;
+        }
+        if let Ok(c) = std::env::var("ZOO_SHIFT") {
+            let on = std::env::var("ZOO_SHIFT_ON").unwrap_or_else(|_| "_down".to_owned());
+            p.shift_offsets(number(&c, "ZOO_SHIFT")?, &on)?;
+        }
+        if o.batch && p.head_count > 1 && !p.head_has_outliers() && p.batch_limit(p.head_first, p.head_count)? > 1 {
+            let first = &p.scales[p.scale_off[p.head_first]..][..width];
+            let shared = (p.head_first + 1..p.head_first + p.head_count).all(|g| {
+                p.scales[p.scale_off[g]..][..width].iter().zip(first).all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if shared {
+                p.batch_head = true;
+            }
+        }
+        Ok(p)
+    }
+
+    /// Whether Step-A NPU execution is active on this projector.
+    pub fn has_step_a(&self) -> bool {
+        self.step_a.is_some()
+    }
+
+    pub(super) fn step_a_embed(&mut self, token: usize, dst: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.embed_token(session, token, dst, t)
+    }
+
+    pub(super) fn step_a_vision_splice(&mut self, embed: &[f32], dst: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.vision_splice(session, embed, dst, t)
+    }
+
+    pub(super) fn step_a_rmsnorm(
+        &mut self,
+        layer: usize,
+        slot: NormSlot,
+        x: &[f32],
+        out: &mut [f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.layer_rmsnorm(session, layer, slot, x, out, t)
+    }
+
+    pub(super) fn step_a_final_norm(&mut self, x: &[f32], out: &mut [f32], t: &mut Timing) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.final_rmsnorm(session, x, out, t)
+    }
+
+    pub(super) fn step_a_residual_add_in_place(
+        &mut self,
+        h: &mut [f32],
+        delta: &[f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.residual_add_in_place(session, h, delta, t)
+    }
+
+    pub(super) fn step_a_residual_rmsnorm(
+        &mut self,
+        layer: usize,
+        slot: NormSlot,
+        h: &mut [f32],
+        proj: &[f32],
+        normed_out: &mut [f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.residual_rmsnorm(session, layer, slot, h, proj, normed_out, t)
+    }
+
+    pub(super) fn step_a_rmsnorm_residual(
+        &mut self,
+        layer: usize,
+        slot: NormSlot,
+        h: &mut [f32],
+        proj: &[f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.rmsnorm_residual(session, layer, slot, h, proj, t)
+    }
+
+    pub(super) fn step_a_rmsnorm_residual_scaled(
+        &mut self,
+        layer: usize,
+        h: &mut [f32],
+        proj: &[f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.rmsnorm_residual_scaled(session, layer, h, proj, t)
+    }
+
+    pub(super) fn step_a_gemma4_ple_combine(
+        &mut self,
+        ple_token: Option<usize>,
+        ctx: &[f32],
+        out: &mut [f32],
+        t: &mut Timing,
+    ) -> Result<()> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.gemma4_ple_combine(session, ple_token, ctx, out, t)
+    }
+
+    pub(super) fn step_a_head_argmax(
+        &mut self,
+        hidden: &[f32],
+        skip_final_norm: bool,
+        t: &mut Timing,
+    ) -> Result<usize> {
+        let (Some(session), Some(sa)) = (self.session.as_mut(), self.step_a.as_mut()) else {
+            return Err(Error::runtime("step_a is not enabled"));
+        };
+        sa.head_argmax(session, hidden, skip_final_norm, t)
+    }
+
     /// Shard groups installed in the live projection session.
     pub fn ffn_shard_path(&self) -> crate::paths::PathReceipt {
         let groups = self.session.as_ref().map_or(0, |_| self.ffn_groups.len());
@@ -417,19 +626,26 @@ impl Projector {
     }
 
     fn apply_live_residency(&mut self, residency: Residency) -> Result<()> {
+        self.apply_live_residency_with_arena(residency, 0)
+    }
+
+    fn apply_live_residency_with_arena(&mut self, residency: Residency, arena_bytes: u64) -> Result<()> {
         if let Some(mut memory) = self.device_storage {
             let total = PAGE
                 .checked_add(residency.graph_bytes)
                 .and_then(|v| v.checked_add(residency.io_bytes))
                 .ok_or_else(|| Error::runtime("device memory accounting overflow"))?;
-            if total != residency.device_bytes {
+            let with_arena = total
+                .checked_add(arena_bytes)
+                .ok_or_else(|| Error::runtime("device memory accounting overflow"))?;
+            if total != residency.device_bytes && with_arena != residency.device_bytes {
                 return Err(Error::runtime(format!(
-                    "live residency mismatch: device_bytes={} != PAGE + graph_bytes({}) + io_bytes({})",
-                    residency.device_bytes, residency.graph_bytes, residency.io_bytes
+                    "live residency mismatch: device_bytes={} != PAGE + graph_bytes({}) + io_bytes({}) (+ arena {})",
+                    residency.device_bytes, residency.graph_bytes, residency.io_bytes, arena_bytes
                 )));
             }
             memory.graph_bytes = residency.graph_bytes;
-            memory.io_bytes = residency.io_bytes;
+            memory.io_bytes = residency.device_bytes.saturating_sub(PAGE + residency.graph_bytes);
             self.check_device_memory(memory)?;
         }
         Ok(())
@@ -511,6 +727,7 @@ impl Projector {
             ffn_low: Vec::new(),
             ffn_graphs: 0,
             gemma4_decode_first: None,
+            step_a: None,
         };
         let device_graphs = o.graphs.is_some() && o.dense.is_none() && o.host_fp32.is_none();
         let fused_decode = match std::env::var_os("DX_GEMMA4_FUSED_DECODE").as_deref() {
@@ -2214,7 +2431,7 @@ impl Vlm {
             return Err(Error::invalid("context"));
         }
         let token = usize::try_from(token).map_err(|_| Error::invalid(format!("token id {token} out of range")))?;
-        let (proj, logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
+        let (proj, _logits, pool, fast) = (&mut self.proj, &mut self.logits, self.pool.as_ref(), self.fast);
         match &mut self.model {
             Kind::Qwen3(m) => m.forward_greedy(proj, pool, token, pos, plan, fast, t),
             Kind::Qwen35(m) => m.forward_greedy(proj, pool, token, pos, plan, fast, t),
@@ -2223,8 +2440,7 @@ impl Vlm {
                 if plan.is_some() {
                     return Err(Error::invalid("multimodal splice unavailable for nemotron_h"));
                 }
-                m.forward(proj, logits, pool, token, pos, true, t)?;
-                Ok(math::argmax(logits))
+                m.forward_greedy(proj, pool, token, pos, t)
             }
         }
     }

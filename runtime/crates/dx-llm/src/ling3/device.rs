@@ -62,8 +62,22 @@
 //!   numbers `patch_slot` rewrites for slot `s` (the same count `P` for every slot); `patches`
 //!   holds those records patched to each table section, `[slot][section][P][record_bytes]`.
 //!
+//! - `router`: optional per-MoE-layer NPU router graph (`{"graph": "graphs/l01_router.dxnn"}`,
+//!   from `dxcc moe-router`, taking the post-attention normed hidden state and returning masked
+//!   combine weights). When present, every MoE layer must have `router` and the top-level
+//!   manifest must have `"combine": {"graph": "graphs/moe_combine.dxnn"}` (`dxcc moe-combine`).
+//!   The runner then performs no MoE math on the host: it runs `router`, reads which `top_k`
+//!   weights are non-zero, runs those experts and the shared expert, and runs `combine`. On a
+//!   device session (without tracing or slot calls), the experts run as one packed `SKIP_OUT`
+//!   group that writes `[weights | expert outputs | shared output]` straight into `combine`'s
+//!   input buffer in device memory, and `combine` runs with `SKIP_IN`.
+//!   Set `combine.compact` only for a pair of `--compact` graphs. With `--batch-packed`,
+//!   the shared table row runs alongside the router. The next batch reuses the expert
+//!   planes and writes after the resident IDs and weights. Traces run each graph separately.
+//!
 //! The session loads, in order, each layer's projections (`kda_in`, `mla_a`, `mla_q`, `out`,
-//! `dense`, `shared`), its expert graph and, with slot calls only, its slot graph, then the head shards. The arena holds every
+//! `dense`, `shared`), optional `router`, its expert graph and, with slot calls only, its slot
+//! graph, then the optional top-level `combine` graph, then the head shards. The arena holds every
 //! table at a 4 KiB boundary, then the expert calls' input and output.
 //!
 //! # Slot calls (off by default)
@@ -90,6 +104,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const ALIGN: u64 = 4096;
+
+const SLOT_VALUES: usize = 32;
+const ROUTED: usize = 8;
+
+/// FP32 values reserved at the front of the NPU combine input for routed weights (`[w_0..w_{K-1}, 0..]`).
+pub const COMBINE_WEIGHT_PAD: usize = 64;
+/// FP32 parameter header appended to `x` for the NPU `two_plane_encode` graph.
+pub const TWO_PLANE_PARAM_PAD: usize = 64;
+/// FP32 gain header prefixed to `xn`/`y` for the NPU `plus_balance` and `plus_descale` graphs.
+pub const PLUS_GAIN_PAD: usize = 64;
+/// Dummy FP32 input length of the rebound NPU `embed_lookup` graph.
+pub const EMBED_DUMMY_IN: usize = 64;
+/// Output length of the NPU `argmax` graph (`[max_val, best_chunk, best_local_idx, 0..]`).
+pub const ARGMAX_OUT: usize = 64;
+/// Chunk shift used by the NPU `argmax` graph (`token_id = (chunk << 14) | local_idx`).
+pub const ARGMAX_CHUNK_SHIFT: u32 = 14;
+
+/// Optional NPU embedding lookup graph and optional pre-built FP32 table file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbedEntry {
+    pub graph: PathBuf,
+    /// Optional pre-built FP32 `[vocab][hidden]` table file streamed into the arena.
+    /// When omitted on `open_with`, `HostWeights::embed` is converted BF16->FP32 once at load time.
+    pub table: Option<PathBuf>,
+}
 
 /// How the host feeds a graph.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,7 +171,14 @@ pub struct SlotEntry {
 pub struct LayerEntry {
     /// Each projection's row shards, outputs in order.
     pub proj: Vec<(Proj, Vec<GraphEntry>)>,
+    /// Optional NPU router graph (`dxcc moe-router`, hidden -> masked expert weights).
+    pub router: Option<PathBuf>,
+    /// Optional Cut (1) fused graph (`dxcc moe-out-router`, `[o | hidden] -> [weights | n1 | h1]`).
+    pub out_router: Option<PathBuf>,
     pub experts: Option<ExpertEntry>,
+    /// Optional Cut (2) fused graph (`dxcc moe-combine-next`,
+    /// `[w_pad | h1 | y_0..y_7 | shared] -> [h2_or_norm | next_out]`).
+    pub combine_next: Option<PathBuf>,
 }
 
 /// Row order of the folded `q_b` output (`mla_q_rows`).
@@ -171,7 +217,25 @@ pub struct Manifest {
     pub dir: PathBuf,
     pub checkpoint: PathBuf,
     pub layers: Vec<LayerEntry>,
+    /// Optional shared NPU combine graph (`dxcc moe-combine`), paired with per-layer `router` graphs.
+    pub combine: Option<PathBuf>,
+    /// Paired --compact graphs with [shared, IDs, weights, routed] combine input.
+    pub compact: bool,
     pub head: Vec<GraphEntry>,
+    /// Optional NPU dynamic two-plane encoder (`dxcc ling3-two-plane`), replacing host `encode_two_plane`.
+    pub two_plane_encode: Option<PathBuf>,
+    /// Optional NPU residual add (`dxcc ling3-add`), replacing host `add_residual`.
+    pub residual_add: Option<PathBuf>,
+    /// Optional NPU dynamic `--plus` input balance (`dxcc ling3-plus-balance`).
+    pub plus_balance: Option<PathBuf>,
+    /// Optional NPU `--plus` output descale (`dxcc ling3-plus-descale`).
+    pub plus_descale: Option<PathBuf>,
+    /// Optional NPU rebound FP32 embedding lookup (`dxcc ling3-embed`).
+    pub embed: Option<EmbedEntry>,
+    /// Optional NPU dynamic RMSNorm (`dxcc ling3-rmsnorm`).
+    pub rmsnorm: Option<PathBuf>,
+    /// Optional NPU greedy argmax (`dxcc ling3-argmax`).
+    pub argmax: Option<PathBuf>,
 }
 
 /// Session order of a layer's projections.
@@ -233,6 +297,12 @@ impl Manifest {
                     Some(_) => return Err(bad(format!("{at}: a graph object or a non-empty array"))),
                 }
             }
+            if let Some(r) = l.get("router") {
+                entry.router = Some(path(r, "graph", &format!("layer {i} router"))?);
+            }
+            if let Some(or) = l.get("out_router") {
+                entry.out_router = Some(path(or, "graph", &format!("layer {i} out_router"))?);
+            }
             if let Some(e) = l.get("experts") {
                 let at = format!("layer {i} experts");
                 if e.get("shared").is_some() {
@@ -251,6 +321,9 @@ impl Manifest {
                     },
                 });
             }
+            if let Some(cn) = l.get("combine_next") {
+                entry.combine_next = Some(path(cn, "graph", &format!("layer {i} combine_next"))?);
+            }
             layers.push(entry);
         }
         let head = v["head"]
@@ -266,13 +339,45 @@ impl Manifest {
             Some(Some("latents_then_rope")) => Some(QRows::LatentsThenRope),
             Some(_) => return Err(bad("mla_q_rows must be \"per_head\" or \"latents_then_rope\"")),
         };
+        let combine = match v.get("combine") {
+            None => None,
+            Some(c) => Some(path(c, "graph", "combine")?),
+        };
+        let opt_graph = |key: &str| -> Result<Option<PathBuf>> {
+            match v.get(key) {
+                None => Ok(None),
+                Some(g) => Ok(Some(path(g, "graph", key)?)),
+            }
+        };
+        let embed = match v.get("embed") {
+            None => None,
+            Some(e) => Some(EmbedEntry {
+                graph: path(e, "graph", "embed")?,
+                table: match e.get("table") {
+                    None => None,
+                    Some(_) => Some(path(e, "table", "embed")?),
+                },
+            }),
+        };
         Ok(Self {
             mla_q_rows,
             own_shared: version == Some(2),
             dir: dir.to_path_buf(),
             checkpoint: path(&v, "checkpoint", "manifest")?,
             layers,
+            compact: match v["combine"].get("compact") {
+                Some(c) => c.as_bool().ok_or_else(|| bad("combine.compact must be boolean"))?,
+                None => false,
+            },
+            combine,
             head,
+            two_plane_encode: opt_graph("two_plane_encode")?,
+            residual_add: opt_graph("residual_add")?,
+            plus_balance: opt_graph("plus_balance")?,
+            plus_descale: opt_graph("plus_descale")?,
+            embed,
+            rmsnorm: opt_graph("rmsnorm")?,
+            argmax: opt_graph("argmax")?,
         })
     }
 
@@ -312,8 +417,85 @@ impl Manifest {
                      again with ling3_plus.py from dx-open-compiler v0.2.0 or newer",
                 ));
             }
+            if !cfg.is_moe(i) && (l.router.is_some() || l.out_router.is_some() || l.combine_next.is_some()) {
+                return Err(bad(format!("layer {i}: dense layer cannot have router or fused MoE graphs")));
+            }
+        }
+        let has_moe = (0..self.layers.len()).any(|i| cfg.is_moe(i));
+        if self.compact
+            && (cfg.hidden_size != 1536
+                || cfg.num_experts != 128
+                || cfg.num_experts_per_tok != ROUTED
+                || self.own_shared
+                || self.layers.iter().any(|l| {
+                    l.out_router.is_some() || l.combine_next.is_some() || l.proj.iter().any(|(p, _)| *p == Proj::Shared)
+                }))
+        {
+            return Err(bad("compact routing requires Ling-3.0-tiny with a shared table row and standalone router"));
+        }
+        let any_router = self.layers.iter().any(|l| l.router.is_some());
+        if any_router || self.combine.is_some() {
+            if !has_moe {
+                return Err(bad("combine graph requires at least one MoE layer"));
+            }
+            if self.combine.is_none() {
+                return Err(bad("router graphs require a top-level combine graph"));
+            }
+            if let Some(i) =
+                (0..self.layers.len()).find(|&i| cfg.is_moe(i) && self.layers[i].router.is_none())
+            {
+                return Err(bad(format!("layer {i}: NPU MoE requires a router graph in every MoE layer")));
+            }
+            if cfg.num_experts_per_tok > COMBINE_WEIGHT_PAD {
+                return Err(bad(format!(
+                    "num_experts_per_tok ({}) exceeds combine weight pad ({COMBINE_WEIGHT_PAD})",
+                    cfg.num_experts_per_tok
+                )));
+            }
+        }
+        let any_fused = self.layers.iter().any(|l| l.out_router.is_some() || l.combine_next.is_some());
+        if any_fused {
+            if !has_moe {
+                return Err(bad("fused MoE graphs require at least one MoE layer"));
+            }
+            for i in (0..self.layers.len()).filter(|&i| cfg.is_moe(i)) {
+                if self.layers[i].out_router.is_none() {
+                    return Err(bad(format!("layer {i}: fused MoE requires an out_router graph in every MoE layer")));
+                }
+                if self.layers[i].combine_next.is_none() {
+                    return Err(bad(format!("layer {i}: fused MoE requires a combine_next graph in every MoE layer")));
+                }
+            }
+            if cfg.num_experts_per_tok > COMBINE_WEIGHT_PAD {
+                return Err(bad(format!(
+                    "num_experts_per_tok ({}) exceeds combine weight pad ({COMBINE_WEIGHT_PAD})",
+                    cfg.num_experts_per_tok
+                )));
+            }
         }
         Ok(())
+    }
+
+    /// Whether the manifest defines fused Cut (1) `out_router` and Cut (2) `combine_next` graphs.
+    pub fn has_fused_moe(&self) -> bool {
+        self.layers.iter().any(|l| l.out_router.is_some() && l.combine_next.is_some())
+    }
+
+    /// Whether the manifest defines NPU router and combine graphs (standalone or fused).
+    pub fn has_npu_moe(&self) -> bool {
+        self.combine.is_some() || self.has_fused_moe()
+    }
+
+    /// Leave the NPU router, combine, and fused MoE graphs out.
+    pub fn without_npu_moe(mut self) -> Self {
+        for l in &mut self.layers {
+            l.router = None;
+            l.out_router = None;
+            l.combine_next = None;
+        }
+        self.combine = None;
+        self.compact = false;
+        self
     }
 
     /// Leave the slot graphs out. Each one's file holds its whole layer table as WEIGHT, so a
@@ -325,17 +507,39 @@ impl Manifest {
         self
     }
 
+    /// Number of optional trailing auxiliary NPU graphs appended after `head` in [`Self::graphs`].
+    pub fn aux_graph_count(&self) -> usize {
+        usize::from(self.two_plane_encode.is_some())
+            + usize::from(self.residual_add.is_some())
+            + usize::from(self.plus_balance.is_some())
+            + usize::from(self.plus_descale.is_some())
+            + usize::from(self.embed.is_some())
+            + usize::from(self.rmsnorm.is_some())
+            + usize::from(self.argmax.is_some())
+    }
+
     /// Graph files in session order.
     pub fn graphs(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for l in &self.layers {
             out.extend(l.proj.iter().flat_map(|(_, g)| g.iter().map(|g| g.graph.clone())));
+            out.extend(l.router.iter().cloned());
+            out.extend(l.out_router.iter().cloned());
             if let Some(e) = &l.experts {
                 out.push(e.graph.clone());
                 out.extend(e.slots.iter().map(|sl| sl.graph.clone()));
             }
+            out.extend(l.combine_next.iter().cloned());
         }
+        out.extend(self.combine.iter().cloned());
         out.extend(self.head.iter().map(|g| g.graph.clone()));
+        out.extend(self.two_plane_encode.iter().cloned());
+        out.extend(self.residual_add.iter().cloned());
+        out.extend(self.plus_balance.iter().cloned());
+        out.extend(self.plus_descale.iter().cloned());
+        out.extend(self.embed.iter().map(|e| e.graph.clone()));
+        out.extend(self.rmsnorm.iter().cloned());
+        out.extend(self.argmax.iter().cloned());
         out
     }
 }
@@ -478,6 +682,14 @@ pub struct SlotRegions {
     pub io_bytes: u64,
 }
 
+/// One layer's validated compact router and expert table bindings.
+#[derive(Debug)]
+pub struct CompactRoute<'a> {
+    router: usize,
+    table: &'a Table,
+    combine: usize,
+}
+
 /// What [`DeviceNpu`] needs from a session.
 pub trait Device {
     /// `(input, output)` bytes of a graph.
@@ -530,6 +742,56 @@ pub trait Device {
     fn carry(&mut self, graph: usize, row: u64, at: u64, upload: &[u8], out: &mut [f32]) -> Result<()>;
     /// Run the command records at arena `cmd` as a call of `graph`: WEIGHT at `row`, input at `at`.
     fn run_list(&mut self, graph: usize, cmd: u64, row: u64, at: u64, input: &[f32], out: &mut [f32]) -> Result<()>;
+    /// Use resident execution on a device. Diagnostic traces need the full slot tensor.
+    fn resident_route(&self) -> bool {
+        false
+    }
+    fn run_resident_route(
+        &mut self,
+        _route: CompactRoute<'_>,
+        _x: &[f32],
+        _planes: &[f32],
+        _out: &mut [f32],
+    ) -> Result<()> {
+        Err(Error::invalid("resident routing unavailable"))
+    }
+    /// Whether this device can write expert outputs straight into the NPU combine input buffer in
+    /// device memory (`SKIP_OUT` on the packed expert batch, `SKIP_IN` on `combine`).
+    fn can_moe_combine_direct(&self) -> bool {
+        false
+    }
+    /// Run `members` (routed experts followed by the shared expert) on `input` directly into
+    /// `combine`'s input buffer in device memory alongside `weights`, then run `combine` without
+    /// uploading its input and read back only `out`.
+    fn run_moe_combine_direct(
+        &mut self,
+        _members: &[(usize, Option<u64>)],
+        _input: &[f32],
+        _weights: &[f32],
+        _combine: usize,
+        _out: &mut [f32],
+    ) -> Result<()> {
+        Err(Error::invalid("device does not support direct device-memory MoE combine"))
+    }
+    /// Whether this device can write expert outputs straight into `combine_next`'s device-memory
+    /// input buffer (`[w_pad | h1 | y_0..y_7 | shared]`, `SKIP_OUT` experts + `SKIP_IN` `combine_next`).
+    fn can_moe_combine_next_direct(&self, _combine_next: usize) -> bool {
+        false
+    }
+    /// Direct device-memory Cut (2): uploads `[input | w_pad | h1]`, runs `members` with
+    /// `SKIP_OUT` directly behind `h1`, then runs `combine_next` with `SKIP_IN` into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_moe_combine_next_direct(
+        &mut self,
+        _members: &[(usize, Option<u64>)],
+        _input: &[f32],
+        _weights: &[f32],
+        _h1: &[f32],
+        _combine_next: usize,
+        _out: &mut [f32],
+    ) -> Result<()> {
+        Err(Error::invalid("device does not support direct device-memory fused MoE combine"))
+    }
 }
 
 /// Writes each NPU call's whole input and output as `NNNNN-gGGG-<graph>[-at<N>].in` and `.out`:
@@ -658,6 +920,17 @@ pub struct SessionDevice {
     /// Command lists of packed groups in the arena: by graph, its place in the group and the group's size. The lists of
     /// one group fit only each other, so each one names its group.
     lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    /// Packed expert command lists used by direct device-memory MoE combine (kept separate from
+    /// `lists` so enabling direct combine does not alter `run_many` when `--batch-packed` is off).
+    combine_lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    /// Direct experts -> combine arena layout: `(expert_io, combine_io, combine_graph)`.
+    combine_direct: Option<(u64, u64, usize)>,
+    /// Packed expert command lists for Cut (2) direct device-memory `combine_next`
+    /// (`sent = expert_in + 4 * COMBINE_WEIGHT_PAD + 4 * hidden`, experts land behind `h1`).
+    fused_combine_lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    /// Direct experts -> `combine_next` arena layout per `combine_next` graph: `(expert_io, combine_io)`.
+    /// Grouped by output layout so every distinct output size gets its own `Written` place.
+    fused_combine_direct: HashMap<usize, (u64, u64)>,
     /// Where packed expert groups run.
     packed_io: u64,
     /// Where the group of a projection and its split-off rows runs, by the first graph.
@@ -729,9 +1002,11 @@ impl SessionDevice {
         Ok(())
     }
 
-    /// `members` with their command lists, if exactly this group was packed.
-    fn packed(&self, members: &[(usize, Option<u64>)]) -> Option<Vec<dx_rt::PackedMember>> {
-        let list = |(j, m): (usize, &(usize, Option<u64>))| self.lists.get(&(m.0, j, members.len())).copied();
+    fn packed_from(
+        map: &HashMap<(usize, usize, usize), (usize, u64)>,
+        members: &[(usize, Option<u64>)],
+    ) -> Option<Vec<dx_rt::PackedMember>> {
+        let list = |(j, m): (usize, &(usize, Option<u64>))| map.get(&(m.0, j, members.len())).copied();
         let of = |(group, _)| group;
         let group = list((0, members.first()?)).map(of)?;
         let member = |(j, &(graph, row))| {
@@ -739,6 +1014,11 @@ impl SessionDevice {
             Some(dx_rt::PackedMember { graph, row, cmds })
         };
         members.iter().enumerate().map(member).collect()
+    }
+
+    /// `members` with their command lists, if exactly this group was packed.
+    fn packed(&self, members: &[(usize, Option<u64>)]) -> Option<Vec<dx_rt::PackedMember>> {
+        Self::packed_from(&self.lists, members)
     }
 
     fn count(&mut self, graph: usize, start: std::time::Instant, device_us: u32) {
@@ -870,12 +1150,180 @@ impl Device for SessionDevice {
         self.session.arena_call_bound(call, listed, Some(&self.input), Some(&mut self.output))?;
         finite(graph, &self.output, out)
     }
+
+    fn resident_route(&self) -> bool {
+        self.trace.is_none()
+    }
+
+    fn run_resident_route(
+        &mut self,
+        route: CompactRoute<'_>,
+        x: &[f32],
+        planes: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let CompactRoute { router, table, combine } = route;
+        let io = self.packed_io;
+        let shared = (table.graph, Some(table.shared));
+        let first =
+            self.packed(&[shared, (router, None)]).ok_or_else(|| bad("compact routing requires --batch-packed"))?;
+        let t = std::time::Instant::now();
+        self.input.clear();
+        self.input.extend(x.iter().chain(planes).flat_map(|v| v.to_le_bytes()));
+        let mut ids = [0.0; 16];
+        let us = self.session.arena_packed_prefix(io, &first, &self.input, Some(64), |i, bytes| {
+            if i == 0 {
+                // The shared row precedes IDs in the contiguous readback. Weights stay on device.
+                finite(table.graph, bytes, out)
+            } else {
+                finite(router, bytes, &mut ids)
+            }
+        })?;
+        self.count(router, t, us as u32);
+
+        let t = std::time::Instant::now();
+        let ids = slot_ids(&ids, table.rows.len())?;
+        let members = ids.map(|id| (table.graph, Some(table.rows[id])));
+        let packed = self.packed(&members).ok_or_else(|| bad("missing resident expert command lists"))?;
+        // [x | planes | shared | IDs | weights | routed]. The second group starts
+        // at planes and its input span protects the prefix of the combine input.
+        let expert_io = io + (4 * x.len()) as u64;
+        let combine_io = io + self.input.len() as u64;
+        let sent = 4 * (planes.len() + x.len() + SLOT_VALUES);
+        let us = self.session.arena_packed_resident(expert_io, &packed, sent)?;
+        self.count(table.graph, t, us as u32);
+
+        let t = std::time::Instant::now();
+        self.output.resize(self.io_bytes(combine)?.1, 0);
+        let call = dx_rt::ArenaCall { graph: combine, input: combine_io, row: None };
+        let us = self.session.arena_call(call, None, Some(&mut self.output))?;
+        self.count(combine, t, us);
+        finite(combine, &self.output, out).inspect_err(|_| self.written.refused = true)?;
+        self.input.extend_from_slice(&router.to_le_bytes());
+        let key = Arc::from(&self.input[..]);
+        self.written.check((combine_io, 0), (combine, None), &key, &self.output[..4 * out.len()])
+    }
+
+    fn can_moe_combine_direct(&self) -> bool {
+        self.combine_direct.is_some() && self.trace.is_none()
+    }
+
+    fn run_moe_combine_direct(
+        &mut self,
+        members: &[(usize, Option<u64>)],
+        input: &[f32],
+        weights: &[f32],
+        combine: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let Some((expert_io, combine_io, expected_combine)) = self.combine_direct else {
+            return Err(Error::invalid("direct device-memory MoE combine is not provisioned"));
+        };
+        if combine != expected_combine {
+            return Err(Error::invalid(format!("unexpected combine graph {combine}")));
+        }
+        let packed = Self::packed_from(&self.combine_lists, members)
+            .ok_or_else(|| Error::invalid("direct MoE combine has no packed command lists for these experts"))?;
+        if weights.len() > COMBINE_WEIGHT_PAD {
+            return Err(Error::invalid(format!(
+                "direct MoE combine takes at most {COMBINE_WEIGHT_PAD} weights, got {}",
+                weights.len()
+            )));
+        }
+        let expert_in = self.io_bytes(members[0].0)?.0;
+        if combine_io != expert_io + expert_in as u64 {
+            return Err(Error::invalid("direct MoE combine offset mismatch"));
+        }
+        let sent_len = expert_in + 4 * COMBINE_WEIGHT_PAD;
+        self.input.clear();
+        self.input.extend(input.iter().flat_map(|v| v.to_le_bytes()));
+        self.input.resize(expert_in, 0);
+        self.input.extend(weights.iter().flat_map(|v| v.to_le_bytes()));
+        self.input.resize(sent_len, 0);
+        let t_exp = std::time::Instant::now();
+        let exp_us = self.session.arena_packed_no_read(expert_io, &packed, &self.input)?;
+        self.count(members[0].0, t_exp, exp_us as u32);
+        let combine_out = self.io_bytes(combine)?.1;
+        self.output.resize(combine_out, 0);
+        let call = dx_rt::ArenaCall { graph: combine, input: combine_io, row: None };
+        let t_comb = std::time::Instant::now();
+        let comb_us = self.session.arena_call(call, None, Some(&mut self.output))?;
+        self.count(combine, t_comb, comb_us);
+        finite(combine, &self.output, out).inspect_err(|_| self.written.refused = true)?;
+        let mut key_bytes = Vec::with_capacity(self.input.len() + members.len() * 16);
+        key_bytes.extend_from_slice(&self.input);
+        for &(g, r) in members {
+            key_bytes.extend_from_slice(&(g as u64).to_le_bytes());
+            key_bytes.extend_from_slice(&r.unwrap_or(u64::MAX).to_le_bytes());
+        }
+        let key: Arc<[u8]> = Arc::from(key_bytes);
+        self.written.check((combine_io, 0), (combine, None), &key, &self.output[..4 * out.len()])?;
+        Ok(())
+    }
+
+    fn can_moe_combine_next_direct(&self, combine_next: usize) -> bool {
+        self.fused_combine_direct.contains_key(&combine_next) && self.trace.is_none()
+    }
+
+    fn run_moe_combine_next_direct(
+        &mut self,
+        members: &[(usize, Option<u64>)],
+        input: &[f32],
+        weights: &[f32],
+        h1: &[f32],
+        combine_next: usize,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let Some(&(expert_io, combine_io)) = self.fused_combine_direct.get(&combine_next) else {
+            return Err(Error::invalid("direct device-memory fused MoE combine is not provisioned"));
+        };
+        let packed = Self::packed_from(&self.fused_combine_lists, members)
+            .ok_or_else(|| Error::invalid("direct fused MoE combine has no packed command lists for these experts"))?;
+        if weights.len() > COMBINE_WEIGHT_PAD {
+            return Err(Error::invalid(format!(
+                "direct fused MoE combine takes at most {COMBINE_WEIGHT_PAD} weights, got {}",
+                weights.len()
+            )));
+        }
+        let expert_in = self.io_bytes(members[0].0)?.0;
+        if combine_io != expert_io + expert_in as u64 {
+            return Err(Error::invalid("direct fused MoE combine offset mismatch"));
+        }
+        let pad_end = expert_in + 4 * COMBINE_WEIGHT_PAD;
+        let sent_len = pad_end + 4 * h1.len();
+        self.input.clear();
+        self.input.extend(input.iter().flat_map(|v| v.to_le_bytes()));
+        self.input.resize(expert_in, 0);
+        self.input.extend(weights.iter().flat_map(|v| v.to_le_bytes()));
+        self.input.resize(pad_end, 0);
+        self.input.extend(h1.iter().flat_map(|v| v.to_le_bytes()));
+        debug_assert_eq!(self.input.len(), sent_len);
+        let t_exp = std::time::Instant::now();
+        let exp_us = self.session.arena_packed_no_read(expert_io, &packed, &self.input)?;
+        self.count(members[0].0, t_exp, exp_us as u32);
+        let combine_out = self.io_bytes(combine_next)?.1;
+        self.output.resize(combine_out, 0);
+        let call = dx_rt::ArenaCall { graph: combine_next, input: combine_io, row: None };
+        let t_comb = std::time::Instant::now();
+        let comb_us = self.session.arena_call(call, None, Some(&mut self.output))?;
+        self.count(combine_next, t_comb, comb_us);
+        finite(combine_next, &self.output, out).inspect_err(|_| self.written.refused = true)?;
+        let mut key_bytes = Vec::with_capacity(self.input.len() + members.len() * 16);
+        key_bytes.extend_from_slice(&self.input);
+        for &(g, r) in members {
+            key_bytes.extend_from_slice(&(g as u64).to_le_bytes());
+            key_bytes.extend_from_slice(&r.unwrap_or(u64::MAX).to_le_bytes());
+        }
+        let key: Arc<[u8]> = Arc::from(key_bytes);
+        self.written.check((combine_io, 0), (combine_next, None), &key, &self.output[..4 * out.len()])?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Enc {
     Plus(Vec<f32>),
-    TwoPlane { inv_x: f32, k: f32 },
+    TwoPlane { inv_x: f32, inv_x_recip: f32, k: f32 },
 }
 
 #[derive(Clone, Debug)]
@@ -907,13 +1355,34 @@ struct Slots {
 pub struct DeviceNpu<D> {
     dev: D,
     proj: Vec<HashMap<Proj, Vec<(Bound, usize)>>>,
+    routers: Vec<Option<usize>>,
+    out_routers: Vec<Option<usize>>,
     tables: Vec<Option<Table>>,
+    combine_nexts: Vec<Option<usize>>,
+    combine: Option<usize>,
     head: Vec<(Bound, usize)>,
+    two_plane_encode: Option<usize>,
+    residual_add: Option<usize>,
+    /// `(graph, k)` of the optional NPU dynamic `--plus` input balance graph.
+    plus_balance: Option<(usize, usize)>,
+    /// `(graph, chunk_n)` of the optional NPU `--plus` output descale graph.
+    plus_descale: Option<(usize, usize)>,
+    /// `(graph, arena_base, row_bytes)` of the optional NPU rebound FP32 embedding lookup graph.
+    embed: Option<(usize, u64, u64)>,
+    rmsnorm: Option<usize>,
+    /// `(graph, input_vals)` of the optional NPU greedy argmax graph.
+    argmax: Option<(usize, usize)>,
+    vocab_size: usize,
+    hidden_size: usize,
+    fused_head_rows: usize,
+    fused_route_layer: Option<usize>,
     mla: mla::Shape,
     q_rows: QRows,
     qrow: Vec<f32>,
     xin: Vec<f32>,
     yout: Vec<f32>,
+    aux_in: Vec<f32>,
+    aux_out: Vec<f32>,
     slot_calls: Option<SlotRegions>,
     /// The shared expert's output of the last slot-call or batched layer, for the [`Proj::Shared`] call
     /// that follows.
@@ -923,6 +1392,20 @@ pub struct DeviceNpu<D> {
     batch: usize,
     /// The head's shards run as one group.
     batch_head: bool,
+    /// Force host-side MoE routing and combining even when NPU router/combine/fused graphs are loaded.
+    host_moe: bool,
+    num_experts: usize,
+    top_k: usize,
+    compact: bool,
+    router_out: Vec<f32>,
+    out_router_in: Vec<f32>,
+    out_router_out: Vec<f32>,
+    combine_in: Vec<f32>,
+    combine_next_out: Vec<f32>,
+    moe_ids: Vec<usize>,
+    moe_weights: Vec<f32>,
+    moe_experts: Vec<f32>,
+    moe_shared: Vec<f32>,
 }
 
 /// `[x_hi, k (x - x_hi)]`, `x_hi` being `x` on the grid of `1 / inv_x` (codes clipped to +-127).
@@ -949,12 +1432,26 @@ impl<D: Device> DeviceNpu<D> {
     /// Bind `m`'s graphs (in [`Manifest::graphs`] order) on `dev`; `table_base[i]` is layer `i`'s
     /// table offset in the arena. Checks every graph's input and output bytes against `cfg`.
     pub fn new(m: &Manifest, cfg: &Config, dev: D, table_base: &[Option<u64>]) -> Result<Self> {
+        Self::new_with_embed(m, cfg, dev, table_base, None)
+    }
+
+    /// Like [`Self::new`], also binding an optional arena-resident FP32 embedding table at
+    /// `embed_base` when the manifest declares `"embed"`.
+    pub fn new_with_embed(
+        m: &Manifest,
+        cfg: &Config,
+        dev: D,
+        table_base: &[Option<u64>],
+        embed_base: Option<u64>,
+    ) -> Result<Self> {
         m.check(cfg)?;
         let h = cfg.hidden_size;
         let enc = |input: &Input| -> Result<Enc> {
             Ok(match input {
                 Input::Plus { scales } => Enc::Plus(in_scale(scales)?),
-                Input::TwoPlane { inv_x, k } => Enc::TwoPlane { inv_x: *inv_x, k: *k },
+                Input::TwoPlane { inv_x, k } => {
+                    Enc::TwoPlane { inv_x: *inv_x, inv_x_recip: 1.0 / *inv_x, k: *k }
+                }
             })
         };
         let check = |dev: &D, graph: usize, e: &Enc, (k, n): (usize, usize), at: &str| -> Result<()> {
@@ -985,7 +1482,9 @@ impl<D: Device> DeviceNpu<D> {
             }
             Ok(out)
         };
-        let (mut next, mut proj, mut tables) = (0usize, Vec::new(), Vec::new());
+        let (mut next, mut proj, mut routers, mut out_routers, mut tables, mut combine_nexts) =
+            (0usize, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut last_combine_next_out_bytes = None;
         for (li, l) in m.layers.iter().enumerate() {
             let mut map = HashMap::new();
             for (p, gs) in &l.proj {
@@ -993,6 +1492,42 @@ impl<D: Device> DeviceNpu<D> {
                 next += gs.len();
             }
             proj.push(map);
+            let router = match &l.router {
+                None => None,
+                Some(_) => {
+                    let (i, o) = dev.io_bytes(next)?;
+                    let width = if m.compact { SLOT_VALUES } else { cfg.num_experts };
+                    if i != 4 * h || o < 4 * width || (m.compact && o != 4 * width) {
+                        return Err(bad(format!(
+                            "layer {li} router: graph I/O {i} -> {o} bytes does not fit {h} -> {width}"
+                        )));
+                    }
+                    let g = next;
+                    next += 1;
+                    Some(g)
+                }
+            };
+            routers.push(router);
+            let out_router = match &l.out_router {
+                None => None,
+                Some(_) => {
+                    let o_k = Proj::Out.widths_for(cfg, cfg.mixer(li)).0;
+                    let want_in = 4 * (o_k + h);
+                    let want_out = 4 * (cfg.num_experts + 2 * h);
+                    let (i, o) = dev.io_bytes(next)?;
+                    if i != want_in || o < want_out {
+                        return Err(bad(format!(
+                            "layer {li} out_router: graph I/O {i} -> {o} bytes does not fit {} -> {}",
+                            o_k + h,
+                            cfg.num_experts + 2 * h
+                        )));
+                    }
+                    let g = next;
+                    next += 1;
+                    Some(g)
+                }
+            };
+            out_routers.push(out_router);
             tables.push(match &l.experts {
                 None => None,
                 Some(x) => {
@@ -1004,7 +1539,7 @@ impl<D: Device> DeviceNpu<D> {
                     let index = std::fs::read_to_string(&x.index)
                         .map_err(|e| Error::system(&x.index.display().to_string(), &e))?;
                     let (rows, shared) = expert_offsets(&index, cfg.num_experts)?;
-                    let e = Enc::TwoPlane { inv_x: x.inv_x, k: x.k };
+                    let e = Enc::TwoPlane { inv_x: x.inv_x, inv_x_recip: 1.0 / x.inv_x, k: x.k };
                     check(&dev, next, &e, (h, h), &format!("layer {li} experts"))?;
                     let table = std::fs::metadata(&x.table)
                         .map_err(|e| Error::system(&x.table.display().to_string(), &e))?
@@ -1068,24 +1603,239 @@ impl<D: Device> DeviceNpu<D> {
                     })
                 }
             });
+            let combine_next = match &l.combine_next {
+                None => None,
+                Some(_) => {
+                    let want_in = 4 * (COMBINE_WEIGHT_PAD + h + (cfg.num_experts_per_tok + 1) * h);
+                    let (i, o) = dev.io_bytes(next)?;
+                    if i != want_in {
+                        return Err(bad(format!(
+                            "layer {li} combine_next: input {i} bytes, want {want_in}"
+                        )));
+                    }
+                    if li + 1 < cfg.num_hidden_layers {
+                        let next_w = match cfg.mixer(li + 1) {
+                            Mixer::Kda => cfg.kda_shape().row(),
+                            Mixer::Mla => cfg.mla_shape().a_width(),
+                        };
+                        let want_out = 4 * (h + next_w);
+                        if o < want_out {
+                            return Err(bad(format!(
+                                "layer {li} combine_next: output {o} bytes, want at least {want_out}"
+                            )));
+                        }
+                    } else {
+                        if o < 4 * h {
+                            return Err(bad(format!(
+                                "layer {li} combine_next: output {o} bytes, want at least {}",
+                                4 * h
+                            )));
+                        }
+                        last_combine_next_out_bytes = Some(o);
+                    }
+                    let g = next;
+                    next += 1;
+                    Some(g)
+                }
+            };
+            combine_nexts.push(combine_next);
         }
+        let combine = match &m.combine {
+            None => None,
+            Some(_) => {
+                let header = if m.compact { SLOT_VALUES } else { COMBINE_WEIGHT_PAD };
+                let want_in = 4 * (header + (cfg.num_experts_per_tok + 1) * h);
+                let (i, o) = dev.io_bytes(next)?;
+                if i != want_in || o < 4 * h {
+                    return Err(bad(format!(
+                        "combine: graph I/O {i} -> {o} bytes does not fit {} -> {h}",
+                        want_in / 4
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some(g)
+            }
+        };
         let head =
             if m.head.is_empty() { Vec::new() } else { shards(&dev, next, &m.head, (h, cfg.vocab_size), "head")? };
+        next += m.head.len();
+        let two_plane_encode = match &m.two_plane_encode {
+            None => None,
+            Some(_) => {
+                let want_in = 4 * (h + TWO_PLANE_PARAM_PAD);
+                let want_out = 8 * h;
+                let (i, o) = dev.io_bytes(next)?;
+                if i != want_in || o < want_out {
+                    return Err(bad(format!(
+                        "two_plane_encode: graph I/O {i} -> {o} bytes does not fit {} -> {}",
+                        h + TWO_PLANE_PARAM_PAD,
+                        2 * h
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some(g)
+            }
+        };
+        let residual_add = match &m.residual_add {
+            None => None,
+            Some(_) => {
+                let (i, o) = dev.io_bytes(next)?;
+                if i != 8 * h || o < 4 * h {
+                    return Err(bad(format!(
+                        "residual_add: graph I/O {i} -> {o} bytes does not fit {} -> {h}",
+                        2 * h
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some(g)
+            }
+        };
+        let max_plus_k = proj
+            .iter()
+            .flat_map(|map| map.values().flatten())
+            .chain(head.iter())
+            .filter_map(|(b, _)| match &b.enc {
+                Enc::Plus(s) => Some(s.len()),
+                Enc::TwoPlane { .. } => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let plus_balance = match &m.plus_balance {
+            None => None,
+            Some(_) => {
+                let (i, o) = dev.io_bytes(next)?;
+                if i == 0 || !i.is_multiple_of(8) {
+                    return Err(bad(format!("plus_balance: invalid input bytes {i}")));
+                }
+                let bal_k = i / 8;
+                if bal_k < max_plus_k || o < 4 * (PLUS_GAIN_PAD + bal_k) {
+                    return Err(bad(format!(
+                        "plus_balance: width {bal_k} (I/O {i} -> {o} bytes) does not fit max --plus width {max_plus_k}"
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some((g, bal_k))
+            }
+        };
+        let plus_descale = match &m.plus_descale {
+            None => None,
+            Some(_) => {
+                let (i, o) = dev.io_bytes(next)?;
+                if i <= 4 * PLUS_GAIN_PAD || !i.is_multiple_of(4) {
+                    return Err(bad(format!("plus_descale: invalid input bytes {i}")));
+                }
+                let chunk = i / 4 - PLUS_GAIN_PAD;
+                if chunk == 0 || o < 4 * chunk {
+                    return Err(bad(format!(
+                        "plus_descale: graph I/O {i} -> {o} bytes does not fit chunk {chunk}"
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some((g, chunk))
+            }
+        };
+        let embed = match &m.embed {
+            None => None,
+            Some(_) => {
+                let base = embed_base.ok_or_else(|| bad("embed graph requires an arena embedding table base"))?;
+                let row_bytes = (4 * h) as u64;
+                let (i, o) = dev.io_bytes(next)?;
+                let weight = dev.commands_and_weight(next)?.1;
+                if i < 4 * EMBED_DUMMY_IN || o < 4 * h || weight != row_bytes {
+                    return Err(bad(format!(
+                        "embed: graph I/O {i} -> {o} bytes, weight {weight} bytes does not fit row {h}"
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some((g, base, row_bytes))
+            }
+        };
+        let rmsnorm = match &m.rmsnorm {
+            None => None,
+            Some(_) => {
+                let (i, o) = dev.io_bytes(next)?;
+                if i != 8 * h || o < 4 * h {
+                    return Err(bad(format!(
+                        "rmsnorm: graph I/O {i} -> {o} bytes does not fit {} -> {h}",
+                        2 * h
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some(g)
+            }
+        };
+        let argmax = match &m.argmax {
+            None => None,
+            Some(_) => {
+                let (i, o) = dev.io_bytes(next)?;
+                if i < 4 * cfg.vocab_size || !i.is_multiple_of(4) || o < 4 * ARGMAX_OUT {
+                    return Err(bad(format!(
+                        "argmax: graph I/O {i} -> {o} bytes does not fit vocab {}",
+                        cfg.vocab_size
+                    )));
+                }
+                let g = next;
+                next += 1;
+                Some((g, i / 4))
+            }
+        };
+        let _ = next;
+        let fused_head_rows = match (last_combine_next_out_bytes, head.first()) {
+            (Some(o), Some(&(_, rows))) if o >= 4 * (h + rows) => rows,
+            _ => 0,
+        };
         Ok(Self {
             dev,
             proj,
+            routers,
+            out_routers,
             tables,
+            combine_nexts,
+            combine,
             head,
+            two_plane_encode,
+            residual_add,
+            plus_balance,
+            plus_descale,
+            embed,
+            rmsnorm,
+            argmax,
+            vocab_size: cfg.vocab_size,
+            hidden_size: h,
+            fused_head_rows,
+            fused_route_layer: None,
             mla: cfg.mla_shape(),
             q_rows: m.mla_q_rows.unwrap_or(QRows::PerHead),
             qrow: Vec::new(),
             xin: Vec::new(),
             yout: Vec::new(),
+            aux_in: Vec::new(),
+            aux_out: Vec::new(),
             slot_calls: None,
             shared_out: None,
             carried: Vec::new(),
             batch: 0,
             batch_head: false,
+            host_moe: false,
+            num_experts: cfg.num_experts,
+            top_k: cfg.num_experts_per_tok,
+            compact: m.compact,
+            router_out: Vec::new(),
+            out_router_in: Vec::new(),
+            out_router_out: Vec::new(),
+            combine_in: Vec::new(),
+            combine_next_out: Vec::new(),
+            moe_ids: Vec::new(),
+            moe_weights: Vec::new(),
+            moe_experts: Vec::new(),
+            moe_shared: Vec::new(),
         })
     }
 
@@ -1100,6 +1850,26 @@ impl<D: Device> DeviceNpu<D> {
     /// Whether the pack has a head (a truncated pack may not).
     pub fn has_head(&self) -> bool {
         !self.head.is_empty()
+    }
+
+    /// Whether the loaded session can submit the head shards together.
+    pub fn batches_head(&self) -> bool {
+        self.batch_head
+    }
+
+    /// Whether the pack provides fused Cut (1) `out_router` and Cut (2) `combine_next` graphs.
+    pub fn has_fused_moe(&self) -> bool {
+        self.out_routers.iter().any(Option::is_some)
+    }
+
+    /// Whether the pack provides NPU router and combine graphs (standalone or fused).
+    pub fn has_npu_moe(&self) -> bool {
+        self.combine.is_some() || self.has_fused_moe()
+    }
+
+    /// Force host-side MoE routing and combining even when NPU router and combine graphs are loaded.
+    pub fn set_host_moe(&mut self, host_moe: bool) {
+        self.host_moe = host_moe;
     }
 
     /// Slot calls per MoE layer: `ceil(top_k / slots)`, or `None` without slot graphs.
@@ -1167,9 +1937,10 @@ impl<D: Device> DeviceNpu<D> {
         }
         // The carrier upload: the shared expert's two-plane input, then each call's list.
         let (input_bytes, _) = self.dev.io_bytes(t.graph)?;
-        self.xin.resize(2 * d, 0.0);
-        let Enc::TwoPlane { inv_x, k } = t.enc else { return Err(bad("expert graphs take two planes")) };
-        encode_two_plane(x, inv_x, k, &mut self.xin);
+        if !matches!(t.enc, Enc::TwoPlane { .. }) {
+            return Err(bad("expert graphs take two planes"));
+        }
+        self.encode(&t.enc, x)?;
         self.carried.clear();
         self.carried.resize(input_bytes + calls * list, 0);
         for (b, v) in self.carried.as_chunks_mut::<4>().0.iter_mut().zip(&self.xin) {
@@ -1218,10 +1989,13 @@ impl<D: Device> DeviceNpu<D> {
     /// `x` through row shards into `out`, in one group where possible.
     fn sharded(&mut self, shards: &[(Bound, usize)], x: &[f32], out: &mut [f32]) -> Result<()> {
         if self.one_group(shards) {
-            let gain = self.encode(&shards[0].0.enc, x);
+            let is_plus = matches!(shards[0].0.enc, Enc::Plus(_));
+            let gain = self.encode(&shards[0].0.enc, x)?;
             let rows: Vec<usize> = shards.iter().map(|(_, n)| *n).collect();
             self.dev.run_shards(shards[0].0.graph, &rows, &self.xin, out)?;
-            out.iter_mut().for_each(|v| *v *= gain);
+            if is_plus {
+                self.descale(gain, out)?;
+            }
             return Ok(());
         }
         let mut at = 0;
@@ -1241,16 +2015,20 @@ impl<D: Device> DeviceNpu<D> {
 
     /// `x` through row shards with input scales of their own, in one group.
     fn joined(&mut self, shards: &[(Bound, usize)], x: &[f32], out: &mut [f32]) -> Result<()> {
-        let (mut inputs, mut gains) = (Vec::with_capacity(shards.len()), Vec::with_capacity(shards.len()));
+        let (mut inputs, mut gains, mut is_plus) =
+            (Vec::with_capacity(shards.len()), Vec::with_capacity(shards.len()), Vec::with_capacity(shards.len()));
         for (b, _) in shards {
-            gains.push(self.encode(&b.enc, x));
+            is_plus.push(matches!(b.enc, Enc::Plus(_)));
+            gains.push(self.encode(&b.enc, x)?);
             inputs.push(self.xin.clone());
         }
         let rows: Vec<usize> = shards.iter().map(|(_, n)| *n).collect();
         self.dev.run_joined(shards[0].0.graph, &rows, &inputs, out)?;
         let mut at = 0;
-        for (n, gain) in rows.iter().zip(gains) {
-            out[at..at + n].iter_mut().for_each(|v| *v *= gain);
+        for ((n, gain), plus) in rows.iter().zip(gains).zip(is_plus) {
+            if plus {
+                self.descale(gain, &mut out[at..at + n])?;
+            }
             at += n;
         }
         Ok(())
@@ -1270,7 +2048,7 @@ impl<D: Device> DeviceNpu<D> {
             Some(_) => None,
         };
         members.extend(shared);
-        self.encode(&t.enc, x);
+        self.encode(&t.enc, x)?;
         let mut y = std::mem::take(&mut self.yout);
         y.resize(members.len() * x.len(), 0.0);
         self.dev.run_many(&members, &self.xin, &mut y)?;
@@ -1283,37 +2061,129 @@ impl<D: Device> DeviceNpu<D> {
     }
 
     /// Encode `x` into `self.xin`; returns the gain its output takes.
-    fn encode(&mut self, enc: &Enc, x: &[f32]) -> f32 {
+    /// Uses NPU `plus_balance` / `two_plane_encode` graphs when loaded, avoiding host math.
+    fn encode(&mut self, enc: &Enc, x: &[f32]) -> Result<f32> {
         match enc {
             Enc::Plus(s) => {
+                if let Some((g, bal_k)) = self.plus_balance {
+                    self.aux_in.clear();
+                    self.aux_in.extend_from_slice(x);
+                    self.aux_in.resize(bal_k, 0.0);
+                    self.aux_in.extend_from_slice(s);
+                    self.aux_in.resize(2 * bal_k, 0.0);
+                    self.aux_out.resize(PLUS_GAIN_PAD + bal_k, 0.0);
+                    self.dev.run(g, &self.aux_in, &mut self.aux_out)?;
+                    let gain = self.aux_out[0];
+                    self.xin.clear();
+                    self.xin.extend_from_slice(&self.aux_out[PLUS_GAIN_PAD..PLUS_GAIN_PAD + x.len()]);
+                    return Ok(gain);
+                }
                 self.xin.clear();
                 self.xin.extend(x.iter().zip(s).map(|(v, s)| v * s));
                 let g = self.xin.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-8);
                 let inv = 1.0 / g;
                 self.xin.iter_mut().for_each(|v| *v *= inv);
-                g
+                Ok(g)
             }
-            Enc::TwoPlane { inv_x, k } => {
+            Enc::TwoPlane { inv_x, inv_x_recip, k } => {
+                if let Some(g) = self.two_plane_encode {
+                    let d = x.len();
+                    self.aux_in.clear();
+                    self.aux_in.extend_from_slice(x);
+                    self.aux_in.resize(d + TWO_PLANE_PARAM_PAD, 0.0);
+                    self.aux_in[d..d + 16].fill(*inv_x);
+                    self.aux_in[d + 16..d + 32].fill(*inv_x_recip);
+                    self.aux_in[d + 32..d + 48].fill(*k);
+                    self.xin.resize(2 * d, 0.0);
+                    self.dev.run(g, &self.aux_in, &mut self.xin)?;
+                    return Ok(1.0);
+                }
                 self.xin.resize(2 * x.len(), 0.0);
                 encode_two_plane(x, *inv_x, *k, &mut self.xin);
-                1.0
+                Ok(1.0)
             }
         }
     }
 
+    /// Multiply `y` in place by `gain` on the NPU (`plus_descale`) when loaded, else on the host.
+    fn descale(&mut self, gain: f32, y: &mut [f32]) -> Result<()> {
+        if let Some((g, chunk)) = self.plus_descale {
+            for slice in y.chunks_mut(chunk) {
+                self.aux_in.clear();
+                self.aux_in.resize(PLUS_GAIN_PAD + chunk, 0.0);
+                self.aux_in[0] = gain;
+                self.aux_in[PLUS_GAIN_PAD..PLUS_GAIN_PAD + slice.len()].copy_from_slice(slice);
+                self.aux_out.resize(chunk, 0.0);
+                self.dev.run(g, &self.aux_in, &mut self.aux_out)?;
+                slice.copy_from_slice(&self.aux_out[..slice.len()]);
+            }
+            return Ok(());
+        }
+        y.iter_mut().for_each(|v| *v *= gain);
+        Ok(())
+    }
+
     /// Encode `x`, run the graph (rebound to `row` when given) and decode into `out`.
     fn call(&mut self, b: Bound, row: Option<u64>, x: &[f32], out: &mut [f32]) -> Result<()> {
-        let gain = self.encode(&b.enc, x);
+        let is_plus = matches!(b.enc, Enc::Plus(_));
+        let gain = self.encode(&b.enc, x)?;
         self.yout.resize(out.len(), 0.0);
         match row {
             None => self.dev.run(b.graph, &self.xin, &mut self.yout)?,
             Some(r) => self.dev.run_rebound(b.graph, r, &self.xin, &mut self.yout)?,
         }
-        for (o, &y) in out.iter_mut().zip(&self.yout) {
-            *o = y * gain;
+        out.copy_from_slice(&self.yout);
+        if is_plus {
+            self.descale(gain, out)?;
         }
         Ok(())
     }
+}
+
+/// Extract active `(id, weight)` slots from the NPU router's masked output vector.
+/// Non-zero entries are returned in ascending expert order; if fewer than `top_k` entries are
+/// non-zero, remaining slots are padded with `(0, 0.0)`. Refuses non-finite values or more than
+/// `top_k` non-zero entries.
+fn active_experts(masked: &[f32], top_k: usize, ids: &mut Vec<usize>, weights: &mut Vec<f32>) -> Result<()> {
+    ids.clear();
+    weights.clear();
+    for (e, &w) in masked.iter().enumerate() {
+        if !w.is_finite() {
+            return Err(Error::runtime(format!("NPU router produced non-finite weight at expert {e}")));
+        }
+        if w != 0.0 {
+            if ids.len() >= top_k {
+                return Err(Error::runtime(format!(
+                    "NPU router selected more than {top_k} experts (extra non-zero at expert {e})"
+                )));
+            }
+            ids.push(e);
+            weights.push(w);
+        }
+    }
+    while ids.len() < top_k {
+        ids.push(0);
+        weights.push(0.0);
+    }
+    Ok(())
+}
+
+// Only validate the dispatch addresses. Rank, order and padding come from the NPU.
+fn slot_ids(header: &[f32], experts: usize) -> Result<[usize; ROUTED]> {
+    if header.len() < 16 {
+        return Err(Error::runtime("short compact router output"));
+    }
+    let mut ids = [0; ROUTED];
+    for (id, &v) in ids.iter_mut().zip(header) {
+        *id = v as usize;
+        if *id >= experts || *id as f32 != v {
+            return Err(Error::runtime(format!("invalid compact expert index {v}")));
+        }
+    }
+    if header[ROUTED..16].iter().any(|&v| v != 0.0) {
+        return Err(Error::runtime("compact router exceeded eight slots"));
+    }
+    Ok(ids)
 }
 
 impl<D: Device> Ling3Npu for DeviceNpu<D> {
@@ -1380,6 +2250,309 @@ impl<D: Device> Ling3Npu for DeviceNpu<D> {
         logits.fill(0.0);
         let head = self.head.clone();
         self.sharded(&head, x, logits)
+    }
+
+    fn npu_moe(&self) -> bool {
+        self.combine.is_some() && !self.host_moe
+    }
+
+    fn moe(&mut self, layer: usize, x: &[f32], out: &mut [f32]) -> Result<()> {
+        let router = self
+            .routers
+            .get(layer)
+            .copied()
+            .flatten()
+            .ok_or_else(|| bad(format!("layer {layer} has no NPU router graph")))?;
+        let combine = self.combine.ok_or_else(|| bad("pack has no NPU combine graph"))?;
+        let t = self
+            .tables
+            .get(layer)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| bad(format!("layer {layer} has no experts")))?;
+        if self.compact {
+            if self.dev.resident_route() {
+                self.encode(&t.enc, x)?;
+                return self.dev.run_resident_route(CompactRoute { router, table: &t, combine }, x, &self.xin, out);
+            }
+            // Keep individual graph boundaries observable to --trace and the file simulator.
+            let h = x.len();
+            let mut input = vec![0.0; (ROUTED + 1) * h + SLOT_VALUES];
+            let (shared, rest) = input.split_at_mut(h);
+            let (header, experts) = rest.split_at_mut(SLOT_VALUES);
+            self.dev.run(router, x, header)?;
+            let ids = slot_ids(header, t.rows.len())?;
+            self.experts(layer, &ids, x, experts)?;
+            self.proj(layer, Proj::Shared, x, shared)?;
+            return self.dev.run(combine, &input, out);
+        }
+        self.router_out.resize(self.num_experts, 0.0);
+        self.dev.run(router, x, &mut self.router_out)?;
+        let mut ids = std::mem::take(&mut self.moe_ids);
+        let mut weights = std::mem::take(&mut self.moe_weights);
+        let parsed = active_experts(&self.router_out, self.top_k, &mut ids, &mut weights);
+        if let Err(e) = parsed {
+            self.moe_ids = ids;
+            self.moe_weights = weights;
+            return Err(e);
+        }
+        let shared = match self.proj.get(layer).and_then(|m| m.get(&Proj::Shared)).map(Vec::as_slice) {
+            None => Some((t.graph, Some(t.shared))),
+            Some([(b, _)]) if b.enc == t.enc => Some((b.graph, None)),
+            Some(_) => None,
+        };
+        if self.slot_calls.is_none()
+            && self.dev.can_moe_combine_direct()
+            && let Some(shared_member) = shared
+        {
+            let mut members = Vec::with_capacity(ids.len() + 1);
+            for &e in &ids {
+                let Some(&row) = t.rows.get(e) else {
+                    self.moe_ids = ids;
+                    self.moe_weights = weights;
+                    return Err(Error::range(format!("expert {e} out of range")));
+                };
+                members.push((t.graph, Some(row)));
+            }
+            members.push(shared_member);
+            let res = self
+                .encode(&t.enc, x)
+                .and_then(|_| self.dev.run_moe_combine_direct(&members, &self.xin, &weights, combine, out));
+            self.moe_ids = ids;
+            self.moe_weights = weights;
+            return res;
+        }
+        let h = x.len();
+        let mut experts = std::mem::take(&mut self.moe_experts);
+        let mut shared_buf = std::mem::take(&mut self.moe_shared);
+        experts.resize(self.top_k * h, 0.0);
+        shared_buf.resize(h, 0.0);
+        let res = (|| -> Result<()> {
+            self.experts(layer, &ids, x, &mut experts)?;
+            self.proj(layer, Proj::Shared, x, &mut shared_buf)?;
+            self.combine_in.clear();
+            self.combine_in.extend_from_slice(&weights);
+            self.combine_in.resize(COMBINE_WEIGHT_PAD, 0.0);
+            self.combine_in.extend_from_slice(&experts);
+            self.combine_in.extend_from_slice(&shared_buf);
+            self.dev.run(combine, &self.combine_in, out)
+        })();
+        self.moe_ids = ids;
+        self.moe_weights = weights;
+        self.moe_experts = experts;
+        self.moe_shared = shared_buf;
+        res
+    }
+
+    fn fused_moe(&self) -> bool {
+        self.has_fused_moe() && !self.host_moe
+    }
+
+    fn out_router(&mut self, layer: usize, o: &[f32], hidden: &mut [f32], normed: &mut [f32]) -> Result<()> {
+        let g = self
+            .out_routers
+            .get(layer)
+            .copied()
+            .flatten()
+            .ok_or_else(|| bad(format!("layer {layer} has no fused out_router graph")))?;
+        let h = hidden.len();
+        if normed.len() != h {
+            return Err(Error::invalid("out_router: hidden and normed lengths disagree"));
+        }
+        self.out_router_in.clear();
+        self.out_router_in.extend_from_slice(o);
+        self.out_router_in.extend_from_slice(hidden);
+        self.out_router_out.resize(self.num_experts + 2 * h, 0.0);
+        self.dev.run(g, &self.out_router_in, &mut self.out_router_out)?;
+        let mut ids = std::mem::take(&mut self.moe_ids);
+        let mut weights = std::mem::take(&mut self.moe_weights);
+        let parsed = active_experts(&self.out_router_out[..self.num_experts], self.top_k, &mut ids, &mut weights);
+        self.moe_ids = ids;
+        self.moe_weights = weights;
+        parsed?;
+        normed.copy_from_slice(&self.out_router_out[self.num_experts..self.num_experts + h]);
+        hidden.copy_from_slice(&self.out_router_out[self.num_experts + h..self.num_experts + 2 * h]);
+        self.fused_route_layer = Some(layer);
+        Ok(())
+    }
+
+    fn moe_combine_next(&mut self, layer: usize, normed: &[f32], hidden: &mut [f32], next_out: &mut [f32]) -> Result<()> {
+        if self.fused_route_layer.take() != Some(layer) {
+            return Err(Error::runtime(format!("moe_combine_next called for layer {layer} without matching out_router")));
+        }
+        let combine_next = self
+            .combine_nexts
+            .get(layer)
+            .copied()
+            .flatten()
+            .ok_or_else(|| bad(format!("layer {layer} has no fused combine_next graph")))?;
+        let t = self
+            .tables
+            .get(layer)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| bad(format!("layer {layer} has no experts")))?;
+        let h = hidden.len();
+        let ids = std::mem::take(&mut self.moe_ids);
+        let weights = std::mem::take(&mut self.moe_weights);
+        let shared = match self.proj.get(layer).and_then(|m| m.get(&Proj::Shared)).map(Vec::as_slice) {
+            None => Some((t.graph, Some(t.shared))),
+            Some([(b, _)]) if b.enc == t.enc => Some((b.graph, None)),
+            Some(_) => None,
+        };
+        self.combine_next_out.resize(h + next_out.len(), 0.0);
+        let res = if self.slot_calls.is_none()
+            && self.dev.can_moe_combine_next_direct(combine_next)
+            && let Some(shared_member) = shared
+        {
+            let mut members = Vec::with_capacity(ids.len() + 1);
+            let mut range_err = None;
+            for &e in &ids {
+                match t.rows.get(e) {
+                    Some(&row) => members.push((t.graph, Some(row))),
+                    None => {
+                        range_err = Some(Error::range(format!("expert {e} out of range")));
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = range_err {
+                Err(err)
+            } else {
+                members.push(shared_member);
+                self.encode(&t.enc, normed).and_then(|_| {
+                    self.dev.run_moe_combine_next_direct(
+                        &members,
+                        &self.xin,
+                        &weights,
+                        hidden,
+                        combine_next,
+                        &mut self.combine_next_out,
+                    )
+                })
+            }
+        } else {
+            let mut experts = std::mem::take(&mut self.moe_experts);
+            let mut shared_buf = std::mem::take(&mut self.moe_shared);
+            experts.resize(self.top_k * h, 0.0);
+            shared_buf.resize(h, 0.0);
+            let r = (|| -> Result<()> {
+                self.experts(layer, &ids, normed, &mut experts)?;
+                self.proj(layer, Proj::Shared, normed, &mut shared_buf)?;
+                self.combine_in.clear();
+                self.combine_in.extend_from_slice(&weights);
+                self.combine_in.resize(COMBINE_WEIGHT_PAD, 0.0);
+                self.combine_in.extend_from_slice(hidden);
+                self.combine_in.extend_from_slice(&experts);
+                self.combine_in.extend_from_slice(&shared_buf);
+                self.dev.run(combine_next, &self.combine_in, &mut self.combine_next_out)
+            })();
+            self.moe_experts = experts;
+            self.moe_shared = shared_buf;
+            r
+        };
+        self.moe_ids = ids;
+        self.moe_weights = weights;
+        res?;
+        hidden.copy_from_slice(&self.combine_next_out[..h]);
+        next_out.copy_from_slice(&self.combine_next_out[h..h + next_out.len()]);
+        Ok(())
+    }
+
+    fn fused_head_rows(&self) -> usize {
+        self.fused_head_rows
+    }
+
+    fn head_tail(&mut self, x: &[f32], skip_rows: usize, logits: &mut [f32]) -> Result<()> {
+        if skip_rows == 0 {
+            return self.head(x, logits);
+        }
+        if self.head.first().is_none_or(|&(_, r)| r != skip_rows) {
+            return Err(Error::invalid(format!("head_tail: skip_rows {skip_rows} does not match head[0]")));
+        }
+        let tail = self.head[1..].to_vec();
+        self.sharded(&tail, x, &mut logits[skip_rows..])
+    }
+
+    fn npu_embed(&self) -> bool {
+        self.embed.is_some()
+    }
+
+    fn embed(&mut self, id: usize, out: &mut [f32]) -> Result<()> {
+        let Some((g, base, row_bytes)) = self.embed else {
+            return Err(bad("pack has no NPU embed graph"));
+        };
+        if id >= self.vocab_size || out.len() != self.hidden_size {
+            return Err(Error::range(format!("embed token {id} or output len {} out of range", out.len())));
+        }
+        let row = base + id as u64 * row_bytes;
+        let dummy = [0.0f32; EMBED_DUMMY_IN];
+        self.dev.run_rebound(g, row, &dummy, out)
+    }
+
+    fn npu_norm(&self) -> bool {
+        self.rmsnorm.is_some()
+    }
+
+    fn rmsnorm(&mut self, x: &[f32], gamma: &[f32], out: &mut [f32]) -> Result<()> {
+        let Some(g) = self.rmsnorm else {
+            return Err(bad("pack has no NPU rmsnorm graph"));
+        };
+        if x.len() != self.hidden_size || gamma.len() != self.hidden_size || out.len() != self.hidden_size {
+            return Err(Error::invalid("rmsnorm: operand length disagrees with hidden_size"));
+        }
+        self.aux_in.clear();
+        self.aux_in.extend_from_slice(x);
+        self.aux_in.extend_from_slice(gamma);
+        self.dev.run(g, &self.aux_in, out)
+    }
+
+    fn npu_residual(&self) -> bool {
+        self.residual_add.is_some()
+    }
+
+    fn residual_add(&mut self, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+        let Some(g) = self.residual_add else {
+            return Err(bad("pack has no NPU residual_add graph"));
+        };
+        if a.len() != self.hidden_size || b.len() != self.hidden_size || out.len() != self.hidden_size {
+            return Err(Error::invalid("residual_add: operand length disagrees with hidden_size"));
+        }
+        self.aux_in.clear();
+        self.aux_in.extend_from_slice(a);
+        self.aux_in.extend_from_slice(b);
+        self.dev.run(g, &self.aux_in, out)
+    }
+
+    fn npu_argmax(&self) -> bool {
+        self.argmax.is_some()
+    }
+
+    fn argmax(&mut self, logits: &[f32]) -> Result<u32> {
+        let Some((g, in_vals)) = self.argmax else {
+            return Err(bad("pack has no NPU argmax graph"));
+        };
+        if logits.len() != self.vocab_size {
+            return Err(Error::invalid(format!(
+                "argmax: logits len {} disagrees with vocab {}",
+                logits.len(),
+                self.vocab_size
+            )));
+        }
+        self.aux_in.clear();
+        self.aux_in.extend_from_slice(logits);
+        self.aux_in.resize(in_vals, 0.0);
+        self.aux_out.resize(ARGMAX_OUT, 0.0);
+        self.dev.run(g, &self.aux_in, &mut self.aux_out)?;
+        let (chunk_f, local_f) = (self.aux_out[1], self.aux_out[2]);
+        if !chunk_f.is_finite() || !local_f.is_finite() || chunk_f < 0.0 || local_f < 0.0 {
+            return Err(Error::runtime(format!("NPU argmax returned invalid indices ({chunk_f}, {local_f})")));
+        }
+        let id = ((chunk_f as u32) << ARGMAX_CHUNK_SHIFT) | (local_f as u32);
+        if (id as usize) >= self.vocab_size {
+            return Err(Error::runtime(format!("NPU argmax returned token {id} outside vocab {}", self.vocab_size)));
+        }
+        Ok(id)
     }
 }
 
@@ -1497,6 +2670,21 @@ impl GroupRoom {
     fn members(&self) -> usize {
         self.shards.max(self.routed + usize::from(self.joined))
     }
+
+    /// The head reads through the last shard's output, leaving its scratch on device.
+    /// A fused final layer can already have produced the first shard.
+    fn head_transfers(&self, head: &[Shape], fused: bool) -> Result<Vec<(u32, u32)>> {
+        if self.shards == 0 {
+            return Ok(Vec::new());
+        }
+        let (last, rest) = head.split_last().unwrap();
+        let mut transfers = Vec::new();
+        for skip in 0..=usize::from(fused && self.shards > 2) {
+            let back = rest[skip..].iter().map(|g| g.arena).sum::<u64>() + last.output;
+            transfers.push((head[skip].input as u32, u32::try_from(back).map_err(|_| bad("head batch too large"))?));
+        }
+        Ok(transfers)
+    }
 }
 
 /// Which calls [`open_with`] runs side by side. Everything is off by default.
@@ -1521,8 +2709,8 @@ struct Lists<'a> {
 }
 
 impl Lists<'_> {
-    /// Add a group of `graphs` whose inputs start at `inputs`; returns its arena bytes behind its `sent` input bytes.
-    fn add(&mut self, graphs: &[usize], inputs: &[u64], sent: u64) -> Result<u64> {
+    /// Build packed command lists for `graphs` whose inputs start at `inputs`; returns `(room, lists)`.
+    fn build(&self, graphs: &[usize], inputs: &[u64], sent: u64) -> Result<(u64, Vec<Vec<u8>>)> {
         let members: Vec<_> = graphs.iter().zip(inputs).map(|(&g, &i)| (&self.models[g], i)).collect();
         let places = dx_rt::packed_places(&members);
         let mut made = Vec::with_capacity(graphs.len());
@@ -1546,12 +2734,29 @@ impl Lists<'_> {
         }
         let room = members.iter().map(|(m, _)| u64::from(m.output_arena)).sum();
         dx_rt::check_packed(&made.iter().map(|(l, at)| (&l[..], *at)).collect::<Vec<_>>(), sent, room)?;
-        for (j, (&g, (list, _))) in graphs.iter().zip(&made).enumerate() {
-            self.at.insert((g, j, graphs.len()), (self.groups, self.bytes.len() as u64));
+        Ok((room, made.into_iter().map(|(l, _)| l).collect()))
+    }
+
+    /// Store `built` command lists into `self.bytes`, returning `(group, offset)` for each member.
+    fn store(&mut self, built: &[Vec<u8>]) -> Vec<(usize, u64)> {
+        let group = self.groups;
+        self.groups += 1;
+        let mut offsets = Vec::with_capacity(built.len());
+        for list in built {
+            offsets.push((group, self.bytes.len() as u64));
             self.bytes.extend_from_slice(list);
             self.bytes.resize(self.bytes.len().next_multiple_of(64), 0);
         }
-        self.groups += 1;
+        offsets
+    }
+
+    /// Add a group of `graphs` whose inputs start at `inputs`; returns its arena bytes behind its `sent` input bytes.
+    fn add(&mut self, graphs: &[usize], inputs: &[u64], sent: u64) -> Result<u64> {
+        let (room, built) = self.build(graphs, inputs, sent)?;
+        let offsets = self.store(&built);
+        for (j, (&g, entry)) in graphs.iter().zip(offsets).enumerate() {
+            self.at.insert((g, j, graphs.len()), entry);
+        }
         Ok(room)
     }
 }
@@ -1560,6 +2765,8 @@ impl Lists<'_> {
 #[derive(Default)]
 struct PackedGroups {
     lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    combine_lists: HashMap<(usize, usize, usize), (usize, u64)>,
+    fused_combine_lists: HashMap<(usize, usize, usize), (usize, u64)>,
     bytes: Vec<u8>,
     /// Each joined projection's first graph, and which of `places` its group takes.
     joined: Vec<(usize, usize)>,
@@ -1567,6 +2774,10 @@ struct PackedGroups {
     places: Vec<u64>,
     /// Arena bytes of an expert group.
     experts: u64,
+    /// `(expert_input_bytes, experts_room)` when every MoE layer can feed combine directly in device memory.
+    combine_direct: Option<(u64, u64)>,
+    /// `(expert_input_bytes, experts_room)` when every MoE layer can feed `combine_next` directly in device memory.
+    fused_combine_direct: Option<(u64, u64)>,
     /// Window bytes of the largest joined group.
     window: u64,
 }
@@ -1578,11 +2789,22 @@ fn packed_groups(
     cfg: &Config,
     routed: usize,
     groups: Groups,
+    want_combine_direct: bool,
+    want_fused_combine_direct: bool,
 ) -> Result<PackedGroups> {
     let files = m.graphs();
     let mut lists = Lists { files: &files, models, at: HashMap::new(), bytes: Vec::new(), groups: 0 };
     let mut out = PackedGroups::default();
     let (mut layouts, mut expert_layout) = (Vec::new(), None);
+    let mut combine_lists = HashMap::new();
+    let mut combine_ok = want_combine_direct;
+    let mut combine_in_bytes: Option<u64> = None;
+    let mut combine_room = 0u64;
+    let mut fused_combine_lists = HashMap::new();
+    let mut fused_combine_ok = want_fused_combine_direct;
+    let mut fused_combine_in_bytes: Option<u64> = None;
+    let mut fused_combine_room = 0u64;
+    let mut any_moe = false;
     // Session indices, counted as [`DeviceNpu::new`] does: one file may serve several layers.
     let mut next = 0;
     for (li, l) in m.layers.iter().enumerate() {
@@ -1615,29 +2837,158 @@ fn packed_groups(
             out.window = out.window.max(sent + back);
             out.joined.push((first, place));
         }
-        let Some(e) = &l.experts else { continue };
+        next += usize::from(l.router.is_some());
+        next += usize::from(l.out_router.is_some());
+        let Some(e) = &l.experts else {
+            next += usize::from(l.combine_next.is_some());
+            continue;
+        };
+        any_moe = true;
         let expert = next;
         next += 1 + usize::from(e.slots.is_some());
-        if !groups.packed || routed == 0 {
+        next += usize::from(l.combine_next.is_some());
+        if m.compact {
+            if groups.packed {
+                if routed != ROUTED || !shared.is_empty() || l.router.is_none() || l.out_router.is_some() {
+                    return Err(bad("compact router needs eight batched table rows"));
+                }
+                let router = expert - 1;
+                let h = (4 * cfg.hidden_size) as u64;
+                let header = 4 * SLOT_VALUES as u64;
+                let cm = &models[models.len() - m.aux_graph_count() - m.head.len() - 1];
+                if models[router].input_bytes as u64 != h
+                    || models[router].output_bytes as u64 != header
+                    || models[expert].input_bytes as u64 != 2 * h
+                    || models[expert].output_bytes as u64 != h
+                    || cm.input_bytes as u64 != 9 * h + header
+                    || cm.output_bytes as u64 != h
+                {
+                    return Err(bad("compact MoE graph dimensions do not match"));
+                }
+                let first = 3 * h + lists.add(&[expert, router], &[h, 0], 3 * h)?;
+                let sent = 3 * h + header;
+                let second = h + sent + lists.add(&[expert; ROUTED], &[0; ROUTED], sent)?;
+                let last = 3 * h + u64::from(cm.input_bytes) + u64::from(cm.output_arena);
+                out.experts = out.experts.max(first.max(second).max(last).next_multiple_of(ALIGN));
+                out.window = out.window.max(u64::from(cm.input_bytes) + h);
+            }
             continue;
         }
-        let mut graphs = vec![expert; routed];
+        let pack_for_batch = groups.packed && routed > 0;
+        let pack_for_combine = combine_ok;
+        let pack_for_fused = fused_combine_ok;
+        if !pack_for_batch && !pack_for_combine && !pack_for_fused {
+            continue;
+        }
+        let k_experts = if pack_for_batch { routed } else { cfg.num_experts_per_tok };
+        let mut graphs = vec![expert; k_experts];
         // As [`DeviceNpu::batched_experts`] adds the shared one: from the table, or a graph on the same planes.
-        match shared[..] {
-            [] => graphs.push(expert),
-            [(at, g)] if g.input == (Input::TwoPlane { inv_x: e.inv_x, k: e.k }) => graphs.push(at),
-            _ => {}
+        let shared_joined = match shared[..] {
+            [] => {
+                graphs.push(expert);
+                true
+            }
+            [(at, g)] if g.input == (Input::TwoPlane { inv_x: e.inv_x, k: e.k }) => {
+                graphs.push(at);
+                true
+            }
+            _ => false,
+        };
+        let h_bytes = (4 * cfg.hidden_size) as u32;
+        let sent_in = u64::from(models[expert].input_bytes);
+        if pack_for_batch {
+            // All layers' groups share one place, which must hold outputs of one layout (see [`Written`]).
+            let layout: Vec<_> = graphs.iter().map(|&g| (models[g].output_bytes, models[g].output_arena)).collect();
+            if *expert_layout.get_or_insert_with(|| layout.clone()) != layout {
+                return Err(bad(format!(
+                    "layer {li}: packed groups need the same experts and shared expert in every layer"
+                )));
+            }
+            let (room, built) = lists.build(&graphs, &vec![0; graphs.len()], sent_in)?;
+            let offsets = lists.store(&built);
+            for (j, (&g, &entry)) in graphs.iter().zip(&offsets).enumerate() {
+                lists.at.insert((g, j, graphs.len()), entry);
+            }
+            out.experts = out.experts.max((sent_in + room).next_multiple_of(ALIGN));
+            if pack_for_combine {
+                let same_in = *combine_in_bytes.get_or_insert(sent_in) == sent_in;
+                let direct_ok = shared_joined
+                    && k_experts == cfg.num_experts_per_tok
+                    && same_in
+                    && graphs.iter().all(|&g| {
+                        models[g].input_bytes == models[expert].input_bytes && models[g].output_bytes == h_bytes
+                    });
+                if direct_ok {
+                    let sent = sent_in + 4 * COMBINE_WEIGHT_PAD as u64;
+                    match lists.build(&graphs, &vec![0; graphs.len()], sent) {
+                        Ok((c_room, c_built)) => {
+                            let c_offsets = lists.store(&c_built);
+                            for (j, (&g, &entry)) in graphs.iter().zip(&c_offsets).enumerate() {
+                                combine_lists.insert((g, j, graphs.len()), entry);
+                            }
+                            combine_room = combine_room.max(c_room);
+                        }
+                        Err(_) => combine_ok = false,
+                    }
+                } else {
+                    combine_ok = false;
+                }
+            }
+        } else if pack_for_combine {
+            let same_in = *combine_in_bytes.get_or_insert(sent_in) == sent_in;
+            let direct_ok = shared_joined
+                && same_in
+                && graphs.iter().all(|&g| {
+                    models[g].input_bytes == models[expert].input_bytes && models[g].output_bytes == h_bytes
+                });
+            if direct_ok {
+                let sent = sent_in + 4 * COMBINE_WEIGHT_PAD as u64;
+                match lists.build(&graphs, &vec![0; graphs.len()], sent) {
+                    Ok((room, built)) => {
+                        let offsets = lists.store(&built);
+                        for (j, (&g, &entry)) in graphs.iter().zip(&offsets).enumerate() {
+                            combine_lists.insert((g, j, graphs.len()), entry);
+                        }
+                        combine_room = combine_room.max(room);
+                    }
+                    Err(_) => combine_ok = false,
+                }
+            } else {
+                combine_ok = false;
+            }
         }
-        // All layers' groups share one place, which must hold outputs of one layout (see [`Written`]).
-        let layout: Vec<_> = graphs.iter().map(|&g| (models[g].output_bytes, models[g].output_arena)).collect();
-        if *expert_layout.get_or_insert_with(|| layout.clone()) != layout {
-            return Err(bad(format!(
-                "layer {li}: packed groups need the same experts and shared expert in every layer"
-            )));
+        if pack_for_fused {
+            let same_in = *fused_combine_in_bytes.get_or_insert(sent_in) == sent_in;
+            let direct_ok = shared_joined
+                && k_experts == cfg.num_experts_per_tok
+                && same_in
+                && graphs.iter().all(|&g| {
+                    models[g].input_bytes == models[expert].input_bytes && models[g].output_bytes == h_bytes
+                });
+            if direct_ok {
+                let sent_fused = sent_in + 4 * COMBINE_WEIGHT_PAD as u64 + u64::from(h_bytes);
+                match lists.build(&graphs, &vec![0; graphs.len()], sent_fused) {
+                    Ok((room, built)) => {
+                        let offsets = lists.store(&built);
+                        for (j, (&g, &entry)) in graphs.iter().zip(&offsets).enumerate() {
+                            fused_combine_lists.insert((g, j, graphs.len()), entry);
+                        }
+                        fused_combine_room = fused_combine_room.max(room);
+                    }
+                    Err(_) => fused_combine_ok = false,
+                }
+            } else {
+                fused_combine_ok = false;
+            }
         }
-        let sent = models[expert].input_bytes.into();
-        let room = lists.add(&graphs, &vec![0; graphs.len()], sent)?;
-        out.experts = out.experts.max((sent + room).next_multiple_of(ALIGN));
+    }
+    if combine_ok && any_moe && let Some(in_bytes) = combine_in_bytes {
+        out.combine_lists = combine_lists;
+        out.combine_direct = Some((in_bytes, combine_room));
+    }
+    if fused_combine_ok && any_moe && let Some(in_bytes) = fused_combine_in_bytes {
+        out.fused_combine_lists = fused_combine_lists;
+        out.fused_combine_direct = Some((in_bytes, fused_combine_room));
     }
     (out.lists, out.bytes) = (lists.at, lists.bytes);
     Ok(out)
@@ -1652,7 +3003,7 @@ pub fn write_packed_lists(manifest: &Path, out: &Path) -> Result<usize> {
     let all = Groups { batch: true, packed: true, tails: true };
     // As many routed experts as [`GroupRoom::new`] lets into a group.
     let routed = Some(cfg.num_experts_per_tok).filter(|n| (2..dx_rt::MAX_BATCH).contains(n)).unwrap_or(0);
-    let g = packed_groups(&m, plan.models(), &cfg, routed, all)?;
+    let g = packed_groups(&m, plan.models(), &cfg, routed, all, false, false)?;
     for (&(graph, j, n), &(_, at)) in &g.lists {
         let len = dx_rt::COMMAND_BYTES as usize * plan.models()[graph].commands as usize;
         let path = out.join(format!("g{graph:03}-{j}of{n}.cmd"));
@@ -1699,6 +3050,9 @@ pub fn open_with(
         return Err(bad("packed expert groups need batched calls"));
     }
     let m = Manifest::load(manifest)?;
+    if m.compact && slot_calls {
+        return Err(bad("compact routing cannot use slot calls"));
+    }
     let m = if slot_calls { m } else { m.without_slots() };
     let (cfg, w) = load_host_layers(&m.checkpoint, Some(m.layers.len()))?;
     m.check(&cfg)?;
@@ -1716,6 +3070,7 @@ pub fn open_with(
     let layout_io = layout.io;
     let mut end = layout_io + widest;
     let mut head_io = 0;
+    let mut head_transfers = Vec::new();
     let mut room = GroupRoom::default();
     let (files, models) = (m.graphs(), plan.models());
     // Two planes in, one row out.
@@ -1726,6 +3081,8 @@ pub fn open_with(
             return Err(bad(format!("layer {li}: the expert graph must take and give one FP32 row from byte 0")));
         }
     }
+    let aux_count = m.aux_graph_count();
+    let head_start = models.len() - aux_count - m.head.len();
     if batch {
         let layers: Vec<_> = m
             .layers
@@ -1739,19 +3096,139 @@ pub fn open_with(
         let same_input = m.head.windows(2).all(|w| w[0].input == w[1].input);
         // A shard's rows are counted from its output bytes, so all of them must be values.
         let shard = |g: &dx_rt::Model| Shape::of(g, (cfg.hidden_size, g.output_bytes as usize / 4));
-        let head: Vec<Shape> = models[models.len() - m.head.len()..].iter().map(shard).collect();
+        let head: Vec<Shape> = models[head_start..head_start + m.head.len()].iter().map(shard).collect();
         room = GroupRoom::new(&layers, cfg.num_experts_per_tok, &head, same_input)?;
+        head_transfers = room.head_transfers(&head, m.layers.last().is_some_and(|l| l.combine_next.is_some()))?;
         head_io = layout_io + widest.max(room.experts);
         end = head_io + room.head;
     }
-    let packed = packed_groups(&m, models, &cfg, room.routed, groups)?;
+    let combine_graph = m.combine.as_ref().map(|_| head_start - 1);
+    let combine_top_k = cfg.num_experts_per_tok;
+    let combine_in_vals = COMBINE_WEIGHT_PAD + (combine_top_k + 1) * cfg.hidden_size;
+    let want_combine_direct = !slot_calls
+        && combine_graph.is_some_and(|cg| {
+            let cm = &models[cg];
+            (2..dx_rt::MAX_BATCH).contains(&combine_top_k)
+                && (4 * cfg.hidden_size).is_multiple_of(64)
+                && cm.input_bytes as usize == 4 * combine_in_vals
+                && cm.output_bytes as usize >= 4 * cfg.hidden_size
+                && Shape::of(cm, (combine_in_vals, cfg.hidden_size)).plain
+        });
+    // Collect per-layer fused combine_next graph indices in exact Manifest::graphs() order.
+    let mut fused_combine_graphs = Vec::new();
+    {
+        let mut idx = 0usize;
+        for l in &m.layers {
+            idx += l.proj.iter().map(|(_, gs)| gs.len()).sum::<usize>();
+            idx += usize::from(l.router.is_some());
+            idx += usize::from(l.out_router.is_some());
+            if let Some(e) = &l.experts {
+                idx += 1 + usize::from(e.slots.is_some());
+            }
+            if l.combine_next.is_some() {
+                fused_combine_graphs.push(idx);
+                idx += 1;
+            }
+        }
+    }
+    let fused_combine_in_vals = COMBINE_WEIGHT_PAD + cfg.hidden_size + (combine_top_k + 1) * cfg.hidden_size;
+    let want_fused_combine_direct = !slot_calls
+        && !fused_combine_graphs.is_empty()
+        && (2..dx_rt::MAX_BATCH).contains(&combine_top_k)
+        && (4 * cfg.hidden_size).is_multiple_of(64)
+        && fused_combine_graphs.iter().all(|&cg| {
+            let cm = &models[cg];
+            cm.input_bytes as usize == 4 * fused_combine_in_vals
+                && cm.output_bytes as usize >= 4 * cfg.hidden_size
+                && Shape::of(cm, (fused_combine_in_vals, cm.output_bytes as usize / 4)).plain
+        });
+    let packed = packed_groups(&m, models, &cfg, room.routed, groups, want_combine_direct, want_fused_combine_direct)?;
     let packed_io = end;
     end += packed.experts;
     let places: Vec<u64> = packed.places.iter().map(|&bytes| (end, end += bytes).0).collect();
     let joined = packed.joined.iter().map(|&(first, place)| (first, places[place])).collect::<HashMap<_, _>>();
-    let lists = packed.lists.into_iter().map(|(k, (group, at))| (k, (group, end + at))).collect();
-    let stored = if packed.bytes.is_empty() { Vec::new() } else { vec![(end, packed.bytes)] };
+    let (combine_direct_plan, combine_window) = match (combine_graph, packed.combine_direct) {
+        (Some(cg), Some((expert_in, experts_room))) => {
+            let cm = &models[cg];
+            let expert_io = end;
+            let combine_io = expert_io + expert_in;
+            let weight_pad = 4 * COMBINE_WEIGHT_PAD as u64;
+            let combine_extent = u64::from(cm.input_bytes) + u64::from(cm.output_arena);
+            let region = (expert_in + weight_pad + experts_room).max(expert_in + combine_extent).next_multiple_of(ALIGN);
+            end += region;
+            let win = (expert_in + weight_pad).max(u64::from(cm.input_bytes) + u64::from(cm.output_bytes));
+            (Some((expert_io, combine_io, cg)), win)
+        }
+        _ => (None, 0),
+    };
+    let (fused_combine_direct_plan, fused_combine_window) = match packed.fused_combine_direct {
+        Some((expert_in, experts_room)) if !fused_combine_graphs.is_empty() => {
+            let pad_and_h1 = 4 * (COMBINE_WEIGHT_PAD + cfg.hidden_size) as u64;
+            // Allocate one arena place per distinct combine_next output size so Written::check sees
+            // one consistent layout at every arena offset (at most 3 places: KDA, MLA, Head0).
+            let mut by_out: HashMap<(u32, u32), (u64, u64)> = HashMap::new();
+            let mut map: HashMap<usize, (u64, u64)> = HashMap::new();
+            let mut win = expert_in + pad_and_h1;
+            for &cg in &fused_combine_graphs {
+                let cm = &models[cg];
+                let &mut (expert_io, combine_io) = by_out.entry((cm.output_bytes, cm.output_arena)).or_insert_with(|| {
+                    let expert_io = end;
+                    let combine_io = expert_io + expert_in;
+                    let combine_extent = u64::from(cm.input_bytes) + u64::from(cm.output_arena);
+                    let region = (expert_in + pad_and_h1 + experts_room)
+                        .max(expert_in + combine_extent)
+                        .next_multiple_of(ALIGN);
+                    end += region;
+                    (expert_io, combine_io)
+                });
+                win = win.max(u64::from(cm.input_bytes) + u64::from(cm.output_bytes));
+                map.insert(cg, (expert_io, combine_io));
+            }
+            (map, win)
+        }
+        _ => (HashMap::new(), 0),
+    };
+    let list_base = end;
+    let lists = packed.lists.into_iter().map(|(k, (group, at))| (k, (group, list_base + at))).collect();
+    let combine_lists =
+        packed.combine_lists.into_iter().map(|(k, (group, at))| (k, (group, list_base + at))).collect();
+    let fused_combine_lists =
+        packed.fused_combine_lists.into_iter().map(|(k, (group, at))| (k, (group, list_base + at))).collect();
+    let mut stored = if packed.bytes.is_empty() { Vec::new() } else { vec![(list_base, packed.bytes)] };
     end += stored.iter().map(|(_, b)| (b.len() as u64).next_multiple_of(ALIGN)).sum::<u64>();
+    let mut arena_files = layout.tables;
+    let mut embed_base = None;
+    if let Some(emb) = &m.embed {
+        let row_bytes = (4 * cfg.hidden_size) as u64;
+        if !row_bytes.is_multiple_of(64) {
+            return Err(bad(format!("embed: row size {row_bytes} bytes is not 64-byte aligned")));
+        }
+        let need_bytes = cfg.vocab_size as u64 * row_bytes;
+        let at = end;
+        match &emb.table {
+            Some(table_path) => {
+                let len = std::fs::metadata(table_path)
+                    .map_err(|err| Error::system(&table_path.display().to_string(), &err))?
+                    .len();
+                if len < need_bytes {
+                    return Err(bad(format!(
+                        "embed table {} is {len} bytes, need at least {need_bytes}",
+                        table_path.display()
+                    )));
+                }
+                arena_files.push((at, table_path.clone()));
+                end = (at + len).next_multiple_of(ALIGN);
+            }
+            None => {
+                let bytes: Vec<u8> =
+                    w.embed.iter().flat_map(|&b| crate::kernels::bf16(b).to_le_bytes()).collect();
+                debug_assert_eq!(bytes.len() as u64, need_bytes);
+                stored.push((at, bytes));
+                end = (at + need_bytes).next_multiple_of(ALIGN);
+            }
+        }
+        embed_base = Some(at);
+    }
     let (regions, carrier_window) = if slot_calls {
         let mut list = 0u64;
         let mut slots = None;
@@ -1778,29 +3255,31 @@ pub fn open_with(
     } else {
         (None, 0)
     };
-    let need_window = room.largest().max(packed.window).max(carrier_window);
+    let need_window =
+        room.largest().max(packed.window).max(carrier_window).max(combine_window).max(fused_combine_window);
     if need_window > 0 {
         plan = plan.with_packed_window(ALIGN + need_window);
     }
-    if batch {
-        let window = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.io_bytes;
-        if room.largest() > window {
-            return Err(small_window(room.largest(), window));
-        }
-    }
-    let arena = dx_rt::Arena { bytes: end, files: layout.tables, tables: stored };
-    let session = plan.with_arena(arena).with_weight_verification(verify).load(dx_rt::Submission::Fast, spin_us)?;
-    // The driver may have mapped less than the graphs can use.
+    let arena = dx_rt::Arena { bytes: end, files: arena_files, tables: stored };
+    let session = plan
+        .with_arena(arena)
+        .with_arena_batch_io(&head_transfers)
+        .with_weight_verification(verify)
+        .load(dx_rt::Submission::Fast, spin_us)?;
+    // The driver can fall back to a single-graph mapping. Device scratch stays in
+    // the arena. Only the transfers used by the selected calls must fit the mapping.
     let r = session.residency();
-    if (r.mapped_bytes as u64) < ALIGN + room.largest() && batch {
-        return Err(small_window(room.largest(), (r.mapped_bytes as u64).saturating_sub(ALIGN)));
+    let window = (r.mapped_bytes as u64).saturating_sub(ALIGN);
+    if packed.window > window || (!joined.is_empty() && r.batch_capacity < 2) {
+        return Err(small_window(packed.window, window));
     }
-    if !joined.is_empty() && ((r.mapped_bytes as u64) < ALIGN + packed.window || r.batch_capacity < 2) {
-        return Err(small_window(packed.window, (r.mapped_bytes as u64).saturating_sub(ALIGN)));
+    if slot_calls && carrier_window > window {
+        return Err(small_window(carrier_window, window));
     }
-    if slot_calls && (r.mapped_bytes as u64) < ALIGN + carrier_window {
-        return Err(small_window(carrier_window, (r.mapped_bytes as u64).saturating_sub(ALIGN)));
-    }
+    let batch_head = room.shards > 0 && head_transfers.iter().all(|&(i, o)| session.packed_arena_dma(i, o).is_some());
+    // Only the nonresident expert path needs the ordinary group's readback.
+    // Direct combine and compact routing use their own packed submissions below.
+    let routed = if room.experts <= window { room.routed } else { 0 };
     if (r.batch_capacity as usize) < room.members() {
         return Err(bad(format!(
             "batched calls need groups of {} graphs, and this driver takes {}",
@@ -1811,7 +3290,20 @@ pub fn open_with(
     if verify {
         session.post_load_weight_report()?.check("load")?;
     }
-    let tables = layout.bases.iter().flatten().copied().collect();
+    let combine_direct = combine_direct_plan.filter(|_| {
+        (r.mapped_bytes as u64) >= ALIGN + combine_window && (r.batch_capacity as usize) >= combine_top_k + 1
+    });
+    let fused_combine_direct = if (r.mapped_bytes as u64) >= ALIGN + fused_combine_window
+        && (r.batch_capacity as usize) >= combine_top_k + 1
+    {
+        fused_combine_direct_plan
+    } else {
+        HashMap::new()
+    };
+    let mut tables: Vec<u64> = layout.bases.iter().flatten().copied().collect();
+    if let Some(eb) = embed_base {
+        tables.push(eb);
+    }
     let dev = SessionDevice {
         session,
         io: layout.io,
@@ -1823,11 +3315,15 @@ pub fn open_with(
         head_io,
         written: Written::default(),
         lists,
+        combine_lists,
+        combine_direct,
+        fused_combine_lists,
+        fused_combine_direct,
         packed_io,
         joined,
     };
-    let mut npu = DeviceNpu::new(&m, &cfg, dev, &layout.bases)?;
-    npu.set_batch(room.routed, room.shards > 0);
+    let mut npu = DeviceNpu::new_with_embed(&m, &cfg, dev, &layout.bases, embed_base)?;
+    npu.set_batch(routed, batch_head);
     if regions.is_some() {
         npu.enable_slot_calls(regions, cfg.num_experts_per_tok)?;
     }
@@ -1839,7 +3335,8 @@ pub fn open_with(
 /// the graph files and the tables' sizes; no device is opened.
 pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
     let m = m.clone().without_slots();
-    m.check(&Config::load(&m.checkpoint)?.truncated(m.layers.len())?)?;
+    let cfg = Config::load(&m.checkpoint)?.truncated(m.layers.len())?;
+    m.check(&cfg)?;
     crate::check_graphs(m.graphs())?;
     let plan = dx_rt::SessionPlan::open(&m.graphs())?;
     let graphs = plan.memory_for(dx_rt::Submission::Fast, &[], None)?.device_bytes();
@@ -1847,6 +3344,13 @@ pub fn memory(m: &Manifest) -> Result<(u64, u64)> {
     let mut at = 0u64;
     for e in m.layers.iter().filter_map(|l| l.experts.as_ref()) {
         let len = std::fs::metadata(&e.table).map_err(|err| Error::system(&e.table.display().to_string(), &err))?.len();
+        at = (at + len).next_multiple_of(ALIGN);
+    }
+    if let Some(emb) = &m.embed {
+        let len = match &emb.table {
+            Some(path) => std::fs::metadata(path).map_err(|err| Error::system(&path.display().to_string(), &err))?.len(),
+            None => (cfg.vocab_size as u64) * (4 * cfg.hidden_size as u64),
+        };
         at = (at + len).next_multiple_of(ALIGN);
     }
     Ok((graphs, at + widest.next_multiple_of(ALIGN)))
@@ -1864,6 +3368,22 @@ mod tests {
     use crate::ling3::runner::Runner;
     use crate::ling3::runner::tests::{TINY, tiny_config, tiny_weights};
 
+    #[test]
+    fn compact_dispatch_rejects_invalid_rows() {
+        let mut header = [0.0; 16];
+        assert_eq!(slot_ids(&header, 128).unwrap(), [0; ROUTED]);
+        header[..ROUTED].copy_from_slice(&[0., 1., 2., 3., 4., 5., 6., 127.]);
+        assert_eq!(slot_ids(&header, 128).unwrap(), [0, 1, 2, 3, 4, 5, 6, 127]);
+        assert!(slot_ids(&header[..8], 128).is_err());
+        header[8] = 1.;
+        assert!(slot_ids(&header, 128).is_err());
+        header[8] = 0.;
+        for bad in [f32::NAN, -1., 128., 0.5] {
+            header[0] = bad;
+            assert!(slot_ids(&header, 128).is_err());
+        }
+    }
+
     fn values(seed: u32, n: usize, scale: f32, offset: f32) -> Vec<f32> {
         let mut s = seed;
         (0..n)
@@ -1874,11 +3394,36 @@ mod tests {
             .collect()
     }
 
-    /// A projection (`[n][k]`) or a SwiGLU in plain FP32.
+    /// A projection (`[n][k]`), a SwiGLU, an NPU router, an NPU combine, or a fused Cut (1)/(2) graph in plain FP32.
     #[derive(Clone, Debug)]
     enum Op {
         Lin { k: usize, w: Vec<f32> },
         Glu { d: usize, f: usize, gu: Vec<f32>, down: Vec<f32> },
+        Router { gate: Vec<f32>, router: crate::ling3::route::Router },
+        Combine { h: usize, top_k: usize },
+        OutRouter {
+            o_k: usize,
+            o_w: Vec<f32>,
+            post_norm: Vec<f32>,
+            eps: f32,
+            gate: Vec<f32>,
+            router: crate::ling3::route::Router,
+        },
+        CombineNext {
+            h: usize,
+            top_k: usize,
+            norm: Vec<f32>,
+            eps: f32,
+            next_w: Option<Vec<f32>>,
+            return_normed: bool,
+        },
+        TwoPlaneEncode { d: usize },
+        ResidualAdd { d: usize },
+        PlusBalance { k: usize },
+        PlusDescale { n: usize },
+        EmbedRow(Vec<f32>),
+        RmsNormDynamic { d: usize, eps: f32 },
+        Argmax { vocab: usize },
     }
 
     impl Op {
@@ -1899,6 +3444,116 @@ mod tests {
                     let p: Vec<f32> = (0..*f).map(|j| h[j] / (1.0 + (-h[j]).exp()) * h[f + j]).collect();
                     mv(down, *f, &p)
                 }
+                Self::Router { gate, router } => {
+                    let s = router.shape();
+                    let mut logits = vec![0.0; s.experts];
+                    crate::ling3::route::logits(gate, x, &mut logits);
+                    let mut ids = vec![0; s.top_k];
+                    let mut ws = vec![0.0; s.top_k];
+                    router.route(&logits, &mut ids, &mut ws);
+                    let mut out = vec![0.0; s.experts];
+                    for (&id, &w) in ids.iter().zip(&ws) {
+                        out[id] = w;
+                    }
+                    out
+                }
+                Self::Combine { h, top_k } => {
+                    let ws = &x[..*top_k];
+                    let experts = &x[COMBINE_WEIGHT_PAD..COMBINE_WEIGHT_PAD + top_k * h];
+                    let shared = &x[COMBINE_WEIGHT_PAD + top_k * h..COMBINE_WEIGHT_PAD + (top_k + 1) * h];
+                    let ys: Vec<&[f32]> = experts.chunks_exact(*h).collect();
+                    let mut out = vec![0.0; *h];
+                    crate::ling3::route::combine(&mut out, &ys, ws, shared);
+                    out
+                }
+                Self::OutRouter { o_k, o_w, post_norm, eps, gate, router } => {
+                    let (o_in, hidden) = x.split_at(*o_k);
+                    let h = hidden.len();
+                    let delta = mv(o_w, *o_k, o_in);
+                    let mut h1 = hidden.to_vec();
+                    crate::add_residual(&mut h1, &delta);
+                    let mut n1 = vec![0.0; h];
+                    crate::vlm::math::rms(&h1, Some(post_norm), &mut n1, *eps);
+                    let s = router.shape();
+                    let mut logits = vec![0.0; s.experts];
+                    crate::ling3::route::logits(gate, &n1, &mut logits);
+                    let mut ids = vec![0; s.top_k];
+                    let mut ws = vec![0.0; s.top_k];
+                    router.route(&logits, &mut ids, &mut ws);
+                    let mut out = vec![0.0; s.experts + 2 * h];
+                    for (&id, &w) in ids.iter().zip(&ws) {
+                        out[id] = w;
+                    }
+                    out[s.experts..s.experts + h].copy_from_slice(&n1);
+                    out[s.experts + h..].copy_from_slice(&h1);
+                    out
+                }
+                Self::CombineNext { h, top_k, norm, eps, next_w, return_normed } => {
+                    let ws = &x[..*top_k];
+                    let h1 = &x[COMBINE_WEIGHT_PAD..COMBINE_WEIGHT_PAD + h];
+                    let exp_start = COMBINE_WEIGHT_PAD + h;
+                    let experts = &x[exp_start..exp_start + top_k * h];
+                    let shared = &x[exp_start + top_k * h..exp_start + (top_k + 1) * h];
+                    let ys: Vec<&[f32]> = experts.chunks_exact(*h).collect();
+                    let mut moe_out = vec![0.0; *h];
+                    crate::ling3::route::combine(&mut moe_out, &ys, ws, shared);
+                    let mut h2 = h1.to_vec();
+                    crate::add_residual(&mut h2, &moe_out);
+                    let mut x_norm = vec![0.0; *h];
+                    crate::vlm::math::rms(&h2, Some(norm), &mut x_norm, *eps);
+                    let mut out = if *return_normed { x_norm.clone() } else { h2 };
+                    if let Some(w) = next_w {
+                        out.extend(mv(w, *h, &x_norm));
+                    }
+                    out
+                }
+                Self::TwoPlaneEncode { d } => {
+                    let inv_x = x[*d];
+                    let inv_x_recip = x[*d + 16];
+                    let k = x[*d + 32];
+                    let mut out = vec![0.0; 2 * *d];
+                    for j in 0..*d {
+                        let q = (x[j] * inv_x).round_ties_even().clamp(-127.0, 127.0);
+                        let hi = q * inv_x_recip;
+                        out[j] = hi;
+                        out[*d + j] = k * (x[j] - hi);
+                    }
+                    out
+                }
+                Self::ResidualAdd { d } => {
+                    let (a, b) = x.split_at(*d);
+                    a.iter().zip(b).map(|(&u, &v)| u + v).collect()
+                }
+                Self::PlusBalance { k } => {
+                    let (vx, s) = x.split_at(*k);
+                    let xs: Vec<f32> = vx.iter().zip(s).map(|(&a, &b)| a * b).collect();
+                    let gain = xs.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-8);
+                    let mut out = vec![0.0; PLUS_GAIN_PAD + *k];
+                    out[..16].fill(gain);
+                    for (o, &v) in out[PLUS_GAIN_PAD..].iter_mut().zip(&xs) {
+                        *o = v / gain;
+                    }
+                    out
+                }
+                Self::PlusDescale { n } => {
+                    let gain = x[0];
+                    x[PLUS_GAIN_PAD..PLUS_GAIN_PAD + *n].iter().map(|&v| v * gain).collect()
+                }
+                Self::EmbedRow(row) => row.clone(),
+                Self::RmsNormDynamic { d, eps } => {
+                    let (vx, gamma) = x.split_at(*d);
+                    let mut out = vec![0.0; *d];
+                    crate::vlm::math::rms(vx, Some(gamma), &mut out, *eps);
+                    out
+                }
+                Self::Argmax { vocab } => {
+                    let best = crate::kernels::argmax(&x[..*vocab]);
+                    let mut out = vec![0.0; ARGMAX_OUT];
+                    out[0] = x[best];
+                    out[1] = (best >> ARGMAX_CHUNK_SHIFT) as f32;
+                    out[2] = (best & ((1 << ARGMAX_CHUNK_SHIFT) - 1)) as f32;
+                    out
+                }
             }
         }
         /// The weights a `--plus` graph holds when the host multiplies its input by `scale`.
@@ -1908,7 +3563,20 @@ mod tests {
                     k: *k,
                     w: w.chunks_exact(*k).flat_map(|r| r.iter().zip(scale).map(|(a, s)| a / s)).collect(),
                 },
-                Self::Glu { .. } => unreachable!("SwiGLU graphs take two planes"),
+                Self::Glu { .. }
+                | Self::Router { .. }
+                | Self::Combine { .. }
+                | Self::OutRouter { .. }
+                | Self::CombineNext { .. }
+                | Self::TwoPlaneEncode { .. }
+                | Self::ResidualAdd { .. }
+                | Self::PlusBalance { .. }
+                | Self::PlusDescale { .. }
+                | Self::EmbedRow(_)
+                | Self::RmsNormDynamic { .. }
+                | Self::Argmax { .. } => {
+                    unreachable!("only linear projections take --plus scales")
+                }
             }
         }
     }
@@ -1969,6 +3637,13 @@ mod tests {
         /// Whether graphs with inputs of their own run as a group, and how many such groups ran.
         joins: bool,
         joined: usize,
+        /// Whether direct device-memory experts -> combine is enabled, and how many ran.
+        direct_combine: bool,
+        direct_combines: usize,
+        /// How many fused direct experts -> combine_next ran.
+        direct_fused_combines: usize,
+        /// Per-graph call counts (for verifying auxiliary NPU graphs actually ran).
+        calls: HashMap<usize, usize>,
     }
 
     fn overlap((a, al): (u64, u64), (b, bl): (u64, u64)) -> bool {
@@ -1987,10 +3662,13 @@ mod tests {
         fn commands_and_weight(&self, graph: usize) -> Result<(usize, u64)> {
             Ok(match self.slot_graphs.contains_key(&graph) {
                 true => (self.slot_commands.unwrap_or(RECORDS), self.tables[0].1),
+                // The embedding lookup rebinds exactly one FP32 table row as its WEIGHT.
+                false if self.graphs[graph].op.is_none() && self.graphs[graph].io.0 == 4 * EMBED_DUMMY_IN => (29, self.graphs[graph].io.1 as u64),
                 false => (29, STRIDE),
             })
         }
         fn run(&mut self, graph: usize, input: &[f32], out: &mut [f32]) -> Result<()> {
+            *self.calls.entry(graph).or_insert(0) += 1;
             let FakeGraph { op, k, .. } = &self.graphs[graph];
             let x = match k {
                 Some(k) => {
@@ -2003,11 +3681,13 @@ mod tests {
             Ok(())
         }
         fn run_rebound(&mut self, graph: usize, row: u64, input: &[f32], out: &mut [f32]) -> Result<()> {
+            *self.calls.entry(graph).or_insert(0) += 1;
             self.rebound += 1;
-            let k = self.graphs[graph].k.expect("expert graphs take two planes");
-            let (hi, lo) = input.split_at(input.len() / 2);
-            let x: Vec<f32> = hi.iter().zip(lo).map(|(h, l)| h + l / k).collect();
-            let op = self.rows.get(&row).ok_or_else(|| Error::invalid(format!("no expert at row {row}")))?;
+            let x = match self.graphs[graph].k {
+                Some(k) => planes(input, k),
+                None => input.to_vec(),
+            };
+            let op = self.rows.get(&row).ok_or_else(|| Error::invalid(format!("no row at {row}")))?;
             out.copy_from_slice(&op.apply(&x)[..out.len()]);
             Ok(())
         }
@@ -2097,6 +3777,60 @@ mod tests {
             }
             Ok(())
         }
+        fn can_moe_combine_direct(&self) -> bool {
+            self.direct_combine
+        }
+        fn run_moe_combine_direct(
+            &mut self,
+            members: &[(usize, Option<u64>)],
+            input: &[f32],
+            weights: &[f32],
+            combine: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            self.direct_combines += 1;
+            let h = out.len();
+            let mut buf = Vec::with_capacity(COMBINE_WEIGHT_PAD + members.len() * h);
+            buf.extend_from_slice(weights);
+            buf.resize(COMBINE_WEIGHT_PAD, 0.0);
+            let mut y = vec![0.0; h];
+            for &(graph, row) in members {
+                match row {
+                    Some(row) => self.run_rebound(graph, row, input, &mut y)?,
+                    None => self.run(graph, input, &mut y)?,
+                }
+                buf.extend_from_slice(&y);
+            }
+            self.run(combine, &buf, out)
+        }
+        fn can_moe_combine_next_direct(&self, _combine_next: usize) -> bool {
+            self.direct_combine
+        }
+        fn run_moe_combine_next_direct(
+            &mut self,
+            members: &[(usize, Option<u64>)],
+            input: &[f32],
+            weights: &[f32],
+            h1: &[f32],
+            combine_next: usize,
+            out: &mut [f32],
+        ) -> Result<()> {
+            self.direct_fused_combines += 1;
+            let h = h1.len();
+            let mut buf = Vec::with_capacity(COMBINE_WEIGHT_PAD + h + members.len() * h);
+            buf.extend_from_slice(weights);
+            buf.resize(COMBINE_WEIGHT_PAD, 0.0);
+            buf.extend_from_slice(h1);
+            let mut y = vec![0.0; h];
+            for &(graph, row) in members {
+                match row {
+                    Some(row) => self.run_rebound(graph, row, input, &mut y)?,
+                    None => self.run(graph, input, &mut y)?,
+                }
+                buf.extend_from_slice(&y);
+            }
+            self.run(combine_next, &buf, out)
+        }
     }
 
     /// Slot-graph shape of the test pack: 3 slots of 3 records, the middle one patched.
@@ -2119,6 +3853,16 @@ mod tests {
     }
 
     fn pack_with_cfg(dir: &Path, cfg: &Config, slots: bool, own: bool) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
+        pack_with_moe(dir, cfg, slots, own, None)
+    }
+
+    fn pack_with_moe(
+        dir: &Path,
+        cfg: &Config,
+        slots: bool,
+        own: bool,
+        moe_host: Option<&HostWeights>,
+    ) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
         std::fs::create_dir_all(dir).unwrap();
         let (h, (inv_x, k)) = (cfg.hidden_size, (9.5f32, 256.0f32));
         let mut fake = Fake::default();
@@ -2193,6 +3937,15 @@ mod tests {
                         serde_json::json!({"graph": format!("l{i}_shared.dxnn"), "inv_x": inv_x, "k": k, "bits": 6}),
                     );
                 }
+                if let Some(hw) = moe_host {
+                    let r = hw.layers[i].router.as_ref().unwrap();
+                    fake.graphs.push(FakeGraph {
+                        op: Some(Op::Router { gate: r.gate.clone(), router: r.router.clone() }),
+                        k: None,
+                        io: (4 * h, 4 * cfg.num_experts),
+                    });
+                    l.insert("router".into(), serde_json::json!({"graph": format!("l{i}_router.dxnn")}));
+                }
                 entries.reverse(); // the index order does not matter
                 std::fs::write(
                     dir.join(format!("l{i}_index.json")),
@@ -2240,6 +3993,17 @@ mod tests {
             }
             layers.push(Value::Object(l));
         }
+        let mut manifest = serde_json::json!({"version": 1 + u8::from(own), "checkpoint": "hf", "mla_q_rows": "latents_then_rope",
+            "layers": layers});
+        if moe_host.is_some() {
+            let combine_in = COMBINE_WEIGHT_PAD + (cfg.num_experts_per_tok + 1) * h;
+            fake.graphs.push(FakeGraph {
+                op: Some(Op::Combine { h, top_k: cfg.num_experts_per_tok }),
+                k: None,
+                io: (4 * combine_in, 4 * h),
+            });
+            manifest["combine"] = serde_json::json!({"graph": "moe_combine.dxnn"});
+        }
         let mut head = Vec::new();
         let full = direct.head.clone();
         for (s, rows) in [(0usize, 30usize), (30, 20)] {
@@ -2247,8 +4011,7 @@ mod tests {
             let shard = Op::Lin { k: *hk, w: w[s * hk..(s + rows) * hk].to_vec() };
             head.push(plus(format!("head{s}"), &shard, (h, rows), 77 + s as u32, &mut fake));
         }
-        let manifest = serde_json::json!({"version": 1 + u8::from(own), "checkpoint": "hf", "mla_q_rows": "latents_then_rope",
-            "layers": layers, "head": head});
+        manifest["head"] = Value::Array(head);
         std::fs::write(dir.join("ling3.json"), manifest.to_string()).unwrap();
         (Manifest::load(&dir.join("ling3.json")).unwrap(), fake, direct, bases)
     }
@@ -2354,6 +4117,8 @@ mod tests {
         let mut config: Value = serde_json::from_str(TINY).unwrap();
         // 16 heads, so that the 16 split-off rows of `kda_in` are a graph of their own.
         config["num_attention_heads"] = 16.into();
+        // Four equal head shards of 16 FP32 values each.
+        config["vocab_size"] = 64.into();
         std::fs::create_dir_all(dir.join("hf")).unwrap();
         std::fs::write(dir.join("hf/config.json"), config.to_string()).unwrap();
         let cfg = Config::load(&dir.join("hf")).unwrap();
@@ -2477,6 +4242,43 @@ mod tests {
             outs.push(y);
         }
         outs
+    }
+
+    #[test]
+    fn packed_decode_keeps_the_head_batched_on_a_single_graph_window() {
+        let dir = scratch("small-head-window");
+        let path = small_pack(&dir);
+        let mut pack: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // Each shard fits, but the gaps between the outputs alone exceed 64 KiB.
+        let head = pack["head"].as_array_mut().unwrap();
+        for i in 0..4 {
+            let name = format!("head{i}.dxnn");
+            crate::test_dxnn::write_scratch_dxnn(&dir.join(&name), 128, 64, 22 * 1024, &[100 + i; 128]);
+            head.push(serde_json::json!({"graph": name, "scales": "l0_qkv.dxnn.json", "bits": 6}));
+        }
+        std::fs::write(&path, pack.to_string()).unwrap();
+        let groups = Groups { batch: true, packed: true, tails: true };
+        let mut expected = None;
+        for (limit, memlock, calls, pinned) in
+            [(dx_uapi::FAST_V2_MAX_MAPPING, None, 1, 0), (69_632, None, 1, 2), (69_632, Some(4096), 4, 0)]
+        {
+            let (card, _guard) = dx_rt_test::MockCard::install(16 << 20, limit);
+            {
+                let mut c = card.lock().unwrap();
+                c.max_v1_mapping = limit;
+                c.memlock = memlock;
+                (c.exec_inf_us, c.device_memory, c.follow_lists) = (Some(5), true, true);
+            }
+            let mut npu = open_with(&path, 0, false, true, groups).unwrap().2;
+            let r = npu.device().session.residency();
+            assert!(r.mapped_bytes <= limit as usize);
+            assert_eq!(r.pinned_buffers, pinned);
+            let mut logits = vec![0.0; 64];
+            npu.head(&values(17, 32, 0.4, 0.1), &mut logits).unwrap();
+            assert_eq!(card.lock().unwrap().executed_slots.len(), calls);
+            assert_eq!(expected.get_or_insert_with(|| logits.clone()), &logits);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3196,6 +4998,615 @@ mod tests {
         let mut y = vec![0.0f32; IDS.len() * h];
         npu.experts(1, &IDS, &x, &mut y).unwrap();
         assert!(y.iter().all(|val| val.is_finite()));
+        drop(npu);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn npu_router_and_combine_match_host_path_with_zero_host_moe() {
+        let cfg = tiny_config();
+        let w = tiny_weights(&cfg);
+        let mut poisoned = w.clone();
+        for l in &mut poisoned.layers {
+            if let Some(r) = &mut l.router {
+                r.gate.fill(f32::NAN);
+            }
+        }
+        for (own, direct_combine) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = scratch(&format!("npu-moe-{own}-{direct_combine}"));
+            let (m, mut fake, mut direct, bases) = pack_with_moe(&dir, &cfg, false, own, Some(&w));
+            fake.direct_combine = direct_combine;
+            assert!(m.has_npu_moe());
+            assert_eq!(m.graphs().len(), fake.graphs.len());
+            let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+            assert!(dev.has_npu_moe() && dev.npu_moe());
+            // Poisoned host router weights prove zero MoE routing/combining math runs on the host.
+            let mut npu_runner = Runner::new(cfg.clone(), poisoned.clone(), 32, 1).unwrap();
+            let mut ref_runner = Runner::new(cfg.clone(), w.clone(), 32, 1).unwrap();
+            let tokens = [1u32, 7, 3, 12, 40, 2];
+            let mut worst = 0.0f64;
+            for &t in &tokens {
+                let x = npu_runner.step(&mut dev, t).unwrap().to_vec();
+                let y = ref_runner.step(&mut direct, t).unwrap().to_vec();
+                worst = worst.max(crate::ling3::rel_error(&x, &y));
+            }
+            assert!(worst < 1e-5, "own={own} direct={direct_combine}: logits differ by {worst:.2e}");
+            assert_eq!(dev.device().direct_combines, if direct_combine { 3 * tokens.len() } else { 0 });
+            npu_runner.reset();
+            ref_runner.reset();
+            let ga = npu_runner.generate(&mut dev, &[5, 9], 5, None, |_, _| {}).unwrap();
+            let gb = ref_runner.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
+            assert_eq!(ga, gb);
+            // Toggling host-routed comparison mode runs the host router/combine path unchanged.
+            dev.set_host_moe(true);
+            assert!(!dev.npu_moe());
+            let before = dev.device().direct_combines;
+            let mut host_cmp = Runner::new(cfg.clone(), w.clone(), 32, 1).unwrap();
+            ref_runner.reset();
+            let x = host_cmp.step(&mut dev, 1).unwrap().to_vec();
+            let y = ref_runner.step(&mut direct, 1).unwrap().to_vec();
+            assert!(crate::ling3::rel_error(&x, &y) < 1e-5);
+            assert_eq!(dev.device().direct_combines, before);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn session_device_runs_moe_combine_directly_in_device_memory() {
+        let dir = scratch("small-npu-moe");
+        let path = small_pack(&dir);
+        let cfg = Config::load(&dir.join("hf")).unwrap();
+        let (h, top_k) = (cfg.hidden_size, cfg.num_experts_per_tok);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for li in [1usize, 2] {
+            let rname = format!("l{li}_router.dxnn");
+            let mut rw = vec![0u8; 128];
+            rw[0] = (200 + li) as u8;
+            crate::test_dxnn::write_scratch_dxnn(&dir.join(&rname), 4 * h, 4 * cfg.num_experts, 64, &rw);
+            v["layers"][li]["router"] = serde_json::json!({"graph": rname});
+        }
+        let combine_in_vals = COMBINE_WEIGHT_PAD + (top_k + 1) * h;
+        let mut cw = vec![0u8; 64];
+        cw[0] = 250;
+        crate::test_dxnn::write_scratch_dxnn(&dir.join("moe_combine.dxnn"), 4 * combine_in_vals, 4 * h, 64, &cw);
+        v["combine"] = serde_json::json!({"graph": "moe_combine.dxnn"});
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        for groups in [Groups::default(), Groups { batch: true, packed: true, tails: false }] {
+            let (card, _guard, mut npu) = small_npu(&path, groups);
+            assert!(npu.has_npu_moe() && npu.npu_moe());
+            assert!(npu.device().can_moe_combine_direct());
+            assert_eq!(npu.device().combine_lists.len(), 2 * (top_k + 1));
+            let (_, combine_io, combine_graph) = npu.device().combine_direct.unwrap();
+            let t = npu.tables[1].clone().unwrap();
+            let shared_graph = npu.proj[1][&Proj::Shared][0].0.graph;
+            let members: Vec<(usize, Option<u64>)> =
+                IDS.iter().map(|&e| (t.graph, Some(t.rows[e]))).chain([(shared_graph, None)]).collect();
+            let x_planes = values(42, 2 * h, 0.5, 0.25);
+            // Reference outputs of each member run individually.
+            let mut ref_outs = Vec::new();
+            for &(g, row) in &members {
+                let mut y = vec![0.0; h];
+                match row {
+                    Some(r) => npu.device_mut().run_rebound(g, r, &x_planes, &mut y).unwrap(),
+                    None => npu.device_mut().run(g, &x_planes, &mut y).unwrap(),
+                }
+                ref_outs.push(y);
+            }
+            let weights = [0.75f32, 0.5, 0.625, 0.625];
+            let mut combined = vec![0.0; h];
+            let calls_before = card.lock().unwrap().executed_slots.len();
+            npu.device_mut()
+                .run_moe_combine_direct(&members, &x_planes, &weights, combine_graph, &mut combined)
+                .unwrap();
+            // Exactly two device executions: the SKIP_OUT packed expert batch, then the SKIP_IN combine call.
+            assert_eq!(card.lock().unwrap().executed_slots.len() - calls_before, 2);
+            assert!(combined.iter().all(|v| v.is_finite()));
+            {
+                let c = card.lock().unwrap();
+                let base = c.uploads.iter().map(|u| u.0).min().unwrap() as usize;
+                let cio = base + combine_io as usize;
+                // Weights + zero pad landed directly at combine_io..combine_io + 256.
+                let got_w: Vec<f32> = c.memory[cio..cio + 4 * weights.len()]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect();
+                assert_eq!(got_w, weights);
+                assert!(c.memory[cio + 4 * weights.len()..cio + 4 * COMBINE_WEIGHT_PAD].iter().all(|&b| b == 0));
+                // Every expert and shared output landed straight in combine's device-memory input buffer.
+                for (j, want_y) in ref_outs.iter().enumerate() {
+                    let off = cio + 4 * COMBINE_WEIGHT_PAD + j * 4 * h;
+                    let got_y: Vec<f32> = c.memory[off..off + 4 * h]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&b| f32::from_le_bytes(b))
+                        .collect();
+                    assert_eq!(&got_y, want_y, "expert output {j} in combine input buffer");
+                }
+            }
+            // A second call with different weights succeeds (combine writes fresh output).
+            let weights2 = [0.25f32, 1.0, 0.75, 0.5];
+            let mut combined2 = vec![0.0; h];
+            npu.device_mut()
+                .run_moe_combine_direct(&members, &x_planes, &weights2, combine_graph, &mut combined2)
+                .unwrap();
+            assert_ne!(combined, combined2);
+            // Host-routed fallback still works cleanly on the same opened session.
+            npu.set_host_moe(true);
+            assert!(!npu.npu_moe());
+            let _ = small_round(&mut npu);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn npu_moe_manifest_and_active_expert_checks() {
+        let cfg = tiny_config();
+        let w = tiny_weights(&cfg);
+        let dir = scratch("npu-moe-checks");
+        let (m, ..) = pack_with_moe(&dir, &cfg, false, false, Some(&w));
+        assert!(m.has_npu_moe());
+        m.check(&cfg).unwrap();
+        let stripped = m.clone().without_npu_moe();
+        assert!(!stripped.has_npu_moe());
+        stripped.check(&cfg).unwrap();
+        let compact = Manifest { compact: true, ..m.clone() };
+        assert!(compact.check(&cfg).is_err());
+        assert!(!compact.without_npu_moe().compact);
+
+        let mut no_combine = m.clone();
+        no_combine.combine = None;
+        assert!(no_combine.check(&cfg).unwrap_err().message.contains("combine"));
+
+        let mut missing_router = m.clone();
+        missing_router.layers[2].router = None;
+        assert!(missing_router.check(&cfg).unwrap_err().message.contains("router"));
+
+        let mut dense_router = m.clone();
+        dense_router.layers[0].router = Some(dir.join("l0_router.dxnn"));
+        assert!(dense_router.check(&cfg).unwrap_err().message.contains("dense layer"));
+
+        // active_experts edge cases: exact top_k, fewer than top_k (zero-padded), too many, non-finite.
+        let (mut ids, mut ws) = (Vec::new(), Vec::new());
+        let mut masked = vec![0.0f32; 16];
+        masked[2] = 0.5;
+        masked[7] = 1.0;
+        masked[11] = 0.25;
+        masked[15] = 0.75;
+        active_experts(&masked, 4, &mut ids, &mut ws).unwrap();
+        assert_eq!(ids, [2, 7, 11, 15]);
+        assert_eq!(ws, [0.5, 1.0, 0.25, 0.75]);
+
+        masked[15] = 0.0;
+        active_experts(&masked, 4, &mut ids, &mut ws).unwrap();
+        assert_eq!(ids, [2, 7, 11, 0]);
+        assert_eq!(ws, [0.5, 1.0, 0.25, 0.0]);
+
+        masked[15] = 0.75;
+        masked[3] = 0.1;
+        assert!(active_experts(&masked, 4, &mut ids, &mut ws).is_err());
+
+        masked[3] = 0.0;
+        masked[7] = f32::NAN;
+        assert!(active_experts(&masked, 4, &mut ids, &mut ws).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pack_with_fused_moe(
+        dir: &Path,
+        cfg: &Config,
+        hw: &HostWeights,
+        fuse_head0: bool,
+    ) -> (Manifest, Fake, Direct, Vec<Option<u64>>) {
+        let (mut m, mut fake, direct, bases) = pack_with_moe(dir, cfg, false, false, None);
+        let h = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let fused_in_vals = COMBINE_WEIGHT_PAD + h + (cfg.num_experts_per_tok + 1) * h;
+
+        // Rebuild fake.graphs in exact Manifest::graphs() order while inserting out_router and
+        // combine_next for every MoE layer.
+        let orig_graphs = std::mem::take(&mut fake.graphs);
+        let mut cursor = 0usize;
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ling3.json")).unwrap()).unwrap();
+        for i in 0..cfg.num_hidden_layers {
+            let proj_count: usize = m.layers[i].proj.iter().map(|(_, gs)| gs.len()).sum();
+            fake.graphs.extend(orig_graphs[cursor..cursor + proj_count].iter().cloned());
+            cursor += proj_count;
+            if cfg.is_moe(i) {
+                let Op::Lin { k: o_k, w: o_w } = &direct.proj[&(i, Proj::Out)] else { unreachable!() };
+                let r = hw.layers[i].router.as_ref().unwrap();
+                fake.graphs.push(FakeGraph {
+                    op: Some(Op::OutRouter {
+                        o_k: *o_k,
+                        o_w: o_w.clone(),
+                        post_norm: hw.layers[i].post_norm.clone(),
+                        eps,
+                        gate: r.gate.clone(),
+                        router: r.router.clone(),
+                    }),
+                    k: None,
+                    io: (4 * (o_k + h), 4 * (cfg.num_experts + 2 * h)),
+                });
+                let or_name = format!("l{i}_out_router.dxnn");
+                v["layers"][i]["out_router"] = serde_json::json!({"graph": or_name});
+                m.layers[i].out_router = Some(dir.join(or_name));
+            }
+            if m.layers[i].experts.is_some() {
+                fake.graphs.push(orig_graphs[cursor].clone());
+                cursor += 1;
+            }
+            if cfg.is_moe(i) {
+                let (norm, next_w, next_n, return_normed) = if i + 1 < cfg.num_hidden_layers {
+                    let next_p = match cfg.mixer(i + 1) {
+                        Mixer::Kda => Proj::KdaIn,
+                        Mixer::Mla => Proj::MlaA,
+                    };
+                    let Op::Lin { w, .. } = &direct.proj[&(i + 1, next_p)] else { unreachable!() };
+                    (hw.layers[i + 1].input_norm.clone(), Some(w.clone()), w.len() / h, false)
+                } else if fuse_head0 {
+                    let Op::Lin { k: hk, w } = &direct.head else { unreachable!() };
+                    let head0_rows = 30usize;
+                    (hw.final_norm.clone(), Some(w[..head0_rows * hk].to_vec()), head0_rows, true)
+                } else {
+                    (hw.final_norm.clone(), None, 0usize, true)
+                };
+                fake.graphs.push(FakeGraph {
+                    op: Some(Op::CombineNext {
+                        h,
+                        top_k: cfg.num_experts_per_tok,
+                        norm,
+                        eps,
+                        next_w,
+                        return_normed,
+                    }),
+                    k: None,
+                    io: (4 * fused_in_vals, 4 * (h + next_n)),
+                });
+                let cn_name = format!("l{i}_combine_next.dxnn");
+                v["layers"][i]["combine_next"] = serde_json::json!({"graph": cn_name});
+                m.layers[i].combine_next = Some(dir.join(cn_name));
+            }
+        }
+        fake.graphs.extend(orig_graphs[cursor..].iter().cloned());
+        std::fs::write(dir.join("ling3.json"), v.to_string()).unwrap();
+        let reloaded = Manifest::load(&dir.join("ling3.json")).unwrap();
+        assert_eq!(reloaded, m);
+        (reloaded, fake, direct, bases)
+    }
+
+    #[test]
+    fn fused_out_router_and_combine_next_match_fp32_with_zero_host_ops() {
+        let cfg = tiny_config();
+        let w = tiny_weights(&cfg);
+        // Poison EVERY host tensor that moves to the NPU under Cut (1) + Cut (2):
+        // MoE router gates, MoE post-attn norms, layers 2.. input norms, and final norm.
+        let mut poisoned = w.clone();
+        poisoned.final_norm.fill(f32::NAN);
+        for (i, l) in poisoned.layers.iter_mut().enumerate() {
+            if i >= 2 {
+                l.input_norm.fill(f32::NAN);
+            }
+            if let Some(r) = &mut l.router {
+                l.post_norm.fill(f32::NAN);
+                r.gate.fill(f32::NAN);
+            }
+        }
+        for (fuse_head0, direct_combine) in [(true, true), (true, false), (false, true)] {
+            let dir = scratch(&format!("fused-moe-{fuse_head0}-{direct_combine}"));
+            let (m, mut fake, mut direct, bases) = pack_with_fused_moe(&dir, &cfg, &w, fuse_head0);
+            fake.direct_combine = direct_combine;
+            assert!(m.has_fused_moe() && m.has_npu_moe());
+            assert_eq!(m.graphs().len(), fake.graphs.len());
+            let mut dev = DeviceNpu::new(&m, &cfg, fake, &bases).unwrap();
+            assert!(dev.has_fused_moe() && dev.fused_moe());
+            assert_eq!(dev.fused_head_rows(), if fuse_head0 { 30 } else { 0 });
+
+            let mut npu_runner = Runner::new(cfg.clone(), poisoned.clone(), 32, 1).unwrap();
+            let mut ref_runner = Runner::new(cfg.clone(), w.clone(), 32, 1).unwrap();
+            let tokens = [1u32, 7, 3, 12, 40, 2];
+            let mut worst = 0.0f64;
+            for &t in &tokens {
+                let x = npu_runner.step(&mut dev, t).unwrap().to_vec();
+                let y = ref_runner.step(&mut direct, t).unwrap().to_vec();
+                worst = worst.max(crate::ling3::rel_error(&x, &y));
+            }
+            assert!(worst < 1e-5, "fuse_head0={fuse_head0} direct={direct_combine}: logits differ by {worst:.2e}");
+            assert_eq!(dev.device().direct_fused_combines, if direct_combine { 3 * tokens.len() } else { 0 });
+
+            npu_runner.reset();
+            ref_runner.reset();
+            let ga = npu_runner.generate(&mut dev, &[5, 9], 5, None, |_, _| {}).unwrap();
+            let gb = ref_runner.generate(&mut direct, &[5, 9], 5, None, |_, _| {}).unwrap();
+            assert_eq!(ga, gb);
+
+            // --host-route fallback works cleanly on the same fused pack.
+            dev.set_host_moe(true);
+            assert!(!dev.fused_moe() && !dev.npu_moe());
+            let before = dev.device().direct_fused_combines;
+            let mut host_cmp = Runner::new(cfg.clone(), w.clone(), 32, 1).unwrap();
+            ref_runner.reset();
+            let x = host_cmp.step(&mut dev, 1).unwrap().to_vec();
+            let y = ref_runner.step(&mut direct, 1).unwrap().to_vec();
+            assert!(crate::ling3::rel_error(&x, &y) < 1e-5);
+            assert_eq!(dev.device().direct_fused_combines, before);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn session_device_runs_fused_combine_next_directly_in_device_memory() {
+        let dir = scratch("small-fused-moe");
+        let path = small_pack(&dir);
+        let cfg = Config::load(&dir.join("hf")).unwrap().truncated(3).unwrap();
+        let (h, top_k, width) = (cfg.hidden_size, cfg.num_experts_per_tok, cfg.kda_shape().width());
+        let kda_row = cfg.kda_shape().row();
+        let fused_in_vals = COMBINE_WEIGHT_PAD + h + (top_k + 1) * h;
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for li in [1usize, 2] {
+            let or_name = format!("l{li}_out_router.dxnn");
+            let mut or_w = vec![0u8; 128];
+            or_w[0] = (180 + li) as u8;
+            crate::test_dxnn::write_scratch_dxnn(
+                &dir.join(&or_name),
+                4 * (width + h),
+                4 * (cfg.num_experts + 2 * h),
+                64,
+                &or_w,
+            );
+            v["layers"][li]["out_router"] = serde_json::json!({"graph": or_name});
+
+            let cn_name = format!("l{li}_combine_next.dxnn");
+            let mut cn_w = vec![0u8; 128];
+            cn_w[0] = (210 + li) as u8;
+            // Layer 1 fuses KDA next projection (h + kda_row), layer 2 is final (h only).
+            let cn_out = if li + 1 < cfg.num_hidden_layers { h + kda_row } else { h };
+            crate::test_dxnn::write_scratch_dxnn(
+                &dir.join(&cn_name),
+                4 * fused_in_vals,
+                4 * cn_out,
+                64,
+                &cn_w,
+            );
+            v["layers"][li]["combine_next"] = serde_json::json!({"graph": cn_name});
+        }
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        let (card, _guard, mut npu) = small_npu(&path, Groups { batch: true, packed: true, tails: false });
+        assert!(npu.has_fused_moe() && npu.fused_moe());
+        let cn1 = npu.combine_nexts[1].unwrap();
+        let cn2 = npu.combine_nexts[2].unwrap();
+        assert!(npu.device().can_moe_combine_next_direct(cn1));
+        assert!(npu.device().can_moe_combine_next_direct(cn2));
+        // Distinct output sizes get distinct arena places so Written::check never collides.
+        assert_ne!(npu.device().fused_combine_direct[&cn1], npu.device().fused_combine_direct[&cn2]);
+
+        let (_, combine_io) = npu.device().fused_combine_direct[&cn1];
+        let t = npu.tables[1].clone().unwrap();
+        let shared_graph = npu.proj[1][&Proj::Shared][0].0.graph;
+        let members: Vec<(usize, Option<u64>)> =
+            IDS.iter().map(|&e| (t.graph, Some(t.rows[e]))).chain([(shared_graph, None)]).collect();
+        let x_planes = values(55, 2 * h, 0.5, 0.25);
+        let mut ref_outs = Vec::new();
+        for &(g, row) in &members {
+            let mut y = vec![0.0; h];
+            match row {
+                Some(r) => npu.device_mut().run_rebound(g, r, &x_planes, &mut y).unwrap(),
+                None => npu.device_mut().run(g, &x_planes, &mut y).unwrap(),
+            }
+            ref_outs.push(y);
+        }
+        let weights = [0.75f32, 0.5, 0.625, 0.625];
+        let h1 = values(77, h, 0.5, 0.1);
+        let mut out1 = vec![0.0; h + kda_row];
+        let calls_before = card.lock().unwrap().executed_slots.len();
+        npu.device_mut()
+            .run_moe_combine_next_direct(&members, &x_planes, &weights, &h1, cn1, &mut out1)
+            .unwrap();
+        // Exactly two device executions: SKIP_OUT packed experts batch, then SKIP_IN combine_next.
+        assert_eq!(card.lock().unwrap().executed_slots.len() - calls_before, 2);
+        assert!(out1.iter().all(|v| v.is_finite()));
+        {
+            let c = card.lock().unwrap();
+            let base = c.uploads.iter().map(|u| u.0).min().unwrap() as usize;
+            let cio = base + combine_io as usize;
+            let got_w: Vec<f32> = c.memory[cio..cio + 4 * weights.len()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            assert_eq!(got_w, weights);
+            let h1_off = cio + 4 * COMBINE_WEIGHT_PAD;
+            let got_h1: Vec<f32> = c.memory[h1_off..h1_off + 4 * h]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            assert_eq!(got_h1, h1);
+            for (j, want_y) in ref_outs.iter().enumerate() {
+                let off = h1_off + 4 * h + j * 4 * h;
+                let got_y: Vec<f32> = c.memory[off..off + 4 * h]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect();
+                assert_eq!(&got_y, want_y, "expert output {j} in fused combine_next input buffer");
+            }
+        }
+        // Layer 2's combine_next (different output size) also runs cleanly without Written collision.
+        let t2 = npu.tables[2].clone().unwrap();
+        let shared2 = npu.proj[2][&Proj::Shared][0].0.graph;
+        let members2: Vec<(usize, Option<u64>)> =
+            IDS.iter().map(|&e| (t2.graph, Some(t2.rows[e]))).chain([(shared2, None)]).collect();
+        let mut out2 = vec![0.0; h];
+        npu.device_mut()
+            .run_moe_combine_next_direct(&members2, &x_planes, &weights, &h1, cn2, &mut out2)
+            .unwrap();
+        assert!(out2.iter().all(|v| v.is_finite()));
+        drop(npu);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn all_ling3_npu_ops_match_fp32_with_zero_host_compute() {
+        let cfg = tiny_config();
+        let w = tiny_weights(&cfg);
+        let h = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        // Poison host embed, MoE router gates, and fused-away norms to prove they are untouched.
+        let mut poisoned = w.clone();
+        poisoned.embed.fill(0x7fc0); // BF16 quiet NaN
+        poisoned.final_norm.fill(f32::NAN);
+        for (i, l) in poisoned.layers.iter_mut().enumerate() {
+            if i >= 2 {
+                l.input_norm.fill(f32::NAN);
+            }
+            if let Some(r) = &mut l.router {
+                l.post_norm.fill(f32::NAN);
+                r.gate.fill(f32::NAN);
+            }
+        }
+        let dir = scratch("all-npu-ops");
+        let (_, mut fake, mut direct, bases) = pack_with_fused_moe(&dir, &cfg, &w, true);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("ling3.json")).unwrap()).unwrap();
+
+        let embed_base = 16u64 << 20;
+        let row_bytes = (4 * h) as u64;
+        for tok in 0..cfg.vocab_size {
+            let row: Vec<f32> = w.embed[tok * h..(tok + 1) * h].iter().map(|&b| crate::kernels::bf16(b)).collect();
+            fake.rows.insert(embed_base + tok as u64 * row_bytes, Op::EmbedRow(row));
+        }
+
+        // Append all 7 auxiliary NPU graphs in canonical Manifest::graphs() order.
+        let g_tp = fake.graphs.len();
+        fake.graphs.push(FakeGraph {
+            op: Some(Op::TwoPlaneEncode { d: h }),
+            k: None,
+            io: (4 * (h + TWO_PLANE_PARAM_PAD), 8 * h),
+        });
+        v["two_plane_encode"] = serde_json::json!({"graph": "two_plane_encode.dxnn"});
+
+        let g_add = fake.graphs.len();
+        fake.graphs.push(FakeGraph { op: Some(Op::ResidualAdd { d: h }), k: None, io: (8 * h, 4 * h) });
+        v["residual_add"] = serde_json::json!({"graph": "residual_add.dxnn"});
+
+        let bal_k = h; // covers kda/mla_a/head (32), out (16), mla_q (8)
+        let g_bal = fake.graphs.len();
+        fake.graphs.push(FakeGraph {
+            op: Some(Op::PlusBalance { k: bal_k }),
+            k: None,
+            io: (8 * bal_k, 4 * (PLUS_GAIN_PAD + bal_k)),
+        });
+        v["plus_balance"] = serde_json::json!({"graph": "plus_balance.dxnn"});
+
+        let des_n = 64;
+        let g_des = fake.graphs.len();
+        fake.graphs.push(FakeGraph {
+            op: Some(Op::PlusDescale { n: des_n }),
+            k: None,
+            io: (4 * (PLUS_GAIN_PAD + des_n), 4 * des_n),
+        });
+        v["plus_descale"] = serde_json::json!({"graph": "plus_descale.dxnn"});
+
+        let g_emb = fake.graphs.len();
+        fake.graphs.push(FakeGraph { op: None, k: None, io: (4 * EMBED_DUMMY_IN, 4 * h) });
+        v["embed"] = serde_json::json!({"graph": "embed.dxnn"});
+
+        let g_rms = fake.graphs.len();
+        fake.graphs.push(FakeGraph { op: Some(Op::RmsNormDynamic { d: h, eps }), k: None, io: (8 * h, 4 * h) });
+        v["rmsnorm"] = serde_json::json!({"graph": "rmsnorm.dxnn"});
+
+        let g_am = fake.graphs.len();
+        fake.graphs.push(FakeGraph {
+            op: Some(Op::Argmax { vocab: cfg.vocab_size }),
+            k: None,
+            io: (4 * cfg.vocab_size.next_multiple_of(64), 4 * ARGMAX_OUT),
+        });
+        v["argmax"] = serde_json::json!({"graph": "argmax.dxnn"});
+
+        std::fs::write(dir.join("ling3.json"), v.to_string()).unwrap();
+        let m = Manifest::load(&dir.join("ling3.json")).unwrap();
+        assert_eq!(m.aux_graph_count(), 7);
+        assert_eq!(m.graphs().len(), fake.graphs.len());
+
+        fake.direct_combine = true;
+        let mut dev = DeviceNpu::new_with_embed(&m, &cfg, fake, &bases, Some(embed_base)).unwrap();
+        assert!(dev.npu_embed() && dev.npu_norm() && dev.npu_residual() && dev.npu_argmax() && dev.fused_moe());
+
+        let mut npu_runner = Runner::new(cfg.clone(), poisoned, 32, 1).unwrap();
+        let mut ref_runner = Runner::new(cfg.clone(), w.clone(), 32, 1).unwrap();
+        let ga = npu_runner.generate(&mut dev, &[5, 9, 2], 6, None, |_, _| {}).unwrap();
+        let gb = ref_runner.generate(&mut direct, &[5, 9, 2], 6, None, |_, _| {}).unwrap();
+        assert_eq!(ga, gb, "greedy tokens with zero host compute must match FP32 reference");
+
+        // Every one of the 7 auxiliary NPU graphs actually executed during decode.
+        for (name, g) in [
+            ("two_plane_encode", g_tp),
+            ("residual_add", g_add),
+            ("plus_balance", g_bal),
+            ("plus_descale", g_des),
+            ("embed", g_emb),
+            ("rmsnorm", g_rms),
+            ("argmax", g_am),
+        ] {
+            assert!(dev.device().calls.get(&g).copied().unwrap_or(0) > 0, "{name} was never invoked");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn session_device_opens_and_runs_aux_graphs_and_rebound_embed() {
+        let dir = scratch("small-aux-session");
+        let path = small_pack(&dir);
+        let cfg = Config::load(&dir.join("hf")).unwrap().truncated(3).unwrap();
+        let (h, width) = (cfg.hidden_size, cfg.kda_shape().width());
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        let add_aux = |name: &str, in_vals: usize, out_vals: usize, wbytes: usize, tag: u8| {
+            let mut wb = vec![0u8; wbytes];
+            wb[0] = tag;
+            crate::test_dxnn::write_scratch_dxnn(&dir.join(name), 4 * in_vals, 4 * out_vals, 64, &wb);
+        };
+        add_aux("two_plane.dxnn", h + TWO_PLANE_PARAM_PAD, 2 * h, 64, 101);
+        add_aux("add.dxnn", 2 * h, h, 64, 102);
+        add_aux("bal.dxnn", 2 * width, PLUS_GAIN_PAD + width, 64, 103);
+        add_aux("des.dxnn", PLUS_GAIN_PAD + 64, 64, 64, 104);
+        add_aux("embed.dxnn", EMBED_DUMMY_IN, h, 4 * h, 105);
+        add_aux("rmsnorm.dxnn", 2 * h, h, 64, 106);
+        add_aux("argmax.dxnn", cfg.vocab_size.next_multiple_of(64), ARGMAX_OUT, 64, 107);
+
+        v["two_plane_encode"] = serde_json::json!({"graph": "two_plane.dxnn"});
+        v["residual_add"] = serde_json::json!({"graph": "add.dxnn"});
+        v["plus_balance"] = serde_json::json!({"graph": "bal.dxnn"});
+        v["plus_descale"] = serde_json::json!({"graph": "des.dxnn"});
+        v["embed"] = serde_json::json!({"graph": "embed.dxnn"});
+        v["rmsnorm"] = serde_json::json!({"graph": "rmsnorm.dxnn"});
+        v["argmax"] = serde_json::json!({"graph": "argmax.dxnn"});
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        let (_card, _guard, mut npu) = small_npu(&path, Groups { batch: true, packed: true, tails: false });
+        assert!(npu.npu_embed() && npu.npu_norm() && npu.npu_residual() && npu.npu_argmax());
+        let mut hidden = vec![0.0; h];
+        npu.embed(3, &mut hidden).unwrap();
+        assert!(hidden.iter().all(|x| x.is_finite()));
+        let mut normed = vec![0.0; h];
+        npu.rmsnorm(&hidden, &vec![1.0; h], &mut normed).unwrap();
+        assert!(normed.iter().all(|x| x.is_finite()));
+        let mut sum = vec![0.0; h];
+        npu.residual_add(&hidden, &normed, &mut sum).unwrap();
+        assert!(sum.iter().all(|x| x.is_finite()));
+        let mut dense_out = vec![0.0; h];
+        npu.proj(0, Proj::Dense, &normed, &mut dense_out).unwrap();
+        assert!(dense_out.iter().all(|x| x.is_finite()));
+        let mut out_proj = vec![0.0; h];
+        npu.proj(0, Proj::Out, &vec![0.1; width], &mut out_proj).unwrap();
+        assert!(out_proj.iter().all(|x| x.is_finite()));
         drop(npu);
         std::fs::remove_dir_all(&dir).unwrap();
     }

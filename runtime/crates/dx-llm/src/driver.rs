@@ -375,19 +375,23 @@ pub fn run_multimodal_prompt<E: Engine + ?Sized>(
         let start = Instant::now();
         let spliced = plan.embed(position);
         let next = if let Some(embed) = spliced {
-            engine.forward_embed_with_plan(embed, &plan, position as i64, predict, &mut t)?;
-            let temperature = if options.trace { 0.0 } else { options.temperature };
-            if predict {
-                let _g = Profiler::scope_host(
-                    options.profiler.as_deref(),
-                    HostOpKind::Sampling,
-                    "sample",
-                    None,
-                    Some(position as u32),
-                );
-                sample(engine.output(), temperature, rng) as i64
+            if predict && greedy_direct {
+                engine.forward_embed_with_plan_greedy(embed, &plan, position as i64, &mut t)? as i64
             } else {
-                -1
+                engine.forward_embed_with_plan(embed, &plan, position as i64, predict, &mut t)?;
+                let temperature = if options.trace { 0.0 } else { options.temperature };
+                if predict {
+                    let _g = Profiler::scope_host(
+                        options.profiler.as_deref(),
+                        HostOpKind::Sampling,
+                        "sample",
+                        None,
+                        Some(position as u32),
+                    );
+                    sample(engine.output(), temperature, rng) as i64
+                } else {
+                    -1
+                }
             }
         } else if plan.has_deepstack_at(position) {
             return Err(Error::invalid("deepstack residuals require an active --prefill path"));

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math] [--stop-file PATH] [--allow-generic-build]
+dx_open_vla --pack DIR --graphs DIR --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--npu-step-a] [--vision-profile] [--exact-host-math] [--stop-file PATH] [--allow-generic-build]
 dx_open_vla --pack DIR --host-fp32 FILE --obs FILE [FILE ...] --out DIR [--steps N] [--seed S] [--vision-profile] [--exact-host-math]
 dx_open_vla --score REF_DIR [--out PRODUCED_DIR]";
 
@@ -30,6 +30,7 @@ struct Args {
     steps: Option<usize>,
     seed: Option<u64>,
     score: Option<PathBuf>,
+    step_a: bool,
     vision_profile: bool,
     exact_host_math: bool,
     allow_generic_build: bool,
@@ -42,6 +43,7 @@ impl Args {
         let mut args = std::env::args().skip(1).peekable();
         while let Some(flag) = args.next() {
             let switch = match flag.as_str() {
+                "--npu-step-a" => Some(&mut options.step_a),
                 "--vision-profile" => Some(&mut options.vision_profile),
                 "--exact-host-math" => Some(&mut options.exact_host_math),
                 "--allow-generic-build" => Some(&mut options.allow_generic_build),
@@ -248,6 +250,7 @@ fn run() -> Result<bool> {
             || !a.observations.is_empty()
             || a.steps.is_some()
             || a.seed.is_some()
+            || a.step_a
             || a.vision_profile
             || a.exact_host_math
         {
@@ -259,7 +262,11 @@ fn run() -> Result<bool> {
     let pack = a.pack.ok_or_else(usage)?;
     let output = a.output.ok_or_else(usage)?;
     let weights = match (a.host.as_deref(), a.graphs.as_deref()) {
+        (Some(_), _) if a.step_a => {
+            return Err(Error::invalid("--npu-step-a requires --graphs and cannot be combined with --host-fp32"));
+        }
         (Some(file), _) => Weights::HostFp32(file),
+        (None, Some(dir)) if a.step_a => Weights::GraphsStepA(dir),
         (None, Some(dir)) => Weights::Graphs(dir),
         (None, None) => return Err(usage()),
     };

@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "dx-cli"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "bytemuck",
  "dx-llm",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "npu40-cli"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "clap",
  "npu40-ext",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "npu40-ext"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "crc32fast",
  "libc",
@@ -1196,7 +1196,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xyloq"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ed25519-dalek",
  "rustix",

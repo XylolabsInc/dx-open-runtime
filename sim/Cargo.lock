@@ -306,16 +306,16 @@ dependencies = [
 
 [[package]]
 name = "dxcc-command"
-version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
+version = "0.6.2"
+source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=74b5912257af00b5149deb9b82640431ae98a756#74b5912257af00b5149deb9b82640431ae98a756"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "dxcc-container"
-version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
+version = "0.6.2"
+source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=74b5912257af00b5149deb9b82640431ae98a756#74b5912257af00b5149deb9b82640431ae98a756"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -324,8 +324,8 @@ dependencies = [
 
 [[package]]
 name = "dxcc-sim"
-version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
+version = "0.14.0"
+source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=74b5912257af00b5149deb9b82640431ae98a756#74b5912257af00b5149deb9b82640431ae98a756"
 dependencies = [
  "anyhow",
  "clap",
@@ -339,8 +339,8 @@ dependencies = [
 
 [[package]]
 name = "dxcc-target"
-version = "0.3.1"
-source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=a238c09c420d8dec762fa1f65a7d1740a5deedb5#a238c09c420d8dec762fa1f65a7d1740a5deedb5"
+version = "0.6.2"
+source = "git+https://github.com/XylolabsInc/xylo-npu-compiler?rev=74b5912257af00b5149deb9b82640431ae98a756#74b5912257af00b5149deb9b82640431ae98a756"
 dependencies = [
  "dxcc-command",
  "thiserror",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "xyloq"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ed25519-dalek",
  "rustix",

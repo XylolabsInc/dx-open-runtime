@@ -89,6 +89,150 @@ fn row(v: f32) -> Vec<u8> {
 }
 
 #[test]
+fn resident_row_moves_preserve_guards_reset_and_fence_the_session() {
+    register();
+    let dir = Fixture::new();
+    let model = dir.0.join("move-64.dxnn");
+    let mut list = commands(1.0, false, 0);
+    let (fetch, _) = list.split_at_mut(COMMAND_BYTES as usize);
+    fetch.fill(0);
+    let words = fetch.as_chunks_mut::<4>().0;
+    let fields: [(usize, u32); 6] =
+        [(120, 0x3f3f_3f3f), (125, 0x40), (130, 0x4001), (131, 0x0004_0004), (133, 0x0400_0000), (205, 0x3f3f_3f3f)];
+    for (i, word) in fields {
+        words[i] = word.to_le_bytes();
+    }
+    words[237] = fields.iter().fold(0, |sum, (_, word)| sum ^ word).to_le_bytes();
+    list[COMMAND_BYTES as usize + 143 * 4..COMMAND_BYTES as usize + 144 * 4]
+        .copy_from_slice(&0x0400_0000u32.to_le_bytes());
+    let checksum_at = COMMAND_BYTES as usize + 237 * 4;
+    let check = u32::from_le_bytes(list[checksum_at..checksum_at + 4].try_into().unwrap()) ^ 0x800;
+    list[checksum_at..checksum_at + 4].copy_from_slice(&check.to_le_bytes());
+    write_graph_with_commands(&model, &[0; 256], 1, [64, 64], &list, 0);
+    let bad = graph(&dir, "bad.dxnn", &commands(1.0, true, 0), 0);
+    let files = [model, bad];
+    let bytes = 2 * PAGE;
+    let read_input = bytes - 512;
+    let last_row = read_input - 256;
+
+    for guard in [row(17.125), row(-39.75)] {
+        let payload = |seed: u32| (0..64).flat_map(|i| (seed + i).to_le_bytes()).collect::<Vec<_>>();
+        let a = payload(0x3f80_0011);
+        let b = payload(0xbf80_0026);
+        let zero = row(0.0);
+        let plan = SessionPlan::open(&files).unwrap().with_arena(Arena {
+            bytes,
+            tables: vec![
+                (0, guard.clone()),
+                (512, guard.clone()),
+                (1024, a.clone()),
+                (2048, b.clone()),
+                (3072, zero.clone()),
+                (last_row - 256, guard.clone()),
+            ],
+            ..Default::default()
+        });
+        let memory = plan.memory_for(Submission::Fast, &[], None).unwrap();
+        assert!(memory.device_bytes() + bytes < 3584 << 20);
+        let move_model = &plan.models()[0];
+        let window = PAGE + u64::from(move_model.input_bytes) + u64::from(move_model.output_bytes);
+        assert!(window <= u64::from(dx_uapi::FAST_MAX_MAPPING));
+        let mut s = plan.load(Submission::Fast, 0).unwrap();
+        let read = |s: &mut Session, source, expected: &[u8]| {
+            let mut actual = [0; 256];
+            s.arena_call(ArenaCall { graph: 0, input: read_input, row: Some(source) }, None, Some(&mut actual))
+                .unwrap();
+            assert_eq!(actual, expected);
+        };
+        assert!(s.arena_move_row(0, 1024, 1280, None).is_err());
+        s.arena_move_row(0, 1024, 256, None).unwrap();
+        s.arena_move_row(0, 2048, 768, None).unwrap();
+        s.arena_move_row(0, 1024, 1280, Some(4096)).unwrap();
+        s.arena_move_row(0, 2048, last_row, None).unwrap();
+        read(&mut s, 0, &guard);
+        read(&mut s, 256, &a);
+        read(&mut s, 512, &guard);
+        read(&mut s, 768, &b);
+        read(&mut s, 1024, &a);
+        read(&mut s, 1280, &a);
+        read(&mut s, last_row - 256, &guard);
+        read(&mut s, last_row, &b);
+        s.arena_move_row(0, 3072, 256, None).unwrap();
+        read(&mut s, 256, &zero);
+        read(&mut s, 768, &b);
+        assert!(s.arena_call(ArenaCall { graph: 1, input: 0, row: None }, None, None).is_err());
+        assert!(s.arena_move_row(0, 2048, 256, None).is_err());
+    }
+}
+
+/// Replay a generated ac47 card kit through the resident arena with suppressed
+/// I/O on every submitted primitive. Only the diagnostic moves read bytes back.
+#[test]
+#[ignore = "requires DEVICE_CORE_KIT from tools/llm/device_core_kit.py"]
+fn resident_vector_kit_matches_standalone_and_preserves_guards() {
+    register();
+    let kit = PathBuf::from(std::env::var_os("DEVICE_CORE_KIT").unwrap());
+    let mover = kit.join("g/move-64.dxnn");
+    for entry in std::fs::read_dir(kit.join("g")).unwrap() {
+        let path = entry.unwrap().path();
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        if stem.starts_with("move-")
+            || stem.starts_with("transpose-")
+            || path.extension().is_none_or(|ext| ext != "dxnn")
+        {
+            continue;
+        }
+        let input = std::fs::read(kit.join("in").join(format!("{stem}.bin"))).unwrap();
+        let expected = std::fs::read(kit.join("sim").join(format!("{stem}.bin"))).unwrap();
+        let plan = SessionPlan::open(&[mover.clone(), path.clone()]).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let model = &plan.models()[1];
+        let input_at = 512;
+        let output_at = input_at + u64::from(model.input_bytes);
+        let tail = output_at + u64::from(model.output_arena);
+        let read_at = tail.next_multiple_of(PAGE) + PAGE;
+        let bytes = read_at + PAGE;
+        assert_eq!(input.len(), model.input_bytes as usize, "{stem}");
+        assert_eq!(expected.len(), model.output_bytes as usize, "{stem}");
+        for fill in [0x27, 0x61] {
+            let guard = vec![fill; 256];
+            let scratch = vec![fill; model.output_arena as usize];
+            let mut session = SessionPlan::open(&[mover.clone(), path.clone()])
+                .unwrap()
+                .with_arena(Arena {
+                    bytes,
+                    tables: vec![
+                        (input_at - 256, guard.clone()),
+                        (input_at, input.clone()),
+                        (output_at, scratch),
+                        (tail, guard.clone()),
+                    ],
+                    ..Default::default()
+                })
+                .load(Submission::Fast, 0)
+                .unwrap();
+            session.arena_call(ArenaCall { graph: 1, input: input_at, row: None }, None, None).unwrap();
+            let read = |session: &mut Session, at, expected: &[u8]| {
+                for (block, expected) in expected.chunks_exact(256).enumerate() {
+                    let mut out = [0; 256];
+                    session
+                        .arena_call(
+                            ArenaCall { graph: 0, input: read_at, row: Some(at + 256 * block as u64) },
+                            None,
+                            Some(&mut out),
+                        )
+                        .unwrap();
+                    assert_eq!(out, expected, "{stem} at {at}, block {block}");
+                }
+            };
+            read(&mut session, output_at, &expected);
+            read(&mut session, input_at, &input);
+            read(&mut session, input_at - 256, &guard);
+            read(&mut session, tail, &guard);
+        }
+    }
+}
+
+#[test]
 fn compiler_executes_a_shifted_input_and_scratch_transfer() {
     let mut list = commands(2.0, false, 8);
     let words = list.as_chunks_mut::<4>().0;
@@ -241,3 +385,41 @@ fn malformed_commands_and_unknown_logical_outputs_report_the_graph() {
         assert!(e.message.contains(name) && e.message.contains(field), "{e}");
     }
 }
+
+#[path = "tests/shared_attention.rs"]
+mod shared_attention;
+
+#[path = "tests/qwen3_vl_block.rs"]
+mod qwen3_vl_block;
+
+#[path = "tests/qwen3_vl_full.rs"]
+mod qwen3_vl_full;
+
+mod qwen3_vl_accuracy;
+
+#[path = "tests/qwen3_vl_port.rs"]
+mod qwen3_vl_port;
+const SIMULATED: bool = true;
+
+mod ling3_dispatch;
+mod ling3_full;
+mod ling3_reference;
+
+mod flow_reference;
+mod flow_trace;
+mod kda_reference;
+mod mla_reference;
+mod ling3_kda;
+mod ling3_mla;
+mod smolvla;
+mod tts;
+fn write_oracle() -> bool {
+    std::env::var("TTS_WRITE_ORACLE").as_deref() == Ok("1")
+}
+mod camera_reference;
+mod smolvla_camera;
+mod smolvla_prefix;
+mod vla_capture;
+mod smolvla_attention;
+mod openpilot;
+mod tts_prompt;

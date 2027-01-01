@@ -4,7 +4,7 @@
 use crate::pack::floats;
 use crate::prefill::{check_encoded_rows, check_rows};
 use crate::{Error, Result};
-use dx_rt::{Model, VlaRowInput};
+use dx_rt::{DType, Model, VlaRowInput};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -285,6 +285,60 @@ impl Pack {
                     .map_err(|e| Error::new(e.kind, format!("{}: {e}", path.display())))?;
                 graph.check_shape(path, &model, encoding.as_ref())?;
                 Ok((model, encoding))
+            })
+            .collect()
+    }
+
+    /// Width of the extra FP32 tensor concatenated behind the primary input in Step-A fused graphs
+    /// (`pos_embed` for `patch`, residual `hidden` for `vXX_o` and `vXX_down`; `0` for norm+linear graphs).
+    pub(super) fn step_a_extra_width(&self, id: usize) -> usize {
+        if id == 0 {
+            return self.dims.width;
+        }
+        let last = self.graphs.len().saturating_sub(1);
+        if id >= last {
+            return 0;
+        }
+        let stride = self.layout.layer_graphs();
+        let slot = (id - 1) % stride;
+        let is_res = match self.layout {
+            Layout::Separate => matches!(slot, 3 | 6),
+            Layout::Shared => matches!(slot, 1 | 3),
+        };
+        if is_res { self.dims.width } else { 0 }
+    }
+
+    /// Validate Step-A fused graph files (flat rank-2 FP32 I/O: `[1, seq * (k_pad + extra_pad)] -> [1, seq * out_pad]`).
+    pub(super) fn check_step_a_models(&self, paths: &[PathBuf]) -> Result<Vec<Model>> {
+        self.graphs
+            .iter()
+            .enumerate()
+            .zip(paths)
+            .map(|((id, graph), path)| {
+                let model =
+                    dx_rt::inspect(path).map_err(|e| Error::new(e.kind, format!("{}: {e}", path.display())))?;
+                let k_pad = graph.input.next_multiple_of(64);
+                let extra_pad = self.step_a_extra_width(id).next_multiple_of(64);
+                let out_pad = graph.output.next_multiple_of(64);
+                let want_in = graph.seq * (k_pad + extra_pad);
+                let want_out = graph.seq * out_pad;
+                let ok_in = model.inputs.len() == 1
+                    && model.inputs[0].dtype == DType::F32
+                    && model.inputs[0].plain()
+                    && !model.inputs[0].blocked
+                    && model.inputs[0].elements() == want_in;
+                let ok_out = model.outputs.len() == 1
+                    && model.outputs[0].dtype == DType::F32
+                    && model.outputs[0].plain()
+                    && !model.outputs[0].blocked
+                    && model.outputs[0].elements() == want_out;
+                if !ok_in || !ok_out {
+                    return Err(Error::invalid(format!(
+                        "{}: Step-A graph must take [1, {want_in}] FP32 and output [1, {want_out}] FP32",
+                        path.display()
+                    )));
+                }
+                Ok(model)
             })
             .collect()
     }

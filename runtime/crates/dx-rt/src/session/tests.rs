@@ -601,6 +601,21 @@ fn arena_tables_are_read_back_after_the_upload() {
     let base = s.arena.as_ref().unwrap().base;
     let at = (base + PAGE) as usize;
     assert_eq!(&card.lock().unwrap().memory[at..at + table.len()], &table[..]);
+    let mut spans: Vec<_> = card
+        .lock()
+        .unwrap()
+        .uploads
+        .iter()
+        .map(|(addr, data)| (u64::from(*addr), data.len() as u64))
+        .filter(|&(addr, _)| (base..base + bytes).contains(&addr))
+        .collect();
+    spans.sort_unstable();
+    let mut next = base;
+    for (addr, len) in spans {
+        assert_eq!(addr, next);
+        next += len;
+    }
+    assert_eq!(next, base + bytes);
     let good = SharedWeightReport { regions: 2, bytes: 200 + table.len() as u64, matches: 2, mismatches: 0 };
     assert_eq!(s.post_load_weight_report().unwrap(), good);
     // A byte that changed on the card after the write, in the file table's last chunk.
@@ -618,6 +633,42 @@ fn arena_tables_are_read_back_after_the_upload() {
     let report = sent.verify(&mut Device::open().unwrap(), &mut None).unwrap();
     assert_eq!((report.matches, report.mismatches), (1, 1));
     assert!(report.check("test").is_err());
+}
+
+#[test]
+fn large_arena_call_uses_registered_dma_only_for_active_transfers() {
+    let f = Fixture::new();
+    let files = f.graphs(&[(b"weights", 64), (b"small", 1)]);
+    let card = MockCard::fresh();
+    {
+        let mut state = card.lock().unwrap();
+        state.max_v1_mapping = (2 * PAGE) as u32;
+        state.exec_inf_us = Some(5);
+    }
+    let arena = Arena { bytes: 4 * PAGE, tables: vec![], files: vec![] };
+    let mut session = SessionPlan::open(&files).unwrap().with_arena(arena).load(Submission::Fast, 0).unwrap();
+    let slot = session.arena.as_ref().unwrap().slot;
+    let call = ArenaCall { graph: 0, input: 0, row: None };
+    let input = [9; PAGE as usize];
+    let mut output = [0; 2 * PAGE as usize];
+    assert_eq!(session.device.os.window_len(), 2 * PAGE as usize);
+    for (upload, read) in [(false, false), (true, false), (false, true), (true, true)] {
+        output.fill(0);
+        let elapsed = session.arena_call(call, upload.then_some(&input[..]), read.then_some(&mut output[..])).unwrap();
+        assert_eq!(elapsed, 5);
+        let (in_host, out_host, out_len) = session.device.os.installed_io(slot);
+        assert_eq!(out_len, output.len());
+        assert_eq!(matches!(in_host, Host::Buffer(_, 0)), upload);
+        assert_eq!(matches!(out_host, Host::Buffer(_, 0)), read);
+        if !upload {
+            assert_eq!(in_host, Host::Window(0));
+        }
+        if !read {
+            assert_eq!(out_host, Host::Window(0));
+        }
+        assert!(output.iter().all(|&byte| byte == if read { 0xff } else { 0 }));
+    }
+    assert_eq!(card.lock().unwrap().executed_slots, [slot; 4]);
 }
 
 #[test]
@@ -1799,7 +1850,11 @@ fn optional_coherent_arena_reserves_the_requested_window_or_keeps_the_ordinary_s
             assert_eq!(uploads[..ordinary_uploads.len()], ordinary_uploads);
             assert_eq!(
                 uploads[ordinary_uploads.len()..],
-                [(window as u32, vec![0; arena.bytes as usize]), (window as u32 + 64, vec![9; 64])]
+                [
+                    (window as u32 + 64, vec![9; 64]),
+                    (window as u32, vec![0; 64]),
+                    (window as u32 + 128, vec![0; arena.bytes as usize - 128])
+                ]
             );
         } else {
             assert_eq!(bytes, 0);

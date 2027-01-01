@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.18.0
+
+- Run Qwen3-VL 2B vision and its image-conditioned prompt on DX-M1.
+- Run the covered Ling, openpilot, SmolVLA and Qwen3-TTS operations on
+  DX-M1. Register the DMA window for plans whose device output stays on
+  the card.
+- Verify the four-frame XyloQ smoke bundle from compiler v0.13.0 on a DX-M1.
+
 ## v0.17.0
 
 - Build a standalone `xyloq` CLI archive for Linux x86-64 and aarch64. Run the format conformance suite on each staged binary before publishing.

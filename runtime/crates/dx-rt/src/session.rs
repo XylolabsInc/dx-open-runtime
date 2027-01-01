@@ -324,6 +324,7 @@ struct LoadOptions {
     require_abi4: bool,
     arena: Option<Arena>,
     arena_io: Vec<(u32, u32)>,
+    arena_batch_io: Vec<(u32, u32)>,
     arena_policy: ArenaPolicy,
     packed_window: u64,
     compact_rows: (bool, bool),
@@ -501,6 +502,7 @@ impl Session {
             verify_shared_weights,
             arena,
             arena_io,
+            arena_batch_io,
             arena_policy,
             packed_window,
             compact_prefill_outputs,
@@ -566,6 +568,7 @@ impl Session {
                 require_abi4,
                 arena,
                 arena_io,
+                arena_batch_io,
                 arena_policy,
                 packed_window,
                 compact_rows: (compact_prefill_outputs, compact_decode_groups),
@@ -587,6 +590,7 @@ impl Session {
             require_abi4,
             mut arena,
             mut arena_io,
+            arena_batch_io,
             arena_policy,
             mut packed_window,
             compact_rows,
@@ -814,6 +818,12 @@ impl Session {
                 bytes = bytes.max(pair_bytes);
             }
             let mut mapped = false;
+            // A shared-input arena batch can keep its usual slot and use registered
+            // buffers if the coherent mapping shrinks. Ordinary graphs get first claim.
+            let mut optional_io = if allow_arena_io_fallback { arena_io.clone() } else { Vec::new() };
+            if arena.is_some() {
+                optional_io.extend(arena_batch_io);
+            }
             // Buffers registered for optional pairs only.
             let mut pair_buffers = Vec::new();
             loop {
@@ -866,8 +876,8 @@ impl Session {
                     break;
                 }
                 // Optional pairs take what the ordinary graphs leave of the locked memory limit.
-                if allow_arena_io_fallback {
-                    self.register_pairs(&arena_io, bytes, &mut pair_buffers)?;
+                if !optional_io.is_empty() {
+                    self.register_pairs(&optional_io, bytes, &mut pair_buffers)?;
                 }
                 // Pairs also run from registered buffers, so a window that only they need is tried once.
                 if self.map_window(bytes as usize, !allow_arena_io_fallback || bytes <= ordinary_bytes)? {
@@ -1006,8 +1016,8 @@ impl Session {
         Ok(())
     }
 
-    /// Zero the arena, then write its tables, through one DMA staging buffer. Returns the hash of each
-    /// table as it was sent.
+    /// Initialize each arena byte once. Record the spans actually sent, since
+    /// streamed files can change size after planning. Zero only the gaps.
     fn upload_arena(&mut self, arena: &Arena, base: u64) -> Result<ArenaTables> {
         let mut sent = ArenaTables::default();
         let mut staging = DmaBuffer::new(CHUNK_BYTES).map_err(|e| Error::system("DMA allocation", &e))?;
@@ -1020,15 +1030,14 @@ impl Session {
             }
             Ok(())
         };
-        for at in (0..arena.bytes).step_by(CHUNK_BYTES) {
-            send(at, &zero[..CHUNK_BYTES.min((arena.bytes - at) as usize)])?;
-        }
+        let mut written = Vec::with_capacity(arena.tables.len() + arena.files.len());
         for (at, data) in &arena.tables {
             let mut hash = sent.hasher();
             for part in data.chunks(CHUNK_BYTES) {
                 hash.write(part);
             }
             send(*at, data)?;
+            written.push((*at, at + data.len() as u64));
             sent.push((base + at) as u32, data.len() as u32, hash.finish());
         }
         let mut buf = vec![0u8; CHUNK_BYTES];
@@ -1048,6 +1057,18 @@ impl Session {
                 send(at + done, part)?;
             }
             sent.push((base + at) as u32, len as u32, hash.finish());
+            written.push((*at, at + len));
+        }
+        written.sort_unstable();
+        let mut cursor = 0;
+        for (start, end) in written.into_iter().chain([(arena.bytes, arena.bytes)]) {
+            if start < cursor {
+                return Err(Error::invalid("arena tables overlap after loading"));
+            }
+            for at in (cursor..start).step_by(CHUNK_BYTES) {
+                send(at, &zero[..CHUNK_BYTES.min((start - at) as usize)])?;
+            }
+            cursor = end;
         }
         Ok(sent)
     }

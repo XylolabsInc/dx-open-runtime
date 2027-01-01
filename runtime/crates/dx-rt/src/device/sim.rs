@@ -551,8 +551,8 @@ impl OsDevice {
         self.install(plan, io, None)
     }
 
-    pub fn install_bound_plan(&mut self, plan: &Plan, original: u32) -> io::Result<()> {
-        self.install(plan, None, Some(original))
+    pub fn install_bound_plan(&mut self, plan: &Plan, io: Option<(Host, Host)>, original: u32) -> io::Result<()> {
+        self.install(plan, io, Some(original))
     }
 
     fn install(&mut self, plan: &Plan, io: Option<(Host, Host)>, original: Option<u32>) -> io::Result<()> {

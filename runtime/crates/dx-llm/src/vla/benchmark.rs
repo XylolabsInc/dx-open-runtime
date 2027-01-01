@@ -68,6 +68,7 @@ impl VisionBench {
     fn run_with(&mut self, profile: &impl Measure) -> Result<(Timing, u64)> {
         let Vla { config, layout, host, token_embed, projections, exact_host_math } = &mut self.model;
         let mut runner = Runner {
+            attention: None,
             c: config,
             layout,
             host,

@@ -7,6 +7,8 @@
 //! at the position and place Q and the causal mask row in front of each
 //! KV head's slab, and the attention graph returns its output.
 
+pub mod shared;
+
 use crate::{Error, Result, dense::Dimensions, pack};
 use dx_rt::{Arena, ArenaCall, DType, Model, Session};
 use std::{

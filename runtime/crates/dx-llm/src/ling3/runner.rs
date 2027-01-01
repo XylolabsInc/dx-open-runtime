@@ -10,7 +10,9 @@
 //! (`q_a | kv_a | g`), [`Proj::MlaQ`] on `rms(q_a)` (`q_b` with `W_UK` folded in, so it returns
 //! `q_lat | q_rope` per head), runs [`mla::step`] with `W_UV` on the host and calls [`Proj::Out`]
 //! (`dense`). Layers below `first_k_dense_replace` call [`Proj::Dense`] (the SwiGLU); the others
-//! route on the host in FP32, call the routed experts and [`Proj::Shared`], and combine.
+//! either delegate the whole MoE block to [`Ling3Npu::moe`] (NPU router, experts, shared expert
+//! and combine) or route on the host in FP32, call the routed experts and [`Proj::Shared`], and
+//! combine.
 
 use super::{Config, Mixer, kda, mla, route};
 use crate::kernels::{argmax, bf16};
@@ -67,6 +69,87 @@ pub trait Ling3Npu {
     fn experts(&mut self, layer: usize, ids: &[usize], x: &[f32], out: &mut [f32]) -> Result<()>;
     /// The LM head on the final-normed hidden state.
     fn head(&mut self, x: &[f32], logits: &mut [f32]) -> Result<()>;
+    /// Whether this backend runs each MoE layer's router, experts, shared expert and combine
+    /// itself (no MoE arithmetic on the host). Defaults to `false`, using the host-routed path.
+    fn npu_moe(&self) -> bool {
+        false
+    }
+    /// Run one MoE layer on the post-attention normed hidden state `x` into `out`. Only called
+    /// when [`Ling3Npu::npu_moe`] is `true`.
+    fn moe(&mut self, _layer: usize, _x: &[f32], _out: &mut [f32]) -> Result<()> {
+        Err(Error::invalid("backend does not implement NPU MoE"))
+    }
+    /// Whether this backend runs fused Cut (1) (`out_router`) and Cut (2) (`moe_combine_next`)
+    /// graphs for MoE layers, removing standalone router/combine launches and host residuals/RMSNorms.
+    fn fused_moe(&self) -> bool {
+        false
+    }
+    /// Cut (1): fused `Proj::Out` + residual add + post-attention RMSNorm + MoE router.
+    /// Reads `[o | hidden]`, updates `hidden` in place to `h1 = hidden + o_proj(o)`, writes
+    /// `normed = rmsnorm(h1)`, and retains the routed `(ids, weights)` for [`Self::moe_combine_next`].
+    fn out_router(&mut self, _layer: usize, _o: &[f32], _hidden: &mut [f32], _normed: &mut [f32]) -> Result<()> {
+        Err(Error::invalid("backend does not implement fused out_router"))
+    }
+    /// Cut (2): runs the active experts + shared expert for MoE `layer` followed by fused
+    /// `combine` + residual add + RMSNorm + next projection (`kda_in`, `mla_a`, or `head00`).
+    ///
+    /// On layers `1..num_hidden_layers - 1`, updates `hidden` in place to `h2 = h1 + moe_out` and
+    /// writes the next layer's projection row into `next_out`. On the final layer, writes
+    /// `final_norm(h2)` into `hidden` and writes shard 0's logits into `next_out` (of length
+    /// [`Self::fused_head_rows`]).
+    fn moe_combine_next(
+        &mut self,
+        _layer: usize,
+        _normed: &[f32],
+        _hidden: &mut [f32],
+        _next_out: &mut [f32],
+    ) -> Result<()> {
+        Err(Error::invalid("backend does not implement fused moe_combine_next"))
+    }
+    /// Leading vocabulary rows already produced by the final layer's fused [`Self::moe_combine_next`]
+    /// (`0` when the final layer fuses `final_norm` only).
+    fn fused_head_rows(&self) -> usize {
+        0
+    }
+    /// Run the remaining LM head shards starting at vocabulary row `skip_rows`.
+    fn head_tail(&mut self, x: &[f32], skip_rows: usize, logits: &mut [f32]) -> Result<()> {
+        if skip_rows == 0 {
+            return self.head(x, logits);
+        }
+        Err(Error::invalid("backend does not implement head_tail"))
+    }
+    /// Whether this backend runs token embedding lookup on the NPU (rebound FP32 table row).
+    fn npu_embed(&self) -> bool {
+        false
+    }
+    /// Look up token `id`'s embedding row on the NPU into `out`.
+    fn embed(&mut self, _id: usize, _out: &mut [f32]) -> Result<()> {
+        Err(Error::invalid("backend does not implement NPU embedding lookup"))
+    }
+    /// Whether this backend runs standalone RMSNorm on the NPU.
+    fn npu_norm(&self) -> bool {
+        false
+    }
+    /// Run RMSNorm `rmsnorm(x, gamma, eps)` on the NPU into `out`.
+    fn rmsnorm(&mut self, _x: &[f32], _gamma: &[f32], _out: &mut [f32]) -> Result<()> {
+        Err(Error::invalid("backend does not implement NPU RMSNorm"))
+    }
+    /// Whether this backend runs standalone residual addition (`a + b`) on the NPU.
+    fn npu_residual(&self) -> bool {
+        false
+    }
+    /// Compute `out = a + b` on the NPU.
+    fn residual_add(&mut self, _a: &[f32], _b: &[f32], _out: &mut [f32]) -> Result<()> {
+        Err(Error::invalid("backend does not implement NPU residual add"))
+    }
+    /// Whether this backend runs greedy `argmax` on the NPU.
+    fn npu_argmax(&self) -> bool {
+        false
+    }
+    /// Return the lowest-index `argmax` of `logits` computed on the NPU.
+    fn argmax(&mut self, _logits: &[f32]) -> Result<u32> {
+        Err(Error::invalid("backend does not implement NPU argmax"))
+    }
 }
 
 /// A layer's token mixer weights on the host.
@@ -256,27 +339,50 @@ impl Runner {
         if id >= cfg.vocab_size {
             return Err(Error::invalid(format!("token {id} is outside the vocabulary")));
         }
-        for (d, &b) in self.hidden.iter_mut().zip(&self.w.embed[id * h..(id + 1) * h]) {
-            *d = bf16(b);
+        if npu.npu_embed() {
+            call(&mut || npu.embed(id, &mut self.hidden))?;
+        } else {
+            for (d, &b) in self.hidden.iter_mut().zip(&self.w.embed[id * h..(id + 1) * h]) {
+                *d = bf16(b);
+            }
         }
         let eps = cfg.rms_norm_eps;
         let (kshape, mshape) = (cfg.kda_shape(), cfg.mla_shape());
         let pool = self.pool.as_ref();
+        let fused = npu.fused_moe();
+        let use_norm = npu.npu_norm();
+        let use_residual = npu.npu_residual();
+        let mut prefetched_next = false;
         for (i, (layer, state)) in self.w.layers.iter().zip(&mut self.state).enumerate() {
-            rms(&self.hidden, Some(&layer.input_norm), &mut self.normed, eps);
+            if !prefetched_next {
+                if use_norm {
+                    call(&mut || npu.rmsnorm(&self.hidden, &layer.input_norm, &mut self.normed))?;
+                } else {
+                    rms(&self.hidden, Some(&layer.input_norm), &mut self.normed, eps);
+                }
+            }
+            let use_fused = fused && layer.router.is_some();
             match (&layer.mixer, state) {
                 (HostMixer::Kda(w), State::Kda(st)) => {
                     let row = &mut self.row[..kshape.row()];
-                    call(&mut || npu.proj(i, Proj::KdaIn, &self.normed, row))?;
+                    if !prefetched_next {
+                        call(&mut || npu.proj(i, Proj::KdaIn, &self.normed, row))?;
+                    }
                     self.corrupted = true;
                     kda::step(kshape, w, st, row, &mut self.mixed[..kshape.width()], pool);
                     let o = &self.mixed[..kshape.width()];
-                    call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
+                    if use_fused {
+                        call(&mut || npu.out_router(i, o, &mut self.hidden, &mut self.normed))?;
+                    } else {
+                        call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
+                    }
                 }
                 (HostMixer::Mla(w), State::Mla(cache)) => {
                     let fold = w.fold();
                     let a = &mut self.row[..mshape.a_width()];
-                    call(&mut || npu.proj(i, Proj::MlaA, &self.normed, a))?;
+                    if !prefetched_next {
+                        call(&mut || npu.proj(i, Proj::MlaA, &self.normed, a))?;
+                    }
                     mla::q_input(mshape, w, a, &mut self.q_in);
                     let q = &mut self.q[..fold.q_width(&mshape)];
                     call(&mut || npu.proj(i, Proj::MlaQ, &self.q_in, q))?;
@@ -284,14 +390,47 @@ impl Runner {
                     mla::step(mshape, w, cache, a, q, o, pool)?;
                     self.corrupted = true;
                     let o = &self.mixed[..fold.out_width(&mshape)];
-                    call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
+                    if use_fused {
+                        call(&mut || npu.out_router(i, o, &mut self.hidden, &mut self.normed))?;
+                    } else {
+                        call(&mut || npu.proj(i, Proj::Out, o, &mut self.delta))?;
+                    }
                 }
                 _ => unreachable!("checked in HostWeights::check"),
             }
-            crate::add_residual(&mut self.hidden, &self.delta);
-            rms(&self.hidden, Some(&layer.post_norm), &mut self.normed, eps);
+            prefetched_next = false;
+            if use_fused {
+                if i + 1 < cfg.num_hidden_layers {
+                    let next_w = match cfg.mixer(i + 1) {
+                        Mixer::Kda => kshape.row(),
+                        Mixer::Mla => mshape.a_width(),
+                    };
+                    let next_row = &mut self.row[..next_w];
+                    call(&mut || npu.moe_combine_next(i, &self.normed, &mut self.hidden, next_row))?;
+                } else {
+                    let head0 = npu.fused_head_rows();
+                    self.logits.fill(0.0);
+                    let head0_out = &mut self.logits[..head0];
+                    call(&mut || npu.moe_combine_next(i, &self.normed, &mut self.hidden, head0_out))?;
+                    self.normed.copy_from_slice(&self.hidden);
+                }
+                prefetched_next = true;
+                continue;
+            }
+            if use_residual {
+                call(&mut || npu.residual_add(&self.hidden, &self.delta, &mut self.normed))?;
+                self.hidden.copy_from_slice(&self.normed);
+            } else {
+                crate::add_residual(&mut self.hidden, &self.delta);
+            }
+            if use_norm {
+                call(&mut || npu.rmsnorm(&self.hidden, &layer.post_norm, &mut self.normed))?;
+            } else {
+                rms(&self.hidden, Some(&layer.post_norm), &mut self.normed, eps);
+            }
             match &layer.router {
                 None => call(&mut || npu.proj(i, Proj::Dense, &self.normed, &mut self.delta))?,
+                Some(_) if npu.npu_moe() => call(&mut || npu.moe(i, &self.normed, &mut self.delta))?,
                 Some(r) => {
                     route::logits(&r.gate, &self.normed, &mut self.router_logits);
                     r.router.route(&self.router_logits, &mut self.ids, &mut self.weights);
@@ -301,10 +440,24 @@ impl Runner {
                     route::combine(&mut self.delta, &ys, &self.weights, &self.shared);
                 }
             }
-            crate::add_residual(&mut self.hidden, &self.delta);
+            if use_residual {
+                call(&mut || npu.residual_add(&self.hidden, &self.delta, &mut self.normed))?;
+                self.hidden.copy_from_slice(&self.normed);
+            } else {
+                crate::add_residual(&mut self.hidden, &self.delta);
+            }
         }
-        rms(&self.hidden, Some(&self.w.final_norm), &mut self.normed, eps);
-        call(&mut || npu.head(&self.normed, &mut self.logits))?;
+        if !prefetched_next {
+            if use_norm {
+                call(&mut || npu.rmsnorm(&self.hidden, &self.w.final_norm, &mut self.normed))?;
+            } else {
+                rms(&self.hidden, Some(&self.w.final_norm), &mut self.normed, eps);
+            }
+            call(&mut || npu.head(&self.normed, &mut self.logits))?;
+        } else {
+            let head0 = npu.fused_head_rows();
+            call(&mut || npu.head_tail(&self.normed, head0, &mut self.logits))?;
+        }
         self.corrupted = false;
         self.pos += 1;
         self.timing = StepTiming { total: crate::ms(start), npu: npu_ms };
@@ -328,7 +481,17 @@ impl Runner {
         let mut out = Vec::new();
         let mut next = last;
         for _ in 0..max_new {
-            let tok = argmax(self.step(npu, next)?) as u32;
+            let tok = if npu.npu_argmax() {
+                self.step(npu, next)?;
+                let t = Instant::now();
+                let id = npu.argmax(&self.logits)?;
+                let argmax_ms = crate::ms(t);
+                self.timing.npu += argmax_ms;
+                self.timing.total += argmax_ms;
+                id
+            } else {
+                argmax(self.step(npu, next)?) as u32
+            };
             each(tok, self.timing);
             out.push(tok);
             if Some(tok) == eos {

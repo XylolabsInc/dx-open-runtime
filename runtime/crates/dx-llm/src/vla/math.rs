@@ -141,6 +141,42 @@ pub(super) fn patches(image: &Image, c: &Config) -> Vec<f32> {
     result
 }
 
+/// Raw RGB resized and packed into flattened CHW patches without host normalization.
+/// Interior pixels remain in `[0.0, 255.0]` and padded borders are `0.0`, so the NPU
+/// `vision_patch` Step A graph computes `(p * (2.0 / 255.0)) - 1.0` on-device (mapping `0.0`
+/// borders to `-1.0`).
+pub(super) fn patches_raw(image: &Image, c: &Config) -> Vec<f32> {
+    let ratio = (image.height.max(image.width) as f64) / c.image as f64;
+    let height = ((image.height as f64 / ratio) as usize).clamp(1, c.image);
+    let width = ((image.width as f64 / ratio) as usize).clamp(1, c.image);
+    let (top, left) = match c.model {
+        Model::SmolVla => (c.image - height, c.image - width),
+        Model::Pi05 => ((c.image - height) / 2, (c.image - width) / 2),
+    };
+    let grid = c.grid();
+    let patch = c.patch;
+    let patch_width = 3 * patch * patch;
+    let mut result = vec![0.0; grid * grid * patch_width];
+    let ys: Vec<_> = (0..height).map(|r| bilinear_axis(r, image.height, height)).collect();
+    let xs: Vec<_> = (0..width).map(|r| bilinear_axis(r, image.width, width)).collect();
+    result.par_chunks_exact_mut(patch_width).enumerate().for_each(|(i, out)| {
+        let (y, x) = (i / grid * patch, i % grid * patch);
+        for (dy, py) in (y..y + patch).enumerate() {
+            let Some(&(y0, y1, ly)) = py.checked_sub(top).and_then(|r| ys.get(r)) else { continue };
+            for (dx, px) in (x..x + patch).enumerate() {
+                let Some(&(x0, x1, lx)) = px.checked_sub(left).and_then(|r| xs.get(r)) else { continue };
+                let pixel = |y: usize, x: usize, ch: usize| f32::from(image.pixels[(y * image.width + x) * 3 + ch]);
+                for ch in 0..3 {
+                    let a = pixel(y0, x0, ch) * (1.0 - lx) + pixel(y0, x1, ch) * lx;
+                    let b = pixel(y1, x0, ch) * (1.0 - lx) + pixel(y1, x1, ch) * lx;
+                    out[(ch * patch + dy) * patch + dx] = a * (1.0 - ly) + b * ly;
+                }
+            }
+        }
+    });
+    result
+}
+
 pub(super) fn shuffle(x: Vec<f32>, grid: usize, width: usize, factor: usize) -> Vec<f32> {
     if factor == 1 {
         return x;

@@ -84,6 +84,15 @@ pub(super) trait Measure: Sync {
     fn add(&self, phase: Phase, ns: u64);
     fn graph(&self, input: usize, output: usize);
     fn project(&self, device: &mut dyn Projections, id: OpId, op: &Op, x: &[f32], t: &mut Timing) -> Result<Vec<f32>>;
+    fn project_residual(
+        &self,
+        device: &mut dyn Projections,
+        id: OpId,
+        op: &Op,
+        x: &[f32],
+        residual: &[f32],
+        t: &mut Timing,
+    ) -> Result<Vec<f32>>;
 
     #[inline]
     fn measure<T>(&self, phase: Phase, f: impl FnOnce() -> T) -> T {
@@ -113,6 +122,18 @@ impl Measure for Off {
     fn project(&self, device: &mut dyn Projections, id: OpId, op: &Op, x: &[f32], t: &mut Timing) -> Result<Vec<f32>> {
         device.run(id, op, x, t)
     }
+    #[inline]
+    fn project_residual(
+        &self,
+        device: &mut dyn Projections,
+        id: OpId,
+        op: &Op,
+        x: &[f32],
+        residual: &[f32],
+        t: &mut Timing,
+    ) -> Result<Vec<f32>> {
+        device.run_residual(id, op, x, residual, t)
+    }
 }
 
 impl Measure for VisionProfile {
@@ -139,5 +160,17 @@ impl Measure for VisionProfile {
     #[inline]
     fn project(&self, device: &mut dyn Projections, id: OpId, op: &Op, x: &[f32], t: &mut Timing) -> Result<Vec<f32>> {
         device.run_profiled(id, op, x, t, self)
+    }
+    #[inline]
+    fn project_residual(
+        &self,
+        device: &mut dyn Projections,
+        id: OpId,
+        op: &Op,
+        x: &[f32],
+        residual: &[f32],
+        t: &mut Timing,
+    ) -> Result<Vec<f32>> {
+        device.run_residual_profiled(id, op, x, residual, t, self)
     }
 }

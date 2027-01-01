@@ -39,13 +39,530 @@ use crate::{
     fused_ffn as run_fused_ffn, ms, scaled_input,
 };
 use dx_profiler::{GraphMeta, HostOpKind, Profiler};
-use dx_rt::{DType, Residency, Session, SessionMemory, SessionPlan, Submission, VlaRowInput};
+use dx_rt::{Arena, ArenaCall, DType, Residency, Session, SessionMemory, SessionPlan, Submission, VlaRowInput};
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Which decode body layout Step-A attaches to without rebuilding the existing body graphs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepAMode {
+    /// Existing `l00_mega..l{L-1}_mega.dxnn` body with `embed`, `l00_norm_qkv`, and `stage_att`/`stage_att0`.
+    Mega,
+    /// Existing per-layer body (`lXX_{qkv,o,ffn2,ffn,mlp_in,mlp_out,shortconv}`) with on-NPU
+    /// `embed`, `rmsnorm`, and `add_rmsnorm` rebound to `rmsnorm_table.bin`.
+    Layers,
+}
+
+/// Offline footprint of Step-A NPU decode (device-resident 2-plane embedding table, on-NPU
+/// norms/residuals/staging, and on-device greedy argmax head shards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepAPlan {
+    pub mode: StepAMode,
+    pub graphs: usize,
+    pub arena_bytes: u64,
+    pub embed_table_bytes: u64,
+    pub embed_stride: u64,
+    pub has_logits_head: bool,
+    pub has_stage_scale: bool,
+    pub has_head_norm: bool,
+    pub has_argmax_reduce: bool,
+    pub device_bytes: u64,
+}
+
+const STEP_A_ARGMAX_CHANNELS: usize = 64;
+const STEP_A_ARGMAX_VAL_LANE: usize = 0;
+const STEP_A_ARGMAX_IDX_LANE: usize = 16;
+const STEP_A_ARGMAX_LOCAL_IDX_LANE: usize = 32;
+
+fn step_a_embed_stride(width: usize) -> u64 {
+    (2 * width + 64) as u64
+}
+
+/// Decode a validated `(best_shard, best_local_idx)` pair returned by `argmax_reduce.dxnn` into a
+/// global vocabulary index (integer index decoding only; no host float comparisons).
+fn decode_argmax_reduce(shard_f: f32, local_f: f32, shards: usize, shard_size: usize, vocab: usize) -> Result<usize> {
+    if !shard_f.is_finite() || shard_f < 0.0 || shard_f.fract() != 0.0 {
+        return Err(Error::runtime(format!("argmax_reduce returned non-integer shard index {shard_f}")));
+    }
+    if !local_f.is_finite() || local_f < 0.0 || local_f.fract() != 0.0 {
+        return Err(Error::runtime(format!("argmax_reduce returned non-integer local index {local_f}")));
+    }
+    let shard = shard_f as usize;
+    let local = local_f as usize;
+    if shard >= shards {
+        return Err(Error::runtime(format!("argmax_reduce returned out-of-range shard {shard} (shards={shards})")));
+    }
+    let off = shard * shard_size;
+    if off >= vocab {
+        return Err(Error::range(format!("argmax_reduce shard {shard} starts past vocab {vocab}")));
+    }
+    let n = shard_size.min(vocab - off);
+    if local >= n {
+        return Err(Error::runtime(format!(
+            "argmax_reduce returned out-of-range local index {local} for shard {shard} (len {n})"
+        )));
+    }
+    Ok(off + local)
+}
+
+/// Reduce per-shard `(max_val, local_idx)` pairs from `headXX_argmax.dxnn` into a global token id
+/// with strict lower-index tie breaking.
+fn reduce_argmax_shards(pairs: &[(f32, f32)], shard_size: usize, vocab: usize) -> Result<usize> {
+    if pairs.is_empty() || shard_size == 0 || vocab == 0 {
+        return Err(Error::invalid("empty argmax shard list"));
+    }
+    let (mut best_idx, mut best_val) = (0usize, f32::NEG_INFINITY);
+    for (s, &(val, idx_f)) in pairs.iter().enumerate() {
+        let off = s * shard_size;
+        if off >= vocab {
+            return Err(Error::range(format!("argmax shard {s} starts past vocab {vocab}")));
+        }
+        let n = shard_size.min(vocab - off);
+        if !idx_f.is_finite() || idx_f < 0.0 || idx_f.fract() != 0.0 {
+            return Err(Error::runtime(format!("head{s:02}_argmax returned non-integer index {idx_f}")));
+        }
+        let local_idx = idx_f as usize;
+        if local_idx >= n {
+            return Err(Error::runtime(format!(
+                "head{s:02}_argmax returned out-of-range index {local_idx} (shard len {n})"
+            )));
+        }
+        if s == 0 && val.is_nan() {
+            return Ok(0);
+        }
+        if s == 0 || best_val < val {
+            best_val = val;
+            best_idx = off + local_idx;
+        }
+    }
+    Ok(best_idx)
+}
+
+#[derive(Debug)]
+enum StepAPrepMode {
+    Mega {
+        stage_in_off: u64,
+        att0_off: u64,
+        o_scales_file: Option<(u64, PathBuf)>,
+    },
+    Layers {
+        rmsnorm_table_off: u64,
+        rmsnorm_table: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+struct StepAPrep {
+    mode: StepAPrepMode,
+    extra_paths: Vec<PathBuf>,
+    embed_table: PathBuf,
+    embed_table_bytes: u64,
+    embed_stride: u64,
+    arena_bytes: u64,
+    h0_off: u64,
+    embed_in_off: u64,
+    has_logits_head: bool,
+    head_norm_rel: Option<usize>,
+    argmax_reduce_rel: Option<usize>,
+}
+
+impl StepAPrep {
+    fn plan_mode(&self) -> StepAMode {
+        match self.mode {
+            StepAPrepMode::Mega { .. } => StepAMode::Mega,
+            StepAPrepMode::Layers { .. } => StepAMode::Layers,
+        }
+    }
+
+    fn has_stage_scale(&self) -> bool {
+        matches!(self.mode, StepAPrepMode::Mega { o_scales_file: Some(_), .. })
+    }
+
+    fn arena(&self) -> Arena {
+        let mut files = vec![(0, self.embed_table.clone())];
+        match &self.mode {
+            StepAPrepMode::Mega { o_scales_file: Some((off, path)), .. } => files.push((*off, path.clone())),
+            StepAPrepMode::Mega { o_scales_file: None, .. } => {}
+            StepAPrepMode::Layers { rmsnorm_table_off, rmsnorm_table } => {
+                files.push((*rmsnorm_table_off, rmsnorm_table.clone()));
+            }
+        }
+        Arena { bytes: self.arena_bytes, tables: Vec::new(), files }
+    }
+
+    fn state(&self, base_graph: usize, l00_mega_graph: usize, max_io_bytes: usize) -> StepAState {
+        let mode = match &self.mode {
+            StepAPrepMode::Mega { stage_in_off, att0_off, o_scales_file } => StepARunMode::Mega {
+                l00_norm_qkv_graph: base_graph + 1,
+                stage_att_graph: base_graph + 2,
+                l00_mega_graph,
+                stage_in_off: *stage_in_off,
+                att0_off: *att0_off,
+                o_scales_off: o_scales_file.as_ref().map(|(off, _)| *off),
+            },
+            StepAPrepMode::Layers { rmsnorm_table_off, .. } => StepARunMode::Layers {
+                rmsnorm_graph: base_graph + 1,
+                add_rmsnorm_graph: base_graph + 2,
+                rmsnorm_table_off: *rmsnorm_table_off,
+            },
+        };
+        StepAState {
+            mode,
+            embed_graph: base_graph,
+            argmax_head_offset: base_graph + 3,
+            head_norm_graph: self.head_norm_rel.map(|rel| base_graph + rel),
+            argmax_reduce_graph: self.argmax_reduce_rel.map(|rel| base_graph + rel),
+            has_logits_head: self.has_logits_head,
+            embed_stride: self.embed_stride,
+            h0_off: self.h0_off,
+            embed_in_off: self.embed_in_off,
+            io_bytes: vec![0u8; max_io_bytes],
+            io_out_bytes: vec![0u8; max_io_bytes],
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StepARunMode {
+    Mega {
+        l00_norm_qkv_graph: usize,
+        stage_att_graph: usize,
+        l00_mega_graph: usize,
+        stage_in_off: u64,
+        att0_off: u64,
+        o_scales_off: Option<u64>,
+    },
+    Layers {
+        rmsnorm_graph: usize,
+        add_rmsnorm_graph: usize,
+        rmsnorm_table_off: u64,
+    },
+}
+
+#[derive(Debug)]
+struct StepAState {
+    mode: StepARunMode,
+    embed_graph: usize,
+    argmax_head_offset: usize,
+    head_norm_graph: Option<usize>,
+    argmax_reduce_graph: Option<usize>,
+    has_logits_head: bool,
+    embed_stride: u64,
+    h0_off: u64,
+    embed_in_off: u64,
+    io_bytes: Vec<u8>,
+    io_out_bytes: Vec<u8>,
+}
+
+fn step_a_prepare(
+    d: &Dimensions,
+    decode: &DecodePlan,
+    pack: &Path,
+    graphs: &Path,
+    has_logits_head: bool,
+) -> Result<StepAPrep> {
+    if d.layers == 0 || decode.split_mega || decode.hybrid_mega || !decode.chains.is_empty() || decode.fused_head {
+        return Err(Error::invalid(
+            "--npu-step-a requires dense mega (l00_mega..lXX_mega.dxnn) or per-layer (lXX_qkv/o/ffn/shortconv) decode graphs",
+        ));
+    }
+    if decode.mega && d.conv_layers() != 0 {
+        return Err(Error::invalid("--npu-step-a mega mode requires attention-only layers"));
+    }
+    if decode.mega && flag("DX_MEGA_HOST_BIAS") {
+        return Err(Error::invalid(
+            "DX_MEGA_HOST_BIAS=1 is not supported with --npu-step-a (layer-0 QKV bias must be baked into l00_norm_qkv.dxnn)",
+        ));
+    }
+    let w = d.width;
+    let w_bytes = (4 * w) as u64;
+    let stride = step_a_embed_stride(w);
+    let table_path = graphs.join("embed_table.bin");
+    let expected_table = (d.vocab as u64)
+        .checked_mul(stride)
+        .ok_or_else(|| Error::invalid("embedding table byte size overflow"))?;
+    let table_meta = std::fs::metadata(&table_path)
+        .map_err(|_| Error::invalid(format!("missing Step-A embedding table {}", table_path.display())))?;
+    if table_meta.len() != expected_table {
+        return Err(Error::invalid(format!(
+            "{} has {} bytes, expected {expected_table} ({} x {stride})",
+            table_path.display(),
+            table_meta.len(),
+            d.vocab
+        )));
+    }
+
+    let embed_path = graphs.join("embed.dxnn");
+    if !embed_path.is_file() {
+        return Err(Error::invalid(format!("missing Step-A graph {}", embed_path.display())));
+    }
+    let embed_m = dx_rt::inspect(&embed_path)?;
+    if u64::from(embed_m.weight.size) != stride {
+        return Err(Error::invalid(format!(
+            "embed.dxnn WEIGHT size {} != expected stride {stride}",
+            embed_m.weight.size
+        )));
+    }
+    if embed_m.output_bytes != (4 * w) as u32 {
+        return Err(Error::invalid(format!(
+            "embed.dxnn output_bytes {} != {}",
+            embed_m.output_bytes,
+            4 * w
+        )));
+    }
+    if embed_m.input_bytes == 0 || !embed_m.input_bytes.is_multiple_of(64) {
+        return Err(Error::invalid(format!(
+            "embed.dxnn input_bytes {} must be positive and 64-aligned",
+            embed_m.input_bytes
+        )));
+    }
+
+    let shards = d.head_shards();
+    let mut argmax_paths = Vec::with_capacity(shards);
+    for s in 0..shards {
+        let p = graphs.join(format!("head{s:02}_argmax.dxnn"));
+        if !p.is_file() {
+            return Err(Error::invalid(format!("missing Step-A graph {}", p.display())));
+        }
+        let hm = dx_rt::inspect(&p)?;
+        if hm.input_bytes != (4 * w) as u32 || hm.output_bytes != (4 * STEP_A_ARGMAX_CHANNELS) as u32 {
+            return Err(Error::invalid(format!(
+                "head{s:02}_argmax.dxnn I/O ({}, {}) != ({}, {})",
+                hm.input_bytes,
+                hm.output_bytes,
+                4 * w,
+                4 * STEP_A_ARGMAX_CHANNELS
+            )));
+        }
+        argmax_paths.push(p);
+    }
+
+    let mut extra_paths = Vec::with_capacity(5 + shards);
+    extra_paths.push(embed_path);
+
+    let (mode, h0_off, embed_in_off, arena_bytes) = if decode.mega {
+        let q = d.query_width();
+        let qkv = d.qkv_width();
+        let q_bytes = (4 * q) as u32;
+        if u64::from(embed_m.input_bytes) > u64::from(q_bytes) {
+            return Err(Error::invalid(format!(
+                "embed.dxnn input_bytes {} exceeds {q_bytes}",
+                embed_m.input_bytes
+            )));
+        }
+        let l00_norm_qkv_path = graphs.join("l00_norm_qkv.dxnn");
+        let l00_mega_path = graphs.join("l00_mega.dxnn");
+        for p in [&l00_norm_qkv_path, &l00_mega_path] {
+            if !p.is_file() {
+                return Err(Error::invalid(format!("missing Step-A graph {}", p.display())));
+            }
+        }
+        let l00_nq_m = dx_rt::inspect(&l00_norm_qkv_path)?;
+        if l00_nq_m.input_bytes != (4 * w) as u32 || l00_nq_m.output_bytes != (4 * qkv) as u32 {
+            return Err(Error::invalid(format!(
+                "l00_norm_qkv.dxnn I/O ({}, {}) != ({}, {})",
+                l00_nq_m.input_bytes,
+                l00_nq_m.output_bytes,
+                4 * w,
+                4 * qkv
+            )));
+        }
+
+        let pack_o_scales = pack.join("mega_o_scales.f32");
+        let has_o_scales = pack_o_scales.is_file();
+        let (stage_path, o_scales_file, stage_in_off) = if has_o_scales {
+            let sp = graphs.join("stage_att.dxnn");
+            if !sp.is_file() {
+                return Err(Error::invalid(format!(
+                    "pack has mega_o_scales.f32; missing Step-A scale graph {}",
+                    sp.display()
+                )));
+            }
+            let table_in_graphs = graphs.join("mega_o_scales_table.bin");
+            let o_table = if table_in_graphs.is_file() { table_in_graphs } else { pack_o_scales };
+            let expected_o = ((d.layers - d.conv_layers()) as u64)
+                .checked_mul(u64::from(q_bytes))
+                .ok_or_else(|| Error::invalid("mega_o_scales table byte size overflow"))?;
+            let o_meta = std::fs::metadata(&o_table)
+                .map_err(|_| Error::invalid(format!("missing {}", o_table.display())))?;
+            if o_meta.len() != expected_o {
+                return Err(Error::invalid(format!(
+                    "{} has {} bytes, expected {expected_o}",
+                    o_table.display(),
+                    o_meta.len()
+                )));
+            }
+            let sm = dx_rt::inspect(&sp)?;
+            if sm.input_bytes != q_bytes
+                || sm.output_bytes != q_bytes
+                || sm.output_arena != q_bytes
+                || sm.weight.size != q_bytes
+            {
+                return Err(Error::invalid(format!(
+                    "stage_att.dxnn I/O/arena/weight ({}, {}, {}, {}) must all equal {q_bytes}",
+                    sm.input_bytes, sm.output_bytes, sm.output_arena, sm.weight.size
+                )));
+            }
+            let o_off = expected_table;
+            (sp, Some((o_off, o_table)), o_off + expected_o)
+        } else {
+            let sp0 = graphs.join("stage_att0.dxnn");
+            let sp = if sp0.is_file() { sp0 } else { graphs.join("stage_att.dxnn") };
+            if !sp.is_file() {
+                return Err(Error::invalid(format!("missing Step-A graph {}", sp.display())));
+            }
+            let sm = dx_rt::inspect(&sp)?;
+            if sm.input_bytes != q_bytes || sm.output_bytes != q_bytes || sm.output_arena != q_bytes {
+                return Err(Error::invalid(format!(
+                    "{} I/O/arena ({}, {}, {}) must all equal {q_bytes}",
+                    sp.display(),
+                    sm.input_bytes,
+                    sm.output_bytes,
+                    sm.output_arena
+                )));
+            }
+            (sp, None, expected_table)
+        };
+
+        let l00_mega_m = dx_rt::inspect(&l00_mega_path)?;
+        // Arena layout (Mega):
+        //   [0 .. expected_table): embed_table.bin (V * stride, 64-byte aligned)
+        //   [expected_table .. stage_in_off): optional mega_o_scales_table.bin (L * 4 * Q)
+        //   [stage_in_off .. att0_off): stage_att upload slot (4 * Q bytes)
+        //   [att0_off .. h0_off): att_0 slot (4 * Q bytes); embed's unread dummy input sits at h0_off - embed.input_bytes
+        //   [h0_off .. h0_off + 4 * D): h0 written by embed, read in place by l00_norm_qkv and l00_mega
+        //   [h0_off + 4 * D .. arena_bytes): shared scratch tail
+        let att0_off = stage_in_off + u64::from(q_bytes);
+        let h0_off = att0_off + u64::from(q_bytes);
+        let embed_in_off = h0_off - u64::from(embed_m.input_bytes);
+        let tail = u64::from(embed_m.output_arena)
+            .saturating_sub(w_bytes)
+            .max(u64::from(l00_nq_m.output_arena))
+            .max(u64::from(l00_mega_m.output_arena));
+        let arena_bytes = (h0_off + w_bytes + tail).next_multiple_of(dx_uapi::PAGE);
+
+        extra_paths.push(l00_norm_qkv_path);
+        extra_paths.push(stage_path);
+        (StepAPrepMode::Mega { stage_in_off, att0_off, o_scales_file }, h0_off, embed_in_off, arena_bytes)
+    } else {
+        let rmsnorm_path = graphs.join("rmsnorm.dxnn");
+        let add_rmsnorm_path = graphs.join("add_rmsnorm.dxnn");
+        let rmsnorm_table = graphs.join("rmsnorm_table.bin");
+        for p in [&rmsnorm_path, &add_rmsnorm_path, &rmsnorm_table] {
+            if !p.is_file() {
+                return Err(Error::invalid(format!("missing Step-A per-layer file {}", p.display())));
+            }
+        }
+        let expected_norms = ((2 * d.layers + 1) as u64)
+            .checked_mul(w_bytes)
+            .ok_or_else(|| Error::invalid("rmsnorm_table.bin byte size overflow"))?;
+        let norm_meta = std::fs::metadata(&rmsnorm_table)
+            .map_err(|_| Error::invalid(format!("missing {}", rmsnorm_table.display())))?;
+        if norm_meta.len() != expected_norms {
+            return Err(Error::invalid(format!(
+                "{} has {} bytes, expected {expected_norms} ({} x {w_bytes})",
+                rmsnorm_table.display(),
+                norm_meta.len(),
+                2 * d.layers + 1
+            )));
+        }
+        let rms_m = dx_rt::inspect(&rmsnorm_path)?;
+        if rms_m.input_bytes != w_bytes as u32
+            || rms_m.output_bytes != w_bytes as u32
+            || rms_m.weight.size != w_bytes as u32
+        {
+            return Err(Error::invalid(format!(
+                "rmsnorm.dxnn I/O/weight ({}, {}, {}) must all equal {w_bytes}",
+                rms_m.input_bytes, rms_m.output_bytes, rms_m.weight.size
+            )));
+        }
+        let add_m = dx_rt::inspect(&add_rmsnorm_path)?;
+        if add_m.input_bytes != (2 * w_bytes) as u32
+            || add_m.output_bytes != (2 * w_bytes) as u32
+            || add_m.weight.size != w_bytes as u32
+        {
+            return Err(Error::invalid(format!(
+                "add_rmsnorm.dxnn I/O/weight ({}, {}, {}) != ({}, {}, {w_bytes})",
+                add_m.input_bytes,
+                add_m.output_bytes,
+                add_m.weight.size,
+                2 * w_bytes,
+                2 * w_bytes
+            )));
+        }
+        // Arena layout (Layers):
+        //   [0 .. expected_table): embed_table.bin
+        //   [rmsnorm_table_off .. embed_in_off): rmsnorm_table.bin ((2*L + 1) * 4 * D)
+        //   [embed_in_off .. h0_off): embed dummy input (embed.input_bytes)
+        //   [h0_off .. arena_bytes): embed h0 / rmsnorm input / add_rmsnorm [h | delta] + scratch tail
+        let rmsnorm_table_off = expected_table;
+        let embed_in_off = rmsnorm_table_off + expected_norms;
+        let h0_off = embed_in_off + u64::from(embed_m.input_bytes);
+        let tail = u64::from(embed_m.output_arena)
+            .max(w_bytes + u64::from(rms_m.output_arena))
+            .max(2 * w_bytes + u64::from(add_m.output_arena));
+        let arena_bytes = (h0_off + tail).next_multiple_of(dx_uapi::PAGE);
+
+        extra_paths.push(rmsnorm_path);
+        extra_paths.push(add_rmsnorm_path);
+        (StepAPrepMode::Layers { rmsnorm_table_off, rmsnorm_table }, h0_off, embed_in_off, arena_bytes)
+    };
+
+    extra_paths.extend(argmax_paths);
+
+    let head_norm_path = graphs.join("head_norm.dxnn");
+    let head_norm_rel = if (d.zoo || pack.join("head_scale.f32").is_file()) && head_norm_path.is_file() {
+        let hnm = dx_rt::inspect(&head_norm_path)?;
+        if hnm.input_bytes != w_bytes as u32 || hnm.output_bytes != w_bytes as u32 {
+            return Err(Error::invalid(format!(
+                "head_norm.dxnn I/O ({}, {}) != ({w_bytes}, {w_bytes})",
+                hnm.input_bytes, hnm.output_bytes
+            )));
+        }
+        let rel = extra_paths.len();
+        extra_paths.push(head_norm_path);
+        Some(rel)
+    } else {
+        None
+    };
+
+    let argmax_reduce_path = graphs.join("argmax_reduce.dxnn");
+    let argmax_reduce_rel = if argmax_reduce_path.is_file() {
+        let arm = dx_rt::inspect(&argmax_reduce_path)?;
+        let p = shards.next_multiple_of(STEP_A_ARGMAX_CHANNELS);
+        let expected_in = (8 * p) as u32;
+        let expected_out = (4 * STEP_A_ARGMAX_CHANNELS) as u32;
+        if arm.input_bytes != expected_in || arm.output_bytes != expected_out {
+            return Err(Error::invalid(format!(
+                "argmax_reduce.dxnn I/O ({}, {}) != ({expected_in}, {expected_out})",
+                arm.input_bytes, arm.output_bytes
+            )));
+        }
+        let rel = extra_paths.len();
+        extra_paths.push(argmax_reduce_path);
+        Some(rel)
+    } else {
+        None
+    };
+
+    Ok(StepAPrep {
+        mode,
+        extra_paths,
+        embed_table: table_path,
+        embed_table_bytes: expected_table,
+        embed_stride: stride,
+        arena_bytes,
+        h0_off,
+        embed_in_off,
+        has_logits_head,
+        head_norm_rel,
+        argmax_reduce_rel,
+    })
+}
 
 /// Offline footprint of host-light decode with NPU attention.
 #[derive(Clone, Copy, Debug)]
@@ -358,6 +875,83 @@ impl DecodePlan {
 
     fn detect(folder: &Path, d: &Dimensions) -> Self {
         Self::build(folder, d, !flag("DX_NO_MEGA"), !flag("DX_NO_SHORTCONV"))
+    }
+
+    /// Step-A layout: attaches to either existing mega blocks (`l00_mega..l{L-1}_mega.dxnn`) or
+    /// existing per-layer decode graphs (`lXX_{qkv,o,ffn2,ffn,mlp_in,mlp_out,shortconv}`).
+    /// Full-logits `head00..head{S-1}.dxnn` shards are loaded only when `load_logits_head` is true
+    /// and all shards exist on disk (skipping them saves ~350-615 MB during greedy decode).
+    fn detect_step_a(folder: &Path, d: &Dimensions, load_logits_head: bool) -> Result<(Self, bool)> {
+        if d.layers == 0 {
+            return Err(Error::invalid("--npu-step-a requires at least one layer"));
+        }
+        let is_mega = !flag("DX_NO_MEGA")
+            && d.conv_layers() == 0
+            && folder.join("l00_mega.dxnn").is_file()
+            && !folder.join("l00_mega_a.dxnn").is_file();
+        if is_mega {
+            let mut paths = Vec::with_capacity(d.layers + d.head_shards());
+            let mut layers = Vec::with_capacity(d.layers);
+            for i in 0..d.layers {
+                let p = folder.join(format!("l{i:02}_mega.dxnn"));
+                if !p.is_file() {
+                    return Err(Error::invalid(format!("missing Step-A mega graph {}", p.display())));
+                }
+                layers.push(LayerGraphs {
+                    first: paths.len(),
+                    shortconv: false,
+                    fused_ffn: true,
+                    qkv_shards: 1,
+                    o_shards: 1,
+                    ffn_shards: 1,
+                    next_qkv: None,
+                });
+                paths.push(p);
+            }
+            let head_paths: Vec<PathBuf> =
+                (0..d.head_shards()).map(|s| folder.join(format!("head{s:02}.dxnn"))).collect();
+            let has_logits_head = load_logits_head && !head_paths.is_empty() && head_paths.iter().all(|p| p.is_file());
+            let head_offset = if has_logits_head {
+                let off = paths.len();
+                paths.extend(head_paths.iter().cloned());
+                off
+            } else {
+                usize::MAX
+            };
+            return Ok((
+                Self {
+                    paths,
+                    layers,
+                    groups: Vec::new(),
+                    chains: Vec::new(),
+                    head_paths,
+                    head_offset,
+                    fused_head: false,
+                    mega: true,
+                    split_mega: false,
+                    hybrid_mega: false,
+                    ffn2: true,
+                },
+                has_logits_head,
+            ));
+        }
+
+        let mut decode = Self::build(folder, d, false, !flag("DX_NO_SHORTCONV"));
+        decode.check_shards(folder)?;
+        decode.paths.truncate(decode.head_offset);
+        if let Some(missing) = decode.paths.iter().find(|p| !p.is_file()) {
+            return Err(Error::invalid(format!("missing Step-A decode graph {}", missing.display())));
+        }
+        let has_logits_head =
+            load_logits_head && !decode.head_paths.is_empty() && decode.head_paths.iter().all(|p| p.is_file());
+        decode.head_offset = if has_logits_head {
+            let off = decode.paths.len();
+            decode.paths.extend(decode.head_paths.iter().cloned());
+            off
+        } else {
+            usize::MAX
+        };
+        Ok((decode, has_logits_head))
     }
 
     fn build(folder: &Path, d: &Dimensions, allow_mega: bool, allow_shortconv: bool) -> Self {
@@ -1293,6 +1887,8 @@ pub fn pack_frames(lens: &[usize], rows: usize) -> Vec<Vec<usize>> {
 pub struct Decoder {
     /// Attention over device-resident KV (host-light decode), if selected.
     npu_attn: Option<NpuAttention>,
+    /// Step-A NPU decode state (arena-resident embedding + fused l00_norm_qkv + head argmax), if selected.
+    step_a: Option<StepAState>,
     dims: Dimensions,
     decode: DecodePlan,
     mega_o_scales: Vec<f32>,
@@ -1469,6 +2065,7 @@ fn rms_mode(fast: bool, input: &[f32], weight: &[f32], out: &mut [f32], epsilon:
 enum BuildMode<'a> {
     Text(PrefillInvocation),
     NpuAttention(&'a Path, Attn),
+    StepA { load_logits_head: bool },
 }
 
 impl Decoder {
@@ -1556,6 +2153,63 @@ impl Decoder {
         Self::build(pack, graphs, None, context, false, device, BuildMode::NpuAttention(aux, mode))
     }
 
+    /// Step-A NPU decode (mega or per-layer packs) with full-logits `headXX.dxnn` loaded when present.
+    pub fn with_step_a(
+        pack: &Path,
+        graphs: &Path,
+        context: usize,
+        batch: bool,
+        device: DeviceOptions,
+    ) -> Result<Self> {
+        Self::with_step_a_with_logits(pack, graphs, context, batch, device, true)
+    }
+
+    /// Step-A NPU decode with explicit control over whether `headXX.dxnn` full-logits shards are
+    /// loaded alongside `headXX_argmax.dxnn` (set `false` for greedy runs to save ~350-615 MB).
+    pub fn with_step_a_with_logits(
+        pack: &Path,
+        graphs: &Path,
+        context: usize,
+        batch: bool,
+        device: DeviceOptions,
+        load_logits_head: bool,
+    ) -> Result<Self> {
+        Self::build(pack, graphs, None, context, batch, device, BuildMode::StepA { load_logits_head })
+    }
+
+    /// Check the Step-A pack and compute its offline device memory footprint without opening a card.
+    pub fn plan_step_a(pack: &Path, graphs: &Path, context: usize, submission: Submission) -> Result<StepAPlan> {
+        Self::plan_step_a_with_logits(pack, graphs, context, submission, true)
+    }
+
+    /// Like [`Decoder::plan_step_a`], controlling whether `headXX.dxnn` full-logits shards are included.
+    pub fn plan_step_a_with_logits(
+        pack: &Path,
+        graphs: &Path,
+        context: usize,
+        submission: Submission,
+        load_logits_head: bool,
+    ) -> Result<StepAPlan> {
+        let d = Dimensions::load(pack, context)?;
+        let (decode, has_logits_head) = DecodePlan::detect_step_a(graphs, &d, load_logits_head)?;
+        let prep = step_a_prepare(&d, &decode, pack, graphs, has_logits_head)?;
+        let mut paths = decode.paths.clone();
+        paths.extend(prep.extra_paths.iter().cloned());
+        let memory = SessionPlan::open(&paths)?.memory_for(submission, &decode.groups, None)?;
+        Ok(StepAPlan {
+            mode: prep.plan_mode(),
+            graphs: paths.len(),
+            arena_bytes: prep.arena_bytes,
+            embed_table_bytes: prep.embed_table_bytes,
+            embed_stride: prep.embed_stride,
+            has_logits_head,
+            has_stage_scale: prep.has_stage_scale(),
+            has_head_norm: prep.head_norm_rel.is_some(),
+            has_argmax_reduce: prep.argmax_reduce_rel.is_some(),
+            device_bytes: memory.device_bytes() + prep.arena_bytes,
+        })
+    }
+
     /// Check the NPU attention companion and its arena without a device.
     pub fn plan_npu_attention(
         pack: &Path,
@@ -1606,14 +2260,26 @@ impl Decoder {
         mode: BuildMode<'_>,
     ) -> Result<Self> {
         let d = Dimensions::load(pack, context)?;
-        let mut decode = DecodePlan::detect(graphs, &d);
-        decode.check_shards(graphs)?;
+        let is_step_a = matches!(mode, BuildMode::StepA { .. });
+        let (mut decode, step_a_prep) = match mode {
+            BuildMode::StepA { load_logits_head } => {
+                let (decode, has_logits_head) = DecodePlan::detect_step_a(graphs, &d, load_logits_head)?;
+                let prep = step_a_prepare(&d, &decode, pack, graphs, has_logits_head)?;
+                (decode, Some(prep))
+            }
+            _ => {
+                let decode = DecodePlan::detect(graphs, &d);
+                decode.check_shards(graphs)?;
+                (decode, None)
+            }
+        };
         let packed_groups = decode.packed_groups();
         let (companion, invocation) = match mode {
             BuildMode::Text(invocation) => (None, invocation),
             BuildMode::NpuAttention(aux, mode) => {
                 (Some(npu_companion(&d, &decode, pack, aux, mode)?), PrefillInvocation::Serial("npu_attention"))
             }
+            BuildMode::StepA { .. } => (None, PrefillInvocation::Serial("step_a")),
         };
         let mut pf = match prefill_dir {
             Some(dir) => {
@@ -1674,9 +2340,15 @@ impl Decoder {
             }
             None => None,
         };
-        let (scales, compact) = balanced_scales(pack, &d, &decode, &pf)?;
+        let (scales, compact) = if is_step_a && decode.mega {
+            (Vec::new(), true)
+        } else {
+            balanced_scales(pack, &d, &decode, &pf)?
+        };
         let o_file = pack.join("mega_o_scales.f32");
-        let mega_o_scales = if (decode.mega || decode.hybrid_mega) && o_file.exists() {
+        // In Step-A mega mode, mega_o_scales are applied on NPU via stage_att.dxnn + arena table;
+        // keeping self.mega_o_scales empty prevents SpinKvPool or mega_input from applying them on host.
+        let mega_o_scales = if !is_step_a && (decode.mega || decode.hybrid_mega) && o_file.exists() {
             let attn_layers = d.layers - d.conv_layers();
             floats(&o_file, attn_layers * d.query_width())?
         } else {
@@ -1684,7 +2356,7 @@ impl Decoder {
         };
         let embedding = Table16::open(&pack.join("embed_head.f16"), d.vocab, d.width)?;
         let norms = floats(&pack.join("norms.f32"), d.norm_count())?;
-        let qkv_scales = if d.zoo {
+        let qkv_scales = if d.zoo || (is_step_a && decode.mega) {
             Vec::new()
         } else {
             let file = pack.join("qkv_scales.f32");
@@ -1732,11 +2404,15 @@ impl Decoder {
             if let Some(c) = &companion {
                 paths.extend(c.paths.iter().cloned());
             }
+            if let Some(sa) = &step_a_prep {
+                paths.extend(sa.extra_paths.iter().cloned());
+            }
             let plan = open_decode_plan(&paths, down.as_ref())?;
             plan.memory_for(device.submission, &decode.groups, None)?;
-            let plan = match &companion {
-                Some(c) => plan.with_arena(c.arena()),
-                None => plan.with_packed_groups(&packed_groups, u64::MAX)?,
+            let plan = match (&companion, &step_a_prep) {
+                (Some(c), _) => plan.with_arena(c.arena()),
+                (_, Some(sa)) => plan.with_arena(sa.arena()),
+                (None, None) => plan.with_packed_groups(&packed_groups, u64::MAX)?,
             };
             load(plan, &decode.groups)?
         } else {
@@ -1911,8 +2587,13 @@ impl Decoder {
         prefill.pipeline_path = Some(path);
 
         let npu_attn = companion.map(|c| NpuAttention::new(c, decode.paths.len())).transpose()?;
+        let step_a = step_a_prep.map(|sa| {
+            let max_io_bytes = 4 * (d.qkv_width() + d.width).max(d.query_width()).max(2 * d.width);
+            sa.state(decode.paths.len(), decode.layers[0].first, max_io_bytes)
+        });
         let mut decoder = Self {
             npu_attn,
+            step_a,
             embedding,
             norms,
             qkv_scales,
@@ -2064,6 +2745,7 @@ impl Decoder {
         let mut decoder = Self {
             down: None,
             npu_attn: None,
+            step_a: None,
             embedding,
             norms,
             qkv_scales,
@@ -2570,7 +3252,7 @@ impl Decoder {
                     )));
                 }
             } else {
-                if self.decode.mega {
+                if self.decode.mega && self.step_a.is_none() {
                     self.check_io(0, d.width, d.qkv_width())?;
                 }
                 for (i, layer) in self.decode.layers.iter().enumerate() {
@@ -2639,6 +3321,22 @@ impl Decoder {
                         self.check_io(ffn + 1, d.ffn, d.width)?;
                     }
                 }
+            }
+        }
+        if let Some(sa) = &self.step_a {
+            for s in 0..d.head_shards() {
+                self.check_io(sa.argmax_head_offset + s, d.width, STEP_A_ARGMAX_CHANNELS)?;
+            }
+            if let Some(hn) = sa.head_norm_graph {
+                self.check_io(hn, d.width, d.width)?;
+            }
+            if let Some(red) = sa.argmax_reduce_graph {
+                let p = d.head_shards().next_multiple_of(STEP_A_ARGMAX_CHANNELS);
+                self.check_io(red, 2 * p, STEP_A_ARGMAX_CHANNELS)?;
+            }
+            if !sa.has_logits_head {
+                self.logits.resize(d.vocab, 0.0);
+                return Ok(());
             }
         }
         if self.decode_resident && self.decode.fused_head && self.head_offset >= self.session()?.residency().graphs {
@@ -3203,6 +3901,501 @@ impl Decoder {
         );
         let conv = self.layers[index].conv.as_mut().expect("convolution layer");
         conv.short_conv(position, &self.qkv, &mut self.attention[..self.dims.width]);
+    }
+
+    /// Step-A body forward pass: runs either the mega-block path (arena-chained `embed` ->
+    /// `l00_norm_qkv` -> `stage_att` -> `l00_mega` -> `l01..l{L-1}_mega` with NPU `mega_o_scales`)
+    /// or the per-layer path (`embed` -> `rmsnorm` -> existing per-layer projections with NPU
+    /// `add_rmsnorm` replacing all host norms and residual adds). Writes `final_norm(h_L)` to
+    /// `self.normalized`.
+    fn forward_step_a(&mut self, token: usize, position: usize, time: &mut Timing) -> Result<()> {
+        let is_mega = matches!(
+            self.step_a.as_ref().ok_or_else(|| Error::invalid("Step-A mode is not active"))?.mode,
+            StepARunMode::Mega { .. }
+        );
+        if is_mega {
+            self.forward_step_a_mega(token, position, time)
+        } else {
+            self.forward_step_a_layers(token, position, time)
+        }
+    }
+
+    fn forward_step_a_mega(&mut self, token: usize, position: usize, time: &mut Timing) -> Result<()> {
+        let (w, q, n) = (self.dims.width, self.dims.query_width(), self.dims.qkv_width());
+        let (
+            embed_graph,
+            l00_nq_graph,
+            stage_graph,
+            l00_mega_graph,
+            embed_in_off,
+            h0_off,
+            att0_off,
+            stage_in_off,
+            o_scales_off,
+            stride,
+        ) = {
+            let sa = self.step_a.as_ref().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            let StepARunMode::Mega {
+                l00_norm_qkv_graph,
+                stage_att_graph,
+                l00_mega_graph,
+                stage_in_off,
+                att0_off,
+                o_scales_off,
+            } = sa.mode
+            else {
+                return Err(Error::invalid("expected Mega Step-A mode"));
+            };
+            (
+                sa.embed_graph,
+                l00_norm_qkv_graph,
+                stage_att_graph,
+                l00_mega_graph,
+                sa.embed_in_off,
+                sa.h0_off,
+                att0_off,
+                stage_in_off,
+                o_scales_off,
+                sa.embed_stride,
+            )
+        };
+        let row = (token as u64)
+            .checked_mul(stride)
+            .ok_or_else(|| Error::range("embedding table row offset overflow"))?;
+
+        // 1. NPU embedding lookup: rebinds WEIGHT to token row, writes h0 into arena[h0_off..], 0 PCIe bytes.
+        {
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: embed_graph, input: embed_in_off, row: Some(row) },
+                None,
+                None,
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+        }
+
+        // 2. Layer-0 fused RMSNorm + QKV: reads h0 directly from arena[h0_off..], returns only qkv_0.
+        {
+            let qkv_bytes = 4 * n;
+            let buf = &mut self.step_a.as_mut().unwrap().io_bytes[..qkv_bytes];
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: l00_nq_graph, input: h0_off, row: None },
+                None,
+                Some(buf),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            for (dst, chunk) in self.qkv[..n].iter_mut().zip(buf.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+
+        // 3. Layer-0 host Q/K RMSNorm + RoPE + causal GQA attention -> att_0.
+        self.attention_layer(0, position, true);
+
+        // 4. Stage att_0 into arena[att0_off..h0_off] directly in front of device-resident h0.
+        //    When mega_o_scales is present, stage_att.dxnn multiplies by layer-0 scales on NPU.
+        {
+            let att0_bytes = 4 * q;
+            let buf = &mut self.step_a.as_mut().unwrap().io_bytes[..att0_bytes];
+            buf.copy_from_slice(bytemuck::cast_slice::<f32, u8>(&self.attention[..q]));
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: stage_graph, input: stage_in_off, row: o_scales_off },
+                Some(buf),
+                None,
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+        }
+
+        // 5. Layer-0 mega block: reads [att_0 | h0] directly from arena[att0_off..], h0 never crossed PCIe.
+        let single_layer = self.dims.layers == 1;
+        {
+            let out_elems = if single_layer { w } else { n + w };
+            let out_bytes = 4 * out_elems;
+            let buf = &mut self.step_a.as_mut().unwrap().io_bytes[..out_bytes];
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: l00_mega_graph, input: att0_off, row: None },
+                None,
+                Some(buf),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            if single_layer {
+                for (dst, chunk) in self.normalized[..w].iter_mut().zip(buf.chunks_exact(4)) {
+                    *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+                return Ok(());
+            }
+            let (qkv_raw, h_raw) = buf.split_at(4 * n);
+            for (dst, chunk) in self.qkv[..n].iter_mut().zip(qkv_raw.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            for (dst, chunk) in self.hidden[..w].iter_mut().zip(h_raw.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+
+        // 6. Layers 1..L-1: existing mega blocks, applying mega_o_scales on NPU via stage_att when present.
+        let q_bytes = 4 * q;
+        for i in 1..self.dims.layers {
+            let last = i + 1 == self.dims.layers;
+            let g_idx = self.decode.layers[i].first;
+            self.attention_layer(i, position, true);
+            if let Some(base_off) = o_scales_off {
+                let row_off = base_off
+                    .checked_add((i as u64) * (q_bytes as u64))
+                    .ok_or_else(|| Error::range("mega_o_scales table row offset overflow"))?;
+                let sa = self.step_a.as_mut().unwrap();
+                sa.io_bytes[..q_bytes].copy_from_slice(bytemuck::cast_slice::<f32, u8>(&self.attention[..q]));
+                let start = Instant::now();
+                let us = active(&mut self.session)?.arena_call(
+                    ArenaCall { graph: stage_graph, input: stage_in_off, row: Some(row_off) },
+                    Some(&sa.io_bytes[..q_bytes]),
+                    Some(&mut sa.io_out_bytes[..q_bytes]),
+                )?;
+                time.runtime += ms(start);
+                time.device += f64::from(us) / 1000.0;
+                for (dst, chunk) in self.attention[..q].iter_mut().zip(sa.io_out_bytes[..q_bytes].chunks_exact(4)) {
+                    *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+            }
+            let start = Instant::now();
+            let (r, ()) = active(&mut self.session)?.run_f32_with(
+                g_idx,
+                |dst| mega_input(dst, &self.attention[..q], &[], &self.hidden),
+                |y| {
+                    if last {
+                        self.normalized[..w].copy_from_slice(&y[..w]);
+                    } else {
+                        self.qkv[..n].copy_from_slice(&y[..n]);
+                        self.normalized[..w].copy_from_slice(&y[n..n + w]);
+                    }
+                },
+            )?;
+            let wall_ms = ms(start);
+            let fw_us = f64::from(r.inf_time);
+            time.runtime += wall_ms;
+            time.device += fw_us / 1000.0;
+            if !last {
+                std::mem::swap(&mut self.hidden, &mut self.normalized);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `add_rmsnorm.dxnn` on NPU (`[self.hidden | self.projected] -> [self.normalized | self.hidden]`),
+    /// rebinding `WEIGHT` to row `norm_row` of `rmsnorm_table.bin`.
+    fn step_a_add_rmsnorm(&mut self, norm_row: usize, time: &mut Timing) -> Result<()> {
+        let w = self.dims.width;
+        let w_bytes = 4 * w;
+        let (graph, input_off, row_off) = {
+            let sa = self.step_a.as_mut().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            let StepARunMode::Layers { add_rmsnorm_graph, rmsnorm_table_off, .. } = sa.mode else {
+                return Err(Error::invalid("expected Layers Step-A mode"));
+            };
+            let buf = &mut sa.io_bytes[..2 * w_bytes];
+            buf[..w_bytes].copy_from_slice(bytemuck::cast_slice::<f32, u8>(&self.hidden[..w]));
+            buf[w_bytes..2 * w_bytes].copy_from_slice(bytemuck::cast_slice::<f32, u8>(&self.projected[..w]));
+            let row_off = rmsnorm_table_off
+                .checked_add((norm_row as u64) * (w_bytes as u64))
+                .ok_or_else(|| Error::range("rmsnorm table row offset overflow"))?;
+            (add_rmsnorm_graph, sa.h0_off, row_off)
+        };
+        let sa = self.step_a.as_mut().unwrap();
+        let start = Instant::now();
+        let us = active(&mut self.session)?.arena_call(
+            ArenaCall { graph, input: input_off, row: Some(row_off) },
+            Some(&sa.io_bytes[..2 * w_bytes]),
+            Some(&mut sa.io_out_bytes[..2 * w_bytes]),
+        )?;
+        time.runtime += ms(start);
+        time.device += f64::from(us) / 1000.0;
+        let (norm_raw, h_raw) = sa.io_out_bytes[..2 * w_bytes].split_at(w_bytes);
+        for (dst, chunk) in self.normalized[..w].iter_mut().zip(norm_raw.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for (dst, chunk) in self.hidden[..w].iter_mut().zip(h_raw.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        Ok(())
+    }
+
+    /// Per-layer Step-A body forward pass: moves embedding lookup (`embed.dxnn`) and all
+    /// `2 * L + 1` RMSNorms + `2 * L` residual adds (`rmsnorm.dxnn`, `add_rmsnorm.dxnn`) onto NPU
+    /// while executing existing per-layer projections (`lXX_qkv/o/ffn2/ffn/mlp_in/mlp_out/shortconv`)
+    /// unchanged. Leaves `final_norm(h_L)` in `self.normalized`.
+    fn forward_step_a_layers(&mut self, token: usize, position: usize, time: &mut Timing) -> Result<()> {
+        let w = self.dims.width;
+        let w_bytes = 4 * w;
+        let (embed_graph, rmsnorm_graph, embed_in_off, h0_off, rmsnorm_table_off, stride) = {
+            let sa = self.step_a.as_ref().ok_or_else(|| Error::invalid("Step-A mode is not active"))?;
+            let StepARunMode::Layers { rmsnorm_graph, rmsnorm_table_off, .. } = sa.mode else {
+                return Err(Error::invalid("expected Layers Step-A mode"));
+            };
+            (sa.embed_graph, rmsnorm_graph, sa.embed_in_off, sa.h0_off, rmsnorm_table_off, sa.embed_stride)
+        };
+        let row = (token as u64)
+            .checked_mul(stride)
+            .ok_or_else(|| Error::range("embedding table row offset overflow"))?;
+
+        // 1. NPU embedding lookup -> arena[h0_off..] and self.hidden.
+        {
+            let sa = self.step_a.as_mut().unwrap();
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: embed_graph, input: embed_in_off, row: Some(row) },
+                None,
+                Some(&mut sa.io_out_bytes[..w_bytes]),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            for (dst, chunk) in self.hidden[..w].iter_mut().zip(sa.io_out_bytes[..w_bytes].chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+
+        // 2. Layer-0 pre-norm on NPU: reads h0 straight from arena[h0_off..] (0 H2D bytes).
+        {
+            let sa = self.step_a.as_mut().unwrap();
+            let start = Instant::now();
+            let us = active(&mut self.session)?.arena_call(
+                ArenaCall { graph: rmsnorm_graph, input: h0_off, row: Some(rmsnorm_table_off) },
+                None,
+                Some(&mut sa.io_out_bytes[..w_bytes]),
+            )?;
+            time.runtime += ms(start);
+            time.device += f64::from(us) / 1000.0;
+            for (dst, chunk) in self.normalized[..w].iter_mut().zip(sa.io_out_bytes[..w_bytes].chunks_exact(4)) {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+
+        // 3. Existing per-layer operators and FFNs, with every residual add + RMSNorm on NPU.
+        for index in 0..self.dims.layers {
+            let LayerGraphs { first, shortconv, fused_ffn, qkv_shards, o_shards, ffn_shards, next_qkv: _ } =
+                self.decode.layers[index];
+            let mut scale = self.layers[index].scale;
+            let op_in = self.dims.operator_in(index);
+            let op_out = self.dims.operator_out(index);
+            let ffn = if shortconv {
+                let conv = self.layers[index].conv.as_mut().expect("convolution layer");
+                let prof = self.profiler.as_deref().map(|p| {
+                    let name = self.graph_names.get(first).map_or("shortconv", String::as_str);
+                    (p, name, self.cur_pos)
+                });
+                let projected = &mut self.projected[..w];
+                conv.run(
+                    active(&mut self.session)?,
+                    first,
+                    position,
+                    &self.normalized,
+                    &self.scales[scale..scale + w],
+                    |y| projected.copy_from_slice(&y[..w]),
+                    time,
+                    prof,
+                )?;
+                scale += w + op_in + op_out + w;
+                first + 1
+            } else {
+                if qkv_shards > 1 {
+                    self.linear_sharded(first, qkv_shards, In::Normalized, Out::Qkv(op_in), &mut scale, time)?;
+                } else {
+                    self.linear(first, In::Normalized, Out::Qkv(op_in), &mut scale, time)?;
+                }
+                if self.dims.convolution[index] {
+                    self.short_conv(index, position);
+                } else if self.npu_attn.is_some() {
+                    self.npu_attention_layer(index, position, time)?;
+                } else {
+                    self.attention_layer(index, position, false);
+                }
+                let o_graph = first + qkv_shards;
+                if o_shards > 1 {
+                    self.linear_sharded(o_graph, o_shards, In::Attention(op_out), Out::Projected, &mut scale, time)?;
+                } else {
+                    self.linear(o_graph, In::Attention(op_out), Out::Projected, &mut scale, time)?;
+                }
+                o_graph + o_shards
+            };
+
+            // Post-op residual add + post_norm[index] on NPU.
+            self.step_a_add_rmsnorm(2 * index + 1, time)?;
+
+            if fused_ffn {
+                if ffn_shards > 1 {
+                    self.run_fused_ffn_sharded(ffn, ffn_shards, scale, time)?;
+                } else {
+                    let before_rt = time.runtime;
+                    let before_dev = time.device;
+                    run_fused_ffn(
+                        active(&mut self.session)?,
+                        ffn,
+                        &self.normalized,
+                        &self.scales[scale..scale + w],
+                        &mut self.projected,
+                        time,
+                    )?;
+                    if let Some(p) = self.profiler.as_deref() {
+                        let name = self.graph_names.get(ffn).map_or("fused_ffn", String::as_str);
+                        crate::record_single_exec(
+                            p,
+                            self.session.as_ref().and_then(Session::last_exec),
+                            name,
+                            None,
+                            (time.runtime - before_rt) * 1000.0,
+                            (time.device - before_dev) * 1000.0,
+                            self.cur_pos,
+                        );
+                    }
+                }
+            } else {
+                self.linear(ffn, In::Normalized, Out::GateUp, &mut scale, time)?;
+                {
+                    let _g = Profiler::scope_host(
+                        self.profiler.as_deref(),
+                        HostOpKind::SwiGlu,
+                        "swiglu",
+                        Some(index as u32),
+                        Some(position as u32),
+                    );
+                    let (gate, up) = self.gate_up.split_at(self.dims.ffn);
+                    if self.fast {
+                        swiglu_lfm3(gate, up, &mut self.product)
+                    } else {
+                        swiglu(gate, up, &mut self.product)
+                    }
+                }
+                if let Some(rot) = self.down.as_mut() {
+                    rot.rotate(active(&mut self.session)?, index, &mut self.product, time)?;
+                }
+                if let Some(o) = &self.outliers {
+                    let ffn_w = self.dims.ffn;
+                    {
+                        let _g = Profiler::scope_host(
+                            self.profiler.as_deref(),
+                            HostOpKind::OutlierMatvec,
+                            "outlier_k",
+                            Some(index as u32),
+                            Some(position as u32),
+                        );
+                        let (product, masked) = (&self.product, &mut self.scaled[..ffn_w]);
+                        split_outliers(
+                            product,
+                            &self.scales[scale..scale + ffn_w],
+                            o.k,
+                            &o.weights,
+                            index * ffn_w,
+                            masked,
+                            &mut self.extra,
+                        );
+                    }
+                    self.linear(ffn + 1, In::Scaled(ffn_w), Out::Projected, &mut scale, time)?;
+                    for (p, &e) in self.projected.iter_mut().zip(&self.extra) {
+                        *p += e;
+                    }
+                } else {
+                    self.linear(ffn + 1, In::Product, Out::Projected, &mut scale, time)?;
+                }
+            }
+
+            // Post-FFN residual add + next in_norm (or final_norm on the last layer) on NPU.
+            self.step_a_add_rmsnorm(2 * index + 2, time)?;
+        }
+        Ok(())
+    }
+
+    /// Greedy argmax executed on NPU: optional `head_norm.dxnn` (eliminating host `normalize`),
+    /// `head00_argmax..head{S-1}_argmax.dxnn` (256 B per shard), and optional `argmax_reduce.dxnn`
+    /// (eliminating host cross-shard argmax while keeping `(best_shard, best_local_idx)` exact in FP24).
+    fn predict_argmax_npu(&mut self, timing: &mut Timing) -> Result<usize> {
+        let (head, head_norm_graph, argmax_reduce_graph) = {
+            let sa = self
+                .step_a
+                .as_ref()
+                .ok_or_else(|| Error::invalid("Step-A argmax head requires --npu-step-a"))?;
+            (sa.argmax_head_offset, sa.head_norm_graph, sa.argmax_reduce_graph)
+        };
+        let w = self.dims.width;
+        let shards = self.dims.head_shards();
+        let shard_size = self.dims.shard;
+        let vocab = self.dims.vocab;
+        let has_scale = !self.head_scale.is_empty();
+        let start = Instant::now();
+        let body_device = timing.device;
+
+        // 1. Prepare head input (on NPU via head_norm.dxnn when present).
+        if has_scale {
+            if let Some(hn_graph) = head_norm_graph {
+                let normalized = &self.normalized[..w];
+                let scaled = &mut self.scaled[..w];
+                let (r, ()) = active(&mut self.session)?.run_f32_with(
+                    hn_graph,
+                    |dst| dst.copy_from_slice(normalized),
+                    |src| scaled.copy_from_slice(&src[..w]),
+                )?;
+                timing.device += f64::from(r.inf_time) / 1000.0;
+            } else {
+                let _ = normalize(&self.normalized, &self.head_scale, &mut self.scaled[..w]);
+            }
+        } else {
+            self.scaled[..w].copy_from_slice(&self.normalized);
+        }
+
+        // 2. Run per-shard LM head + local argmax on NPU.
+        let mut pairs = vec![(f32::NEG_INFINITY, 0.0f32); shards];
+        if self.head_batched() {
+            let input = &self.scaled[..w];
+            let us = active(&mut self.session)?.run_shared_f32_with(
+                head,
+                shards,
+                |dst| dst.copy_from_slice(input),
+                |s, src| {
+                    pairs[s] = (src[STEP_A_ARGMAX_VAL_LANE], src[STEP_A_ARGMAX_IDX_LANE]);
+                },
+            )?;
+            timing.device += us as f64 / 1000.0;
+        } else {
+            let input = &self.scaled[..w];
+            for (s, slot) in pairs.iter_mut().enumerate() {
+                let (r, pair) = active(&mut self.session)?.run_f32_with(
+                    head + s,
+                    |dst| dst.copy_from_slice(input),
+                    |src| (src[STEP_A_ARGMAX_VAL_LANE], src[STEP_A_ARGMAX_IDX_LANE]),
+                )?;
+                timing.device += f64::from(r.inf_time) / 1000.0;
+                *slot = pair;
+            }
+        }
+
+        // 3. Cross-shard argmax reduction (on NPU via argmax_reduce.dxnn when present).
+        let token = if let Some(red_graph) = argmax_reduce_graph {
+            let p = shards.next_multiple_of(STEP_A_ARGMAX_CHANNELS);
+            let (r, (shard_f, local_f)) = active(&mut self.session)?.run_f32_with(
+                red_graph,
+                |dst| {
+                    dst[..2 * p].fill(0.0);
+                    for (s, &(val, lidx)) in pairs.iter().enumerate() {
+                        dst[s] = val;
+                        dst[p + s] = lidx;
+                    }
+                },
+                |src| (src[STEP_A_ARGMAX_IDX_LANE], src[STEP_A_ARGMAX_LOCAL_IDX_LANE]),
+            )?;
+            timing.device += f64::from(r.inf_time) / 1000.0;
+            decode_argmax_reduce(shard_f, local_f, shards, shard_size, vocab)?
+        } else {
+            reduce_argmax_shards(&pairs, shard_size, vocab)?
+        };
+
+        timing.head_wall = ms(start);
+        timing.head_device = timing.device - body_device;
+        timing.runtime += timing.head_wall;
+        Ok(token)
     }
 
     fn forward_mega(
@@ -5111,6 +6304,18 @@ impl Engine for Decoder {
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
         }
+        if let Some(sa) = &self.step_a {
+            if predict && !sa.has_logits_head {
+                return Err(Error::invalid(
+                    "full logits requested (--trace / --ref-topk / --temperature > 0) but headXX.dxnn shards are absent",
+                ));
+            }
+            self.forward_step_a(token as usize, position as usize, timing)?;
+            if predict {
+                self.predict_next(timing)?;
+            }
+            return Ok(());
+        }
         let vision_idx = {
             let prof = self.profiler.clone();
             let _g = Profiler::scope_host(prof.as_deref(), HostOpKind::Embed, "embed", None, Some(position as u32));
@@ -5161,6 +6366,10 @@ impl Engine for Decoder {
         }
         if token < 0 || token >= self.dims.vocab as i64 || position < 0 || position >= self.dims.context as i64 {
             return Err(Error::range("input token or position exceeds model limits"));
+        }
+        if self.step_a.is_some() {
+            self.forward_step_a(token as usize, position as usize, timing)?;
+            return self.predict_argmax_npu(timing);
         }
         let vision_idx = {
             let prof = self.profiler.clone();
@@ -6611,6 +7820,7 @@ mod tests {
         Decoder {
             down: None,
             npu_attn: None,
+            step_a: None,
             dims: d.clone(),
             decode: DecodePlan {
                 paths: Vec::new(),
@@ -7620,5 +8830,222 @@ mod tests {
             build_interleaved_mrope_table(&base, &mut out, 4, 4, &[1], 1, [2, 1, (usize::MAX / 2) + 2], [1, 1, 0])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn step_a_reduce_argmax_shards_breaks_ties_low_and_checks_bounds() {
+        // 3 shards of 64 covering vocab 160 (last shard has 32 live entries).
+        assert_eq!(reduce_argmax_shards(&[(1.5, 10.0), (2.5, 3.0), (2.5, 1.0)], 64, 160).unwrap(), 67);
+        assert_eq!(reduce_argmax_shards(&[(-4.0, 63.0), (-3.5, 0.0), (-2.0, 31.0)], 64, 160).unwrap(), 159);
+        assert_eq!(reduce_argmax_shards(&[(f32::NAN, 0.0), (9.0, 1.0)], 64, 128).unwrap(), 0);
+        assert!(reduce_argmax_shards(&[(1.0, 32.0)], 64, 32).is_err());
+        assert!(reduce_argmax_shards(&[(1.0, -1.0)], 64, 64).is_err());
+        assert!(reduce_argmax_shards(&[(1.0, 1.5)], 64, 64).is_err());
+    }
+
+    #[test]
+    fn step_a_plan_and_mock_execution_chain_embed_and_head_argmax() {
+        use dx_rt_test::MockCard;
+
+        let p = TestPack::new("step-a-plan");
+        // 2 layers, D=64, F=128, H=1, KV=1, hd=64 (Q=64, QKV=192), V=100, shard=64 (2 shards: 64 + 36).
+        p.write("dims.txt", "2 64 128 1 1 64 100 64 16 0 1e-06 1 1");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        let stride = step_a_embed_stride(d.width) as usize;
+        p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+        p.write("norms.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.norm_count()]));
+        p.write("rotary.f32", bytemuck::cast_slice::<f32, u8>(&vec![0.0f32; d.rotary_rows * d.head_dim]));
+        p.write("head_scale.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.width]));
+
+        let embed_wt = vec![0u8; stride];
+        p.write("embed_table.bin", vec![0u8; d.vocab * stride]);
+        write_dxnn(&p.0.join("embed.dxnn"), 1, 64, d.width, &embed_wt, 960);
+        write_dxnn(&p.0.join("l00_norm_qkv.dxnn"), 1, d.width, d.qkv_width(), b"q", 960);
+        write_dxnn(&p.0.join("stage_att0.dxnn"), 1, d.query_width(), d.query_width(), b"s", 960);
+        write_dxnn(&p.0.join("l00_mega.dxnn"), 1, d.query_width() + d.width, d.qkv_width() + d.width, b"m0", 960);
+        write_dxnn(&p.0.join("l01_mega.dxnn"), 1, d.query_width() + d.width, d.width, b"m1", 960);
+        write_dxnn(&p.0.join("head00_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a0", 960);
+        write_dxnn(&p.0.join("head01_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a1", 960);
+
+        let plan = Decoder::plan_step_a(&p.0, &p.0, 16, Submission::Fast).unwrap();
+        assert_eq!(plan.graphs, 7); // 2 mega + embed + l00_norm_qkv + stage_att0 + 2 head_argmax
+        assert!(!plan.has_logits_head);
+        assert_eq!(plan.embed_stride, stride as u64);
+        assert_eq!(plan.embed_table_bytes, (d.vocab * stride) as u64);
+        assert!(plan.arena_bytes > plan.embed_table_bytes);
+
+        let (card, _guard) = MockCard::install(32 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            c.exec_inf_us = Some(5);
+            c.eval = Some(Box::new(|slot, _inp, out| {
+                // Graph indices: 0=l00_mega, 1=l01_mega, 2=embed, 3=l00_norm_qkv, 4=stage_att0, 5=head00_argmax, 6=head01_argmax.
+                // head00_argmax returns (1.25, idx=7), head01_argmax returns (3.5, idx=12) -> global winner = 64 + 12 = 76.
+                if matches!(slot, 5 | 6) && out.len() == 4 * STEP_A_ARGMAX_CHANNELS {
+                    out.fill(0);
+                    let (val, idx) = if slot == 5 { (1.25f32, 7.0f32) } else { (3.5f32, 12.0f32) };
+                    out[0..4].copy_from_slice(&val.to_le_bytes());
+                    out[STEP_A_ARGMAX_IDX_LANE * 4..STEP_A_ARGMAX_IDX_LANE * 4 + 4]
+                        .copy_from_slice(&idx.to_le_bytes());
+                }
+            }));
+        }
+        let dev = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let mut dec = Decoder::with_step_a(&p.0, &p.0, 16, false, dev).unwrap();
+        let mut timing = Timing::default();
+        let tok = dec.forward_argmax(3, 0, &mut timing).unwrap();
+        assert_eq!(tok, 76);
+        // 4 arena calls (embed, l00_norm_qkv, stage_att0, l00_mega on the top arena slot) + l01_mega (slot 1) + 2 argmax shards (5, 6).
+        let arena_slot = dx_uapi::FAST_MAX_PLANS - 1;
+        assert_eq!(card.lock().unwrap().executed_slots, vec![arena_slot, arena_slot, arena_slot, arena_slot, 1, 5, 6]);
+        // Full logits path rejects when headXX.dxnn shards are absent.
+        let err = dec.forward(3, 1, true, &mut timing).unwrap_err();
+        assert!(err.to_string().contains("headXX.dxnn"), "{err}");
+    }
+
+    #[test]
+    fn step_a_mega_with_o_scales_head_norm_and_argmax_reduce_runs_all_on_npu() {
+        use dx_rt_test::MockCard;
+
+        let p = TestPack::new("step-a-mega-full-npu");
+        // 2 layers, D=64, F=128, H=2, KV=1, hd=64 (Q=128, QKV=256), V=100, shard=64 (2 shards).
+        p.write("dims.txt", "2 64 128 2 1 64 100 64 16 0 1e-05 1 1");
+        p.write("zoo.txt", "0 0 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        let stride = step_a_embed_stride(d.width) as usize;
+        p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+        p.write("norms.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.norm_count()]));
+        p.write("rotary.f32", bytemuck::cast_slice::<f32, u8>(&vec![0.0f32; d.rotary_rows * d.head_dim]));
+        p.write("head_scale.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.width]));
+        p.write("mega_o_scales.f32", bytemuck::cast_slice::<f32, u8>(&vec![0.5f32; d.layers * d.query_width()]));
+
+        let embed_wt = vec![0u8; stride];
+        let stage_wt = vec![0u8; 4 * d.query_width()];
+        p.write("embed_table.bin", vec![0u8; d.vocab * stride]);
+        write_dxnn(&p.0.join("embed.dxnn"), 1, 64, d.width, &embed_wt, 960);
+        write_dxnn(&p.0.join("l00_norm_qkv.dxnn"), 1, d.width, d.qkv_width(), b"q", 960);
+        write_dxnn(&p.0.join("stage_att.dxnn"), 1, d.query_width(), d.query_width(), &stage_wt, 960);
+        write_dxnn(&p.0.join("l00_mega.dxnn"), 1, d.query_width() + d.width, d.qkv_width() + d.width, b"m0", 960);
+        write_dxnn(&p.0.join("l01_mega.dxnn"), 1, d.query_width() + d.width, d.width, b"m1", 960);
+        write_dxnn(&p.0.join("head00.dxnn"), 1, d.width, d.shard, b"h0", 960);
+        write_dxnn(&p.0.join("head01.dxnn"), 1, d.width, d.shard, b"h1", 960);
+        write_dxnn(&p.0.join("head00_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a0", 960);
+        write_dxnn(&p.0.join("head01_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a1", 960);
+        write_dxnn(&p.0.join("head_norm.dxnn"), 1, d.width, d.width, b"hn", 960);
+        write_dxnn(&p.0.join("argmax_reduce.dxnn"), 1, 128, STEP_A_ARGMAX_CHANNELS, b"ar", 960);
+
+        // Greedy plan skips head00/head01.dxnn when load_logits_head == false (saves RAM on Phi-4-mini).
+        let greedy_plan = Decoder::plan_step_a_with_logits(&p.0, &p.0, 16, Submission::Fast, false).unwrap();
+        assert_eq!(greedy_plan.mode, StepAMode::Mega);
+        assert!(!greedy_plan.has_logits_head);
+        assert!(greedy_plan.has_stage_scale);
+        assert!(greedy_plan.has_head_norm);
+        assert!(greedy_plan.has_argmax_reduce);
+        assert_eq!(greedy_plan.graphs, 9); // 2 mega + embed + l00_norm_qkv + stage_att + 2 argmax + head_norm + argmax_reduce
+
+        let (card, _guard) = MockCard::install(32 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            c.exec_inf_us = Some(5);
+            c.eval = Some(Box::new(|slot, _inp, out| {
+                // Graph slots: 0=l00_mega, 1=l01_mega, 2=embed, 3=l00_norm_qkv, 4=stage_att,
+                //              5=head00_argmax, 6=head01_argmax, 7=head_norm, 8=argmax_reduce.
+                if slot == 8 && out.len() == 4 * STEP_A_ARGMAX_CHANNELS {
+                    out.fill(0);
+                    out[0..4].copy_from_slice(&4.25f32.to_le_bytes());
+                    out[STEP_A_ARGMAX_IDX_LANE * 4..STEP_A_ARGMAX_IDX_LANE * 4 + 4]
+                        .copy_from_slice(&1.0f32.to_le_bytes());
+                    out[STEP_A_ARGMAX_LOCAL_IDX_LANE * 4..STEP_A_ARGMAX_LOCAL_IDX_LANE * 4 + 4]
+                        .copy_from_slice(&19.0f32.to_le_bytes());
+                }
+            }));
+        }
+        let dev = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let mut dec = Decoder::with_step_a_with_logits(&p.0, &p.0, 16, false, dev, false).unwrap();
+        assert!(dec.mega_o_scales.is_empty(), "mega_o_scales must stay on NPU, not host");
+        let mut timing = Timing::default();
+        let tok = dec.forward_argmax(2, 0, &mut timing).unwrap();
+        assert_eq!(tok, 64 + 19);
+        // 4 arena calls on layer 0 + 1 arena stage_att on layer 1 + l01_mega(1) + head_norm(7) + head00(5) + head01(6) + argmax_reduce(8).
+        let arena_slot = dx_uapi::FAST_MAX_PLANS - 1;
+        assert_eq!(
+            card.lock().unwrap().executed_slots,
+            vec![arena_slot, arena_slot, arena_slot, arena_slot, arena_slot, 1, 7, 5, 6, 8]
+        );
+    }
+
+    #[test]
+    fn step_a_layers_mode_runs_hybrid_shortconv_with_npu_norms_and_residuals() {
+        use dx_rt_test::MockCard;
+
+        let p = TestPack::new("step-a-layers-hybrid");
+        // 2 layers (layer 0 = ShortConv with filter=3 like LFM2.5, layer 1 = Attention), D=64, F=128, V=100, shard=64.
+        p.write("dims.txt", "2 64 128 1 1 64 100 64 16 0 1e-05 1 1");
+        p.write("zoo.txt", "3 1 0");
+        let d = Dimensions::load(&p.0, 16).unwrap();
+        assert_eq!(d.conv_layers(), 1);
+        let stride = step_a_embed_stride(d.width) as usize;
+        let w_bytes = 4 * d.width;
+        p.write("embed_head.f16", vec![0u8; 2 * d.vocab * d.width]);
+        p.write("norms.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.norm_count()]));
+        p.write("balanced.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.scale_count(true)]));
+        p.write("rotary.f32", bytemuck::cast_slice::<f32, u8>(&vec![0.0f32; d.rotary_rows * d.head_dim]));
+        p.write("short_conv.f32", bytemuck::cast_slice::<f32, u8>(&vec![0.25f32; d.width * d.filter]));
+        p.write("head_scale.f32", bytemuck::cast_slice::<f32, u8>(&vec![1.0f32; d.width]));
+
+        // Existing body graphs (unchanged, not rebuilt): l00_shortconv, l00_ffn2, l01_qkv, l01_o, l01_ffn2.
+        write_dxnn(&p.0.join("l00_shortconv.dxnn"), 1, 2 * d.width, 2 * d.width, b"sc", 960);
+        write_dxnn(&p.0.join("l00_ffn2.dxnn"), 1, d.width, d.width, b"f0", 960);
+        write_dxnn(&p.0.join("l01_qkv.dxnn"), 1, d.width, d.qkv_width(), b"q1", 960);
+        write_dxnn(&p.0.join("l01_o.dxnn"), 1, d.query_width(), d.width, b"o1", 960);
+        write_dxnn(&p.0.join("l01_ffn2.dxnn"), 1, d.width, d.width, b"f1", 960);
+
+        // Added Step-A graphs & tables.
+        let embed_wt = vec![0u8; stride];
+        let norm_wt = vec![0u8; w_bytes];
+        p.write("embed_table.bin", vec![0u8; d.vocab * stride]);
+        p.write("rmsnorm_table.bin", vec![0u8; (2 * d.layers + 1) * w_bytes]);
+        write_dxnn(&p.0.join("embed.dxnn"), 1, 64, d.width, &embed_wt, 960);
+        write_dxnn(&p.0.join("rmsnorm.dxnn"), 1, d.width, d.width, &norm_wt, 960);
+        write_dxnn(&p.0.join("add_rmsnorm.dxnn"), 1, 2 * d.width, 2 * d.width, &norm_wt, 960);
+        write_dxnn(&p.0.join("head00_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a0", 960);
+        write_dxnn(&p.0.join("head01_argmax.dxnn"), 1, d.width, STEP_A_ARGMAX_CHANNELS, b"a1", 960);
+        write_dxnn(&p.0.join("head_norm.dxnn"), 1, d.width, d.width, b"hn", 960);
+        write_dxnn(&p.0.join("argmax_reduce.dxnn"), 1, 128, STEP_A_ARGMAX_CHANNELS, b"ar", 960);
+
+        let plan = Decoder::plan_step_a_with_logits(&p.0, &p.0, 16, Submission::Fast, false).unwrap();
+        assert_eq!(plan.mode, StepAMode::Layers);
+        assert!(plan.has_head_norm);
+        assert!(plan.has_argmax_reduce);
+        assert!(!plan.has_logits_head);
+        assert_eq!(plan.graphs, 12); // 5 body + embed + rmsnorm + add_rmsnorm + 2 head_argmax + head_norm + argmax_reduce
+
+        let (card, _guard) = MockCard::install(32 << 20, dx_uapi::FAST_V2_MAX_MAPPING);
+        {
+            let mut c = card.lock().unwrap();
+            c.exec_inf_us = Some(5);
+            c.eval = Some(Box::new(|slot, _inp, out| {
+                // Slot 11 = argmax_reduce: pick shard 0, local_idx 42.
+                if slot == 11 && out.len() == 4 * STEP_A_ARGMAX_CHANNELS {
+                    out.fill(0);
+                    out[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+                    out[STEP_A_ARGMAX_IDX_LANE * 4..STEP_A_ARGMAX_IDX_LANE * 4 + 4]
+                        .copy_from_slice(&0.0f32.to_le_bytes());
+                    out[STEP_A_ARGMAX_LOCAL_IDX_LANE * 4..STEP_A_ARGMAX_LOCAL_IDX_LANE * 4 + 4]
+                        .copy_from_slice(&42.0f32.to_le_bytes());
+                }
+            }));
+        }
+        let dev = DeviceOptions { submission: Submission::Fast, spin_us: 0, verify_shared_weights: false };
+        let mut dec = Decoder::with_step_a_with_logits(&p.0, &p.0, 16, false, dev, false).unwrap();
+        let mut timing = Timing::default();
+        let tok = dec.forward_argmax(5, 0, &mut timing).unwrap();
+        assert_eq!(tok, 42);
+        // Expected slots: embed(arena), rmsnorm(arena), l00_shortconv(0), add_rmsnorm(arena), l00_ffn2(1),
+        // add_rmsnorm(arena), l01_qkv(2), l01_o(3), add_rmsnorm(arena), l01_ffn2(4), add_rmsnorm(arena),
+        // head_norm(10), head00_argmax(8), head01_argmax(9), argmax_reduce(11).
+        let a = dx_uapi::FAST_MAX_PLANS - 1;
+        assert_eq!(card.lock().unwrap().executed_slots, vec![a, a, 0, a, 1, a, 2, 3, a, 4, a, 10, 8, 9, 11]);
     }
 }
