@@ -103,7 +103,7 @@ fn build_v8_n40_with_xylo_ext(ext: &XyloExt) -> Vec<u8> {
     out.extend_from_slice(&N40_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&8u16.to_le_bytes()); // N40v8
-    out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+    out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
     out.extend_from_slice(&0u16.to_le_bytes());
     out.push(5);
     out.push(1);

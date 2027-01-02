@@ -336,7 +336,7 @@ fn cli_llm_mock_accepts_vision_pack_and_audio_pack() {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);

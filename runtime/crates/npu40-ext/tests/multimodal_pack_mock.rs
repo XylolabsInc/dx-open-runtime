@@ -89,7 +89,7 @@ fn build_synthetic_n40_with_a16(
     out.extend_from_slice(&N40_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&7u16.to_le_bytes());
-    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.push(4);
     out.push(1);
@@ -729,7 +729,7 @@ fn encoders_refuse_an_incomplete_patch_table() {
         0x7c00_0000_0000_0000,
     ]
     .iter()
-    .flat_map(|w| w.to_le_bytes())
+    .flat_map(|w| w.reverse_bits().to_le_bytes())
     .collect();
     let mut blob = 0xFF40u32.to_le_bytes().to_vec();
     blob.extend_from_slice(&1u32.to_le_bytes());

@@ -363,10 +363,7 @@ fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &Ranges) -> Analysis {
     let (words, rest) = code.as_chunks::<8>();
     let words: Vec<(u32, u32)> = words
         .iter()
-        .map(|w| {
-            let w = u64::from_le_bytes(*w);
-            ((w >> 32) as u32, w as u32)
-        })
+        .map(|w| crate::decode_wire_word(*w))
         .collect();
     let n = words.len();
     let mut stats = RelocStats {
@@ -961,16 +958,16 @@ pub fn move_in_bank(code: &[u8], groups: &[&RelocGroup], delta: u32) -> Result<V
     let patches = groups.iter().flat_map(|g| &g.patches);
     for &site in patches.flat_map(|p| &p.offset_lists[0]) {
         let bad = |what| N40Error::Relocation(format!("address at word {site} {what}"));
-        let word: &mut [u8; 4] = moved
+        let word: &mut [u8; 8] = moved
             .as_chunks_mut::<8>()
             .0
             .get_mut(site as usize)
-            .and_then(|w| w.first_chunk_mut())
             .ok_or_else(|| bad("is past the end"))?;
-        *word = u32::from_le_bytes(*word)
+        let (hi, lo) = crate::decode_wire_word(*word);
+        let updated = lo
             .checked_add(delta)
-            .ok_or_else(|| bad("leaves its DDR bank"))?
-            .to_le_bytes();
+            .ok_or_else(|| bad("leaves its DDR bank"))?;
+        *word = crate::encode_wire_word(hi, updated);
     }
     Ok(moved)
 }
@@ -999,7 +996,7 @@ mod tests {
     fn code(words: &[(u32, u32)]) -> Vec<u8> {
         words
             .iter()
-            .flat_map(|&(hi, lo)| [lo.to_le_bytes(), hi.to_le_bytes()].concat())
+            .flat_map(|&(hi, lo)| crate::encode_wire_word(hi, lo))
             .collect()
     }
 

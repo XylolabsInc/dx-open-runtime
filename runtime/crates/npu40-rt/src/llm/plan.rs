@@ -52,7 +52,7 @@ impl DecoderPlan {
         };
         let fmt = archive.header.format_version;
         if !matches!(fmt, 7 | 8)
-            || archive.header.target_arch != 3
+            || archive.header.target_arch != npu40_n40::TARGET_ARCH_NPU40_R2
             || archive.header.flags != 0
             || mode == CoreMode::Multi
             || archive.graph.subgraphs.iter().any(|s| s.is_unsupported)

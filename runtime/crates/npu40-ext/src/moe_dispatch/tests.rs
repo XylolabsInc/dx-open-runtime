@@ -1535,8 +1535,8 @@ fn group_io_rejects_a_store_to_the_next_lane_before_submit() {
     let t = &mut plan.down.groups[0].tmpl;
     let stride = t.out_bytes as u32;
     output_words(t, |word, _| {
-        let addr = u32::from_le_bytes(word[..4].try_into().unwrap());
-        word[..4].copy_from_slice(&addr.wrapping_add(stride).to_le_bytes());
+        let (hi, addr) = npu40_n40::decode_wire_word(word.try_into().unwrap());
+        word.copy_from_slice(&npu40_n40::encode_wire_word(hi, addr.wrapping_add(stride)));
     });
     let mock = Arc::new(MockDevice::with_strict_dma());
     let dev: Arc<dyn Npu40Device> = mock.clone();
@@ -1587,16 +1587,24 @@ fn row_batch_programs_store_only_into_their_output() {
     let weights = refusal(&|tmpl| {
         let (out, weg) = (tmpl.out_compiled, tmpl.weg_compiled[0].unwrap());
         output_words(tmpl, |word, base| {
-            let addr = u32::from_le_bytes(word[..4].try_into().unwrap());
+            let (hi, addr) = npu40_n40::decode_wire_word(word.try_into().unwrap());
             let moved = addr.wrapping_add(weg.wrapping_sub(out) as u32);
-            word[..4].copy_from_slice(&moved.to_le_bytes());
+            word.copy_from_slice(&npu40_n40::encode_wire_word(hi, moved));
             *base = weg;
         });
     });
     let weights = weights.expect("a store into the weights");
     assert!(weights.contains("outside its expert region"), "{weights}");
 
-    let unknown = refusal(&|tmpl| output_words(tmpl, |word, _| word[7] = 0x77));
+    let unknown = refusal(&|tmpl| {
+        output_words(tmpl, |word, _| {
+            let (hi, lo) = npu40_n40::decode_wire_word(word.try_into().unwrap());
+            word.copy_from_slice(&npu40_n40::encode_wire_word(
+                (hi & 0x00ff_ffff) | 0x7700_0000,
+                lo,
+            ));
+        })
+    });
     let unknown = unknown.expect("a store to an address that is not known");
     assert!(unknown.contains("unknown register"), "{unknown}");
 
@@ -1613,9 +1621,13 @@ fn row_batch_programs_store_only_into_their_output() {
     let boot = &mut tmpl.boot_blobs[0].raw;
     let (addr, _) = extract_bootstrap_target_isa(boot).unwrap();
     // The length of the load is in r4.
-    let load = boot.as_chunks::<8>().0.iter().position(|w| w[7] == 0x0c);
+    let load = boot
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .position(|w| npu40_n40::decode_wire_word(*w).0 >> 24 == 0x0c);
     let at = load.unwrap() * 8;
-    let set_length = 0x2000_0004_0002_0000u64.to_le_bytes();
+    let set_length = npu40_n40::encode_wire_word(0x2000_0004, 0x0002_0000);
     boot.splice(at..at, set_length);
     assert_eq!(extract_bootstrap_target_isa(boot), Some((addr, 0x2_0000)));
     let mut blobs = tmpl.inst_blobs.iter_mut();
@@ -1656,8 +1668,8 @@ fn expert_bootstraps_stay_below_the_doorbell() {
         let boot = &mut tmpl.boot_blobs[0].raw;
         let (addr, _) = extract_bootstrap_target_isa(boot).unwrap();
         // r4 is the length of a line, r5 the number of lines.
-        let word = 0x2400_0105_0000_0000 | u64::from(len << 16 | lines);
-        boot[4 * 8..5 * 8].copy_from_slice(&word.to_le_bytes());
+        let word = npu40_n40::encode_wire_word(0x2400_0105, (len << 16) | lines);
+        boot[4 * 8..5 * 8].copy_from_slice(&word);
         let loaded = u64::from(len * lines);
         assert_eq!(extract_bootstrap_target_isa(boot), Some((addr, loaded)));
         assert_eq!(loaded <= MAX_STREAM_BYTES, fits);
@@ -1699,11 +1711,11 @@ fn row_batch_stores_do_not_follow_the_weight_slot() {
         }
     }
     let words = blob.raw.as_chunks_mut::<8>().0;
-    let set = u64::from_le_bytes(words[15]);
-    assert_eq!(set >> 32, 0x2000_0029, "r41 is the output address");
-    let offset = (set as u32).wrapping_sub(weg as u32);
-    words[12] = (0x2000_0014 << 32 | u64::from(weg as u32)).to_le_bytes();
-    words[15] = (0x4800_0529 << 32 | u64::from(offset)).to_le_bytes();
+    let (set_hi, set_lo) = npu40_n40::decode_wire_word(words[15]);
+    assert_eq!(set_hi, 0x2000_0029, "r41 is the output address");
+    let offset = set_lo.wrapping_sub(weg as u32);
+    words[12] = npu40_n40::encode_wire_word(0x2000_0014, weg as u32);
+    words[15] = npu40_n40::encode_wire_word(0x4800_0529, offset);
     tmpl.prove_input_reuse(&[], out).unwrap();
     let err = reload(group).unwrap_err().to_string();
     assert!(
@@ -2924,15 +2936,14 @@ fn templates_with_a_misplaced_or_unpatched_address_are_refused() {
         let input = archive.bundles[0].inputs[0]
             .addr_for_mode(CoreMode::Global8)
             .unwrap() as u32;
-        let load = [input.to_le_bytes(), (0x2000_0000u32 | 17).to_le_bytes()].concat();
+        let load = npu40_n40::encode_wire_word(0x2000_0000u32 | 17, input);
         let (mut out, mut n) = (raw.to_vec(), 0);
         for blob in &archive.bundles[0].instruction_blobs {
             let code = archive.blob_bytes(blob);
             if code.get(72..80) == Some(&load[..]) {
                 let start = code.as_ptr().addr() - raw.as_ptr().addr() + 8 * at;
                 let (hi, lo) = word(input);
-                out[start..start + 4].copy_from_slice(&lo.to_le_bytes());
-                out[start + 4..start + 8].copy_from_slice(&hi.to_le_bytes());
+                out[start..start + 8].copy_from_slice(&npu40_n40::encode_wire_word(hi, lo));
                 // The stored checksum follows the block: the sum of its bytes.
                 let begin = start - 8 * at;
                 let end = begin + code.len();
@@ -8001,9 +8012,9 @@ fn relocated_pool_streams_read_each_experts_own_bytes_after_reuse() {
         let checked_hook = dispatches_checked.clone();
         mock.set_compute_hook(Arc::new(move |sel, cq, mem| {
             fn word(mem: &MockMemorySpace, addr: u64, word: u64) -> u32 {
-                let mut b = [0u8; 4];
+                let mut b = [0u8; 8];
                 mem.read(addr + word * 8u64, &mut b);
-                u32::from_le_bytes(b)
+                npu40_n40::decode_wire_word(b).1
             }
             assert!(sel.cores[0] && sel.cores[5], "both clusters start together");
             let (bank_idx, eid) = queue_hook

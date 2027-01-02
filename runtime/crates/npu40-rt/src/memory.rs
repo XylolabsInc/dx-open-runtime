@@ -2866,7 +2866,7 @@ impl N40MemoryPlan {
                 "the PCIe loader requires an PCIe NPU card device".into(),
             ));
         }
-        npu40_n40::ArtifactTarget::Npu40Rb
+        npu40_n40::ArtifactTarget::Npu40R2
             .require(archive.header.target_arch, archive.header.format_version)?;
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
         // Checked before any device memory is allocated.
@@ -4007,34 +4007,25 @@ fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, addr_map: &AddressMap) ->
         if delta_lo != 0 {
             for &word_idx in &patch.offset_lists[0] {
                 let byte_off = (word_idx as usize).saturating_mul(8);
-                if byte_off + 8 <= blob.len() {
-                    let cur = u32::from_le_bytes([
-                        blob[byte_off],
-                        blob[byte_off + 1],
-                        blob[byte_off + 2],
-                        blob[byte_off + 3],
-                    ]);
-                    let updated = cur.wrapping_add(delta_lo);
-                    blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
+                if let Some(word) = blob
+                    .get_mut(byte_off..byte_off + 8)
+                    .and_then(|s| <&mut [u8; 8]>::try_from(s).ok())
+                {
+                    npu40_n40::patch_wire_movi_lo(word, delta_lo);
                     applied += 1;
                 }
             }
         }
         if bank_delta != 0 {
-            // L1: DDR read high-nibble in lo[11:8]; L2: DDR write high-nibble in lo[3:0]
+            // L1: DDR read high-nibble in canonical lo[11:8]; L2: DDR write high-nibble in lo[3:0]
             for (list_idx, shift) in [(1usize, 8u32), (2usize, 0u32)] {
                 for &word_idx in &patch.offset_lists[list_idx] {
                     let byte_off = (word_idx as usize).saturating_mul(8);
-                    if byte_off + 8 <= blob.len() {
-                        let cur = u32::from_le_bytes([
-                            blob[byte_off],
-                            blob[byte_off + 1],
-                            blob[byte_off + 2],
-                            blob[byte_off + 3],
-                        ]);
-                        let nibble = ((cur >> shift) & 0xF).wrapping_add(bank_delta) & 0xF;
-                        let updated = (cur & !(0xFu32 << shift)) | (nibble << shift);
-                        blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
+                    if let Some(word) = blob
+                        .get_mut(byte_off..byte_off + 8)
+                        .and_then(|s| <&mut [u8; 8]>::try_from(s).ok())
+                    {
+                        npu40_n40::patch_wire_dma_bank(word, shift, bank_delta);
                         applied += 1;
                     }
                 }

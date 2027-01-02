@@ -221,7 +221,7 @@ impl Npu40Runtime {
                 "a USB NPU stick USB body requires load_npu40u_n40".into(),
             ));
         }
-        file.require_target(npu40_n40::ArtifactTarget::Npu40Rb)?;
+        file.require_target(npu40_n40::ArtifactTarget::Npu40R2)?;
         let archive = file.parse()?;
         let supported = archive.supported_modes();
         let mode = match requested_mode {

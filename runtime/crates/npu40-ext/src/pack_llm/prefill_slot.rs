@@ -66,8 +66,8 @@ pub(super) fn trace(code: &[u8], role: StreamRole, path: &mut Vec<usize>) -> Dma
                 .as_chunks::<8>()
                 .0
                 .iter()
-                .any(|word| word[7] == 0x0c)
-            || code[56..64] != 0x6c00_0000_0000_0000u64.to_le_bytes())
+                .any(|word| npu40_n40::decode_wire_word(*word).0 >> 24 == 0x0c)
+            || npu40_n40::decode_wire_word(code[56..64].try_into().unwrap()) != (0x6c00_0000, 0))
     {
         return Err("expected a controller load at word 6 and fence at 7".into());
     }

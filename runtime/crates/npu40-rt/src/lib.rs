@@ -78,7 +78,7 @@ mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -409,7 +409,7 @@ mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -532,14 +532,11 @@ mod tests {
         let make_instr = |addr_lo: u32| -> Vec<u8> {
             let mut b = vec![0u8; 64];
             // w[1].lo = addr_lo (L0 relocation word)
-            b[8..12].copy_from_slice(&addr_lo.to_le_bytes());
-            b[12..16].copy_from_slice(&0x2000_0008u32.to_le_bytes());
+            b[8..16].copy_from_slice(&npu40_n40::encode_wire_word(0x2000_0008, addr_lo));
             // w[2] loads from DDR at r8 (L1 DDR read bank nibble 0x8 in lo[11:8])
-            b[16..20].copy_from_slice(&0xa188_0801u32.to_le_bytes());
-            b[20..24].copy_from_slice(&0x0c04_0820u32.to_le_bytes());
+            b[16..24].copy_from_slice(&npu40_n40::encode_wire_word(0x0c04_0820, 0xa188_0801));
             // w[3] stores to DDR at r8 (L2 DDR write bank nibble 0x8 in lo[3:0])
-            b[24..28].copy_from_slice(&0xa408_0008u32.to_le_bytes());
-            b[28..32].copy_from_slice(&0x0ca1_8820u32.to_le_bytes());
+            b[24..32].copy_from_slice(&npu40_n40::encode_wire_word(0x0ca1_8820, 0xa408_0008));
             b
         };
         let push_bin =
@@ -1135,8 +1132,8 @@ mod tests {
         run_each_unit_once(&single, 8);
         let mut imem_s2 = [0u8; 64];
         mock.dma_read(0x1_0180_0000, &mut imem_s2).unwrap();
-        let w2_lo = u32::from_le_bytes(imem_s2[16..20].try_into().unwrap());
-        let w3_lo = u32::from_le_bytes(imem_s2[24..28].try_into().unwrap());
+        let (_, w2_lo) = npu40_n40::decode_wire_word(imem_s2[16..24].try_into().unwrap());
+        let (_, w3_lo) = npu40_n40::decode_wire_word(imem_s2[24..32].try_into().unwrap());
         assert_eq!(
             (w2_lo >> 8) & 0xF,
             0x9,
@@ -1191,9 +1188,9 @@ mod tests {
         run_each_unit_once(&g4, 2);
         let mut imem_c1 = [0u8; 64];
         mock.dma_read(0x1_1880_0000, &mut imem_c1).unwrap();
-        let patched_lo = u32::from_le_bytes(imem_c1[8..12].try_into().unwrap());
-        let patched_l1 = (u32::from_le_bytes(imem_c1[16..20].try_into().unwrap()) >> 8) & 0xF;
-        let patched_l2 = u32::from_le_bytes(imem_c1[24..28].try_into().unwrap()) & 0xF;
+        let (_, patched_lo) = npu40_n40::decode_wire_word(imem_c1[8..16].try_into().unwrap());
+        let patched_l1 = (npu40_n40::decode_wire_word(imem_c1[16..24].try_into().unwrap()).1 >> 8) & 0xF;
+        let patched_l2 = npu40_n40::decode_wire_word(imem_c1[24..32].try_into().unwrap()).1 & 0xF;
         assert_eq!(
             patched_lo, 0x4000u32,
             "Bank 2 base offset lo must remain 0x4000"
@@ -2205,7 +2202,7 @@ mod tests {
             out.extend_from_slice(&N40_MAGIC);
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&7u16.to_le_bytes());
-            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.push(4);
             out.push(1);
@@ -2476,7 +2473,7 @@ mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -2587,13 +2584,14 @@ mod tests {
         instr_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
         // MOVI r8, then a DMA from r8 with length r4.
         let (movi, dma) = (0x2000_0008u32, 0x0c04_0020u32);
-        instr_data[12..16].copy_from_slice(&movi.to_le_bytes());
-        instr_data[20..24].copy_from_slice(&dma.to_le_bytes());
+        let w1_lo_in = u32::from_le_bytes(instr_data[8..12].try_into().unwrap());
+        let w2_lo_in = u32::from_le_bytes(instr_data[16..20].try_into().unwrap());
+        instr_data[8..16].copy_from_slice(&npu40_n40::encode_wire_word(movi, w1_lo_in));
+        instr_data[16..24].copy_from_slice(&npu40_n40::encode_wire_word(dma, w2_lo_in));
         let mut imem_data = vec![0u8; 64];
-        imem_data[8..12].copy_from_slice(&(instr_orig as u32).to_le_bytes());
-        imem_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
-        imem_data[12..16].copy_from_slice(&movi.to_le_bytes());
-        imem_data[20..24].copy_from_slice(&dma.to_le_bytes());
+        imem_data[8..16]
+            .copy_from_slice(&npu40_n40::encode_wire_word(movi, instr_orig as u32));
+        imem_data[16..24].copy_from_slice(&npu40_n40::encode_wire_word(dma, 0x0000_0800u32));
 
         for (bid, addr, payload) in [
             (0xFF4Cu32, wt_orig, wt_data.as_slice()),
@@ -2694,7 +2692,7 @@ mod tests {
         // Verify Bank 0 instruction word 1 was patched to wt_new_lo + 0x100 = 0x10100!
         let mut read_instr = [0u8; 64];
         mock.dma_read(instr_new, &mut read_instr).unwrap();
-        let w1_lo = u32::from_le_bytes(read_instr[8..12].try_into().unwrap());
+        let (_, w1_lo) = npu40_n40::decode_wire_word(read_instr[8..16].try_into().unwrap());
         assert_eq!(w1_lo, 0x10100u32);
 
         // Verify weights actually landed at aligned wt_new (0x5A fill)
@@ -2706,8 +2704,8 @@ mod tests {
         run_each_unit_once(&model, 8);
         let mut imem_c2 = [0u8; 64];
         mock.dma_read(0x1_0180_0000, &mut imem_c2).unwrap();
-        let imem_w1 = u32::from_le_bytes(imem_c2[8..12].try_into().unwrap());
-        let imem_l1 = (u32::from_le_bytes(imem_c2[16..20].try_into().unwrap()) >> 8) & 0xF;
+        let (_, imem_w1) = npu40_n40::decode_wire_word(imem_c2[8..16].try_into().unwrap());
+        let imem_l1 = (npu40_n40::decode_wire_word(imem_c2[16..24].try_into().unwrap()).1 >> 8) & 0xF;
         assert_eq!(imem_w1, 0x20000u32);
         assert_eq!(imem_l1, 0x9);
 
@@ -2763,7 +2761,7 @@ mod tests {
                 "eos_token_id": 0,
                 "core_mode": "global8",
                 "max_batch_size": 1,
-                "target_device": "npu40-rb",
+                "target_device": "npu40-r2",
                 "npu_prefill_chunk_size": { "global8": 128 }
             })
             .to_string(),
@@ -2861,7 +2859,7 @@ mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&8u16.to_le_bytes()); // N40v8
-        out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+        out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(5);
         out.push(1);
@@ -4097,8 +4095,8 @@ mod tests {
 
                 // Extract exact relocated DDR arena base (bank nibble + 64 KiB-aligned low offset)
                 // from the core's uploaded 0xFF14 IMEM relocation words.
-                let w1_lo = u32::from_le_bytes(imem[8..12].try_into().unwrap());
-                let w2_lo = u32::from_le_bytes(imem[16..20].try_into().unwrap());
+                let (_, w1_lo) = npu40_n40::decode_wire_word(imem[8..16].try_into().unwrap());
+                let (_, w2_lo) = npu40_n40::decode_wire_word(imem[16..24].try_into().unwrap());
                 let bank = u64::from(((w2_lo >> 8) & 0xF).saturating_sub(8));
                 let arena_off = u64::from(w1_lo & !0xFFFF);
                 let arena_base =

@@ -76,7 +76,7 @@ enum Command {
         #[arg(long)]
         mock: bool,
     },
-    /// Inspect an .n40 file or Hugging Face *-npu40-rb bundle directory
+    /// Inspect an .n40 file or Hugging Face *-npu40-r2 bundle directory
     Inspect {
         path: PathBuf,
         #[arg(long)]
@@ -106,7 +106,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run autoregressive LLM decoding on a Hugging Face *-npu40-rb bundle
+    /// Run autoregressive LLM decoding on a Hugging Face *-npu40-r2 bundle
     Llm(llm::LlmArgs),
     /// Benchmark latency and throughput across single/multi/global core modes
     Bench {
@@ -1286,7 +1286,7 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
     out.extend_from_slice(&N40_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&8u16.to_le_bytes());
-    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.push(5);
     out.push(1);
@@ -1532,7 +1532,7 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
         "num_hidden_layers": 1,
         "num_key_value_heads": 1,
         "num_attention_heads": 1,
-        "target_device": "npu40-rb",
+        "target_device": "npu40-r2",
         "model_type": "vendor-qwen2",
         "hidden_size": 64,
         "vocab_size": 128,

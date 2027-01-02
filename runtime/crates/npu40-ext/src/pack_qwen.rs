@@ -6991,7 +6991,7 @@ pub(crate) mod tests {
     fn build_synthetic_single_i8_n40(ic: usize, oc: usize, w_val: i8) -> Vec<u8> {
         let n_oc_blocks = oc.div_ceil(64);
         let n_ic_blocks = ic.div_ceil(64);
-        let weg_bytes = vec![w_val as u8; n_oc_blocks * n_ic_blocks * 64 * 64];
+        let weg_bytes = vec![(w_val as u8).reverse_bits(); n_oc_blocks * n_ic_blocks * 64 * 64];
         let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
         for blk in 0..n_oc_blocks {
             let base = blk * 512;
@@ -6999,7 +6999,7 @@ pub(crate) mod tests {
                 prm_bytes[base + 192 + lane] = 1; // mult_pos = 1
                 prm_bytes[base + 320 + lane] = 1; // mult_neg = 1
             }
-            prm_bytes[base + 496] = 23; // base_shift_hw = 23
+            prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 23; // base_shift_hw = 23
         }
         build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[1.0 / 127.0])
     }
@@ -7022,7 +7022,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes()); // N40v7
-        out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+        out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
         out.extend_from_slice(&0u16.to_le_bytes()); // patch
         out.push(4); // minor
         out.push(1); // major
@@ -8822,7 +8822,7 @@ pub(crate) mod tests {
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 let v = (((s >> 48) as i32 % 127) - 63) as i8;
-                *b = v as u8;
+                *b = (v as u8).reverse_bits();
             }
             let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
             for blk in 0..n_oc_blocks {
@@ -8831,7 +8831,7 @@ pub(crate) mod tests {
                     prm_bytes[base + 192 + lane] = 1; // mult_pos = 1
                     prm_bytes[base + 320 + lane] = 1; // mult_neg = 1
                 }
-                prm_bytes[base + 496] = 15; // eff_shift = 15 - 7 = 8 (preserves full nonzero dynamic range)
+                prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 15; // eff_shift = 15 - 7 = 8 (preserves full nonzero dynamic range)
             }
             build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
         };
@@ -8979,7 +8979,7 @@ pub(crate) mod tests {
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 let v = (((s >> 48) as i32 % 127) - 63) as i8;
-                *b = v as u8;
+                *b = (v as u8).reverse_bits();
             }
             let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
             for blk in 0..n_oc_blocks {
@@ -8988,7 +8988,7 @@ pub(crate) mod tests {
                     prm_bytes[base + 192 + lane] = 1;
                     prm_bytes[base + 320 + lane] = 1;
                 }
-                prm_bytes[base + 496] = 15;
+                prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 15;
             }
             build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
         };
@@ -9173,7 +9173,7 @@ pub(crate) mod tests {
                     prm_bytes[base + 192 + lane] = 1;
                     prm_bytes[base + 320 + lane] = 1;
                 }
-                prm_bytes[base + 496] = 15;
+                prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 15;
             }
             build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
         };
@@ -9353,7 +9353,7 @@ pub(crate) mod tests {
                     prm_bytes[base + 192 + lane] = 1;
                     prm_bytes[base + 320 + lane] = 1;
                 }
-                prm_bytes[base + 496] = 15;
+                prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 15;
             }
             build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
         };
@@ -9647,7 +9647,7 @@ pub(crate) mod tests {
                     prm_bytes[base + 192 + lane] = 1;
                     prm_bytes[base + 320 + lane] = 1;
                 }
-                prm_bytes[base + 496] = 15;
+                prm_bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 15;
             }
             build_synthetic_i8_n40(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
         };

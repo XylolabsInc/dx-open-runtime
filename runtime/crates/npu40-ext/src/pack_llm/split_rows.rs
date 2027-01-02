@@ -248,10 +248,12 @@ fn trace_control(
     path: &mut Vec<usize>,
 ) -> std::result::Result<Vec<TracedDma>, String> {
     let (dmas, _) = prefill_slot::trace(code, role, path)?;
-    if let Some(word) = path
-        .iter()
-        .find(|&&i| matches!(code[8 * i + 7], 0x10..=0x1b))
-    {
+    if let Some(word) = path.iter().find(|&&i| {
+        matches!(
+            npu40_n40::decode_wire_word(code[8 * i..8 * i + 8].try_into().unwrap()).0 >> 24,
+            0x10..=0x1b
+        )
+    }) {
         return Err(format!(
             "word {word}: unexpected engine instruction in control stream"
         ));

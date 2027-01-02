@@ -276,12 +276,12 @@ impl LlmRunner {
             || config
                 .target_device
                 .as_deref()
-                .is_some_and(|d| d != "npu40-rb")
+                .is_some_and(|d| d != "npu40-r2")
             || profile
                 .and_then(|p| p.target_device.as_deref())
-                .is_some_and(|d| d != "npu40-rb")
+                .is_some_and(|d| d != "npu40-r2")
         {
-            return Err(invalid("expected a batch-one npu40-rb package"));
+            return Err(invalid("expected a batch-one npu40-r2 package"));
         }
 
         let mode = match mode_override {

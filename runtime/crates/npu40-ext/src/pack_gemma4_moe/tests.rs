@@ -290,7 +290,7 @@ fn synthetic_single_moe_n40(
     out.extend_from_slice(&N40_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&8u16.to_le_bytes()); // N40v8
-    out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+    out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
     out.extend_from_slice(&0u16.to_le_bytes());
     out.push(4u8);
     out.push(1u8);
@@ -443,8 +443,7 @@ fn synthetic_single_moe_n40(
     out.extend_from_slice(&N40_SENTINEL);
 
     let push_inst = |buf: &mut Vec<u8>, hi: u32, lo: u32| {
-        buf.extend_from_slice(&lo.to_le_bytes());
-        buf.extend_from_slice(&hi.to_le_bytes());
+        buf.extend_from_slice(&npu40_n40::encode_wire_word(hi, lo));
     };
     let enc_movi = |r: u8, imm: u32| (0x2000_0000u32 | (u32::from(r) & 0x3fu32), imm);
     let enc_dma2d =
@@ -547,7 +546,7 @@ fn synthetic_single_moe_n40(
         (0x6800_0000u32, 0x40u32),
     ]
     .into_iter()
-    .flat_map(|(hi, lo)| (u64::from(hi) << 32u32 | u64::from(lo)).to_le_bytes())
+    .flat_map(|(hi, lo)| npu40_n40::encode_wire_word(hi, lo))
     .collect();
     boot.resize(128usize, 0u8);
     write_blob_head(
@@ -783,7 +782,7 @@ fn padded_w6_down_group_runs_on_cpu_sim_and_mock() {
                 s = s
                     .wrapping_mul(6_364_136_223_846_793_005u64)
                     .wrapping_add(1_442_695_040_888_963_407u64);
-                (((s >> 40usize) % 41u64) as i8 - 20i8) as u8
+                ((((s >> 40usize) % 41u64) as i8 - 20i8) as u8).reverse_bits()
             })
             .collect()
     };

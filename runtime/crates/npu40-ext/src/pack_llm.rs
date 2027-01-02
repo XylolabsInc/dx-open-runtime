@@ -119,7 +119,7 @@ const NPU40_ACC_I30_MIN: i64 = -(1i64 << 29);
 const NPU40_ACC_I30_MAX: i64 = (1i64 << 29) - 1;
 /// Conservative Cauchy-Schwarz guard (`< 2^29 = 536,870,912`) preventing `i30` saturation.
 const NPU40_ACC_I30_GUARD_MAX: f32 = 500_000_000.0;
-/// O16 `byte[496]` shift offset (`exp = byte[496] + nib - 15`).
+/// O16 `byte[511]` shift offset (`exp = byte[511] + nib - 15`).
 const NPU40_O16_SHIFT_DELTA: i32 = 8;
 const DMA_INIT_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// Required I/O region alignment and separation for shared Bank-0 buffers (matches compiler
@@ -735,7 +735,7 @@ fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacParam> {
         if base + 512 > bytes.len() {
             break;
         }
-        let base_shift_hw = bytes[base + 496];
+        let base_shift_hw = bytes[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF];
         for lane in 0..NPU40_TILE_OC {
             let c = blk * NPU40_TILE_OC + lane;
             if c >= oc {
@@ -751,9 +751,9 @@ fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacParam> {
                 u16::from(bytes[base + 320 + lane]) | (u16::from(bytes[base + 384 + lane]) << 8);
             let nib_byte = bytes[base + 448 + lane / 2];
             let shift_lo = if lane % 2 == 0 {
-                nib_byte & 0x0f
-            } else {
                 (nib_byte >> 4) & 0x0f
+            } else {
+                nib_byte & 0x0f
             };
             out.push(PostMacParam {
                 bias_i24,
@@ -926,7 +926,7 @@ fn max_weight_row_l2_from_archive(
                     for ii in 0..NPU40_TILE_IC {
                         let row = &tile[ii * NPU40_TILE_OC..][..oc_lim];
                         for (oi, &b) in row.iter().enumerate() {
-                            let w = i64::from(b as i8);
+                            let w = i64::from(b.reverse_bits() as i8);
                             row_sq[oc_base + oi] += (w * w) as u64;
                         }
                     }
@@ -942,7 +942,8 @@ fn max_weight_row_l2_from_archive(
                     let tile = &weg[(ob * ic_blocks + ib) * tile_bytes..][..tile_bytes];
                     for ii in 0..NPU40_TILE_IC {
                         let row32 = &tile[ii * 32..][..32];
-                        for (c, &b) in row32.iter().enumerate() {
+                        for (c, &raw_b) in row32.iter().enumerate() {
+                            let b = raw_b.reverse_bits();
                             let o0 = 2 * c;
                             if o0 < oc_lim {
                                 let lo = i64::from(((b & 0x0f) << 4) as i8 >> 4);
@@ -967,7 +968,8 @@ fn max_weight_row_l2_from_archive(
                     let tile = &weg[(ob * ic_blocks + ib) * tile_bytes..][..tile_bytes];
                     for ii in 0..NPU40_TILE_IC {
                         let row16 = &tile[ii * 16..][..16];
-                        for (c, &b) in row16.iter().enumerate() {
+                        for (c, &raw_b) in row16.iter().enumerate() {
+                            let b = raw_b.reverse_bits();
                             for k in 0..4 {
                                 let oi = 4 * c + k;
                                 if oi < oc_lim {
@@ -990,7 +992,13 @@ fn max_weight_row_l2_from_archive(
     Ok((max_sq as f64).sqrt() as f32)
 }
 
-fn unpack_npu40_i8_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool) -> Vec<i8> {
+fn unpack_npu40_i8_fc_impl(
+    packed: &[u8],
+    oc: usize,
+    ic: usize,
+    bank_interleave: bool,
+    bit_reverse: bool,
+) -> Vec<i8> {
     let oc_blocks = oc.div_ceil(NPU40_TILE_OC);
     let ic_blocks = ic.div_ceil(NPU40_TILE_IC);
     let use_interleave = bank_interleave && ic_blocks >= 2;
@@ -1022,7 +1030,12 @@ fn unpack_npu40_i8_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool
                 for oi in 0..NPU40_TILE_OC {
                     let oc_idx = ob * NPU40_TILE_OC + oi;
                     if oc_idx < oc {
-                        out[oc_idx * ic + ic_idx] = packed[row_off + oi] as i8;
+                        let raw = packed[row_off + oi];
+                        out[oc_idx * ic + ic_idx] = if bit_reverse {
+                            raw.reverse_bits() as i8
+                        } else {
+                            raw as i8
+                        };
                     }
                 }
             }
@@ -1031,19 +1044,23 @@ fn unpack_npu40_i8_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool
     out
 }
 
+fn unpack_npu40_i8_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool) -> Vec<i8> {
+    unpack_npu40_i8_fc_impl(packed, oc, ic, bank_interleave, true)
+}
+
 fn unpack_npu40_w4_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool) -> Vec<i8> {
     let mut i8_tiled = vec![0u8; packed.len() * 2];
     for (row_idx, row32) in packed.as_chunks::<32>().0.iter().enumerate() {
         let base = row_idx * 64;
         for c in 0..32 {
-            let b = row32[c];
+            let b = row32[c].reverse_bits();
             let lo = ((b & 0x0f) << 4) as i8 >> 4;
             let hi = (b & 0xf0) as i8 >> 4;
             i8_tiled[base + 2 * c] = lo as u8;
             i8_tiled[base + 2 * c + 1] = hi as u8;
         }
     }
-    unpack_npu40_i8_fc(&i8_tiled, oc, ic, bank_interleave)
+    unpack_npu40_i8_fc_impl(&i8_tiled, oc, ic, bank_interleave, false)
 }
 
 fn unpack_npu40_w2_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool) -> Vec<i8> {
@@ -1051,7 +1068,7 @@ fn unpack_npu40_w2_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool
     for (row_idx, row16) in packed.as_chunks::<16>().0.iter().enumerate() {
         let base = row_idx * 64;
         for c in 0..16 {
-            let b = row16[c];
+            let b = row16[c].reverse_bits();
             for k in 0..4 {
                 let bits = (b >> (2 * k)) & 0x03;
                 let signed = ((bits << 6) as i8) >> 6;
@@ -1059,7 +1076,7 @@ fn unpack_npu40_w2_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool
             }
         }
     }
-    unpack_npu40_i8_fc(&i8_tiled, oc, ic, bank_interleave)
+    unpack_npu40_i8_fc_impl(&i8_tiled, oc, ic, bank_interleave, false)
 }
 
 const NPU40_W4_TILE_BYTES: usize = NPU40_TILE_IC * 32;
@@ -1175,9 +1192,9 @@ fn w6_guard_row_l2_packed(weg: &[u8], oc: usize, ic: usize) -> Result<f32> {
 
             for (row4, row2) in w4_rows.iter().zip(w2_rows).take(ii_lim) {
                 for c in 0..16 {
-                    let b4_0 = row4[2 * c];
-                    let b4_1 = row4[2 * c + 1];
-                    let b2 = row2[c];
+                    let b4_0 = row4[2 * c].reverse_bits();
+                    let b4_1 = row4[2 * c + 1].reverse_bits();
+                    let b2 = row2[c].reverse_bits();
 
                     tile_sq[0][c] += w6_guard_term((b4_0 << 4) as i8 >> 4, (b2 << 6) as i8 >> 6);
                     tile_sq[1][c] += w6_guard_term((b4_0 as i8) >> 4, (b2 << 4) as i8 >> 6);
@@ -1924,10 +1941,11 @@ pub(crate) fn apply_reloc_redirected(
         if delta_lo != 0 {
             for &word_idx in &patch.offset_lists[0] {
                 let off = (word_idx as usize).saturating_mul(8);
-                if off + 8 <= blob.len() {
-                    let cur = u32::from_le_bytes(blob[off..off + 4].try_into().expect("4B"));
-                    let upd = cur.wrapping_add(delta_lo);
-                    blob[off..off + 4].copy_from_slice(&upd.to_le_bytes());
+                if let Some(word) = blob
+                    .get_mut(off..off + 8)
+                    .and_then(|s| <&mut [u8; 8]>::try_from(s).ok())
+                {
+                    npu40_n40::patch_wire_movi_lo(word, delta_lo);
                 }
             }
         }
@@ -1935,11 +1953,11 @@ pub(crate) fn apply_reloc_redirected(
             for (list_idx, shift) in [(1usize, 8u32), (2usize, 0u32)] {
                 for &word_idx in &patch.offset_lists[list_idx] {
                     let off = (word_idx as usize).saturating_mul(8);
-                    if off + 8 <= blob.len() {
-                        let cur = u32::from_le_bytes(blob[off..off + 4].try_into().expect("4B"));
-                        let nib = ((cur >> shift) & 0xF).wrapping_add(bank_delta) & 0xF;
-                        let upd = (cur & !(0xFu32 << shift)) | (nib << shift);
-                        blob[off..off + 4].copy_from_slice(&upd.to_le_bytes());
+                    if let Some(word) = blob
+                        .get_mut(off..off + 8)
+                        .and_then(|s| <&mut [u8; 8]>::try_from(s).ok())
+                    {
+                        npu40_n40::patch_wire_dma_bank(word, shift, bank_delta);
                     }
                 }
             }
@@ -5671,8 +5689,7 @@ fn check_input_regions(data: &[u8]) -> std::result::Result<(), String> {
     r[0] = Some(0);
     r[1] = Some(1);
     for (pc, w) in data.as_chunks::<8>().0.iter().enumerate() {
-        let word = u64::from_le_bytes(*w);
-        let (hi, lo) = ((word >> 32) as u32, word as u32);
+        let (hi, lo) = npu40_n40::decode_wire_word(*w);
         let rd = (hi & 0x3f) as usize;
         let rs = ((hi >> 6) & 0x3f) as usize;
         match hi >> 24 {
@@ -5780,9 +5797,7 @@ fn trace_program(
             }
             visited[pc] = true;
         }
-        let w = &words[pc];
-        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        let (hi, lo) = npu40_n40::decode_wire_word(words[pc]);
         let op = hi >> 24;
         let rd = (hi & 0x3f) as usize;
         let rs_i = ((hi >> 6) & 0x3f) as usize;
@@ -6564,8 +6579,7 @@ pub(crate) fn extract_bootstrap_target_isa(data: &[u8]) -> Option<(u64, u64)> {
     let mut r = [0u32; 64];
     r[1] = 1;
     for chunk in data.as_chunks::<8>().0 {
-        let lo = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
-        let hi = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        let (hi, lo) = npu40_n40::decode_wire_word(*chunk);
         match hi >> 24 {
             0x20 => {
                 let rd = (hi & 0x3f) as usize;
@@ -6618,8 +6632,7 @@ fn extract_controller_local_loads_isa(data: &[u8]) -> Option<[(u64, u64); 4]> {
     r[1] = 1;
     let mut slots: [Option<(u64, u64)>; 4] = [None; 4];
     for chunk in data.as_chunks::<8>().0 {
-        let lo = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
-        let hi = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        let (hi, lo) = npu40_n40::decode_wire_word(*chunk);
         match hi >> 24 {
             0x20 => {
                 let rd = (hi & 0x3f) as usize;
@@ -6690,9 +6703,7 @@ fn verify_local_gemm_stream_geometry(
     let n_words = data.len() / 8;
     let word_at = |pc: usize| -> (u32, u32) {
         let off = pc * 8;
-        let lo = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-        let hi = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
-        (hi, lo)
+        npu40_n40::decode_wire_word(data[off..off + 8].try_into().unwrap())
     };
     let mut r = [0u32; 64];
     r[1] = 1;
@@ -8219,7 +8230,7 @@ fn patched_word_into_ranges(
         let bank = placed(p.base_addr)? & !0xFFFF_FFFF;
         p.offset_lists[0].iter().find_map(|&w| {
             let off = (w as usize).checked_mul(8)?;
-            let lo = u32::from_le_bytes(copy.get(off..off + 4)?.try_into().ok()?);
+            let (_, lo) = npu40_n40::decode_wire_word(copy.get(off..off + 8)?.try_into().ok()?);
             let at = bank | u64::from(lo);
             ranges
                 .iter()
@@ -8246,8 +8257,10 @@ fn ensure_movi_only_diff(what: &str, orig: &[u8], copy: &[u8]) -> Result<()> {
         if a == b {
             continue;
         }
-        let op = a[7];
-        if a[4..] != b[4..] || !matches!(op, 0x20 | 0x24) {
+        let (a_hi, _) = npu40_n40::decode_wire_word(*a);
+        let (b_hi, _) = npu40_n40::decode_wire_word(*b);
+        let op = (a_hi >> 24) as u8;
+        if a_hi != b_hi || !matches!(op, 0x20 | 0x24) {
             return Err(ExtRuntimeError::Validation(format!(
                 "{what}: second-slot copy changes word {i} (opcode 0x{op:02x}) beyond a MOVI address"
             )));
@@ -8581,7 +8594,8 @@ fn attach_second_slot(
             rg.patches.iter().find_map(|p| {
                 p.offset_lists[0].iter().find_map(|&w| {
                     let off = (w as usize).checked_mul(8)?;
-                    let lo = u32::from_le_bytes(raw.get(off..off + 4)?.try_into().ok()?);
+                    let (_, lo) =
+                        npu40_n40::decode_wire_word(raw.get(off..off + 8)?.try_into().ok()?);
                     let target = (p.base_addr & !0xFFFF_FFFF) | u64::from(lo);
                     let region = moved_regions
                         .iter()
@@ -18939,12 +18953,12 @@ pub(crate) mod tests {
         let channels = input.len();
         let mut weights = [0; NPU40_TILE_IC * NPU40_TILE_OC];
         for c in 0..channels {
-            weights[c * NPU40_TILE_OC + c] = 1;
+            weights[c * NPU40_TILE_OC + c] = 1u8.reverse_bits();
         }
         let mut params = [0; 512];
         params[192..192 + channels].fill(1);
         params[320..320 + channels].fill(1);
-        params[496] = 7;
+        params[511] = 7;
         let n40 = build_synthetic_i8_n40(channels, channels, &weights, &params, &scales);
         let pack = build_synthetic_n40pack_entries(&[("lm_head.n40", n40)], false);
         let backend = PackBackend::CpuSim;
@@ -19111,7 +19125,7 @@ pub(crate) mod tests {
             // Requantize the difference of two int8 values with a factor of 1/2.
             params[tile * 512 + 256 + lane] = 0x80;
             params[tile * 512 + 384 + lane] = 0x80;
-            params[tile * 512 + 496] = 23;
+            params[tile * 512 + 511] = 23;
             scales.push(0.03125 + row as f32 * 0.00025);
         }
         SynthEntry::n40(
@@ -20384,7 +20398,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes()); // N40v7
-        out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+        out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
         out.extend_from_slice(&0u16.to_le_bytes()); // patch
         out.push(4); // minor
         out.push(1); // major
@@ -20886,10 +20900,7 @@ pub(crate) mod tests {
     }
 
     fn word(hi: u32, lo: u32) -> [u8; 8] {
-        let mut w = [0u8; 8];
-        w[..4].copy_from_slice(&lo.to_le_bytes());
-        w[4..].copy_from_slice(&hi.to_le_bytes());
-        w
+        npu40_n40::encode_wire_word(hi, lo)
     }
 
     #[test]
@@ -20909,7 +20920,7 @@ pub(crate) mod tests {
         let err = ensure_movi_only_diff("dma", &orig, &stream(0x100, 0x200, 0x301)).unwrap_err();
         assert!(err.to_string().contains("opcode 0x0c"), "{err}");
         let mut hi = orig.clone();
-        hi[4] ^= 1;
+        hi[0] ^= 1;
         assert!(ensure_movi_only_diff("hi", &orig, &hi).is_err());
         assert!(ensure_movi_only_diff("len", &orig, &orig[..16]).is_err());
     }
@@ -21523,7 +21534,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes()); // N40v7
-        out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+        out.extend_from_slice(&4u32.to_le_bytes()); // npu40-r2
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -21624,14 +21635,14 @@ pub(crate) mod tests {
         out.extend_from_slice(&3u32.to_le_bytes());
         let mut weights = vec![0u8; 4096];
         for i in 0..64 {
-            weights[i * 64 + i] = 1;
+            weights[i * 64 + i] = 1u8.reverse_bits();
         }
         let mut prm = vec![0u8; 512];
         for i in 0..64 {
             prm[256 + i] = 0x80;
             prm[384 + i] = 0x80;
         }
-        prm[496] = 30;
+        prm[511] = 30;
         let imem = vec![0x01u8; 72];
         for (tag, addr, data) in [
             (0xFF4Cu32, NPU40_DRAM_BASE + 0x2000, weights.as_slice()),
@@ -22404,7 +22415,7 @@ pub(crate) mod tests {
             (0x6800_0000, 0x40),
         ]
         .into_iter()
-        .flat_map(|(hi, lo): (u32, u32)| (u64::from(hi) << 32 | u64::from(lo)).to_le_bytes())
+        .flat_map(|(hi, lo): (u32, u32)| npu40_n40::encode_wire_word(hi, lo))
         .collect()
     }
 
@@ -22430,7 +22441,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -22603,16 +22614,15 @@ pub(crate) mod tests {
         for (b, &wa) in w_addrs.iter().enumerate() {
             let lo_movi = (wa & 0xFFFF_FFFF) as u32;
             let hi_movi = 0x2000_0022u32;
-            isa_bytes.extend_from_slice(&lo_movi.to_le_bytes());
-            isa_bytes.extend_from_slice(&hi_movi.to_le_bytes());
+            isa_bytes.extend_from_slice(&npu40_n40::encode_wire_word(hi_movi, lo_movi));
             let bs = (8 + b as u32) << 8;
             let hi_dma = 0x0c20_0000u32 | (0x22 << 15) | (4 << 3); // source r34, length r4
-            isa_bytes.extend_from_slice(&bs.to_le_bytes());
-            isa_bytes.extend_from_slice(&hi_dma.to_le_bytes());
+            isa_bytes.extend_from_slice(&npu40_n40::encode_wire_word(hi_dma, bs));
         }
         let boot_c0 = program_loader((isa_addr - NPU40_DRAM_BASE) as u32);
         let mut boot_c1 = boot_c0.clone();
-        boot_c1[16] = 0xC1; // marks the blob; a wrong target address, but no test traces this loader
+        boot_c1[16..24]
+            .copy_from_slice(&npu40_n40::encode_wire_word(0x2000_0003, 0x0080_00C1)); // marks the blob; no test traces this loader
 
         out.extend_from_slice(b"@BIN");
         out.extend_from_slice(&8u32.to_le_bytes());
@@ -22720,7 +22730,7 @@ pub(crate) mod tests {
             let base = ob * 512;
             params[base + 192..base + 256].fill(1);
             params[base + 320..base + 384].fill(1);
-            params[base + 496] = 15; // unity O16 (7+8)
+            params[base + 511] = 15; // unity O16 (7+8)
         }
         let scales = vec![0.02f32; n];
 
@@ -22728,7 +22738,7 @@ pub(crate) mod tests {
             let mut p_use = params.clone();
             if !a16 {
                 for ob in 0..8 {
-                    p_use[ob * 512 + 496] = 7;
+                    p_use[ob * 512 + 511] = 7;
                 }
             }
             let g8_n40 = build_synthetic_global8_4bank_n40(&weights, &p_use, &scales, a16);
@@ -22842,8 +22852,8 @@ pub(crate) mod tests {
             let mut isa_readback = vec![0u8; 64];
             dev.dma_read(isa_phy, &mut isa_readback).unwrap();
             for b in 0..4usize {
-                let dma_lo = u32::from_le_bytes(
-                    isa_readback[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                let (_, dma_lo) = npu40_n40::decode_wire_word(
+                    isa_readback[(2 * b + 1) * 8..(2 * b + 1) * 8 + 8]
                         .try_into()
                         .unwrap(),
                 );
@@ -22882,8 +22892,14 @@ pub(crate) mod tests {
                 .unwrap();
             dev.dma_read(core_seq_to_imem_addr(5).unwrap(), &mut imem5)
                 .unwrap();
-            assert_eq!(imem0[16], 0x00);
-            assert_eq!(imem5[16], 0xC1);
+            assert_eq!(
+                npu40_n40::decode_wire_word(imem0[16..24].try_into().unwrap()).1 & 0xFF,
+                0x00
+            );
+            assert_eq!(
+                npu40_n40::decode_wire_word(imem5[16..24].try_into().unwrap()).1 & 0xFF,
+                0xC1
+            );
 
             // 3. Single-bank fallback (`--banks 1`) remaps banks 1..3 into bank 0 and updates
             //    DMA_LOAD bank_src nibbles to 8.
@@ -22907,8 +22923,8 @@ pub(crate) mod tests {
             let mut isa_rb1 = vec![0u8; 64];
             dev1.dma_read(isa_phy1, &mut isa_rb1).unwrap();
             for b in 0..4usize {
-                let dma_lo = u32::from_le_bytes(
-                    isa_rb1[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                let (_, dma_lo) = npu40_n40::decode_wire_word(
+                    isa_rb1[(2 * b + 1) * 8..(2 * b + 1) * 8 + 8]
                         .try_into()
                         .unwrap(),
                 );
@@ -22953,7 +22969,7 @@ pub(crate) mod tests {
         let mut prm = vec![0u8; 512];
         prm[192..256].fill(1);
         prm[320..384].fill(1);
-        prm[496] = 7;
+        prm[511] = 7;
         let sc64 = vec![0.1f32; 64];
         let w_2x = [w_id.clone(), w_id.clone()].concat();
         let prm_2x = [prm.clone(), prm.clone()].concat();
@@ -23364,7 +23380,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&8u16.to_le_bytes()); // N40v8
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(4);
         out.push(1);
@@ -23576,11 +23592,15 @@ pub(crate) mod tests {
         // @INB: 0xFF40 ISA stream + 0xFF14 bootstrap(s), each with inline relocation + variant_id=0
         let mut isa_bytes = Vec::with_capacity(w_addrs.len() * 16);
         for (b, &wa) in w_addrs.iter().enumerate() {
-            isa_bytes.extend_from_slice(&((wa & 0xFFFF_FFFF) as u32).to_le_bytes());
-            isa_bytes.extend_from_slice(&0x2000_0022u32.to_le_bytes());
-            isa_bytes.extend_from_slice(&((8 + b as u32) << 8).to_le_bytes());
+            isa_bytes.extend_from_slice(&npu40_n40::encode_wire_word(
+                0x2000_0022u32,
+                (wa & 0xFFFF_FFFF) as u32,
+            ));
             // Source r34, length r4.
-            isa_bytes.extend_from_slice(&(0x0c20_0000u32 | (0x22 << 15) | (4 << 3)).to_le_bytes());
+            isa_bytes.extend_from_slice(&npu40_n40::encode_wire_word(
+                0x0c20_0000u32 | (0x22 << 15) | (4 << 3),
+                (8 + b as u32) << 8,
+            ));
         }
         let write_regions = |buf: &mut Vec<u8>| {
             let n_reg = 3 + w_addrs.len();
@@ -23624,7 +23644,10 @@ pub(crate) mod tests {
         for &seq in &boots_seq {
             let boot_addr = core_seq_to_imem_addr(seq).unwrap();
             let mut boot = program_loader((isa_addr & 0xFFFF_FFFF) as u32);
-            boot[16] = seq as u8; // marks the blob, as above
+            boot[16..24].copy_from_slice(&npu40_n40::encode_wire_word(
+                0x2000_0003,
+                0x0080_0000 | (seq as u32),
+            )); // marks the blob, as above
             write_blob_head(&mut out, 0xFF14, boot_addr, &boot);
             write_regions(&mut out);
             out.extend_from_slice(&1u32.to_le_bytes());
@@ -23668,7 +23691,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; n];
         let input = vec![0.5f32; k];
@@ -23741,8 +23764,8 @@ pub(crate) mod tests {
                     let mut isa_rb = vec![0u8; 64];
                     dev.dma_read(isa_phy, &mut isa_rb).unwrap();
                     for b in 0..4usize {
-                        let dma_lo = u32::from_le_bytes(
-                            isa_rb[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                        let (_, dma_lo) = npu40_n40::decode_wire_word(
+                            isa_rb[(2 * b + 1) * 8..(2 * b + 1) * 8 + 8]
                                 .try_into()
                                 .unwrap(),
                         );
@@ -23811,7 +23834,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; n];
         let g8_n40 = build_synthetic_global8_4bank_n40(&weights, &params, &scales, false);
@@ -23957,7 +23980,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; n];
         let g8_n40 = build_synthetic_global8_4bank_n40(&weights, &params, &scales, false);
@@ -24076,7 +24099,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&8u16.to_le_bytes()); // N40v8
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(1);
         out.push(0);
@@ -24290,8 +24313,7 @@ pub(crate) mod tests {
         // Minimal 64-bit ISA encoders for valid synthetic Global8 @INB streams (10 instruction
         // blobs + 2 128-byte bootstraps per variant).
         let push_inst = |buf: &mut Vec<u8>, hi: u32, lo: u32| {
-            buf.extend_from_slice(&lo.to_le_bytes());
-            buf.extend_from_slice(&hi.to_le_bytes());
+            buf.extend_from_slice(&npu40_n40::encode_wire_word(hi, lo));
         };
         let enc_movi = |r: u8, imm: u32| (0x2000_0000u32 | (u32::from(r) & 0x3f), imm);
         let enc_dma2d =
@@ -24941,7 +24963,10 @@ pub(crate) mod tests {
                 push_inst(&mut gbytes, 0x7c00_0000, 0);
                 let cold_store_word = gbytes.len() as u32 / 8;
                 if checked_stores {
-                    gbytes[8 * 8..8 * 8 + 4].copy_from_slice(&(cold_store_word * 8).to_le_bytes());
+                    let (b_hi, _) =
+                        npu40_n40::decode_wire_word(gbytes[8 * 8..9 * 8].try_into().unwrap());
+                    gbytes[8 * 8..9 * 8]
+                        .copy_from_slice(&npu40_n40::encode_wire_word(b_hi, cold_store_word * 8));
                     let (hi, lo) = enc_movi(7, (out_addr - NPU40_DRAM_BASE) as u32);
                     push_inst(&mut gbytes, hi, lo);
                     let offset =
@@ -25031,15 +25056,13 @@ pub(crate) mod tests {
                             0
                         };
                     let (hi, lo) = enc_movi(7, dst);
-                    boot[4 * 8..5 * 8]
-                        .copy_from_slice(&(u64::from(hi) << 32 | u64::from(lo)).to_le_bytes());
+                    boot[4 * 8..5 * 8].copy_from_slice(&npu40_n40::encode_wire_word(hi, lo));
                     let len =
                         u8::from(stream_fault != Some(SyntheticMoeStreamFault::ZeroLengthStore));
                     let lines =
                         u8::from(stream_fault != Some(SyntheticMoeStreamFault::ZeroLinesStore));
                     let (hi, lo) = enc_dma2d(5, 0, 0, len, lines, 7, 0, 0, 8);
-                    boot[5 * 8..6 * 8]
-                        .copy_from_slice(&(u64::from(hi) << 32 | u64::from(lo)).to_le_bytes());
+                    boot[5 * 8..6 * 8].copy_from_slice(&npu40_n40::encode_wire_word(hi, lo));
                 }
                 while boot.len() < 128 {
                     push_inst(&mut boot, 0, 0);
@@ -25173,7 +25196,7 @@ pub(crate) mod tests {
         for tile in params.as_chunks_mut::<512>().0 {
             tile[192..256].fill(1);
             tile[320..384].fill(1);
-            tile[496] = shift;
+            tile[511] = shift;
         }
         params
     }
@@ -25359,7 +25382,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&8u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(1);
         out.push(0);
@@ -25542,8 +25565,7 @@ pub(crate) mod tests {
         out.extend_from_slice(&N40_SENTINEL);
 
         let push_inst = |buf: &mut Vec<u8>, hi: u32, lo: u32| {
-            buf.extend_from_slice(&lo.to_le_bytes());
-            buf.extend_from_slice(&hi.to_le_bytes());
+            buf.extend_from_slice(&npu40_n40::encode_wire_word(hi, lo));
         };
         let enc_movi = |r: u8, imm: u32| (0x2000_0000u32 | (u32::from(r) & 0x3f), imm);
         let enc_dma2d =
@@ -25912,14 +25934,14 @@ pub(crate) mod tests {
         valid_rows: impl Fn(usize, u64) -> usize + Send + Sync + 'static,
     ) -> npu40_ioctl::MockComputeHook {
         fn word(mem: &npu40_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
-            let mut b = [0u8; 4];
+            let mut b = [0u8; 8];
             mem.read(addr + word * 8, &mut b);
-            u32::from_le_bytes(b)
+            npu40_n40::decode_wire_word(b).1
         }
         fn hi_word(mem: &npu40_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
-            let mut b = [0u8; 4];
-            mem.read(addr + word * 8 + 4, &mut b);
-            u32::from_le_bytes(b)
+            let mut b = [0u8; 8];
+            mem.read(addr + word * 8, &mut b);
+            npu40_n40::decode_wire_word(b).0
         }
         Arc::new(move |sel, _cq, mem| {
             assert!(sel.cores[0] && sel.cores[5], "both clusters start together");
@@ -26085,9 +26107,9 @@ pub(crate) mod tests {
         inputs_seen: Arc<Mutex<BTreeSet<u64>>>,
     ) -> npu40_ioctl::MockComputeHook {
         fn lo_word(mem: &npu40_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
-            let mut b = [0u8; 4];
+            let mut b = [0u8; 8];
             mem.read(addr + word * 8, &mut b);
-            u32::from_le_bytes(b)
+            npu40_n40::decode_wire_word(b).1
         }
         fn ddr_addr(
             mem: &npu40_ioctl::MockMemorySpace,
@@ -26155,9 +26177,9 @@ pub(crate) mod tests {
         inputs_seen: Arc<Mutex<BTreeSet<u64>>>,
     ) -> npu40_ioctl::MockComputeHook {
         fn word(mem: &npu40_ioctl::MockMemorySpace, addr: u64, index: u64) -> u32 {
-            let mut bytes = [0; 4];
+            let mut bytes = [0; 8];
             mem.read(addr + index * 8, &mut bytes);
-            u32::from_le_bytes(bytes)
+            npu40_n40::decode_wire_word(bytes).1
         }
         Arc::new(move |sel, _, mem| {
             for seq in [0, 5] {
@@ -26500,7 +26522,7 @@ pub(crate) mod tests {
             for tile in params.as_chunks_mut::<512>().0 {
                 tile[192..256].fill(1);
                 tile[320..384].fill(1);
-                tile[496] = 15;
+                tile[511] = 15;
             }
             if over_cap == Some(name.as_str()) {
                 SYNTH_PARAMS_GAP.with(|g| g.set(MAX_BANK_RESIDENT_BYTES));
@@ -27150,7 +27172,7 @@ pub(crate) mod tests {
         for tile in params.as_chunks_mut::<512>().0 {
             tile[192..256].fill(1);
             tile[320..384].fill(1);
-            tile[496] = 15;
+            tile[511] = 15;
         }
         for name in [
             "vision_patch_input_proj",
@@ -30090,20 +30112,14 @@ pub(crate) mod tests {
     }
 
     fn movi(rd: u32, v: u32) -> [u8; 8] {
-        let mut w = [0u8; 8];
-        w[..4].copy_from_slice(&v.to_le_bytes());
-        w[4..].copy_from_slice(&((0x20 << 24) | rd).to_le_bytes());
-        w
+        npu40_n40::encode_wire_word((0x20 << 24) | rd, v)
     }
 
     /// `DMA_2D` word: unit 0, src r2, chunk r4, lines r5, dst r3, strides r0.
     fn dma2d(bank_src: u32, bank_dst: u32) -> [u8; 8] {
         let hi: u32 = (0x0c << 24) | (2 << 15) | (4 << 3);
         let lo: u32 = ((5 & 7) << 29) | (3 << 23) | (bank_src << 8) | bank_dst;
-        let mut w = [0u8; 8];
-        w[..4].copy_from_slice(&lo.to_le_bytes());
-        w[4..].copy_from_slice(&hi.to_le_bytes());
-        w
+        npu40_n40::encode_wire_word(hi, lo)
     }
 
     fn stream(words: &[[u8; 8]]) -> Vec<u8> {
@@ -30112,7 +30128,7 @@ pub(crate) mod tests {
 
     #[test]
     fn slot1_trace_follows_the_dma_bank_and_registers() {
-        const HALT: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x7c];
+        const HALT: [u8; 8] = npu40_n40::encode_wire_word(0x7c00_0000, 0);
         // Load 0x100 B from DDR bank 1 offset `src` into on-chip 0x0080_0000, then halt.
         let s = |src: u32, bank_src: u32| {
             stream(&[
@@ -30239,9 +30255,9 @@ pub(crate) mod tests {
             stream(&[
                 movi(2, addr),
                 movi(3, 0x1000),
-                0x6a00_0083_0000_0020u64.to_le_bytes(),
+                npu40_n40::encode_wire_word(0x6a00_0083, 0x0000_0020),
                 movi(4, 1),
-                0x7c00_0000_0000_0000u64.to_le_bytes(),
+                npu40_n40::encode_wire_word(0x7c00_0000, 0),
             ])
         };
         let orig = code(0x1000);
@@ -30295,13 +30311,8 @@ pub(crate) mod tests {
 
     #[test]
     fn stream_trace_fails_closed_on_what_it_cannot_model() {
-        const HALT: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x7c];
-        let word = |hi: u32, lo: u32| {
-            let mut w = [0u8; 8];
-            w[..4].copy_from_slice(&lo.to_le_bytes());
-            w[4..].copy_from_slice(&hi.to_le_bytes());
-            w
-        };
+        const HALT: [u8; 8] = npu40_n40::encode_wire_word(0x7c00_0000, 0);
+        let word = |hi: u32, lo: u32| npu40_n40::encode_wire_word(hi, lo);
         let run = |b: &[u8]| trace_dmas(b, StreamRole::Stream { entry: 0 }, true, &[]);
         // The operand-free sync and the local doorbell to SRAM_DONE_DOORBELL pass, unlisted.
         let ok = stream(&[
@@ -30361,7 +30372,10 @@ pub(crate) mod tests {
         let open = |ch: u64, reg: u64| (0x0800_0000 | ch << 20 | reg << 14) << 32 | 0x0801;
         let movi = |reg: u64, v: u64| (0x2000_0000 | reg) << 32 | v;
         let check = |words: &[u64]| {
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let bytes: Vec<u8> = words
+                .iter()
+                .flat_map(|&w| npu40_n40::encode_wire_word((w >> 32) as u32, w as u32))
+                .collect();
             check_input_regions(&bytes)
         };
         assert!(check(&[open(9, 0), open(10, 1), movi(5, 3), open(9, 5)]).is_ok());
@@ -30379,8 +30393,8 @@ pub(crate) mod tests {
     #[test]
     fn patched_word_scan_uses_the_placed_bank() {
         let mut copy = vec![0u8; 32];
-        copy[8..12].copy_from_slice(&0x1afb_0010u32.to_le_bytes());
-        copy[16..20].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        copy[8..16].copy_from_slice(&npu40_n40::encode_wire_word(0, 0x1afb_0010));
+        copy[16..24].copy_from_slice(&npu40_n40::encode_wire_word(0, 0x0000_0001));
         let rg = RelocGroup {
             patches: vec![npu40_n40::RelocPatch {
                 base_addr: 0x8_0000_0000,
@@ -31580,7 +31594,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; 512];
         let n40 = build_synthetic_dual_variant_global8_n40(
@@ -32085,7 +32099,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         // Shard 0 peaks at channel 7 (value 127 * 0.04); shard 1 ties at channel 3 (127 * 0.04)
         // so shard 0's lower index must win; shard 2 exceeds both at channel 11 (127 * 0.05).
@@ -33146,7 +33160,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 15;
+            params[ob * 512 + 511] = 15;
         }
         let scales = vec![0.02f32; n];
         let dual_n40 = build_synthetic_dual_variant_global8_n40(
@@ -33284,12 +33298,14 @@ pub(crate) mod tests {
         );
         assert_eq!(sg.prefill_variants[0].k_super_lim, 16);
         // Decode and prefill IMEM bootstraps must point to distinct compacted Bank-0 ISA addresses.
-        let decode_isa_lo = u32::from_le_bytes(sg.imem_boots[0].1[8..12].try_into().unwrap());
-        let prefill_isa_lo = u32::from_le_bytes(
-            sg.prefill_variants[0].imem_boots[0].1[8..12]
+        let decode_isa_lo =
+            npu40_n40::decode_wire_word(sg.imem_boots[0].1[8..16].try_into().unwrap()).1;
+        let prefill_isa_lo = npu40_n40::decode_wire_word(
+            sg.prefill_variants[0].imem_boots[0].1[8..16]
                 .try_into()
                 .unwrap(),
-        );
+        )
+        .1;
         assert_ne!(decode_isa_lo, prefill_isa_lo);
         assert_eq!(prefill_isa_lo.wrapping_sub(decode_isa_lo), 0xa000);
 
@@ -33303,12 +33319,12 @@ pub(crate) mod tests {
                     mask |= 1u32 << i;
                 }
             }
-            let mut boot_target = [0u8; 4];
+            let mut boot_target = [0u8; 8];
             mem.read(core_seq_to_imem_addr(0).unwrap() + 8, &mut boot_target);
             seen_cb
                 .lock()
                 .unwrap()
-                .push((mask, u32::from_le_bytes(boot_target)));
+                .push((mask, npu40_n40::decode_wire_word(boot_target).1));
         }));
         let x_rows: Vec<f32> = (0..5 * k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
         let mut out_rows = vec![0.0f32; 5 * n];
@@ -33892,7 +33908,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; n];
         let n40 = build_synthetic_dual_variant_global8_n40(
@@ -34303,7 +34319,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; n];
         let n40 = build_synthetic_dual_variant_global8_n40(
@@ -34667,7 +34683,7 @@ pub(crate) mod tests {
         for ob in 0..8 {
             params[ob * 512 + 192..ob * 512 + 256].fill(1);
             params[ob * 512 + 320..ob * 512 + 384].fill(1);
-            params[ob * 512 + 496] = 7;
+            params[ob * 512 + 511] = 7;
         }
         let scales = vec![0.02f32; 512];
         let base_bytes = build_synthetic_dual_variant_global8_n40(
@@ -34957,8 +34973,7 @@ pub(crate) mod tests {
         let patch_blob_word =
             |raw: &mut [u8], blob: &npu40_n40::BlobDesc, word_idx: usize, hi: u32, lo: u32| {
                 let off = blob.data_offset + word_idx * 8;
-                raw[off..off + 4].copy_from_slice(&lo.to_le_bytes());
-                raw[off + 4..off + 8].copy_from_slice(&hi.to_le_bytes());
+                raw[off..off + 8].copy_from_slice(&npu40_n40::encode_wire_word(hi, lo));
                 let csum = npu40_n40::n40_byte_sum(
                     &raw[blob.data_offset..blob.data_offset + blob.data_len],
                 );
@@ -34983,8 +34998,7 @@ pub(crate) mod tests {
             assert_eq!(locals.len(), 8);
             // Word 13 is the u=0 DMA_2D instruction (after 8 warm + 5 MOVIs).
             let off = locals[0].data_offset + 13 * 8;
-            let lo = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-            let mut hi = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            let (mut hi, lo) = npu40_n40::decode_wire_word(raw[off..off + 8].try_into().unwrap());
             hi = (hi & !(0x3f << 9)) | (21u32 << 9);
             patch_blob_word(raw, &locals[0], 13, hi, lo);
         })
@@ -35001,8 +35015,7 @@ pub(crate) mod tests {
             let locals = find_v1_locals(a);
             // Word 18 is the u=5 DMA_2D instruction (13=in_dma, 14=mac, 15..17=out MOVIs, 18=out_dma).
             let off = locals[7].data_offset + 18 * 8;
-            let mut lo = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-            let hi = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            let (hi, mut lo) = npu40_n40::decode_wire_word(raw[off..off + 8].try_into().unwrap());
             lo = (lo & !(0x3f << 17)) | (21u32 << 17);
             patch_blob_word(raw, &locals[7], 18, hi, lo);
         })
@@ -35019,8 +35032,7 @@ pub(crate) mod tests {
         let err_overlap = load_mutated_blob(&|raw, a| {
             let locals = find_v1_locals(a);
             let off0 = locals[0].data_offset + 15 * 8;
-            let lo0 = u32::from_le_bytes(raw[off0..off0 + 4].try_into().unwrap());
-            let hi0 = u32::from_le_bytes(raw[off0 + 4..off0 + 8].try_into().unwrap());
+            let (hi0, lo0) = npu40_n40::decode_wire_word(raw[off0..off0 + 8].try_into().unwrap());
             patch_blob_word(raw, &locals[1], 15, hi0, lo0);
         })
         .err()

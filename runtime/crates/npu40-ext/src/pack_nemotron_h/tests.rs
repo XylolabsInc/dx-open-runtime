@@ -73,7 +73,7 @@ fn relocatable_template(
     words.push((0x7c00_0000, 0));
     let boot: Vec<u8> = words
         .into_iter()
-        .flat_map(|(hi, lo): (u32, u32)| lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()))
+        .flat_map(|(hi, lo): (u32, u32)| npu40_n40::encode_wire_word(hi, lo))
         .collect();
 
     let mut replacement = (boot.len() as u64).to_le_bytes().to_vec();
@@ -116,7 +116,7 @@ fn make_weg_prm(ic: usize, oc: usize, seed: u8) -> (Vec<u8>, Vec<u8>) {
             .wrapping_add(u32::from(seed) * 13)
             % 7) as i8)
             - 3;
-        *b = v as u8;
+        *b = (v as u8).reverse_bits();
     }
     let mut prm = vec![0u8; oc_blk * 512];
     for blk in 0..oc_blk {
@@ -125,7 +125,7 @@ fn make_weg_prm(ic: usize, oc: usize, seed: u8) -> (Vec<u8>, Vec<u8>) {
         prm[base + 320..base + 384].fill(1);
         // Right-shift by 7 bits (14 - 7) so ic=64 dot products in [-3..3]*127 produce
         // non-zero i8 outputs instead of underflowing to 0.
-        prm[base + 496] = 14;
+        prm[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 14;
     }
     (weg, prm)
 }

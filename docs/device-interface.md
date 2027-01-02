@@ -312,7 +312,7 @@ After a change to recovery: `--recover`, `--info`, then a graph with known outpu
 
 ## npu40 PCIe driver interface
 
-Interface exposed by [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) (`npu40_open`, `GPL-2.0-only`, 64-bit little-endian Linux 5.15 through 7.0).
+Interface exposed by [npu40-open-driver](https://github.com/XylolabsInc/npu40-open-driver) (`npu40_open`, `GPL-2.0-only OR Apache-2.0`, 64-bit little-endian Linux 5.15 through 7.0) for `npu40-r2` (hardware rev2, PCIe device ID `0x0002`, driver v2.0.0). Rev1 hardware (`0x0000`) and rev1 artifacts (target ID `3`) are unsupported.
 
 ### Device nodes
 

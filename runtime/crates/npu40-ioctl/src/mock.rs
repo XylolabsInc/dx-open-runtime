@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 /// Driver version reported by `MockDevice`: npu40-open-driver's `MODULE_VERSION`
 /// (`npu40_main.c`) with a `-mock` suffix. Keep the two in step.
-pub const MOCK_DRIVER_VERSION: &str = "1.0.0-mock";
+pub const MOCK_DRIVER_VERSION: &str = "2.0.0-mock";
 
 /// Sparse byte-backed simulated NPU memory (DDR + internal IMEM).
 #[derive(Default)]
@@ -744,7 +744,7 @@ impl Npu40Device for MockDevice {
         let st = self.state.lock().expect("mock lock");
         Ok(DriverInfo {
             vendor_id: 0x209F,
-            device_id: 0x0000,
+            device_id: 0x0002,
             subsystem_vendor_id: 0x209F,
             subsystem_device_id: 0x0100,
             device_index: 0,

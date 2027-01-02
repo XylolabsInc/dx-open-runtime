@@ -1615,7 +1615,7 @@ impl N40PackArchive {
                 }
                 &prefix
             };
-            ArtifactTarget::Npu40Rb
+            ArtifactTarget::Npu40R2
                 .require_prefix(header)
                 .map_err(|err| ExtRuntimeError::Validation(format!("{}: {err}", entry.name)))?;
         }
@@ -1625,7 +1625,7 @@ impl N40PackArchive {
     /// Read a packed N40 subgraph and validate its activation metadata and layout.
     pub fn read_n40_subgraph(&self, name: &str) -> Result<Vec<u8>> {
         let data = self.read_entry(name)?;
-        npu40_n40::ArtifactTarget::Npu40Rb
+        npu40_n40::ArtifactTarget::Npu40R2
             .require_prefix(&data)
             .map_err(|err| ExtRuntimeError::Validation(format!("{name}: {err}")))?;
         let archive = N40Archive::parse(&data)?;
@@ -1783,7 +1783,7 @@ impl N40PackArchive {
                         computed: sha,
                     });
                 }
-                npu40_n40::ArtifactTarget::Npu40Rb
+                npu40_n40::ArtifactTarget::Npu40R2
                     .require_prefix(&data)
                     .map_err(|err| ExtRuntimeError::Validation(format!("{}: {err}", ent.name)))?;
                 let archive = N40Archive::parse(&data)?;
@@ -1972,7 +1972,7 @@ impl N40PackArchive {
                 });
             }
             if ent.kind == EntryKind::N40Subgraph {
-                npu40_n40::ArtifactTarget::Npu40Rb
+                npu40_n40::ArtifactTarget::Npu40R2
                     .require_prefix(&data)
                     .map_err(|err| ExtRuntimeError::Validation(format!("{}: {err}", ent.name)))?;
                 let archive = N40Archive::parse(&data)?;

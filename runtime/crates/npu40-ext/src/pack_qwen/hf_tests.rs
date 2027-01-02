@@ -92,7 +92,7 @@ fn build_synthetic_single_i8_n40_from_f32(
         for (col, &w) in weights.iter().enumerate() {
             let code = (w / weight_scale).round() as i8;
             assert_eq!(f32::from(code) * weight_scale, w);
-            weg[tile * 4096 + col * 64 + lane] = code as u8;
+            weg[tile * 4096 + col * 64 + lane] = (code as u8).reverse_bits();
             let magnitude = u32::from(code.unsigned_abs());
             l1 += magnitude;
             l2_squared += magnitude * magnitude;
@@ -108,8 +108,8 @@ fn build_synthetic_single_i8_n40_from_f32(
         let base = tile * 512;
         prm[base + 256 + lane] = 0x80;
         prm[base + 384 + lane] = 0x80;
-        prm[base + 448 + lane / 2] |= shift << (4 * (lane % 2));
-        prm[base + 496] = 23;
+        prm[base + 448 + lane / 2] |= shift << (4 * (1 - lane % 2));
+        prm[base + npu40_n40::NPU40_POST_MAC_BASE_SHIFT_OFF] = 23;
         out_scales.push(weight_scale * divisor as f32 / 127.0);
     }
     build_synthetic_i8_n40(ic, oc, &weg, &prm, &out_scales)

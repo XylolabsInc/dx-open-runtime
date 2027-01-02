@@ -6,7 +6,7 @@ use crate::{N40_MAGIC, N40Error, Result};
 /// Known N40 identities. A matching ID is a prerequisite for execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArtifactTarget {
-    Npu40Rb,
+    Npu40R2,
     Npu40uRbUsb,
 }
 
@@ -15,7 +15,7 @@ impl ArtifactTarget {
 
     pub const fn from_wire(wire_id: u32) -> Option<Self> {
         match wire_id {
-            3 => Some(Self::Npu40Rb),
+            crate::TARGET_ARCH_NPU40_R2 => Some(Self::Npu40R2),
             7 => Some(Self::Npu40uRbUsb),
             _ => None,
         }
@@ -23,7 +23,7 @@ impl ArtifactTarget {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Npu40Rb => "npu40-rb",
+            Self::Npu40R2 => "npu40-r2",
             Self::Npu40uRbUsb => "npu40u-rb-usb",
         }
     }

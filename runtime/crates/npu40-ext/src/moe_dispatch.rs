@@ -1130,8 +1130,7 @@ fn check_template_relocations(
             unpatched.remove(&base);
         }
         for (w, word) in words.iter().enumerate() {
-            let [lo, hi] = [0, 4]
-                .map(|at| u32::from_le_bytes([word[at], word[at + 1], word[at + 2], word[at + 3]]));
+            let (hi, lo) = npu40_n40::decode_wire_word(*word);
             let Some((src, dst)) = dma_banks(hi, lo) else {
                 continue;
             };
@@ -3450,12 +3449,12 @@ impl ProgramEdits {
         blob_at: usize,
     ) {
         for patch in group.iter().flat_map(|g| &g.patches) {
-            // Relocation edits the low four bytes of each listed word.
+            // Rev2 relocation edits canonical `lo`, stored bit-reversed in bytes `4..8`.
             let base = patch.base_addr;
             if base == prm || weg.contains(&Some(base)) {
                 for &word in patch.offset_lists.iter().flatten() {
                     let at = blob_at + word as usize * 8;
-                    self.offsets.extend(at..at + 4);
+                    self.offsets.extend(at + 4..at + 8);
                 }
             }
         }
@@ -3472,7 +3471,7 @@ impl ProgramEdits {
             if tmpl.inst_blobs.iter().any(own) {
                 for &word in patch.offset_lists.iter().flatten() {
                     let at = blob_at + word as usize * 8;
-                    self.offsets.extend(at..at + 4);
+                    self.offsets.extend(at + 4..at + 8);
                 }
             }
         }

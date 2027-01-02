@@ -19,6 +19,44 @@ pub use package::{
     HfThinkerConfig, HfVisionConfig, N40Package,
 };
 pub use parser::{N40Archive, N40File, n40_byte_sum};
+pub const TARGET_ARCH_NPU40_R2: u32 = 4;
+pub const NPU40_POST_MAC_BASE_SHIFT_OFF: usize = 511;
+
+/// Decode a rev2 on-wire 64-bit instruction word (`[u8; 8]`) into canonical `(hi, lo)`.
+///
+/// Rev2 reverses all 64 bits on the wire (`wire_u64 = canon_u64.reverse_bits()`), placing
+/// the reversed high word (major opcode in bits `[7:0]`) in bytes `0..4` and the reversed
+/// low word (immediates, DMA bank nibbles, branch targets) in bytes `4..8`.
+#[inline]
+pub const fn decode_wire_word(bytes: [u8; 8]) -> (u32, u32) {
+    let canon = u64::from_le_bytes(bytes).reverse_bits();
+    ((canon >> 32) as u32, canon as u32)
+}
+
+/// Encode a canonical `(hi, lo)` 64-bit instruction word into rev2 on-wire bytes (`[u8; 8]`).
+#[inline]
+pub const fn encode_wire_word(hi: u32, lo: u32) -> [u8; 8] {
+    (((hi as u64) << 32) | (lo as u64))
+        .reverse_bits()
+        .to_le_bytes()
+}
+
+/// Apply an `L0` relocation delta to the canonical `lo` immediate of a rev2 wire instruction word.
+#[inline]
+pub fn patch_wire_movi_lo(word: &mut [u8; 8], delta_lo: u32) {
+    let (hi, lo) = decode_wire_word(*word);
+    *word = encode_wire_word(hi, lo.wrapping_add(delta_lo));
+}
+
+/// Apply an `L1` (`shift=8`) or `L2` (`shift=0`) DDR bank delta to a rev2 wire DMA word.
+#[inline]
+pub fn patch_wire_dma_bank(word: &mut [u8; 8], shift: u32, bank_delta: u32) {
+    let (hi, lo) = decode_wire_word(*word);
+    let nib = ((lo >> shift) & 0xF).wrapping_add(bank_delta) & 0xF;
+    let updated = (lo & !(0xFu32 << shift)) | (nib << shift);
+    *word = encode_wire_word(hi, updated);
+}
+
 pub use target::ArtifactTarget;
 
 #[cfg(test)]
@@ -37,7 +75,7 @@ mod tests {
         out.extend_from_slice(&N40_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes()); // N40v7
-        out.extend_from_slice(&3u32.to_le_bytes()); // npu40-rb
+        out.extend_from_slice(&TARGET_ARCH_NPU40_R2.to_le_bytes()); // npu40-r2
         out.extend_from_slice(&0u16.to_le_bytes()); // patch
         out.push(4); // minor
         out.push(1); // major
@@ -266,6 +304,20 @@ mod tests {
         );
         let checked = archive.verify_checksums().expect("checksums valid");
         assert_eq!(checked, 3);
+    }
+
+    #[test]
+    fn rev2_wire_word_bitrev_and_target_rejects_rev1() {
+        let movi = encode_wire_word(0x2000_0028, 0x0004_2340);
+        // Rev1 would place 0x20 in byte 7 and low immediate in bytes 0..4.
+        assert_ne!(movi[7], 0x20);
+        assert_eq!(decode_wire_word(movi), (0x2000_0028, 0x0004_2340));
+        assert_eq!(encode_wire_word(0, 0), [0u8; 8]);
+        let mut w = movi;
+        patch_wire_movi_lo(&mut w, 0x1000);
+        assert_eq!(decode_wire_word(w), (0x2000_0028, 0x0004_3340));
+        assert!(ArtifactTarget::Npu40R2.require(3, 7).is_err());
+        assert!(ArtifactTarget::Npu40R2.require(4, 7).is_ok());
     }
 
     #[test]
