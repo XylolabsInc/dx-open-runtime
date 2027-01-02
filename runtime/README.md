@@ -3,7 +3,7 @@
 
 # Runtime
 
-Works with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. The [tools](../README.md#tools) and [crates](../docs/architecture.md) have their own tables.
+Works with [`dxm1-open 3.2.2`](https://github.com/XylolabsInc/dx-open-driver) (3.0.0 and 3.1.0 also work) and firmware 2.7.6. The [tools](../README.md#tools) and [crates](../docs/runtime-reference.md#dx-m1-runtime-architecture) have their own tables.
 
 ## Build
 
@@ -100,7 +100,7 @@ Most `dx_open_llm` flags work here too. Image and audio input, prompt graphs and
 | Flag | Effect |
 | --- | --- |
 | `--prefill-split-rows T`, `--prefill-reference`, `--prefill-chunked` | [prompt graphs](../docs/vlm-and-prefill.md#prompt-graph-sets) |
-| `--outliers` | run the largest down inputs [on the host](../docs/quantization.md#int8-input-and-outliers) |
+| `--outliers` | run the largest down inputs [on the host](../docs/runtime-reference.md#int8-input-and-outliers) |
 | `--no-fused-ffn` | ignore the graphs in `ffn.txt` |
 | `--ref DIR`, `--fp32 dense.bf16` | [accuracy checks](../docs/vlm-and-prefill.md#accuracy-checks) |
 

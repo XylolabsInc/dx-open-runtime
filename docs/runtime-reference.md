@@ -5,6 +5,46 @@
 
 Commands and common flags are in the [runtime README](../runtime/README.md).
 
+## DX-M1 runtime architecture
+
+The runtime needs a 64-bit little-endian host. Inspection and the host tests run without a card.
+
+| Crate | Purpose |
+| --- | --- |
+| [`dx-uapi`](../runtime/crates/dx-uapi/src/lib.rs) | Driver ABI (legacy, ABI 3 and 4), ioctl and mmap calls, buffer ownership |
+| [`dxnn`](../runtime/crates/dxnn/src/lib.rs) | DXNN v9 parser and tensor encodings |
+| [`dx-rt`](../runtime/crates/dx-rt/src/lib.rs) | `Session` (several graphs resident on the card) and `Runtime` (one model with named buffers) |
+| [`dx-math`](../runtime/crates/dx-math/src/lib.rs) | Exponential function of Whisper's attention |
+| [`dx-llm`](../runtime/crates/dx-llm/src/lib.rs) | Pack loaders, decoders, encoders, host math, sampling |
+| [`dx-pack`](../runtime/crates/dx-pack/src/lib.rs) | `.dxpack` bundles, `xylo_ext`, weight-sharing and chain planners, hybrid CPU/NPU executor |
+| [`dx-profiler`](../runtime/crates/dx-profiler/src/lib.rs) | Perfetto and Chrome trace export, bandwidth and hotspot report |
+| [`dx-cli`](../runtime/crates/dx-cli/Cargo.toml) | The [command-line tools](../README.md#tools) |
+| [`dx-capi`](../runtime/crates/dx-capi/include/dx_open.h) | C library `libdx_open`; catches panics and returns status codes |
+| [`dx-python`](../runtime/crates/dx-python/src/lib.rs) | Python module `dx_open`, built with maturin |
+
+### From file to execution
+
+1. `dxnn::parse` reads the header and returns the NPU graph's commands, weights and tensor descriptors.
+2. `Session` opens and locks `/dev/dxrt0`, reserves the activation arena and uploads commands and weights once.
+3. Each `run` encodes the inputs, submits the graph, checks the reply and decodes the outputs.
+4. `dx-llm` repeats this for the layers of a decoder and does the host math and token selection in between.
+
+### Bundles
+
+A `.dxpack` file (`DXPK` version 1) holds a manifest, a table of contents and graph and host sections, mapped or compressed, with checksums. [`dx_open_pack`](../runtime/README.md#dx_open_pack) inspects, checks and runs it.
+
+## npu40 workspace crates
+
+| Crate | Contents |
+| --- | --- |
+| `runtime/crates/npu40-n40` | `.n40` (v7/v8) and Hugging Face bundle parser, MsgPack metadata, checksums |
+| `runtime/crates/npu40-ioctl` | Linux ioctl/mmap bindings, mock device, and USB NPU stick session |
+| `runtime/crates/npu40-rt` | Inference engine, scheduler, vision, LLM, VLM, ASR, and USB runners |
+| `runtime/crates/npu40-ext` | `.n40pack` reader, `pack-llm`, `pack-onnx`, `pack-linears`, `decide`, `smolvla`, multimodal sidecars, and mesh module |
+| `runtime/crates/npu40-cli` | `npu40-rt` CLI binary |
+| `runtime/crates/npu40-ffi` | `libnpu40_open_rt` C ABI library and `include/npu40_open_rt.h` |
+| `runtime/crates/npu40-prof` | Trace recording, telemetry polling, and `profile-report` summaries |
+
 ## Pack layouts
 
 `XX` and `NN` are layer or shard numbers. Files marked "optional" change how the pack runs when they are present.
@@ -35,7 +75,7 @@ A `zoo.txt` pack has `zoo.txt` (ShortConv width and layer kinds) and `head_scale
 | `lNN_mega.dxnn`, `lNN_conv_mega.dxnn` | one graph from a layer to the next layer's `qkv`; `DX_MEGA_HOST_BIAS=1` adds `qkv_bias.f32` on the host | `DX_NO_MEGA=1` |
 | `chains.txt` | graphs to run as a chain | `DX_NO_CHAIN=1` |
 | fused LM head | | `DX_NO_FUSED_HEAD=1` |
-| `outlier_k.txt` (`k <= 16`) and `down_wt.bf16` | the `k` largest down inputs run [on the host](quantization.md#int8-input-and-outliers); not used with `lNN_ffn` | |
+| `outlier_k.txt` (`k <= 16`) and `down_wt.bf16` | the `k` largest down inputs run [on the host](#int8-input-and-outliers); not used with `lNN_ffn` | |
 | `balanced_prefill.f32` | scales for the `pXX` prefill graphs | |
 
 ### Conformer CTC (`dx_open_ctc`)
@@ -197,7 +237,80 @@ The command prints the weight widths of graphs without opening the card. A direc
 | `quant.json` | the directories searched and the loader's `quant:` line |
 | `total` | graphs, fetches, tiles, mean `bits/weight`, weight and command bytes, and `fits=` for the 3.92 GiB (4,208,996,352 B) of the card, without page alignment, weight sharing and activation arena |
 
-A [mismatch](quantization.md#mixed-widths-and-quantization-metadata) prints `quant FAIL: ...` to stderr, and the command exits with status 1.
+A [mismatch](#mixed-widths-and-quantization-metadata) prints `quant FAIL: ...` to stderr, and the command exits with status 1.
+
+## Weights and scales
+
+A graph can hold its weights with 8, 6, 4 or 2 bits (W8, W6, W4, W2), also mixed; activations are INT8. `dxcc pack` writes the packed widths, and the runtime runs such a graph like any other ([weight layout](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/FORMAT.md#3a-packed-weights), [quantization guide](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/docs/quantization-and-calibration.md)).
+
+Each graph belongs to its scale tables: `balanced.f32`, `balanced_prefill.f32`, `head_scale.f32`, `scales.f32` or `prefill_scales.f32`. Replace them together. The host multiplies an input row by its channel scales, divides it by its largest absolute value and undoes both on the output. Fused decode FFNs and the graphs in `raw.txt` take the normalized state directly.
+
+## INT8 input and outliers
+
+An FP32 graph input is converted to INT8 on the card. A graph with a `FORMATTED` input takes INT8 codes from the host instead. Two-plane graphs take a coarse INT8 plane and a second plane with the scaled rounding error, which keeps more of the input's precision.
+
+A few very large input channels can take up the INT8 range of a down projection. For split down projections the host handles them: it zeroes the `k` largest channels of each token in the input and adds their share in FP32 with BF16 weight columns. Dense packs use `outlier_k.txt` and `down_wt.bf16`, VLM packs `--outliers` with `outliers.txt` and `outliers_wt.bf16`. Fused FFNs cannot do this, so keep layers with such spikes split. Fusing layer 27 of Qwen3-VL-2B alone raised the chat KL from 0.079 to 0.150.
+
+## Mixed widths and quantization metadata
+
+Before a load path opens the device, [`dx_pack::quant`](../runtime/crates/dx-pack/src/quant.rs) reads the width of every weight tile and compares it with the metadata. A mismatch stops the load with an error that names the file, the command, the PE and both widths. Files without metadata load without this comparison.
+
+| Load path | Compares with |
+| --- | --- |
+| `dx_open_llm`, `dx_open_vlm`, `dx_open_tts`, `dx_open_vla`; C `dx_llm_*`; Python `Llm` | `xylo_ext` of every graph, then the pack's `quant.json` |
+| Standalone encoders, `dx_open_rt`, `dx_open_pack run`; C `dx_session_open` and `dx_runtime_open`; Python `Session` and `Runtime` | `xylo_ext` of every graph |
+
+Words of a 240-word command that the check reads:
+
+| Field | PE0 | PE1 |
+| --- | ---: | ---: |
+| Weight fetch present if `0x4001` | 130 | 215 |
+| Fetch length, twice, in 64-byte units; 0 means no fetch | 131 | 216 |
+| Width in bits (bits 7:3): 8, 7, 6, 5, 4 or 2 | 125 | 210 |
+| Output channels (low half) | 94 | 179 |
+| Input rows (high half) | 99 | 184 |
+
+Any other width is an error, and so is a packed width on a fetch that is not a weight tile. INT8 fetches of other data, such as RMSNorm weights, are not compared.
+
+The `quant` section of a graph's `xylo_ext` ([`schema.rs`](../runtime/crates/dx-pack/src/schema.rs)) has these fields, all optional. On a graph without weight tiles it must not name a width.
+
+| Field | Check |
+| --- | --- |
+| `blocks[].cmd_range` `[a, b]` | tiles of commands `a` to `b` (inclusive) have the block's `weight_bits` |
+| `blocks[].tile_indices` | tiles at these positions, in command order with PE0 before PE1, have `weight_bits` |
+| block with neither | every tile has `weight_bits` |
+| `default_bits` | every tile outside the blocks has this width |
+| `imatrix` | `sha256` is 64 lowercase hex digits and `format` is `gguf` or `dat`; `datasets`, `chunk_count`, `chunk_size` and `entries` are only reported |
+| `method`, `calibration` | free text, only reported |
+
+`quant.json` in the `--pack` directory gives the width of each projection group (written by the compiler's `tools/llm/qwen3_plus.py`; see [FORMAT_EXT.md](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/FORMAT_EXT.md#13-quant-quantext)). A group is the graph `<name>.dxnn` in the `--graphs` directory, then in `--prefill-dir`. If neither has it, the group is the shards `<name>00.dxnn`, `<name>01.dxnn` and so on without gaps. All tiles of a group must have its width. A group without a graph is an error; graphs that no group names and unknown keys are skipped. The loader prints one line to stderr:
+
+```text
+quant: <method>, <G> groups in <N> graphs, W8 <n> / W6 <n> / W4 <n>, <b> bits/weight, <s> GiB weights; imatrix <8 hex digits>...
+```
+
+`GiB weights` includes the FP32 scales and biases. [`dx_open_pack quant`](#dx_open_pack-quant) runs the same checks without a card.
+
+### Down rotation on the NPU (`quant.json` version 3)
+
+`qwen3_plus.py build --rotate-down search` rotates the input of each layer's down projection with Walsh-Hadamard blocks in W2 graphs, and writes `quant.json` version 3 with this record:
+
+```json
+"down_rotation": {
+  "version": 1, "planes": 2, "plane_scale": 256, "inv": 127.498046875, "off": -0.5019378662109375,
+  "graph_widths": {"rot2048_b0512": 2048},
+  "layers": [{"block": 512, "graphs": ["rot2048_b0512", "rot2048_b0512", "rot2048_b0512"]}, {"block": 0, "graphs": []}]
+}
+```
+
+Only `dx_open_llm` with split decode graphs (`lXX_mlp_in`, `lXX_mlp_out`) runs these packs, without prefill graphs or NPU attention. Every other loader refuses version 3. List each rotation graph in `bits` as W2.
+
+In a rotated layer the host computes the SwiGLU product `x`, sends it through the layer's graphs in two INT8 planes and passes the result to `mlp_out`:
+
+- `v = x * (127 / max|x|)`, `hi = rint(v)` in [-127, 127], `lo = rint(256 (v - hi))` in [-128, 127]; each code `q` is sent as `(q - off) / inv`;
+- the result is `((y_hi - B) + (y_lo - B) / 256) * (max|x| * (inv / 127))`, where `B` is the graph's output for code 0, read once from the card.
+
+The rotation's signs are already in the `up` rows. The `quant:` line ends with `; down rotation on the NPU in <n> layers (two planes)`.
 
 ## Profiler traces
 

@@ -1,15 +1,15 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# Set up dx-open-runtime with a coding agent
+# Set up xylo-npu-runtime with a coding agent
 
 Give your coding agent this prompt:
 
 ```text
-Set up https://github.com/XylolabsInc/dx-open-runtime by following its docs/agent-quickstart.md
+Set up https://github.com/XylolabsInc/xylo-npu-runtime by following its docs/agent-quickstart.md
 ```
 
-Start it in an empty folder.
+Start it in an empty folder. For the npu40 runtime (`npu40-rt`), see [docs/npu40/install-and-build.md](npu40/install-and-build.md) and `scripts/npu40/install.sh`.
 
 ## For the agent
 
@@ -112,7 +112,7 @@ Common failures:
 - `Missing cargo (install Rust 1.101+ via rustup, or rerun with --prebuilt on Linux x86_64 or aarch64).` → install Rust 1.101 or newer, or use `--prebuilt`.
 - `Prebuilt tarballs ship for Linux x86_64 and aarch64 only.` → drop `--prebuilt` and build from source.
 - `dx_open_rt: /dev/dxrt0: No such file or directory` → install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver) and check the card with its `./install.sh --status`.
-- `EACCES` or `EBUSY` when opening `/dev/dxrt0` → add the [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions), or stop the client that `sudo fuser /dev/dxrt0` prints.
+- `EACCES` or `EBUSY` when opening `/dev/dxrt0` → add the [udev rule](device-interface.md#device-permissions), or stop the client that `sudo fuser /dev/dxrt0` prints.
 - `dx_open_llm not found. Run ./scripts/install.sh first.` → run `./scripts/install.sh` or put `$PREFIX/bin` on `PATH`.
 - `EIO` on every call after a timeout → stop all clients and run `sudo "$(command -v dx_open_rt)" --recover` ([troubleshooting](troubleshooting.md#recover-a-fenced-device)).
 

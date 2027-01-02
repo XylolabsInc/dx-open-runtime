@@ -7,7 +7,7 @@
 
 ## Dense decoder
 
-Each layer has the graphs `qkv`, `o`, `mlp_in` and `mlp_out`. A layer with `lXX_ffn` runs its FFN in one call. Weights of any width work, as long as each graph has the scale tables it was built with ([quantization](quantization.md#weights-and-scales)).
+Each layer has the graphs `qkv`, `o`, `mlp_in` and `mlp_out`. A layer with `lXX_ffn` runs its FFN in one call. Weights of any width work, as long as each graph has the scale tables it was built with ([quantization](runtime-reference.md#weights-and-scales)).
 
 ### Sharded projections and the FP32 spin pool
 

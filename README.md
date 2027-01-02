@@ -114,7 +114,7 @@ processed its prompt at 5.467 tokens/s and decoded at 5.102 tokens/s. The
 ## Run an LLM on the DX-M1
 
 Install [dx-open-driver](https://github.com/XylolabsInc/dx-open-driver)
-first, with its [udev rule](https://github.com/XylolabsInc/dx-open-driver#device-permissions)
+first, with its [udev rule](docs/device-interface.md#device-permissions)
 if you run as a normal user. Then check the card, set up a Python environment
 for the download and tokenizer (on Debian and Ubuntu, install `python3-venv`
 first), clone this repository and run a model from the

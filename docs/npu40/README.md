@@ -3,8 +3,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
-    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+    <source media="(prefers-color-scheme: dark)" srcset="../../assets/npu40/xylolabs-lockup-dark.svg">
+    <img src="../../assets/npu40/xylolabs-lockup.svg" alt="Xylolabs" width="360">
   </picture>
 </p>
 
@@ -67,15 +67,7 @@ See the [XyloQ smoke test](../xyloq-e2e.md) for the matching compiler commands.
 
 ## Workspace crates
 
-| Crate | Contents |
-| --- | --- |
-| `crates/npu40-n40` | `.n40` (v7/v8) and Hugging Face bundle parser, MsgPack metadata, checksums |
-| `crates/npu40-ioctl` | Linux ioctl/mmap bindings, mock device, and USB NPU stick session |
-| `crates/npu40-rt` | Inference engine, scheduler, vision, LLM, VLM, ASR, and USB runners |
-| `crates/npu40-ext` | `.n40pack` reader, `pack-llm`, `pack-onnx`, `pack-linears`, `decide`, `smolvla`, multimodal sidecars, and mesh module |
-| `crates/npu40-cli` | `npu40-rt` CLI binary |
-| `crates/npu40-ffi` | `libnpu40_open_rt` C ABI library and `include/npu40_open_rt.h` |
-| `crates/npu40-prof` | Trace recording, telemetry polling, and `profile-report` summaries |
+The `npu40-*` workspace crates table moved to [runtime-reference.md](../runtime-reference.md#npu40-workspace-crates).
 
 ## Documentation
 
