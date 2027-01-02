@@ -5,6 +5,7 @@
 
 | Topic | Page |
 | --- | --- |
+| How each chip works (DX-M1, Tenstorrent, Qualcomm, NPU40) | [NPU architecture](https://github.com/XylolabsInc/xylo-npu-compiler/blob/main/docs/architecture/README.md) |
 | Tools, flags, build from source | [Runtime README](../runtime/README.md) |
 | Checks, error table, `--recover` | [Troubleshooting](troubleshooting.md) |
 | LFM3, dense, Ling-3.0 and resident decoding | [LLM decode](llm-decode.md) |
